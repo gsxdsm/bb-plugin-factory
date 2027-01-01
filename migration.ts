@@ -95,13 +95,13 @@ export function stagedFactory(db:Db,prefix:string): Factory|undefined {
 
 // Both source IDs must be disabled. Source files are never attached for writing.
 // A failed import cannot bind the live CLI: the success marker is written last.
-export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"]){
+export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"],preview=false){
   if(await kv.get("desvio-live-v1"))throw new Error("already live");
   if(!exists(db))throw new Error("no legacy snapshot");
   const main=new DatabaseSync(join(dir,"bb.db"),{readOnly:true});
   try {
     function check(){
-      if(main.prepare("SELECT count(*) AS n FROM plugins WHERE id IN ('factory','desvio') AND enabled=0").get()?.n!==2)
+      if(main.prepare("SELECT enabled FROM plugins WHERE id='factory'").get()?.enabled!==0 || (!preview && main.prepare("SELECT enabled FROM plugins WHERE id='desvio'").get()?.enabled!==0))
         throw new Error("Both sources must be disabled");
     }
     check();
@@ -117,15 +117,31 @@ export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"])
       }
       if(!values.get("agents")||!values.get("agents-migrated"))throw new Error("missing roster");
       // The target is still isolated, so interrupted KV writes can be retried.
-      for(const [key,value] of values)await kv.set(key,value);
+      if(!preview)for(const [key,value] of values)await kv.set(key,value);
       check();
-      db.transaction(()=>{
+      // Both installs initialize trial zero. Retain the populated trial at zero
+      // and shift the other history as a unit, including foreign keys.
+      const legacyTrialMax=Math.max(0,...staged("factory_trials").map(r=>r.id));
+      const liveTrialMax=Number(live.prepare("SELECT max(id) AS n FROM factory_trials").get()?.n??0);
+      const preferLive=!!live.prepare("SELECT 1 FROM factory_trial_runs WHERE trial_id=0").get();
+      const lessonMax=Math.max(0,...staged("factory_lessons").map(r=>r.id));
+      const rehearsal=Symbol("rehearsal");
+      try { db.transaction(()=>{
         for(const name of tables){
           if(db.prepare("SELECT 1 FROM "+name+" LIMIT 1").get())throw new Error("already populated: "+name);
           const fields=(db.prepare("PRAGMA table_info("+name+")").all() as {name:string}[]).map(x=>x.name);
           const insert=db.prepare("INSERT INTO "+name+" VALUES ("+fields.map(()=>"?").join(",")+")");
           const legacy=staged(name).filter(row=>row.prefix!=="SF");
           const current=live.prepare("SELECT * FROM "+name).all();
+          const key=name==="factory_trials"?"id":name==="factory_trial_runs"?"trial_id":null;
+          if(key){
+            if(preferLive)for(const row of legacy)row[key]+=liveTrialMax+1;
+            else for(const row of current)row[key]=Number(row[key])+legacyTrialMax+1;
+          }
+          if(name==="factory_lessons" || name==="factory_lesson_hits"){
+            const lesson=name==="factory_lessons"?"id":"lesson_id";
+            for(const row of current)row[lesson]=Number(row[lesson])+lessonMax;
+          }
           for(const row of [...legacy,...current]){
             if(Object.keys(row).length!==fields.length||fields.some(f=>!(f in row)))throw new Error("schema mismatch: "+name);
             insert.run(...fields.map(f=>row[f]));
@@ -134,7 +150,8 @@ export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"])
           if(count.n!==legacy.length+current.length)throw new Error("row count mismatch: "+name);
         }
         if(db.prepare("PRAGMA foreign_key_check").get())throw new Error("relationship mismatch");
-      })();
+        if(preview)throw rehearsal;
+      })(); } catch(error) { if(error===rehearsal && preview)return; throw error; }
       await kv.set("desvio-live-v1",true);
     } finally { live.close(); }
   } finally { main.close(); }

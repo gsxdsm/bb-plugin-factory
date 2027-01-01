@@ -2335,6 +2335,13 @@ export default async function plugin(bb: BbPluginApi) {
     bb.cli.register(defineCli({
       name:"desvio-stage",summary:"Verify disabled Factory snapshots without activating any factory",
       commands:{
+        rehearse:cliCommand({summary:"Verify the merge in a rolled-back transaction",async run(){
+          if(!(await settings.get()).allowFactoryStage)throw new PluginCliError("Migration gate closed",{code:"stage_off"});
+          const store=createFactoryStorage(bb.storage, value=>factorySchema.parse(value));
+          await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv,true);
+          if(store.prefixes().length)throw Error("Rollback verification failed");
+          return {exitCode:0,stdout:"Trial merge passed; no active records retained."};
+        }}),
         cutover:cliCommand({summary:"Combine disabled SF with the verified snapshot, then reload to start",async run(){
           const config = await settings.get();
           if(!config.allowFactoryStage || config.migrationHold!=="LAB")throw new PluginCliError("Migration gate closed",{code:"stage_off"});

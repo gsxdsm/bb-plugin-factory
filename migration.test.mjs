@@ -55,6 +55,7 @@ test("cutover preserves both originals, keeps live SF over legacy SF and verifie
   t.after(()=>harness.lifecycle.dispose());
   const old=new DatabaseSync(join(dir,"plugins","factory","data.db"));
   old.exec("INSERT INTO factory_metadata VALUES('SF','{\"prefix\":\"SF\",\"leadThreadId\":null}')");
+  old.exec("INSERT INTO factory_trials VALUES(0,'{}'); INSERT INTO factory_trial_runs VALUES(0,0,'{}')");
   old.close();
   await stageLegacy(db,dir,settings);
   const main=new DatabaseSync(join(dir,"bb.db"));
@@ -64,11 +65,17 @@ test("cutover preserves both originals, keeps live SF over legacy SF and verifie
   const live=new DatabaseSync(path);
   for(const sql of FACTORY_MIGRATIONS)live.exec(sql);
   live.exec("INSERT INTO factory_metadata VALUES('SF','{\"prefix\":\"SF\",\"leadThreadId\":\"current\"}')");
+  live.exec("INSERT INTO factory_trials VALUES(0,'{}')");
   live.close();
+  await activate(db,dir,bb.storage.kv,true);
+  assert.equal(await bb.storage.kv.get("desvio-live-v1"),undefined);
+  assert.deepEqual(store.prefixes(),[]);
   await assert.rejects(activate(db,dir,bb.storage.kv),/disabled/);
   assert.deepEqual(store.prefixes(),[]);
   main.exec("UPDATE plugins SET enabled=0");main.close();
   await activate(db,dir,bb.storage.kv);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM factory_trials").get().n,2);
+  assert.equal(db.prepare("SELECT trial_id FROM factory_trial_runs").get().trial_id,0);
   assert.equal((await store.read("SF")).leadThreadId,"current");
   assert.equal((await store.read("LAB")).leadThreadId,"lead");
   assert.equal((await store.read("LAB")).holdouts.length,1);
