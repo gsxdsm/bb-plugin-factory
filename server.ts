@@ -1,3 +1,4 @@
+import { stageLegacy, stagedFactory, stagedReport } from "./migration";
 // bb-plugin-factory: a software factory of bb agent threads.
 //
 // A factory ties one bb project to one Tasks tracker project. Its Lead thread
@@ -2207,6 +2208,11 @@ export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     // Declared only until the old values are copied; see LEGACY_AGENT_SETTINGS.
     ...((agentsMigrated ? {} : LEGACY_AGENT_SETTINGS) as Record<never, never>),
+    allowFactoryStage: {
+      type: "boolean", label: "Allow one-time staging from disabled Factory",
+      description: "Permit bb factory stage-legacy to copy records into an isolated snapshot and transfer matching Rafter secrets. Does not start legacy workers.",
+      default: false,
+    },
     quotaPolicy: {
       type: "select", label: "Provider chain policy",
       options: ["off", "most_quota", "exhausted", "balanced", "save_quota", "critical_ops"], default: "off",
@@ -2888,7 +2894,7 @@ export default async function plugin(bb: BbPluginApi) {
     projectMode?: ProjectMode;
     initSpecs?: boolean;
   }): Promise<Factory> {
-    if ((await factoryStorage.read(args.prefix)) !== undefined) {
+    if (stagedFactory(bb.storage.database(),args.prefix) || (await factoryStorage.read(args.prefix)) !== undefined) {
       throw new PluginCliError(`Factory ${args.prefix} already exists.`, { code: "factory_exists" });
     }
     await bb.sdk.projects.get({ projectId: args.bbProjectId });
@@ -8343,6 +8349,23 @@ ${findings}`;
       name: "factory",
       summary: "Run a software factory: a Lead agent, specialist agents, and a task board",
       commands: {
+        "stage-legacy": cliCommand({
+          summary: "Stage the disabled upstream Factory in isolation (requires opt-in)",
+          async run() {
+            if (bb.pluginId !== "desvio" || !(await settings.get()).allowFactoryStage)
+              throw new PluginCliError("One-time staging is not enabled.", {code:"stage_off"});
+            try {
+              const counts=await stageLegacy(bb.storage.database(),bb.server.experimental_dataDir,settings);
+              return {exitCode:0,stdout:JSON.stringify({active:false,counts})};
+            } catch (error) {
+              const name = error instanceof Error ? error.name : "Error";
+              const code = (error as {code?:string})?.code;
+              const safe = ["Source must be installed and disabled","Target setting conflict","Setting verification failed","Snapshot already exists","No legacy factories","Copy mismatch"];
+              const message = error instanceof Error && safe.includes(error.message) ? error.message : name + " " + (code ?? "");
+              throw new PluginCliError("Legacy staging stopped: " + message,{code:"stage_failed"});
+            }
+          },
+        }),
         list: cliCommand({
           summary: "List factories",
           options: { json },
@@ -9658,8 +9681,17 @@ ${findings}`;
           options: { json },
           async run(input) {
             let factory: Factory;
+            let staged = false;
             if (input.positionals.factory !== undefined) {
-              factory = await findFactory(input.positionals.factory);
+              const prefix=input.positionals.factory.trim().toUpperCase();
+              const active=await factoryStorage.read(prefix);
+              const snapshot=active ? undefined : stagedFactory(bb.storage.database(),prefix);
+              if (snapshot) {
+                staged=true;
+                const validated=factorySchema.safeParse(snapshot);
+                if (!validated.success) throw new PluginCliError("Staged record incompatible; no action taken.",{code:"bad_snapshot"});
+                factory=migrateQaResults(validated.data);
+              } else factory=active ?? await findFactory(prefix);
             } else {
               const all = (await listFactories()).filter((candidate) => candidate.archivedAt === null);
               if (all.length !== 1 || all[0] === undefined) {
@@ -9675,9 +9707,16 @@ ${findings}`;
               .map((task) => toBoardTask(factory, task));
             if (input.options.json) {
               // The Scenario writer's thread holds the scenarios, so it's left out where agents look.
-              const value = { factory: await summarize(factory), agents: listedAgents(factory), tasks };
+              const value = { factory: await summarize(factory), agents: listedAgents(factory), tasks,
+                ...(staged ? { migration: {
+                  active:false, paused:true, counts:stagedReport(bb.storage.database()),
+                  prs:factory.prs.map(p=>({number:p.number, state:p.state, taskKey:p.taskKey, headSha:p.headSha,
+                    qa:p.qa, reviews:p.reviews.map(r=>({role:r.role,sha:r.sha,verdict:r.verdict}))})),
+                } } : {}) };
               return { exitCode: 0, stdout: JSON.stringify(value) };
             }
+            if (staged) return {exitCode:0,stdout:"STAGED · PAUSED · read-only · " + factory.prefix + " · Lead " + factory.leadThreadId + "\n" +
+              tasks.map(t=>t.key + " " + t.status).join("\n") + "\nUse --json to verify records. No watches or dispatch."};
             const listed = (await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: bb.pluginId, includeHidden: true, limit: 500 })) as {
               id: string;
               environmentBranchName: string | null;

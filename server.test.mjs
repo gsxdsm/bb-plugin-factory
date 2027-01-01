@@ -8536,3 +8536,30 @@ test('Desvio owns its own plugin ID and can recover its own agents', async t => 
   const result=await harness.behavior.runCli(['recover-agent','TEST-1','--thread','own']);
   assert.equal(result.exitCode,0,JSON.stringify(result));
 });
+
+test('staged factories remain read-only and absent from active worker paths', async t=>{
+  const {bb,harness,spawns,messages}=await fixture(t,false,{}, {tasksRpc:async({method})=>method==='listTasks'?{tasks:[]}:undefined});
+  const db=bb.storage.database();
+  db.exec('CREATE TABLE desvio_stage(kind TEXT, ordinal INTEGER, data TEXT)');
+  const insert=db.prepare('INSERT INTO desvio_stage VALUES(?,?,?)');
+  const f={prefix:'OLD',name:'Old',bbProjectId:'proj_test',trackerProjectId:'tracker',blockedLabelId:'blocked',leadThreadId:'thr_old',createdAt:'',archivedAt:null};
+  insert.run('factory_metadata',0,JSON.stringify({prefix:'OLD',payload:JSON.stringify(f)}));
+  insert.run('factory_records',0,JSON.stringify({prefix:'OLD',kind:'agent',position:0,parent:-1,payload:JSON.stringify({threadId:'thr_old',role:'lead',taskKey:null,providerId:'codex',createdAt:''})}));
+  const list=await harness.behavior.runCli(['list']);
+  assert.match(list.stdout,/TEST/);
+  assert.doesNotMatch(list.stdout,/OLD/);
+  const result=await harness.behavior.runCli(['status','OLD','--json']);
+  assert.equal(result.exitCode,0,JSON.stringify(result));
+  const report=JSON.parse(result.stdout);
+  assert.equal(report.migration.active,false);
+  assert.equal(report.factory.leadThreadId,'thr_old');
+  assert.equal(report.agents.length,1);
+  for(const args of [['start','OLD'],['create','--prefix','OLD','--project','proj_test','--name','Existing'],['stage-legacy']]){
+    await assert.rejects(async()=>{
+      const r=await harness.behavior.runCli(args);
+      if(r.exitCode!==0)throw Error('refused');
+    });
+  }
+  assert.equal(spawns.length+messages.length,0);
+  assert.equal(await bb.storage.kv.get('factory:OLD'),undefined);
+});
