@@ -1,4 +1,4 @@
-import { activate, stageLegacy, stagedFactory, stagedReport } from "./migration";
+import { activate, clearStagedFactory, hasActiveFactories, hasStagingState, stageLegacy, stagedFactory, stagedReport } from "./migration";
 // bb-plugin-factory: a software factory of bb agent threads.
 //
 // A factory ties one bb project to one Tasks tracker project. Its Lead thread
@@ -2329,28 +2329,36 @@ export default async function plugin(bb: BbPluginApi) {
   });
   const imported = (await bb.storage.kv.get("desvio-live-v1")) === true;
   const held = async (prefix:string) => (await settings.get()).migrationHold?.trim().toUpperCase() === prefix;
-  if (bb.pluginId === "desvio-factory" && !imported) {
+  const startupDb = bb.storage.database();
+  const stagingMode = !imported && (
+    hasStagingState(startupDb) ||
+    ((await settings.get()).allowFactoryStage === true && !hasActiveFactories(startupDb))
+  );
+  if (bb.pluginId === "desvio-factory" && stagingMode) {
     // This deployment only stages data. Return before registering ANY live
     // services, RPCs, agent callbacks or scheduler. No activation flag.
+    const warnMigration = (detail: string) => bb.log.warn(detail);
     bb.cli.register(defineCli({
       name:"desvio-stage",summary:"Verify disabled Factory snapshots without activating any factory",
       commands:{
-        rehearse:cliCommand({summary:"Verify the merge in a rolled-back transaction",async run(){
+        rehearse:cliCommand({summary:"Verify the merge in a rolled-back transaction",async run(_input, ctx){
+          if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
           if(!(await settings.get()).allowFactoryStage)throw new PluginCliError("Migration gate closed",{code:"stage_off"});
           const store=createFactoryStorage(bb.storage, value=>factorySchema.parse(value));
-          await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv,true);
+          await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv,true,warnMigration);
           if(store.prefixes().length)throw Error("Rollback verification failed");
           return {exitCode:0,stdout:"Trial merge passed; no active records retained."};
         }}),
-        cutover:cliCommand({summary:"Combine disabled SF with the verified snapshot, then reload to start",async run(){
+        cutover:cliCommand({summary:"Combine disabled SF with the verified snapshot, then reload to start",async run(_input, ctx){
+          if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
           const config = await settings.get();
-          if(!config.allowFactoryStage || config.migrationHold!=="LAB")throw new PluginCliError("Migration gate closed",{code:"stage_off"});
+          if(!config.allowFactoryStage || config.migrationHold?.trim().toUpperCase()!=="LAB")throw new PluginCliError("Migration gate closed",{code:"stage_off"});
           createFactoryStorage(bb.storage, value=>factorySchema.parse(value));
           try {
-            await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv);
+            await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv,false,warnMigration);
           } catch(e) {
             const msg=e instanceof Error?e.message:"";
-            const safe=/^(Both sources must be disabled|unexpected source layout|missing roster|already live|no legacy snapshot|relationship mismatch|(?:already populated|schema mismatch|row count mismatch): factory_[a-z_]+|UNIQUE constraint failed: [a-z_., ]+)$/;
+            const safe=/^(Source must be installed and disabled|Both sources must be disabled|unexpected source layout|missing roster|already live|no legacy snapshot|relationship mismatch|(?:already populated|schema mismatch|row count mismatch): factory_[a-z_]+|UNIQUE constraint failed: [a-z_., ]+)$/;
             throw new PluginCliError(safe.test(msg)?msg:"Import failed before activation",{code:"import_failed"});
           }
           return {exitCode:0,stdout:"Sources copied. Reload to activate."};
@@ -2386,10 +2394,11 @@ export default async function plugin(bb: BbPluginApi) {
         }),
         "stage-legacy":cliCommand({
           summary:"Snapshot a disabled Factory into isolated storage (opt-in only)",
-          async run(){
+          async run(_input, ctx){
+            if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
             if(!(await settings.get()).allowFactoryStage)throw new PluginCliError("Staging is not enabled",{code:"stage_off"});
             try{
-              return {exitCode:0,stdout:JSON.stringify(await stageLegacy(bb.storage.database(),bb.server.experimental_dataDir,settings))};
+              return {exitCode:0,stdout:JSON.stringify(await stageLegacy(bb.storage.database(),bb.server.experimental_dataDir,settings,warnMigration))};
             }catch(e){
               const error=e as Error & {code?:string};
               const known=["Source must be installed and disabled","Target setting conflict","Setting verification failed","Snapshot already exists","No legacy factories","Copy mismatch"];
@@ -2983,7 +2992,7 @@ export default async function plugin(bb: BbPluginApi) {
     projectMode?: ProjectMode;
     initSpecs?: boolean;
   }): Promise<Factory> {
-    if (stagedFactory(bb.storage.database(),args.prefix) || (await factoryStorage.read(args.prefix)) !== undefined) {
+    if ((!imported && stagedFactory(bb.storage.database(), args.prefix)) || (await factoryStorage.read(args.prefix)) !== undefined) {
       throw new PluginCliError(`Factory ${args.prefix} already exists.`, { code: "factory_exists" });
     }
     await bb.sdk.projects.get({ projectId: args.bbProjectId });
@@ -3111,6 +3120,7 @@ export default async function plugin(bb: BbPluginApi) {
     const previous = factoryLocks.get(factory.prefix) ?? Promise.resolve();
     await previous;
     await factoryStorage.remove(factory.prefix);
+    clearStagedFactory(bb.storage.database(), factory.prefix);
     await bb.storage.kv.delete(`lead-compaction:${factory.prefix}`).catch(() => undefined);
     indexFactory(factory.prefix, null);
     factoryLocks.delete(factory.prefix);
@@ -7160,6 +7170,7 @@ ${sections.join("\n\n---\n\n")}`;
     const blockers = mergeBlockers(pr, view, shadowBlocks, shadowMode, await requiredChecks(hostId, repo, pr.number));
     // The watcher hasn't caught up, so what's stored for this PR is from before it closed.
     if (pr.state === "closed" && view.state === "OPEN") blockers.push("it was reopened and the factory hasn't caught up yet, so try again in a couple of minutes");
+    if (view.headRefOid !== pr.headSha) blockers.push("the factory hasn't processed the latest push yet, so try again in a couple of minutes");
     const qa = qaHold(factory, { ...pr, headSha: view.headRefOid });
     const reviewHint = blockers.length > 0 ? "For an approval on an older head, wait: once all required verdicts are approvals, the factory asks that reviewer to check the delta. A verdict recorded without that request stays on the older commit." : null;
     if (qa !== null) blockers.push(qa);
@@ -8501,11 +8512,12 @@ ${findings}`;
       commands: {
         "stage-legacy": cliCommand({
           summary: "Stage the disabled upstream Factory in isolation (requires opt-in)",
-          async run() {
+          async run(_input, ctx) {
+            if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
             if (bb.pluginId !== "desvio" || !(await settings.get()).allowFactoryStage)
               throw new PluginCliError("One-time staging is not enabled.", {code:"stage_off"});
             try {
-              const counts=await stageLegacy(bb.storage.database(),bb.server.experimental_dataDir,settings);
+              const counts=await stageLegacy(bb.storage.database(),bb.server.experimental_dataDir,settings,(detail)=>bb.log.warn(detail));
               return {exitCode:0,stdout:JSON.stringify({active:false,counts})};
             } catch (error) {
               const name = error instanceof Error ? error.name : "Error";
@@ -8816,7 +8828,8 @@ ${findings}`;
             const factory = await factoryForTaskKey(task.key);
             const thread = await bb.sdk.threads.get({ threadId: input.options.thread });
             const meta = z.object({ factory: z.string(), role: z.enum(WORKER_ROLE_IDS), taskKey: z.string(), pr: z.number().optional() }).parse(await bb.sdk.threads.getPluginMetadata({ threadId: thread.id }));
-            if (thread.projectId !== factory.bbProjectId || thread.originPluginId !== bb.pluginId || meta.factory !== factory.prefix || meta.taskKey !== task.key) {
+            const allowedOrigin = thread.originPluginId === bb.pluginId || (imported && thread.originPluginId === (factory.prefix === "SF" ? "desvio" : "factory"));
+            if (thread.projectId !== factory.bbProjectId || !allowedOrigin || meta.factory !== factory.prefix || meta.taskKey !== task.key) {
               throw new PluginCliError("Thread does not belong to this Factory task.", { code: "wrong_factory_thread" });
             }
             await mutateFactory(factory.prefix, current => {
@@ -9784,6 +9797,7 @@ ${findings}`;
           async run(input) {
             const task = await getTaskByKey(input.positionals.task);
             const factory = await factoryForTaskKey(task.key);
+            if (await held(factory.prefix)) throw new PluginCliError("Migration hold: Rafter scans are paused.", { code: "migration_hold" });
             const pr = latestPr(factory, task.key);
             if (pr === null || pr.state !== "open") {
               throw new PluginCliError(`${task.key} has no open pull request the factory is tracking.`, { code: "no_pr" });
@@ -9835,7 +9849,7 @@ ${findings}`;
             if (input.positionals.factory !== undefined) {
               const prefix=input.positionals.factory.trim().toUpperCase();
               const active=await factoryStorage.read(prefix);
-              const snapshot=active ? undefined : stagedFactory(bb.storage.database(),prefix);
+              const snapshot=active || imported ? undefined : stagedFactory(bb.storage.database(),prefix);
               if (snapshot) {
                 staged=true;
                 const validated=factorySchema.safeParse(snapshot);

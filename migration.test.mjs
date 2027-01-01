@@ -116,3 +116,40 @@ test("migration preserves the BB writer lock and integrity on a populated WAL da
     owner.close();legacy.close();
   }
 });
+
+test("cutover recovers safely when the final marker KV write fails",async t=>{
+  const {activate}=await import("./migration.ts");
+  const {dir,db,settings,store}=fixture(t);
+  const {bb,harness}=createFakePluginHost({pluginId:"desvio-factory"});
+  t.after(()=>harness.lifecycle.dispose());
+  const old=new DatabaseSync(join(dir,"plugins","factory","data.db"));
+  old.exec("INSERT INTO factory_metadata VALUES('SF','{\"prefix\":\"SF\",\"leadThreadId\":null}')");
+  old.close();
+  await stageLegacy(db,dir,settings);
+  const main=new DatabaseSync(join(dir,"bb.db"));
+  main.exec("INSERT INTO plugins VALUES('desvio',0); INSERT INTO plugin_kv VALUES('desvio','agents','{\"live\":true}'),('desvio','agents-migrated','true')");
+  main.close();
+  mkdirSync(join(dir,"plugins","desvio"));
+  const live=new DatabaseSync(join(dir,"plugins","desvio","data.db"));
+  for(const sql of FACTORY_MIGRATIONS)live.exec(sql);
+  live.exec("INSERT INTO factory_metadata VALUES('SF','{\"prefix\":\"SF\",\"leadThreadId\":\"current\"}')");
+  live.close();
+  let failMarker=true;
+  const flakyKv={
+    get:(key)=>bb.storage.kv.get(key),
+    list:(prefix)=>bb.storage.kv.list(prefix),
+    delete:(key)=>bb.storage.kv.delete(key),
+    set:async(key,value)=>{
+      if(key==="desvio-live-v1" && failMarker){failMarker=false;throw new Error("marker write failed");}
+      return bb.storage.kv.set(key,value);
+    },
+  };
+  await assert.rejects(activate(db,dir,flakyKv),/marker write failed/);
+  assert.equal(await bb.storage.kv.get("desvio-live-v1"),undefined);
+  assert.deepEqual(store.prefixes().sort(),["LAB","SF"]);
+  await activate(db,dir,bb.storage.kv);
+  assert.equal(await bb.storage.kv.get("desvio-live-v1"),true);
+  assert.equal((await store.read("SF")).leadThreadId,"current");
+  assert.equal((await store.read("LAB")).leadThreadId,"lead");
+  await assert.rejects(activate(db,dir,bb.storage.kv),/already/);
+});

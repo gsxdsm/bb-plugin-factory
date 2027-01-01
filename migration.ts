@@ -13,6 +13,33 @@ const tables = ["factory_metadata","factory_records","factory_legacy_backups","f
   "factory_runs","factory_run_cursors","factory_lessons","factory_lesson_hits","factory_holdouts"];
 const exists = (db:Db) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desvio_stage'").get();
 
+export function hasStagingState(db:Db): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('desvio_stage','desvio_import_state') LIMIT 1").get();
+}
+
+export function hasImportCompleted(db:Db): boolean {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desvio_import_state'").get()) return false;
+  return !!db.prepare("SELECT 1 FROM desvio_import_state WHERE key='desvio-live-v1' AND value='1'").get();
+}
+
+export function hasActiveFactories(db:Db): boolean {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='factory_metadata'").get()) return false;
+  return !!db.prepare("SELECT 1 FROM factory_metadata LIMIT 1").get();
+}
+
+export function clearStagedFactory(db:Db, prefix:string): void {
+  if (!exists(db)) return;
+  db.transaction(()=>{
+    const lessonIds=(db.prepare("SELECT json_extract(data,'$.id') AS id FROM desvio_stage WHERE kind='factory_lessons' AND json_extract(data,'$.prefix')=?").all(prefix) as {id:number|null}[])
+      .map(r=>r.id).filter((id):id is number=>id!==null);
+    for(const id of lessonIds)db.prepare("DELETE FROM desvio_stage WHERE kind='factory_lesson_hits' AND json_extract(data,'$.lesson_id')=?").run(id);
+    const threadIds=(db.prepare("SELECT DISTINCT json_extract(data,'$.thread_id') AS id FROM desvio_stage WHERE kind='factory_runs' AND json_extract(data,'$.prefix')=?").all(prefix) as {id:string|null}[])
+      .map(r=>r.id).filter((id):id is string=>id!==null);
+    for(const id of threadIds)db.prepare("DELETE FROM desvio_stage WHERE kind='factory_run_cursors' AND json_extract(data,'$.thread_id')=?").run(id);
+    db.prepare("DELETE FROM desvio_stage WHERE json_extract(data,'$.prefix')=?").run(prefix);
+  })();
+}
+
 export function stagedReport(db:Db): Record<string,number> {
   if (!exists(db)) return {};
   return Object.fromEntries((db.prepare("SELECT kind, count(*) AS n FROM desvio_stage GROUP BY kind").all() as {kind:string;n:number}[]).map(r=>[r.kind,r.n]));
@@ -53,11 +80,15 @@ try {
 }finally{source?.close();main.close()}
 `;
 type Rows=Record<string,Record<string,string|number|null>[]>;
-function snapshot(dir:string,id:"desvio"|"factory",mode:"read"|"preview"|"check"):Promise<Rows>{
+function snapshot(dir:string,id:"desvio"|"factory",mode:"read"|"preview"|"check",onError?:(detail:string)=>void):Promise<Rows>{
   return new Promise((resolve,reject)=>{
     execFile(process.execPath,["--no-warnings","-e",reader,dir,id,mode,JSON.stringify(tables)],
       {env:{},timeout:15000,maxBuffer:64*1024*1024,encoding:"utf8"},(error,out)=>{
-        if(error)return reject(new Error("Isolated source read failed"));
+        if(error){
+          const code=(error as NodeJS.ErrnoException).code ?? (error.killed ? "timeout" : "exit");
+          onError?.(`Isolated source read failed (${id}/${mode}): ${String(code)}`);
+          return reject(new Error("Isolated source read failed"));
+        }
         try{
           const data=JSON.parse(out);
           if(!data)return reject(new Error("Source must be installed and disabled"));
@@ -67,10 +98,10 @@ function snapshot(dir:string,id:"desvio"|"factory",mode:"read"|"preview"|"check"
   });
 }
 
-export async function stageLegacy(db:Db, dir:string, settings:TargetSettings) {
+export async function stageLegacy(db:Db, dir:string, settings:TargetSettings, onError?:(detail:string)=>void) {
   if (exists(db)) throw new Error("Snapshot already exists");
   const root=join(dir,"plugins","factory");
-  const rows=await snapshot(dir,"factory","read");
+  const rows=await snapshot(dir,"factory","read",onError);
       const creds: Credentials = {};
       const target=await settings.get();
       for(const name of ["rafterApiKey","rafterGithubToken"] as const) {
@@ -85,7 +116,7 @@ export async function stageLegacy(db:Db, dir:string, settings:TargetSettings) {
         for(const key of ["rafterApiKey","rafterGithubToken"] as const)
           if(creds[key] && saved[key]!==creds[key]) throw new Error("Setting verification failed");
       }
-      await snapshot(dir,"factory","check");
+      await snapshot(dir,"factory","check",onError);
       db.transaction(()=>{
         db.exec("CREATE TABLE desvio_stage(kind TEXT NOT NULL, ordinal INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,ordinal))");
         const put=db.prepare("INSERT INTO desvio_stage VALUES (?,?,?)");
@@ -127,10 +158,15 @@ export function stagedFactory(db:Db,prefix:string): Factory|undefined {
 
 // Both source IDs must be disabled. Source files are never attached for writing.
 // A failed import cannot bind the live CLI: the success marker is written last.
-export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"],preview=false){
+export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"],preview=false,onError?:(detail:string)=>void){
   if(await kv.get("desvio-live-v1"))throw new Error("already live");
+  if(hasImportCompleted(db)){
+    if(preview)throw new Error("already populated: factory_metadata");
+    await kv.set("desvio-live-v1",true);
+    return;
+  }
   if(!exists(db))throw new Error("no legacy snapshot");
-  const live=await snapshot(dir,"desvio",preview?"preview":"read");
+  const live=await snapshot(dir,"desvio",preview?"preview":"read",onError);
       const staged=(kind:string)=>(db.prepare("SELECT data FROM desvio_stage WHERE kind=? ORDER BY ordinal").all(kind) as {data:string}[]).map(r=>JSON.parse(r.data));
       const prefixes=live.factory_metadata.map(row=>row.prefix);
       if(prefixes.length!==1 || prefixes[0]!=="SF" || !stagedFactory(db,"LAB"))throw new Error("unexpected source layout");
@@ -141,7 +177,7 @@ export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"],
       if(!values.get("agents")||!values.get("agents-migrated"))throw new Error("missing roster");
       // The target is still isolated, so interrupted KV writes can be retried.
       if(!preview)for(const [key,value] of values)await kv.set(key,value);
-      if(!preview)await snapshot(dir,"desvio","check");
+      if(!preview)await snapshot(dir,"desvio","check",onError);
       // Both installs initialize trial zero. Retain the populated trial at zero
       // and shift the other history as a unit, including foreign keys.
       const legacyTrialMax=Math.max(0,...staged("factory_trials").map(r=>r.id));
@@ -173,6 +209,8 @@ export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"],
           if(count.n!==legacy.length+current.length)throw new Error("row count mismatch: "+name);
         }
         if(db.prepare("PRAGMA foreign_key_check").get())throw new Error("relationship mismatch");
+        db.exec("CREATE TABLE IF NOT EXISTS desvio_import_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        db.prepare("INSERT OR REPLACE INTO desvio_import_state VALUES ('desvio-live-v1','1')").run();
         if(preview)throw rehearsal;
       })(); } catch(error) { if(error===rehearsal && preview)return; throw error; }
       await kv.set("desvio-live-v1",true);
