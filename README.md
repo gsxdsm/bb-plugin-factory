@@ -89,14 +89,52 @@ Providers can incur charges; this is not a spending limit.
   5% left respectively and cap usage pace at 1.2×, 1.05× or 1.5× for explicitly
   labeled 5-hour and weekly windows. The elapsed fraction has a 10% minimum.
   If all candidates are ruled out, assignment stops instead of bypassing the pool.
-- **Provider chains by role** takes JSON, e.g.
-  `{"build":["codex","claude-code"],"review1":["claude-code"]}`.
+- **Provider chains by role** takes JSON mapping role names to ordered lists of
+  1–8 entries. Each entry is either a provider ID string (as before) or an
+  object with `provider`, `model`, optional `reasoningLevel`, and optional
+  `quotaSource` (the provider ID whose quota reading applies, such as
+  `acp-opencode` for OpenCode Go models run through `pi`). The same provider may
+  appear more than once with different models:
+
+  ```json
+  {
+    "designreview": [
+      {
+        "provider": "pi",
+        "model": "omniroute/opencode-go/glm-5.3",
+        "reasoningLevel": "medium",
+        "quotaSource": "acp-opencode"
+      },
+      {
+        "provider": "pi",
+        "model": "omniroute/opencode-go/deepseek-v4.1-flash",
+        "quotaSource": "acp-opencode"
+      },
+      "claude-code"
+    ]
+  }
+  ```
+
   Defaults are Claude Code → Codex → acp-cursor for lead, plan, review1 and
   review2; Codex → Claude Code → acp-cursor for build and qa. Other regular
-  assignments use the roster unless overridden. Use disjoint lists if different
-  providers are required for implementation and review. A provider change uses
-  the destination's default model and reasoning. Auxiliary design review,
-  scenario writing and comparison have separate dispatch paths, not chains.
+  assignments use the roster unless overridden. Design reviewers
+  (`designreview`), the Scenario writer (`scenarios`) and the trial comparison
+  (`comparison`) use their role's list when set; with no list, they keep their
+  existing default behavior. A string entry that changes providers uses the
+  destination's default model and reasoning; an object entry runs the named
+  model and reasoning level (or skips that entry with a warning if the machine
+  does not offer that model, never replacing it with the provider's default).
+  When routing is active, Reviewer 1 never starts on any provider that built
+  the PR and fails clearly if its list leaves no other choice. An invalid list
+  is logged as a warning and falls back to defaults for that role without
+  stopping other roles. A `providerChains` entry overrides the model and
+  reasoning level set in **Agents**, including for Security. Note that `pi` and
+  `acp-opencode` may not accept the default `auto` permission mode; choose a
+  permission mode each configured provider supports. If a `scenarios` list has
+  no eligible entry when holdouts are on, the failed start is recorded so QA
+  can't pass until a writer runs or the person runs
+  `bb factory holdouts-waive <TASK> --reason "<why>"`. Every start logs the
+  role, provider, model and reason.
 - **Fresh worktree machine IDs** takes comma-separated BB host IDs. Only
   connected, active hosts with a source for this project are eligible. Configure
   the checkouts first. Blank keeps the default machine. Each new Builder,
@@ -108,8 +146,11 @@ Providers can incur charges; this is not a spending limit.
 
 Keep BB Provider Retry enabled with its `decision.get` RPC. A structured blocked
 subscription window can move a Lead, Builder, Planner, QA, Designer, Security
-or Reviewer 1/2 to a fresh thread on the same environment. Each provider is
-tried at most once per chain. The replacement reads the previous thread and
+or Reviewer 1/2 to a fresh thread on the same environment. Each failed
+`(provider, model)` entry and its spent quota source are skipped so another
+entry on the same provider with a different quota source can still run; older
+records with `triedProviders` remain honored (and Reviewer 1 still excludes
+every provider that built the PR). The replacement reads the previous thread and
 checks actual progress; this is not a transfer of provider session state.
 Existing child threads keep their original parent. Generic 429s, credit limits
 and authentication failures alone do not trigger handoff.
@@ -380,7 +421,10 @@ Holdouts are on for new factories. Existing factories turn them on with
 is from your own terminal only. The Scenario writer seat in Agents defaults to QA's
 provider, Codex; if its provider isn't available, the writer runs on QA's and the task
 says so. If a writer fails, the task isn't blocked: the Lead hears, and QA can still
-pass without scenarios.
+pass without scenarios — except when quota routing is on and a `scenarios` list
+is set in **Provider chains by role**, in which case the failed start is
+recorded so QA can't pass until a writer runs or the person runs
+`bb factory holdouts-waive <TASK> --reason "<why>"`.
 
 How they're kept from agents:
 
