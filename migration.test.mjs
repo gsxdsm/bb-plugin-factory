@@ -47,3 +47,37 @@ test("staging refuses a live source",async t=>{
   await assert.rejects(stageLegacy(db,dir,settings),/disabled/);
   assert.equal(stagedFactory(db,"LAB"),undefined);
 });
+
+test("cutover preserves both originals, keeps live SF over legacy SF and verifies rollback inputs",async t=>{
+  const {activate}=await import("./migration.ts");
+  const {dir,db,settings,store}=fixture(t);
+  const {bb,harness}=createFakePluginHost({pluginId:"desvio-factory"});
+  t.after(()=>harness.lifecycle.dispose());
+  const old=new DatabaseSync(join(dir,"plugins","factory","data.db"));
+  old.exec("INSERT INTO factory_metadata VALUES('SF','{\"prefix\":\"SF\",\"leadThreadId\":null}')");
+  old.close();
+  await stageLegacy(db,dir,settings);
+  const main=new DatabaseSync(join(dir,"bb.db"));
+  main.exec("INSERT INTO plugins VALUES('desvio',1); INSERT INTO plugin_kv VALUES('desvio','agents','{\"live\":true}'),('desvio','agents-migrated','true')");
+  mkdirSync(join(dir,"plugins","desvio"));
+  const path=join(dir,"plugins","desvio","data.db");
+  const live=new DatabaseSync(path);
+  for(const sql of FACTORY_MIGRATIONS)live.exec(sql);
+  live.exec("INSERT INTO factory_metadata VALUES('SF','{\"prefix\":\"SF\",\"leadThreadId\":\"current\"}')");
+  live.close();
+  await assert.rejects(activate(db,dir,bb.storage.kv),/disabled/);
+  assert.deepEqual(store.prefixes(),[]);
+  main.exec("UPDATE plugins SET enabled=0");main.close();
+  await activate(db,dir,bb.storage.kv);
+  assert.equal((await store.read("SF")).leadThreadId,"current");
+  assert.equal((await store.read("LAB")).leadThreadId,"lead");
+  assert.equal((await store.read("LAB")).holdouts.length,1);
+  assert.deepEqual(await bb.storage.kv.get("agents"),{live:true});
+  assert.equal(stagedFactory(db,"SF").leadThreadId,null);
+  for(const id of ["desvio","factory"]){
+    const copy=new DatabaseSync(join(dir,"plugins",id,"data.db"),{readOnly:true});
+    assert.equal(copy.prepare("SELECT count(*) AS n FROM factory_metadata").get().n,id==="desvio"?1:2);
+    copy.close();
+  }
+  await assert.rejects(activate(db,dir,bb.storage.kv),/already/);
+});

@@ -92,3 +92,50 @@ export function stagedFactory(db:Db,prefix:string): Factory|undefined {
   for(const row of rows("factory_holdouts")) f.holdouts[row.position]=JSON.parse(row.payload);
   return f;
 }
+
+// Both source IDs must be disabled. Source files are never attached for writing.
+// A failed import cannot bind the live CLI: the success marker is written last.
+export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"]){
+  if(await kv.get("desvio-live-v1"))throw new Error("already live");
+  if(!exists(db))throw new Error("no legacy snapshot");
+  const main=new DatabaseSync(join(dir,"bb.db"),{readOnly:true});
+  try {
+    function check(){
+      if(main.prepare("SELECT count(*) AS n FROM plugins WHERE id IN ('factory','desvio') AND enabled=0").get()?.n!==2)
+        throw new Error("Both sources must be disabled");
+    }
+    check();
+    const live=new DatabaseSync(join(dir,"plugins","desvio","data.db"),{readOnly:true});
+    try {
+      live.exec("BEGIN");
+      const staged=(kind:string)=>(db.prepare("SELECT data FROM desvio_stage WHERE kind=? ORDER BY ordinal").all(kind) as {data:string}[]).map(r=>JSON.parse(r.data));
+      const prefixes=live.prepare("SELECT prefix FROM factory_metadata").all().map(row=>row.prefix);
+      if(prefixes.length!==1 || prefixes[0]!=="SF" || !stagedFactory(db,"LAB"))throw new Error("unexpected source layout");
+      const values=new Map<string,unknown>();
+      for(const row of [...staged("plugin_kv"),...main.prepare("SELECT key,value FROM plugin_kv WHERE plugin_id='desvio'").all()]){
+        if(typeof row.key==="string" && row.key!=="desvio-live-v1")values.set(row.key,JSON.parse(row.value));
+      }
+      if(!values.get("agents")||!values.get("agents-migrated"))throw new Error("missing roster");
+      // The target is still isolated, so interrupted KV writes can be retried.
+      for(const [key,value] of values)await kv.set(key,value);
+      check();
+      db.transaction(()=>{
+        for(const name of tables){
+          if(db.prepare("SELECT 1 FROM "+name+" LIMIT 1").get())throw new Error("already populated: "+name);
+          const fields=(db.prepare("PRAGMA table_info("+name+")").all() as {name:string}[]).map(x=>x.name);
+          const insert=db.prepare("INSERT INTO "+name+" VALUES ("+fields.map(()=>"?").join(",")+")");
+          const legacy=staged(name).filter(row=>row.prefix!=="SF");
+          const current=live.prepare("SELECT * FROM "+name).all();
+          for(const row of [...legacy,...current]){
+            if(Object.keys(row).length!==fields.length||fields.some(f=>!(f in row)))throw new Error("schema mismatch: "+name);
+            insert.run(...fields.map(f=>row[f]));
+          }
+          const count=db.prepare("SELECT count(*) AS n FROM "+name).get() as {n:number};
+          if(count.n!==legacy.length+current.length)throw new Error("row count mismatch: "+name);
+        }
+        if(db.prepare("PRAGMA foreign_key_check").get())throw new Error("relationship mismatch");
+      })();
+      await kv.set("desvio-live-v1",true);
+    } finally { live.close(); }
+  } finally { main.close(); }
+}

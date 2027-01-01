@@ -1101,6 +1101,7 @@ async function watchOnce(t, { pr, live, files = ['src/app.ts'], initial = {}, se
       if (input.args[1] === 'list') {
         return { code: 0, stdout: JSON.stringify([{ number: 7, url: 'https://example.org/7', title: 'A change', headRefName: 'build', headRefOid: SHA_A, isDraft: true, additions: 5, deletions: 1, isCrossRepository: false, ...live }]), stderr: '' };
       }
+      if (input.args[1] === 'view' && input.args.includes('headRefOid,state,isCrossRepository')) return {code:0,stdout:JSON.stringify({state:'OPEN',isCrossRepository:false,...live}),stderr:''};
       if (input.args[1] === 'view') return { code: 0, stdout: JSON.stringify({ files: files.map(path => ({ path })) }), stderr: '' };
       return { code: 0, stdout: '', stderr: '' };
     },
@@ -8571,4 +8572,31 @@ test('isolated Desvio staging build registers only its non-dispatch CLI',async t
   assert.equal((await harness.behavior.runCli(["report"])).stdout,"{}");
   assert.equal((await harness.behavior.runCli(["stage-legacy"])).exitCode,1);
   assert.equal(await bb.storage.kv.get("agents-migrated"),undefined);
+});
+
+test('historical pending review under a final verdict cannot trigger a quota handoff',async t=>{
+  let lookups=0;
+  const agent={threadId:'thr_reviewer',role:'review1',providerId:'codex',taskKey:'TEST-1',createdAt:'',pr:7};
+  const reviews=['pending','approve'].map(verdict=>({role:'review1',threadId:agent.threadId,sha:'abc',at:'',verdict,covered:[]}));
+  const pr={number:7,taskKey:'TEST-1',url:'https://example.org/7',headSha:'abc',branch:'b',state:'open',isDraft:true,deep:false,readyRequested:false,openedAt:'',scans:[],reviews};
+  const {harness,spawns}=await fixture(t,false,{agents:[agent],prs:[pr]},routed({extra:{threads:{get:async()=>{lookups++;return makeThreadResponse({id:agent.threadId})}}}}));
+  await harness.behavior.emitThreadEvent('turn.failed',{...failure('rate-limit'),threadId:agent.threadId,requestId:'x',rateLimits:{kind:'subscription-window',status:'blocked',providerId:'codex',windows:[]}});
+  assert.equal(lookups,0);
+  assert.equal(spawns.length,0);
+});
+
+test('migration hold allows only existing requested changes reviewers on one exact head once',async t=>{
+  const SHA_B='b'.repeat(40);
+  const reviews=['review1','review2','security','shadow'].map(role=>({role,threadId:'thr_'+role,sha:SHA_A,verdict:role==='review2'?'approve':'changes',covered:[],at:''}));
+  const {spawns,messages,pass,stored,harness}=await watchOnce(t,{
+    pr:{number:7,headSha:SHA_A,deep:true,isDraft:true,reviews},
+    initial:{agents:['review1','security'].map(role=>({role,taskKey:'TEST-1',pr:7,threadId:'thr_'+role,providerId:'codex',createdAt:''}))},
+    live:{headRefOid:SHA_B},settings:{migrationHold:'TEST',migrationReview:'7:'+SHA_B}
+  });
+  assert.equal(spawns.length,0);
+  assert.deepEqual(messages.map(m=>m.threadId).sort(),['thr_review1','thr_security']);
+  await pass();
+  assert.equal(messages.length,2);
+  assert.equal((await stored()).reviews.filter(r=>r.sha===SHA_B).length,2);
+  assert.notEqual((await harness.behavior.runCli(['merge','TEST-1'])).exitCode,0);
 });

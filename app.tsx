@@ -1,6 +1,6 @@
 // bb-plugin-factory frontend: the Factory page in the left navigation rail.
 //
-// One page per factory (/plugins/desvio/factory/<PREFIX>): the agents strip
+// One page per factory (/plugins/desvio-factory/factory/<PREFIX>): the agents strip
 // on top, with live status from the host's own thread cache, and the board
 // below, read from the server and refetched on its "board-changed" signal.
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -3436,7 +3436,7 @@ export default definePluginApp((app) => {
   app.slots.navPanel({
     id: "factory",
     title: "Factory",
-    icon: "desvio/factory",
+    icon: "desvio-factory/factory",
     path: PANEL_PATH,
     component: FactoryPage,
   });

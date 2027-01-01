@@ -7,10 +7,20 @@
     "bbPluginSdk": ">=0.6.79"
   },
   "bb": {
-    "name": "Software Factory — Desvio staging",
-    "branding": { "icon": "./assets/factory.svg" },
-    "description": "Isolated read-only verification of a disabled Factory. No watchers or workers.",
-    "server": "./server.ts"
+    "name": "Software Factory",
+    "description": "A Lead agent plans tasks and starts builder, QA and designer agents; independent agents review every pull request; a board shows the work.",
+    "branding": {
+      "icon": "./assets/factory.svg",
+      "experimental_icons": {
+        "factory": "./assets/factory.svg"
+      }
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": [
+      "skills"
+    ],
+    "host": "./host.ts"
   },
   "dependencies": {
     "@radix-ui/react-checkbox": "^1.3.7",
