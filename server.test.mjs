@@ -9552,3 +9552,173 @@ test('a replaced reviewer thread is not told its replacement\'s request is still
   assert.equal(res.exitCode, 0, res.stderr);
   assert.doesNotMatch(res.stdout, /still open/i);
 });
+
+// ----- Shadow hold state table -----
+
+test('shadow review state table matches the hold, follow-up, and exit rules', async t => {
+  const modes = [
+    { name: 'still asked', shadowMode: 'sensitive', shadow: true, stillAsked: true },
+    { name: 'trial off', shadowMode: 'off', shadow: true, stillAsked: false },
+    { name: 'not marked', shadowMode: 'sensitive', shadow: false, stillAsked: false },
+  ];
+  const rows = [
+    { name: 'none', reviews: [], holds: (m) => m.stillAsked, asks: (m) => m.stillAsked, exit: 'approve' },
+    { name: 'pending head', reviews: [{ role: 'shadow', threadId: 'thr_shadow', sha: FULL_B, verdict: 'pending', covered: [], at: '' }], holds: () => true, asks: () => false, exit: 'approve' },
+    { name: 'pending older', reviews: [{ role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'pending', covered: [], at: '' }], holds: () => true, asks: () => false, exit: 'dismiss-page' },
+    { name: 'approve head', reviews: [{ role: 'shadow', threadId: 'thr_shadow', sha: FULL_B, verdict: 'approve', covered: [], at: '' }], holds: () => false, asks: () => false, exit: null },
+    { name: 'approve older', reviews: [{ role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'approve', covered: [], at: '' }], holds: (m) => m.stillAsked, asks: (m) => m.stillAsked, exit: 'approve' },
+    { name: 'changes head', reviews: [{ role: 'shadow', threadId: 'thr_shadow', sha: FULL_B, verdict: 'changes', covered: [], at: '' }], holds: () => true, asks: () => false, exit: 'dismiss-sec' },
+    { name: 'changes older', reviews: [{ role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'changes', covered: [], at: '' }], holds: () => true, asks: (m) => m.stillAsked, exit: 'dismiss-sec' },
+    { name: 'dismissed', reviews: [{ role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'dismissed', covered: [], at: '' }], holds: () => false, asks: () => false, exit: null },
+  ];
+
+  for (const mode of modes) {
+    for (const shadowBlocks of [true, false]) {
+      for (const row of rows) {
+        const label = `${row.name} | ${mode.name} | blocks=${shadowBlocks}`;
+        const { harness, messages, spawns, verdict, merges } = await verdictFixture(t, {
+          headSha: FULL_B,
+          liveHead: FULL_B,
+          mergePolicy: 'when-green',
+          shadow: mode.shadow,
+          settings: { shadowMode: mode.shadowMode, shadowBlocks },
+          reviews: [
+            { role: 'review1', threadId: 'thr_r1', sha: FULL_B, verdict: 'approve', covered: [], at: '' },
+            { role: 'security', threadId: 'thr_sec', sha: FULL_B, verdict: 'approve', covered: [], at: '' },
+            ...row.reviews,
+          ],
+        });
+        const expectedHold = shadowBlocks && row.holds(mode);
+        const beforePass = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+        assert.equal(beforePass.exitCode === 0, !expectedHold, `${label} before pass: ${beforePass.stderr}`);
+        if (expectedHold) {
+          assert.deepEqual(merges(), [], `${label} no merge while held`);
+          await runPasses(harness);
+          const shadowMsgs = messages.filter(m => m.threadId === 'thr_shadow' && m.input[0].text.includes(`--sha ${FULL_B}`));
+          const shadowSpawns = spawns.filter(s => s.pluginMetadata?.role === 'shadow');
+          const askedCount = shadowMsgs.length + shadowSpawns.length;
+          assert.equal(askedCount, row.asks(mode) ? 1 : 0, `${label} shadow requests`);
+
+          if (row.exit === 'approve') {
+            const threadId = shadowSpawns.length > 0 ? 'thr_spawned_1' : 'thr_shadow';
+            assert.equal((await verdict('shadow', FULL_B, 'approve', threadId)).exitCode, 0, `${label} exit approve`);
+          } else if (row.exit === 'dismiss-page' || (row.exit === 'dismiss-sec' && row.asks(mode))) {
+            // Once a stale change request is re-asked, the latest shadow entry is pending, so the page dismisses it once stopped.
+            await harness.behavior.callRpc('shadow_dismiss', { taskKey: 'TEST-1', reason: 'Stopped shadow reviewed earlier head' });
+          } else if (row.exit === 'dismiss-sec') {
+            const dis = await harness.behavior.runCli(['dismiss', 'TEST-1', '--reason', 'Checked findings against head'], { threadId: 'thr_sec' });
+            assert.equal(dis.exitCode, 0, `${label} exit dismiss-sec: ${dis.stderr}`);
+          }
+          const afterExit = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+          assert.equal(afterExit.exitCode, 0, `${label} after exit: ${afterExit.stderr}`);
+          assert.equal(merges().length, 1, `${label} merged after exit`);
+        } else {
+          assert.equal(merges().length, 1, `${label} merged`);
+        }
+      }
+    }
+  }
+});
+
+test('shadow approval of an earlier commit does not hold a PR when the shadow is no longer asked', async t => {
+  for (const scenario of [
+    { name: 'trial off', shadow: true, shadowMode: 'off' },
+    { name: 'sensitive unmarked', shadow: false, shadowMode: 'sensitive' },
+  ]) {
+    const { bb, harness, messages, spawns, verdict, merges, ghCalls } = await verdictFixture(t, {
+      headSha: FULL_A,
+      liveHead: FULL_B,
+      isDraft: true,
+      mergePolicy: 'when-green',
+      shadow: scenario.shadow,
+      settings: { shadowMode: scenario.shadowMode, shadowBlocks: true },
+      reviews: [
+        { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+        { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+        { role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+      ],
+    });
+    await runPasses(harness);
+    assert.equal(messages.filter(m => m.threadId === 'thr_shadow').length, 0, `${scenario.name}: shadow not messaged`);
+    assert.equal(spawns.filter(s => s.pluginMetadata?.role === 'shadow').length, 0, `${scenario.name}: shadow not spawned`);
+    assert.equal((await verdict('security', FULL_B)).exitCode, 0, scenario.name);
+    await runPasses(harness);
+    assert.equal((await verdict('review1', FULL_B)).exitCode, 0, scenario.name);
+    await runPasses(harness);
+    assert.ok(ghCalls.some(args => args[1] === 'ready'), `${scenario.name}: draft marked ready`);
+    // Simulate GitHub reflecting isDraft: false after ready was called.
+    const pr = (await readPrs(bb))[0];
+    assert.equal(pr.isDraft, false, `${scenario.name}: stored PR no longer draft`);
+    // Check merge without draft blocker (verify shadow does not hold).
+    const view = liveView({ headRefOid: FULL_B, statusCheckRollup: greenChecks, isDraft: false });
+    assert.deepEqual(mergeBlockers(pr, view, true, scenario.shadowMode), [], `${scenario.name}: no merge blockers`);
+    assert.equal(merges().length, 0);
+  }
+});
+
+test('re-enabling sensitive mode on a marked PR holds an older shadow approval and asks for head', async t => {
+  const { bb, harness, messages, merges } = await verdictFixture(t, {
+    headSha: FULL_B,
+    liveHead: FULL_B,
+    mergePolicy: 'when-green',
+    shadow: true,
+    settings: { shadowMode: 'off', shadowBlocks: true },
+    reviews: [
+      { role: 'review1', threadId: 'thr_r1', sha: FULL_B, verdict: 'approve', covered: [], at: '' },
+      { role: 'security', threadId: 'thr_sec', sha: FULL_B, verdict: 'approve', covered: [], at: '' },
+      { role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+    ],
+  });
+  await harness.behavior.setSettings({ prReviews: true, rafterApiKey: 'k', shadowMode: 'sensitive', shadowBlocks: true });
+  const heldMerge = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(heldMerge.exitCode, 0);
+  assert.match(heldMerge.stderr, /shadow/);
+  assert.deepEqual(merges(), []);
+  await runPasses(harness);
+  assert.ok(messages.some(m => m.threadId === 'thr_shadow' && m.input[0].text.includes(`--sha ${FULL_B}`)));
+  const lastShadow = (await readPrs(bb))[0].reviews.filter(r => r.role === 'shadow').at(-1);
+  assert.equal(lastShadow.verdict, 'pending');
+  assert.equal(lastShadow.sha, FULL_B);
+});
+
+test('dismissing a pending shadow review records the dismissed commit so a late change request holds and head stays unknown', async t => {
+  for (const shadow of [true, false]) {
+    const label = shadow ? 'marked' : 'unmarked';
+    const { bb, harness, verdict, merges } = await verdictFixture(t, {
+      headSha: FULL_B,
+      liveHead: FULL_B,
+      mergePolicy: 'when-green',
+      shadow,
+      settings: { shadowMode: 'sensitive', shadowBlocks: true },
+      reviews: [
+        { role: 'review1', threadId: 'thr_r1', sha: FULL_B, verdict: 'approve', covered: [], at: '' },
+        { role: 'security', threadId: 'thr_sec', sha: FULL_B, verdict: 'approve', covered: [], at: '' },
+        { role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+      ],
+    });
+    await harness.behavior.callRpc('shadow_dismiss', { taskKey: 'TEST-1', reason: 'Stopped on earlier commit' });
+    const afterDismiss = (await readPrs(bb))[0].reviews.filter(r => r.role === 'shadow');
+    assert.deepEqual(afterDismiss.map(r => [r.verdict, r.sha]), [['pending', FULL_A], ['dismissed', FULL_A]], label);
+
+    // Dismissal must not add head B to the commits this shadow thread was asked about.
+    const unasked = await verdict('shadow', FULL_B, 'approve', 'thr_shadow');
+    assert.notEqual(unasked.exitCode, 0, `${label}: unasked head refused`);
+    assert.match(unasked.stderr, /did not ask/, label);
+
+    // A late change request for A lands after the dismissal of A and holds the merge until dismissed again.
+    const lateChanges = await verdict('shadow', FULL_A, 'changes', 'thr_shadow');
+    assert.equal(lateChanges.exitCode, 0, `${label}: ${lateChanges.stderr}`);
+    const afterLate = (await readPrs(bb))[0].reviews.filter(r => r.role === 'shadow');
+    assert.deepEqual(afterLate.map(r => [r.verdict, r.sha]), [['pending', FULL_A], ['dismissed', FULL_A], ['changes', FULL_A]], label);
+    const heldMerge = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+    assert.notEqual(heldMerge.exitCode, 0, `${label}: merge held after late changes`);
+    assert.match(heldMerge.stderr, /shadow/, label);
+    assert.deepEqual(merges(), [], label);
+
+    // A second dismissal releases the PR.
+    await harness.behavior.callRpc('shadow_dismiss', { taskKey: 'TEST-1', reason: 'Reviewed late findings' });
+    const released = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+    assert.equal(released.exitCode, 0, `${label}: ${released.stderr}`);
+    assert.equal(merges().length, 1, label);
+  }
+});

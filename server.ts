@@ -386,7 +386,7 @@ function shadowHolds(
   const shadow = latestReview(pr, "shadow");
   if (shadow === null || shadow.verdict === "dismissed") return false;
   const expected = headSha ?? pr.headSha;
-  return shadow.verdict !== "approve" || (expected !== undefined && shadow.sha !== expected);
+  return shadow.verdict !== "approve" || (shadowContinues(pr, shadowMode) && expected !== undefined && shadow.sha !== expected);
 }
 
 /**
@@ -7398,9 +7398,9 @@ ${findings}`;
         });
       }
     }
-    await mutateFactory(factory.prefix, (current) => {
-      const target = current.prs.find((candidate) => candidate.number === pr.number);
-      target?.reviews.push({ role: "shadow", threadId: latestReview(pr, "shadow")?.threadId ?? null, sha: pr.headSha, verdict: "dismissed", covered: [], at: new Date().toISOString() });
+    await mutateFactory(factory.prefix, (factoryState) => {
+      const target = factoryState.prs.find((candidate) => candidate.number === pr.number);
+      target?.reviews.push({ role: "shadow", threadId: latestReview(pr, "shadow")?.threadId ?? null, sha: current.sha, verdict: "dismissed", covered: [], at: new Date().toISOString() });
     });
     const who = args.by.kind === "page" ? "a call from the Factory page" : "the Security reviewer";
     await comment(task.id, `**Shadow security block dismissed** by ${who} on [PR #${pr.number}](${pr.url}): ${args.reason}`);
