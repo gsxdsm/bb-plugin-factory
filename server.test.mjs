@@ -4927,8 +4927,10 @@ async function designFixture(t, initial = {}, overrides = {}) {
     tasksRpc: async ({ method, input }) => { if (method === 'createComment') posted.push(input.body); return overrides.tasksRpc?.({ method, input }); },
     environments: overrides.environments,
     hostRpc: overrides.hostRpc,
-    projectPath: overrides.projectPath,
     providers: overrides.providers,
+    settings: overrides.settings,
+    routingSdk: overrides.routingSdk,
+    projectPath: overrides.projectPath,
   });
   const read = async () => createFactoryStorage(result.bb.storage, value => value).read('TEST');
   const say = (threadId, text) => sent.filter(message => message.threadId === threadId).map(message => message.input[0].text).filter(body => text === undefined || text.test(body));
@@ -8525,6 +8527,371 @@ test('routing never lets supervisor retry a quota handoff without an error class
   const {harness,failureEffects}=await fixture(t,false,{},routed());
   await harness.behavior.emitThreadEvent('turn.failed',{...makeTurnFailedEvent({errorInfo:null,attemptNumber:1}),threadId:'thr_builder',rateLimits:{kind:'subscription-window',status:'blocked',providerId:'codex',windows:[]}});
   assert.deepEqual(failureEffects,[]);
+});
+
+test('SF-25 criterion 1: provider chains accept string and object entries, including repeated providers', async () => {
+  const { parseProviderChains, chainFor } = await import('./routing.ts');
+  const json = JSON.stringify({
+    build: [
+      { provider: 'pi', model: 'omniroute/opencode-go/glm-5.3', reasoningLevel: 'high', quotaSource: 'acp-opencode' },
+      { provider: 'pi', model: 'omniroute/opencode-go/deepseek-v4.1-flash' },
+      'codex',
+      'codex',
+    ],
+  });
+  const parsed = parseProviderChains(json);
+  assert.deepEqual(parsed.warnings, []);
+  assert.deepEqual(chainFor('build', json, 'claude-code'), [
+    { provider: 'pi', model: 'omniroute/opencode-go/glm-5.3', reasoningLevel: 'high', quotaSource: 'acp-opencode' },
+    { provider: 'pi', model: 'omniroute/opencode-go/deepseek-v4.1-flash' },
+    { provider: 'codex' },
+  ]);
+  assert.deepEqual(chainFor('qa', '["invalid"]', 'codex'), [
+    { provider: 'codex' },
+    { provider: 'claude-code' },
+    { provider: 'acp-cursor' },
+  ]);
+});
+
+test('SF-25 criterion 2: design reviewers, scenario writer and trial comparison use their role list, or behave as today with no list', async t => {
+  const modelCatalog = {
+    'acp-opencode': [{ id: 'opencode-go/glm-5.3', model: 'opencode-go/glm-5.3', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }],
+  };
+  const providers = ['codex', 'claude-code', 'acp-opencode'].map(providerId => ({ providerId, status: 'ready' }));
+  const routedOpts = {
+    settings: {
+      quotaPolicy: 'most_quota',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        designreview: [{ provider: 'acp-opencode', model: 'opencode-go/glm-5.3', reasoningLevel: 'low' }],
+        scenarios: [{ provider: 'acp-opencode', model: 'opencode-go/glm-5.3', reasoningLevel: 'medium' }],
+        comparison: [{ provider: 'acp-opencode', model: 'opencode-go/glm-5.3', reasoningLevel: 'high' }],
+      }),
+    },
+    providers: {
+      list: async () => providers.map(p => ({ id: p.providerId, available: true })),
+      models: async ({ providerId }) => ({ models: modelCatalog[providerId] ?? [] }),
+    },
+    routingSdk: {
+      environments: { get: async () => ({ hostId: 'host_test' }) },
+      hosts: { list: async () => [{ id: 'host_test', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({ providers }),
+        usageLimits: async () => ({ 'acp-opencode': { status: 'ok', windows: [{ label: '5 hour', usedPercent: 10, resetsAt: null }] } }),
+      },
+    },
+  };
+  // Design reviewer uses its list.
+  const dr = await designFixture(t, {}, routedOpts);
+  assert.equal((await dr.markReady()).exitCode, 0);
+  assert.equal(dr.spawns.length, 3);
+  for (const s of dr.spawns) {
+    assert.equal(s.providerId, 'acp-opencode');
+    assert.equal(s.model, 'opencode-go/glm-5.3');
+    assert.equal(s.reasoningLevel, 'low');
+  }
+
+  // Design reviewer with no list keeps today's fallback to Planner's provider when unavailable.
+  const drDefault = await designFixture(t, {}, {
+    settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: '{}' },
+    providers: { list: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: false }] },
+    routingSdk: routedOpts.routingSdk,
+  });
+  assert.equal((await drDefault.markReady()).exitCode, 0);
+  assert.equal(drDefault.spawns[0].providerId, 'claude-code');
+  assert.match(drDefault.posted.join('\n'), /run on the Planner's \(claude-code\)/);
+
+  // Scenario writer uses its list.
+  const sc = await fixture(t, false, { holdoutsEnabled: true, agents: [leadAgent, plannerAgent], holdouts: [] }, routedOpts);
+  await sc.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  const writerSpawn = sc.spawns.find(s => s.pluginMetadata?.role === 'scenarios');
+  assert.ok(writerSpawn, 'scenario writer should have started');
+  assert.equal(writerSpawn.providerId, 'acp-opencode');
+  assert.equal(writerSpawn.model, 'opencode-go/glm-5.3');
+  assert.equal(writerSpawn.reasoningLevel, 'medium');
+
+  // Trial comparison uses its list.
+  const tr = await fixture(t, false, {}, {
+    ...routedOpts,
+    threads: {
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder' }),
+      list: async () => [],
+      output: async () => 'APPROVE',
+    },
+  });
+  const trialStorage = createFactoryStorage(tr.bb.storage, value => value);
+  await trialStorage.writeTrial({
+    runs: [{ prefix: 'TEST', pr: 1, url: 'https://github.com/owner/repo/pull/1', taskKey: 'TEST-1', securityThreadId: 'thr_sec', shadowThreadId: 'thr_sh', shadowModel: 'm', startedAt: '' }],
+    comparisonThreadId: null,
+    comparedRuns: 0,
+  });
+  const compared = await tr.harness.behavior.runCli(['shadow', 'compare', '--now']);
+  assert.equal(compared.exitCode, 0, JSON.stringify(compared));
+  assert.equal(tr.spawns.length, 1);
+  assert.equal(tr.spawns[0].providerId, 'acp-opencode');
+  assert.equal(tr.spawns[0].model, 'opencode-go/glm-5.3');
+  assert.equal(tr.spawns[0].reasoningLevel, 'high');
+});
+
+test('SF-25 criterion 5: reviewer 1 never starts on the builder provider and refuses when no other choice remains', async t => {
+  // Builder in default fixture is on codex.
+  const both = await fixture(t, false, { prs: [trackedPr] }, routed({
+    settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: JSON.stringify({ review1: ['codex', 'claude-code'] }) },
+    usage: () => ({
+      codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 5, resetsAt: null }] },
+      'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 60, resetsAt: null }] },
+    }),
+  }));
+  const ok = await both.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'review1', '--pr', '1']);
+  assert.equal(ok.exitCode, 0, JSON.stringify(ok));
+  assert.equal(both.spawns[0].providerId, 'claude-code');
+
+  const onlyBuilder = await fixture(t, false, { prs: [trackedPr] }, routed({
+    settings: { quotaPolicy: 'exhausted', machinePool: '', providerChains: JSON.stringify({ review1: ['codex'] }) },
+  }));
+  const refused = await onlyBuilder.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'review1', '--pr', '1']);
+  assert.notEqual(refused.exitCode, 0);
+  assert.match(refused.stderr + refused.stdout, /codex.*no other choice|cannot start on codex/i);
+  assert.equal(onlyBuilder.spawns.length, 0);
+});
+
+test('SF-25 criterion 6: handoff succeeds even when the failed provider was removed from the role list', async t => {
+  const sendAt = Date.now() + 3600000;
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const providers = ['codex', 'claude-code', 'pi'].map(providerId => ({ providerId, status: 'ready' }));
+  const { harness, spawns } = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ build: [{ provider: 'pi', model: 'omniroute/opencode-go/glm-5.3', reasoningLevel: 'high', quotaSource: 'acp-opencode' }] }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi' ? [{ id: 'omniroute/opencode-go/glm-5.3', model: 'omniroute/opencode-go/glm-5.3', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] : [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({}) },
+      },
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' }),
+        events: { list: async () => [{ data: { requestId: 'req' } }] },
+        queuedMessages: { list: async () => queue, delete: async () => { queue.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_builder', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'codex', windows: [] } });
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].providerId, 'pi');
+  assert.equal(spawns[0].model, 'omniroute/opencode-go/glm-5.3');
+  assert.equal(spawns[0].reasoningLevel, 'high');
+});
+
+test('SF-25 criterion 3: most_quota compares entries by tightest active window of quotaSource including 5-hour', async t => {
+  const now = Date.now();
+  const win = (label, usedPercent, hours) => ({ label, usedPercent, resetsAt: new Date(now + hours * 3600000).toISOString() });
+  const providers = ['pi', 'codex', 'acp-opencode'].map(providerId => ({ providerId, status: 'ready' }));
+  const { harness, spawns } = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'most_quota',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        build: [
+          { provider: 'pi', model: 'omniroute/opencode-go/glm-5.3', quotaSource: 'acp-opencode' },
+          { provider: 'pi', model: 'omniroute/untracked-model' },
+          'codex',
+        ],
+      }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi' ? [
+            { id: 'omniroute/opencode-go/glm-5.3', model: 'omniroute/opencode-go/glm-5.3', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+            { id: 'omniroute/untracked-model', model: 'omniroute/untracked-model', isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+          ] : [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'host_test' }) },
+        hosts: { list: async () => [{ id: 'host_test', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers }),
+          usageLimits: async () => ({
+            // 5-hour window is tightest (85% used => 15% left)
+            'acp-opencode': { status: 'ok', windows: [win('5 hour', 85, 2), win('Weekly', 20, 72)] },
+            codex: { status: 'ok', windows: [win('Weekly', 50, 72)] },
+          }),
+        },
+      },
+    },
+  }));
+  await assignBuild(harness);
+  // codex has 50% left > acp-opencode's 15% left (5h) > pi without quotaSource (-1).
+  assert.equal(spawns[0].providerId, 'codex');
+
+  // When acp-opencode's 5-hour window has more headroom than codex, pi+glm-5.3 wins via quotaSource.
+  const fx2 = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'most_quota',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        build: [
+          { provider: 'pi', model: 'omniroute/untracked-model' },
+          { provider: 'pi', model: 'omniroute/opencode-go/glm-5.3', quotaSource: 'acp-opencode' },
+          'codex',
+        ],
+      }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi' ? [
+            { id: 'omniroute/opencode-go/glm-5.3', model: 'omniroute/opencode-go/glm-5.3', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+            { id: 'omniroute/untracked-model', model: 'omniroute/untracked-model', isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+          ] : [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'host_test' }) },
+        hosts: { list: async () => [{ id: 'host_test', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers }),
+          usageLimits: async () => ({
+            'acp-opencode': { status: 'ok', windows: [win('5 hour', 10, 2), win('Weekly', 20, 72)] },
+            codex: { status: 'ok', windows: [win('Weekly', 50, 72)] },
+          }),
+        },
+      },
+    },
+  }));
+  await assignBuild(fx2.harness);
+  assert.equal(fx2.spawns[0].providerId, 'pi');
+  assert.equal(fx2.spawns[0].model, 'omniroute/opencode-go/glm-5.3');
+  assert.equal(fx2.spawns[0].reasoningLevel, 'medium');
+});
+
+test('SF-25 criterion 4: unoffered model is skipped with a warning and never replaced by default', async t => {
+  const providers = ['pi', 'codex'].map(providerId => ({ providerId, status: 'ready' }));
+  const seenHosts = [];
+  const { harness, spawns } = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        build: [
+          { provider: 'pi', model: 'omniroute/missing-model' },
+          { provider: 'pi', model: 'omniroute/offered-model', reasoningLevel: 'high' },
+        ],
+      }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId, hostId }) => {
+          seenHosts.push({ providerId, hostId });
+          return {
+            models: providerId === 'pi' ? [
+              { id: 'default-model', model: 'default-model', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+              { id: 'omniroute/offered-model', model: 'omniroute/offered-model', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+            ] : [],
+          };
+        },
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'a' }) },
+        hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({}) },
+      },
+    },
+  }));
+  await assignBuild(harness);
+  assert.deepEqual(seenHosts, [{ providerId: 'pi', hostId: 'a' }]);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].providerId, 'pi');
+  assert.equal(spawns[0].model, 'omniroute/offered-model');
+  assert.equal(spawns[0].reasoningLevel, 'high');
+
+  // If the only entry names an unoffered model, refuse instead of using the default.
+  const onlyMissing = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ build: [{ provider: 'pi', model: 'omniroute/missing-model' }] }),
+    },
+    extra: {
+      providers: {
+        models: async () => ({
+          models: [{ id: 'default-model', model: 'default-model', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'host_test' }) },
+        hosts: { list: async () => [{ id: 'host_test', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({}) },
+      },
+    },
+  }));
+  await assert.rejects(assignBuild(onlyMissing.harness), /No eligible/);
+  assert.equal(onlyMissing.spawns.length, 0);
+});
+
+test('SF-25 criterion 5 handoff: reviewer 1 never hands off onto the builder provider', async t => {
+  const sendAt = Date.now() + 3600000;
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const { harness, spawns } = await fixture(t, false, {
+    agents: [
+      leadAgent,
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_r1', role: 'review1', taskKey: 'TEST-1', providerId: 'claude-code', createdAt: '', pr: 1 },
+    ],
+    prs: [{ ...trackedPr, reviews: [{ role: 'review1', threadId: 'thr_r1', sha: 'abc', verdict: 'pending', at: '' }], headSha: 'abc' }],
+  }, routed({
+    settings: { quotaPolicy: 'exhausted', machinePool: '', providerChains: JSON.stringify({ review1: ['codex'] }) },
+    extra: {
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async ({ threadId }) => threadId === 'thr_builder'
+          ? makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' })
+          : makeThreadResponse({ id: 'thr_r1', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'claude-code' }),
+        events: { list: async () => [{ data: { requestId: 'req' } }] },
+        queuedMessages: { list: async () => queue, delete: async () => { queue.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_r1', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'claude-code', windows: [] } });
+  assert.equal(spawns.length, 0);
+});
+
+test('SF-25 criterion 7: bad provider lists are reported clearly and never stop other roles', async () => {
+  const { parseProviderChains, chainFor } = await import('./routing.ts');
+  for (const [label, json] of [
+    ['malformed JSON', '{not json'],
+    ['non-object JSON', '["codex"]'],
+    ['unknown role', JSON.stringify({ nonexistent: ['codex'], qa: ['claude-code'] })],
+    ['empty list', JSON.stringify({ build: [], qa: ['claude-code'] })],
+    ['object missing model', JSON.stringify({ build: [{ provider: 'pi' }], qa: ['claude-code'] })],
+    ['unknown object field', JSON.stringify({ build: [{ provider: 'pi', model: 'm', extra: 1 }], qa: ['claude-code'] })],
+  ]) {
+    const parsed = parseProviderChains(json);
+    assert.ok(parsed.warnings.length > 0, `${label} should warn`);
+    if (json.includes('"qa"')) {
+      assert.deepEqual(chainFor('qa', json, 'codex'), [{ provider: 'claude-code' }], `${label} should keep valid qa list`);
+    }
+  }
+});
+
+test('SF-25 criterion 8: quotaPolicy off keeps default behavior including review1 and logs starts', async t => {
+  const { harness, spawns } = await fixture(t, false, { prs: [trackedPr] }, routed({
+    settings: { quotaPolicy: 'off', machinePool: '', providerChains: '{bad json' },
+  }));
+  const assigned = await harness.behavior.runCli(['assign', 'TEST-1', '--role', 'review1', '--pr', '1']);
+  assert.equal(assigned.exitCode, 0, JSON.stringify(assigned));
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].providerId, 'codex');
 });
 
 test('Desvio owns its own plugin ID and can recover its own agents', async t => {
