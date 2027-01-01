@@ -65,10 +65,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/lpbaril/bb-plugin-factory.git"
+    "url": "git+https://github.com/gsxdsm/bb-plugin-factory.git"
   },
-  "homepage": "https://github.com/lpbaril/bb-plugin-factory#readme",
+  "homepage": "https://github.com/gsxdsm/bb-plugin-factory#readme",
   "bugs": {
-    "url": "https://github.com/lpbaril/bb-plugin-factory/issues"
+    "url": "https://github.com/gsxdsm/bb-plugin-factory/issues"
   }
 }

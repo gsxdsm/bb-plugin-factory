@@ -11,15 +11,64 @@ for the `bb factory` commands agents use.
 
 ## Install
 
-From bb's plugin marketplace, search for **Software Factory**. Or install
-from Git:
+This fork uses the same plugin ID as upstream. Back up your Factory data and test on a separate BB instance before replacing an installation. Install the fork from Git:
 
 ```sh
-bb plugin install git:https://github.com/lpbaril/bb-plugin-factory.git
+bb plugin install git:https://github.com/gsxdsm/bb-plugin-factory.git
 ```
 
 Then open **Factory** in the left navigation rail, choose **New factory**, pick
 a project and a task prefix, and start the Lead.
+
+## Quota routing and sharding (fork)
+
+In **Settings → Software Factory**, select **Provider chain policy**.
+This is server-wide. The default `off` preserves the Agents roster. Only enable
+routing if each provider in the chains may access your checkout and thread history.
+Providers can incur charges; this is not a spending limit.
+
+- **most_quota** compares every eligible machine/provider pair. A provider with
+  60% left in its session and 15% left weekly scores 15%, not 60%. Highest
+  remaining percentage wins; ties use chain order, then machine rotation.
+  Expired windows are ignored. Ready providers with unknown quota rank last.
+  BB reports percentages, not comparable absolute token counts. Accounts shared
+  across machines do not add capacity. Re-evaluation happens at assignment time.
+- **exhausted** uses the first ready provider not at 100% usage.
+  **balanced**, **save_quota** and **critical_ops** also require 20%, 30% or
+  5% left respectively and cap usage pace at 1.2×, 1.05× or 1.5× for explicitly
+  labeled 5-hour and weekly windows. The elapsed fraction has a 10% minimum.
+  If all candidates are ruled out, assignment stops instead of bypassing the pool.
+- **Provider chains by role** takes JSON, e.g.
+  `{"build":["codex","claude-code"],"review1":["claude-code"]}`.
+  Defaults are Claude Code → Codex → acp-cursor for lead, plan, review1 and
+  review2; Codex → Claude Code → acp-cursor for build and qa. Other regular
+  assignments use the roster unless overridden. Use disjoint lists if different
+  providers are required for implementation and review. A provider change uses
+  the destination's default model and reasoning. Auxiliary design review,
+  scenario writing and comparison have separate dispatch paths, not chains.
+- **Fresh worktree machine IDs** takes comma-separated BB host IDs. Only
+  connected, active hosts with a source for this project are eligible. Configure
+  the checkouts first. Blank keeps the default machine. Each new Builder,
+  Explorer or Designer gets one worktree; parallel assignments are the shards,
+  not duplicate attempts at the same task. QA, PR checks and continuing Builders
+  stay on the worktree. Planning and coordination stay on the default host.
+
+### Interrupted assignments
+
+Keep BB Provider Retry enabled with its `decision.get` RPC. A structured blocked
+subscription window can move a Lead, Builder, Planner, QA, Designer, Security
+or Reviewer 1/2 to a fresh thread on the same environment. Each provider is
+tried at most once per chain. The replacement reads the previous thread and
+checks actual progress; this is not a transfer of provider session state.
+Existing child threads keep their original parent. Generic 429s, credit limits
+and authentication failures alone do not trigger handoff.
+
+Factory waits for a matching retry decision. User queues, stale or imminent
+retries, missing decisions and background agents prevent takeover. Only a
+matched, delayed retry is cancelled. Cancellation, spawning and board updates
+are not atomic: after a crash or dispatch error check the thread queue, Factory
+board and worktree before retrying manually. Use `bb factory recover-agent`
+for an unregistered successor. The routing log shows provider and host choices.
 
 ## Settings
 
@@ -85,7 +134,7 @@ Settings → Plugins → Factory, or `bb plugin config factory`:
 - **Retry a failed agent once** (off by default): retry an interrupted agent
   once for failures outside bb's Provider retry policy; if it fails again,
   mark its task Blocked and tell the Lead. Overloads, rate limits, server errors
-  and connection failures belong exclusively to bb's Provider retry plugin,
+  and connection failures stay with BB Provider Retry except for the opt-in subscription handoff above,
   including when its retry budget is exhausted or that plugin is disabled.
 - **Run a nightly check** (on by default): see [Nightly check](#nightly-check).
 

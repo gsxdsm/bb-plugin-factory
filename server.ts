@@ -7,6 +7,7 @@
 //
 // Tasks are owned by the built-in Tasks plugin; this plugin reads and moves
 // them through its RPC. Factory history lives in the plugin database; KV holds locators.
+import { chainFor, headroom, quotaOK } from "./routing";
 import {
   PluginCliError,
   cliCommand,
@@ -157,6 +158,7 @@ const agentSchema = z.object({
   pr: z.number().nullable().default(null),
   /** QA started with holdouts on: its final message reaches the Lead through the factory, which holds back one that quotes a scenario. */
   relayFinal: z.boolean().optional(),
+  triedProviders: z.array(z.string()).optional(),
 });
 export type Agent = z.infer<typeof agentSchema>;
 
@@ -2205,6 +2207,19 @@ export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     // Declared only until the old values are copied; see LEGACY_AGENT_SETTINGS.
     ...((agentsMigrated ? {} : LEGACY_AGENT_SETTINGS) as Record<never, never>),
+    quotaPolicy: {
+      type: "select", label: "Provider chain policy",
+      options: ["off", "most_quota", "exhausted", "balanced", "save_quota", "critical_ops"], default: "off",
+      description: "Opt in to cross-provider routing and workspace/history handoffs. See README for chains and quota thresholds.",
+    },
+    providerChains: {
+      type: "string", label: "Provider chains by role (JSON)", default: "{}",
+      description: 'Override ordered provider IDs, for example {"build":["codex","claude-code"],"plan":["claude-code"]}.',
+    },
+    machinePool: {
+      type: "string", label: "Fresh worktree machine IDs", default: "",
+      description: "Comma-separated allowlist of connected project machines for new Builder, Explorer and Designer worktrees. Blank keeps the default.",
+    },
     agentPermissions: {
       type: "select",
       label: "Agent permissions",
@@ -2393,11 +2408,12 @@ export default async function plugin(bb: BbPluginApi) {
    * behind what a provider accepts (Synthetic lists its reasoning levels only after a probe
    * refresh, for example). Silently running at the default would undo a deliberate choice.
    */
-  async function executionFor(key: AgentKey): Promise<{ providerId: string; model?: string; reasoningLevel?: ReasoningLevel }> {
+  async function executionFor(key: AgentKey, target?: string): Promise<{ providerId: string; model?: string; reasoningLevel?: ReasoningLevel }> {
     const agents = await readAgents();
-    const { providerId, reasoningLevel } = agents.roles[key];
-    let model = modelOf(agents, key);
-    let level = reasoningLevel;
+    const original = agents.roles[key];
+    const providerId = target ?? original.providerId;
+    let model = providerId === original.providerId ? modelOf(agents, key) : null;
+    let level = providerId === original.providerId ? original.reasoningLevel : null;
     try {
       const { models } = await bb.sdk.providers.models({ providerId });
       const entry = model === null ? models.find((m) => m.isDefault) : models.find((m) => m.id === model || m.model === model);
@@ -2415,6 +2431,51 @@ export default async function plugin(bb: BbPluginApi) {
       bb.log.warn(`could not read ${providerId}'s models for the ${key} agent; leaving the model and level to bb: ${String(error)}`);
     }
     return { providerId, ...(model === null ? {} : { model }), ...(level === null ? {} : { reasoningLevel: level }) };
+  }
+
+  const cursors = new Map<string, number>();
+  async function route(factory: Factory, role: AgentKey, fresh = false, pinnedHost?: string, tried: string[] = []) {
+    const config = await settings.get();
+    const pool = fresh ? [...new Set(config.machinePool.split(",").map(id => id.trim()).filter(Boolean))] : [];
+    const sharded = pool.length > 0;
+    if (!sharded && config.quotaPolicy === "off") return { execution: await executionFor(role), hostId: undefined };
+    const roster = (await readAgents()).roles[role].providerId;
+    const chain = config.quotaPolicy === "off" ? [roster] : chainFor(role, config.providerChains, roster);
+    if (tried.length && !chain.includes(tried.at(-1)!)) throw new Error("Failed provider is no longer in the chain");
+    let ids: string[];
+    if (sharded) {
+      const [project, hosts] = await Promise.all([bb.sdk.projects.get({ projectId: factory.bbProjectId }), bb.sdk.hosts.list()]);
+      ids = pool.filter(id => project.sources.some(s => s.hostId === id) &&
+        hosts.some(h => h.id === id && h.status === "connected" && h.lifecycle.phase === "active"));
+    } else ids = [pinnedHost ?? (await projectHost(factory)).hostId];
+    const candidates = await Promise.all(ids.map(async hostId => {
+      try {
+        const { providers } = await bb.sdk.system.providerStates({ hostId });
+        const usage = config.quotaPolicy === "off" ? undefined : await bb.sdk.system.usageLimits({ hostId }).catch(() => undefined);
+        return chain.flatMap((provider, rank) => {
+          if (tried.includes(provider) || !providers.some(p => p.providerId === provider && p.status === "ready")) return [];
+          const info = usage?.[provider];
+          if (info && info.status !== "ok" && info.status !== "error") return [];
+          const windows = info?.status === "ok" ? info.windows : [];
+          if (!quotaOK(config.quotaPolicy, windows)) return [];
+          return [{ hostId, provider, rank, score: config.quotaPolicy === "most_quota" ? headroom(windows) : -1 }];
+        });
+      } catch {
+        bb.log.warn("Factory could not check providers on " + hostId);
+        return [];
+      }
+    }));
+    // Stable sort preserves machine rotation on ties. Advance synchronously after probing.
+    const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
+    const ordered = candidates.slice(start).concat(candidates.slice(0, start)).flat();
+    const selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+    if (selected) {
+      if (sharded) cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
+      const detail = selected.score < 0 ? "" : " (" + selected.score + "% remaining)";
+      bb.log.info("Factory " + factory.prefix + " " + role + " → " + selected.provider + " on " + selected.hostId + detail);
+      return { execution: await executionFor(role, selected.provider), hostId: sharded ? selected.hostId : undefined };
+    }
+    throw new Error("No eligible machine/provider for " + role + "; check the pool, logins and quota policy.");
   }
   /** Check a CLI or page change against the provider list and its models. */
   async function validateExec(key: AgentKey, exec: AgentExec): Promise<void> {
@@ -3407,7 +3468,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       : null;
 
-    const execution = await executionFor("lead");
+    const { execution } = await route(currentFactory, "lead");
     const { providerId } = execution;
     const thread = await bb.sdk.threads.spawn({
       projectId: currentFactory.bbProjectId,
@@ -4476,7 +4537,11 @@ export default async function plugin(bb: BbPluginApi) {
     // That's how a stuck Builder gets a fresh session: a new worktree would be on another branch.
     const openPr = args.role === "build" ? factory.prs.find((candidate) => candidate.taskKey === task.key && candidate.state === "open") : undefined;
     const continuing = openPr === undefined ? null : await continuingEnvironment(factory, task.key, openPr);
-    const execution = await executionFor(args.role);
+    const affinity = builder ?? continuing;
+    const pinnedHost = affinity && (await settings.get()).quotaPolicy !== "off"
+      ? (await bb.sdk.environments.get({ environmentId: affinity.environmentId })).hostId : undefined;
+    if (pinnedHost === null) throw new Error("Cannot verify worktree machine.");
+    const { execution, hostId: shard } = await route(factory, args.role, role.environment === "own-worktree" && !affinity, pinnedHost);
     const { providerId } = execution;
     const pr = args.pr ?? null;
     // The shadow and the Risk reviewer report to nobody: the shadow's findings must not reach the Lead or
@@ -4532,12 +4597,13 @@ export default async function plugin(bb: BbPluginApi) {
           ...base,
           environment: {
             type: "host",
-            hostId: (await projectHost(factory)).hostId,
+            hostId: shard ?? (await projectHost(factory)).hostId,
             workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
           },
         });
         ownWorktree = true;
       } catch (error) {
+        if (shard) throw error;
         // Not a Git project (or no commits yet): work in the project checkout.
         bb.log.warn(`worktree spawn failed; using the project checkout: ${String(error)}`);
         thread = await bb.sdk.threads.spawn({ ...base, environment: { type: "project-default" } });
@@ -7476,13 +7542,119 @@ ${findings}`;
 
   // ----- Supervisor: one automatic retry for a failed agent turn -----
 
+  const handingOff = new Set<string>();
+  const decisionSchema = z.object({
+    requestId: z.string(),
+    decision: z.object({ kind: z.enum(["retry", "decline"]), sendAt: z.number().optional() }),
+  }).nullable();
+
+  async function retryDecision(event: PluginTurnFailedEvent) {
+    // Provider Retry records its decision only after its queue write.
+    for (let i = 0; i < 12; i++) {
+      const result = await bb.sdk.plugins.callRpc({
+        pluginId: "provider-retry", method: "decision.get",
+        input: { threadId: event.threadId }, outputSchema: decisionSchema,
+      });
+      if (result?.requestId === event.requestId) return result.decision;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    return null;
+  }
+
+  function currentAssignment(factory: Factory, agent: Agent) {
+    if (factory.archivedAt !== null) return false;
+    if (agent.role === "lead") return factory.leadThreadId === agent.threadId;
+    if (!agent.taskKey) return false;
+    if (agent.role === "plan" && !factory.plans.some(p => p.threadId === agent.threadId)) return false;
+    if (agent.pr !== null && !factory.prs.some(pr => pr.number === agent.pr && pr.state === "open" &&
+      pr.reviews.some(r => r.threadId === agent.threadId && r.verdict === "pending" && r.sha === pr.headSha))) return false;
+    return factory.agents.filter(a => a.role === agent.role && a.taskKey === agent.taskKey && a.pr === agent.pr).at(-1)?.threadId === agent.threadId;
+  }
+
+  async function quotaHandoff(event: PluginTurnFailedEvent, factory: Factory, agent: Agent) {
+    const { threadId, requestId } = event;
+    const old = await bb.sdk.threads.get({ threadId });
+    if (old.status !== "error" || old.archivedAt !== null || old.deletedAt !== null || old.activeBackgroundAgentCount ||
+        old.providerId !== agent.providerId || !old.environmentId) return;
+    const { hostId } = await bb.sdk.environments.get({ environmentId: old.environmentId });
+    const tried = [...(agent.triedProviders ?? []), agent.providerId];
+    const { execution } = await route(factory, agent.role, false, hostId, tried);
+    const permissionMode = await permissionModeFor(execution.providerId);
+    const decision = await retryDecision(event);
+    if (!decision) return;
+    const queue = await bb.sdk.threads.queuedMessages.list({ threadId });
+    const retry = queue[0];
+    if (decision.kind === "retry") {
+      if (queue.length !== 1 || retry.state !== "scheduled" || retry.payload.kind !== "retry" ||
+          retry.payload.retryOfTurnRequestId !== requestId || retry.sendAt !== decision.sendAt ||
+          !retry.sendAt || retry.sendAt < Date.now() + 60000) return;
+    } else if (queue.length) return;
+    const [latest] = await bb.sdk.threads.events.list({threadId, types:["client/turn/requested"], order:"desc", limit:"1"});
+    if (z.object({requestId:z.string()}).safeParse(latest?.data).data?.requestId !== requestId) return;
+    const current = await findFactory(factory.prefix);
+    if (!currentAssignment(current, agent) || (await settings.get()).quotaPolicy === "off") return;
+    const key = "handoff:" + threadId;
+    if (await bb.storage.kv.get(key) === requestId) return;
+    // At most once, even if the host restarts after dispatch but before saving the successor.
+    await bb.storage.kv.set(key, requestId);
+    if (retry) await bb.sdk.threads.queuedMessages.delete({ threadId, queuedMessageId: retry.id });
+    const check = await bb.sdk.threads.get({ threadId });
+    if (check.status !== "error" || check.archivedAt !== null || check.deletedAt !== null ||
+        check.environmentId !== old.environmentId || check.activeBackgroundAgentCount ||
+        (await bb.sdk.threads.queuedMessages.list({threadId})).length) return;
+    const lead = agent.role === "lead";
+    const successor = await bb.sdk.threads.spawn({
+      projectId: factory.bbProjectId, ...execution, permissionMode,
+      environment: { type: "reuse", environmentId: old.environmentId },
+      ...(lead ? { pinned: true } : { parentThreadId: current.leadThreadId ?? undefined, parentNotifications: old.parentNotifications }),
+      title: old.title ?? old.titleFallback ?? ROLES[agent.role].label,
+      pluginMetadata: { factory: factory.prefix, role: agent.role, ...(agent.taskKey ? {taskKey:agent.taskKey} : {}),
+        ...(agent.pr === null ? {} : {pr:agent.pr}) },
+      prompt: [
+        "You are the replacement " + ROLES[agent.role].label + " for " + (agent.taskKey ?? factory.prefix) + " after a subscription limit.",
+        "Before acting read the original assignment and unfinished requests with bb thread log " + threadId + " --all.",
+        "Follow the same Factory role, gates and constraints. Check git status and existing task/PR state first.",
+        "Continue only unfinished work. Do not repeat external actions or assume prior steps failed. Stop if history cannot be verified.",
+      ].join(" "),
+    });
+    await mutateFactory(factory.prefix, f => {
+      if (!currentAssignment(f, agent)) throw new Error("Assignment changed during handoff: " + successor.id);
+      f.agents.push({ ...agent, threadId: successor.id, providerId: execution.providerId, triedProviders: tried, createdAt: new Date().toISOString() });
+      if (lead) f.leadThreadId = successor.id;
+      for (const plan of f.plans) if (plan.threadId === threadId) plan.threadId = successor.id;
+      for (const pr of f.prs) for (const review of pr.reviews) {
+        if (review.threadId === threadId && review.verdict === "pending") review.threadId = successor.id;
+      }
+    });
+    bb.log.info("Factory quota handoff " + threadId + " → " + successor.id);
+    if (!lead) await tellLead(current, "[factory] " + agent.taskKey + " " + agent.role + " resumed on " + execution.providerId + " in " + successor.id + ". Do not retry " + threadId + ".");
+  }
+
+  bb.events.on("turn.failed", async event => {
+    const entry = agentsByThread.get(event.threadId);
+    if (!entry || event.rateLimits?.kind !== "subscription-window" || event.rateLimits.status !== "blocked" ||
+        (event.errorInfo && event.errorInfo.category !== "rate-limit") ||
+        !["lead", "build", "qa", "plan", "review1", "review2", "design", "security"].includes(entry.agent.role) ||
+        !currentAssignment(entry.factory, entry.agent) || handingOff.has(event.threadId)) return;
+    handingOff.add(event.threadId);
+    try {
+      if ((await settings.get()).quotaPolicy !== "off") await quotaHandoff(event, entry.factory, entry.agent);
+    } catch (error) {
+      bb.log.warn("Check queue and active agents before retrying " + event.threadId + ": " + String(error));
+    } finally {
+      handingOff.delete(event.threadId);
+    }
+  });
+
   // Core puts a thread in error and fires turn.failed both for a failed turn and
   // for one cut off by a daemon restart, a lost connection or a stalled provider.
   // A manual stop leaves the thread idle, so it never reaches this handler.
   bb.events.on("turn.failed", async (event) => {
     const entry = agentsByThread.get(event.threadId);
     if (entry === undefined || entry.factory.archivedAt !== null) return;
-    if (!(await settings.get()).superviseAgents) return;
+    const policy = await settings.get();
+    if (!policy.superviseAgents || (policy.quotaPolicy !== "off" && event.rateLimits?.kind === "subscription-window" &&
+        event.rateLimits.status === "blocked" && !event.errorInfo)) return;
     const action = supervisorAction(event);
     if (action === "leave") return;
     const { factory, agent } = entry;

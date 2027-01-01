@@ -49,9 +49,10 @@ async function fixture(t, fallback = false, initial = {}, overrides = {}) {
   const messages = [];
   const task = { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' };
   const { bb, harness } = createFakePluginHost({
-    pluginId: 'factory', settings: { superviseAgents: true },
+    pluginId: 'factory', settings: { superviseAgents: true, ...overrides.settings },
     experimental_callHostRpc: overrides.hostRpc,
     sdk: {
+      ...overrides.routingSdk,
       ...(overrides.environments === undefined ? {} : { environments: overrides.environments }),
       projects: { get: async () => ({ name: 'Test', gitRemoteUrl: overrides.gitRemoteUrl === undefined ? 'https://github.com/owner/repo.git' : overrides.gitRemoteUrl, sources: [{ hostId: 'host_test', isDefault: true, path: overrides.projectPath ?? null }] }), ...overrides.projects },
       providers: { models: async () => ({ models: [] }), ...overrides.providers },
@@ -8414,4 +8415,113 @@ test('QA and reviewers are told to keep scratch in their own folder of the workt
   for (const role of ['build', 'plan', 'design']) {
     assert.doesNotMatch(workerPrompt({ role, factoryName: 'F', prefix: 'TEST', task, instructions: null, builderThreadId: null }), /## Disk space/);
   }
+});
+
+function routed(options = {}) {
+  const providers = ['codex','claude-code'].map(providerId => ({providerId,status:'ready'}));
+  const sources = ['a','b','offline'].map(hostId=>({hostId,isDefault:hostId==='a',path:'/repo'}));
+  return {
+    settings: { quotaPolicy:'exhausted', machinePool:'a,b,offline', ...options.settings },
+    projects: { get:async()=>({sources}) },
+    routingSdk: {
+      environments:{get:async()=>({hostId:"b"})},
+      hosts:{list:async()=>sources.map(({hostId:id})=>({id,status:id==='offline'?'disconnected':'connected',lifecycle:{phase:'active'}}))},
+      system:{providerStates:async()=>({providers}),usageLimits:async({hostId})=>options.usage?.(hostId) ?? {}},
+    },
+    ...options.extra,
+  };
+}
+const assignBuild = h=>h.behavior.callRpc('task_assign',{taskKey:'TEST-1',role:'build',instructions:null});
+test('routing shards fresh worktrees, skips offline hosts and recovers quota',async t=>{
+  let usedPercent=100;
+  const {harness,spawns}=await fixture(t,false,{},routed({usage:()=>({codex:{status:'ok',windows:[{usedPercent,resetsAt:null}]}})}));
+  await assignBuild(harness);
+  usedPercent=0;
+  await assignBuild(harness);
+  await assignBuild(harness);
+  assert.deepEqual(spawns.map(s=>[s.environment.hostId,s.providerId]),[['a','claude-code'],['b','codex'],['a','codex']]);
+});
+test('routing never falls through to default checkout on failed sharded spawn',async t=>{
+  const {harness,spawns}=await fixture(t,true,{},routed());
+  await assert.rejects(assignBuild(harness));
+  assert.equal(spawns.length,1);
+});
+test('routing honors role overrides, keeps QA on the builder and drops foreign models',async t=>{
+  const {harness,spawns}=await fixture(t,false,{},routed({settings:{providerChains:'{"qa":["claude-code"]}'},extra:{threads:{get:async()=>makeThreadResponse({id:'thr_builder',environmentId:'env_builder',environmentHostId:'a'})}}}));
+  await harness.behavior.callRpc('task_assign',{taskKey:'TEST-1',role:'qa',instructions:null});
+  assert.equal(spawns[0].providerId,'claude-code');
+  assert.deepEqual(spawns[0].environment,{type:'reuse',environmentId:'env_builder'});
+});
+test('routing takes over a blocked builder once, cancelling only its matched delayed retry',async t=>{
+  const sendAt=Date.now()+3600000;
+  const queue=[{id:'retry',state:'scheduled',sendAt,payload:{kind:'retry',retryOfTurnRequestId:'req'}}];
+  const {harness,spawns}=await fixture(t,false,{},routed({extra:{
+    tasksRpc:async({method})=>method==='decision.get'?{requestId:'req',decision:{kind:'retry',sendAt}}:undefined,
+    threads:{get:async()=>makeThreadResponse({id:'thr_builder',status:'error',environmentId:'env_builder',environmentHostId:'b',providerId:'codex'}),
+      events:{list:async()=>[{data:{requestId:'req'}}]},
+      queuedMessages:{list:async()=>queue,delete:async({queuedMessageId})=>{assert.equal(queuedMessageId,'retry');queue.pop();return {ok:true}}}},
+  }}));
+  const emit=kind=>harness.behavior.emitThreadEvent('turn.failed',{...failure('rate-limit'),threadId:'thr_builder',requestId:'req',rateLimits:{kind,status:'blocked',providerId:'codex',windows:[]}});
+  await emit('credits');
+  assert.equal(spawns.length,0);
+  await emit('subscription-window');
+  await emit('subscription-window');
+  assert.equal(queue.length,0);
+  assert.equal(spawns.length,1);
+  assert.equal(spawns[0].providerId,'claude-code');
+  assert.equal(spawns[0].parentThreadId,'thr_lead');
+  assert.deepEqual(spawns[0].environment,{type:'reuse',environmentId:'env_builder'});
+});
+
+test('routing most_quota compares all eligible pairs by the tightest active window',async t=>{
+  let unavailable=false;
+  const usage=host=>({
+    codex:{status:'ok',windows:[{usedPercent:host==='a'?20:10,resetsAt:null},{usedPercent:75,resetsAt:null}]},
+    'claude-code':unavailable?{status:'error'}:{status:'ok',windows:[{usedPercent:host==='b'?15:50,resetsAt:null}]},
+  });
+  const {harness,spawns}=await fixture(t,false,{},routed({usage,settings:{quotaPolicy:'most_quota'}}));
+  await assignBuild(harness);
+  unavailable=true;
+  await assignBuild(harness);
+  assert.deepEqual(spawns.map(s=>[s.environment.hostId,s.providerId]),[['b','claude-code'],['a','codex']]);
+});
+test('routing refuses to dispatch when all measured providers are depleted',async t=>{
+  const full={status:'ok',windows:[{usedPercent:100,resetsAt:null}]};
+  const {harness,spawns}=await fixture(t,false,{},routed({usage:()=>({codex:full,'claude-code':full})}));
+  await assert.rejects(assignBuild(harness),/No eligible/);
+  assert.equal(spawns.length,0);
+});
+
+test('routing ignores stale usage windows and observes quota floors and pacing', async () => {
+  const {quotaOK, headroom} = await import('./routing.ts');
+  const now = Date.now();
+  const w = (usedPercent,hours) => ({usedPercent,label:'5h',resetsAt:new Date(now+hours*3600000).toISOString()});
+  assert.equal(headroom([w(100,-1),w(20,4)],now),80);
+  assert.equal(quotaOK('balanced',[w(25,4)],now),false);
+  assert.equal(quotaOK('critical_ops',[w(25,4)],now),true);
+  assert.equal(quotaOK('save_quota',[w(71,0.1)],now),false);
+  assert.equal(quotaOK('exhausted',[w(100,-1)],now),true);
+});
+
+test('routing will not take over a queued user message or stale provider retry',async t=>{
+  const sendAt=Date.now()+360000;
+  const queue=[{id:'user',state:'scheduled',sendAt,payload:{kind:'inline'}}];
+  let deletes=0;
+  const {harness,spawns}=await fixture(t,false,{},routed({extra:{
+    tasksRpc:async({method})=>method==='decision.get'?{requestId:'req',decision:{kind:'retry',sendAt}}:undefined,
+    threads:{get:async()=>makeThreadResponse({id:'thr_builder',status:'error',environmentId:'env_builder',providerId:'codex'}),
+      queuedMessages:{list:async()=>queue,delete:async()=>{deletes++}}},
+  }}));
+  const emit=()=>harness.behavior.emitThreadEvent('turn.failed',{...failure('rate-limit'),threadId:'thr_builder',requestId:'req',rateLimits:{kind:'subscription-window',status:'blocked',providerId:'codex',windows:[]}});
+  await emit();
+  queue[0].payload={kind:'retry',retryOfTurnRequestId:'old'};
+  await emit();
+  assert.equal(deletes,0);
+  assert.equal(spawns.length,0);
+});
+
+test('routing never lets supervisor retry a quota handoff without an error classification',async t=>{
+  const {harness,failureEffects}=await fixture(t,false,{},routed());
+  await harness.behavior.emitThreadEvent('turn.failed',{...makeTurnFailedEvent({errorInfo:null,attemptNumber:1}),threadId:'thr_builder',rateLimits:{kind:'subscription-window',status:'blocked',providerId:'codex',windows:[]}});
+  assert.deepEqual(failureEffects,[]);
 });
