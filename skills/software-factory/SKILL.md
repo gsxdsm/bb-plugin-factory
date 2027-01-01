@@ -231,7 +231,7 @@ skip docs-only changes. PRs stay drafts until every reviewer approves, so
 | `bb factory track APP-12 [direct\|plan\|explore]` | Lead or person: show or set the task's track. A Builder waits for a READY plan on plan, and isn't started on explore. |
 | `bb factory tracks APP [on\|off]` | Show whether the factory uses tracks, or set it (person only). |
 | `bb factory plan APP-12` | Print only the task's READY plan, then any Majors its design review left for the Builder. Reviewers use this because `bb tasks show` also prints other reviewers' verdicts. |
-| `bb factory verdict APP-12 --role review1\|review2\|security\|shadow --verdict approve\|changes [--pr N] [--coverage "..."]` | Record a reviewer's verdict on the task's PR, after posting it (as a PR comment; the shadow reviewer posts a task comment). Only the reviewer thread the factory started can record it. |
+| `bb factory verdict APP-12 --role review1\|review2\|security\|shadow --verdict approve\|changes --sha <commit> [--pr N] [--coverage "..."]` | Record a reviewer's verdict on the task's PR for the exact commit it reviewed, after posting it (as a PR comment; the shadow reviewer posts a task comment). Only the reviewer thread the factory started for that commit can record it. |
 | `bb factory qa APP-12 --verdict pass\|fail --sha <commit> [--pr N]` | Latest QA thread only: record QA's verdict on the task's PR. |
 | `bb factory qa-skip APP-12 --reason "..." [--pr N]` | Lead or person: record why the open PR's current commit doesn't need QA. Only the person can skip QA once it's been assigned on the task. |
 | `bb factory evidence-contract APP [on\|off]` | Show the evidence contract, or set it (person only). |
