@@ -9137,6 +9137,81 @@ test('SF-25 round 2 notes: canonical modelEntry.id, missing-model field error, a
   assert.equal(r.spawns[0].reasoningLevel, 'high');
 });
 
+test('SF-25 round 3: failed writer start only blocks QA with routing on and a scenarios list, and never when only the comment fails', async t => {
+  const provs = ['codex', 'claude-code', 'pi'].map(providerId => ({ providerId, status: 'ready' }));
+  for (const [name, settings] of [
+    ['quotaPolicy off', { quotaPolicy: 'off', machinePool: '', providerChains: '{}' }],
+    ['routing on, no scenarios list', { quotaPolicy: 'most_quota', machinePool: '', providerChains: '{}' }],
+  ]) {
+    const spawned = [];
+    const r = await fixture(t, false, {
+      holdoutsEnabled: true,
+      holdouts: [],
+      agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      prs: [{ ...trackedPr, headSha: 'abc1234' }],
+    }, routed({
+      settings,
+      extra: {
+        providers: { list: async () => provs.map(p => ({ id: p.providerId, available: true })), models: async () => ({ models: [] }) },
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'b' }) },
+          hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+          system: { providerStates: async () => ({ providers: provs }), usageLimits: async () => ({}) },
+        },
+        threads: {
+          get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentHostId: 'b' }),
+          spawn: async a => {
+            if (a.pluginMetadata?.role === 'scenarios') throw new Error('host briefly offline');
+            spawned.push(a);
+            return makeThreadResponse({ id: 'thr_q' + spawned.length });
+          },
+        },
+      },
+    }));
+    await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+    const res = await r.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', 'abc1234'], { threadId: 'thr_q' + spawned.length });
+    assert.equal(res.exitCode, 0, `${name}: ${res.stderr}`);
+  }
+
+  // Writer starts with a scenarios list, but posting its task comment fails: must not record writerStartFailed.
+  const commentFail = await fixture(t, false, {
+    holdoutsEnabled: true,
+    holdouts: [],
+    agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+    prs: [{ ...trackedPr, headSha: 'abc1234' }],
+  }, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ scenarios: [{ provider: 'pi', model: 'm1' }], qa: ['claude-code'] }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi' ? [{ id: 'm1', model: 'm1', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }] : [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers: provs }), usageLimits: async () => ({}) },
+      },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'createComment' && /Scenario writer is writing/.test(input.body)) throw new Error('comment API down');
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadId === 'thr_spawned_2' ? 'active' : 'idle', environmentId: 'env_builder', environmentHostId: 'b' }),
+      },
+    },
+  }));
+  await commentFail.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  const stored = await createFactoryStorage(commentFail.bb.storage, value => value).read('TEST');
+  const set = stored.holdouts.find(entry => entry.taskKey === 'TEST-1');
+  assert.ok(set, 'holdout set should exist');
+  assert.equal(set.writerStartFailed, null);
+});
+
 test('Desvio owns its own plugin ID and can recover its own agents', async t => {
   const manifest = JSON.parse((await import('node:fs')).readFileSync(new URL('./package.json', import.meta.url),'utf8'));
   assert.equal(manifest.name, 'bb-plugin-desvio-factory');

@@ -4103,6 +4103,8 @@ export default async function plugin(bb: BbPluginApi) {
    * throws: without scenarios, QA passes as it did before holdouts, and the task's comment and status say so.
    */
   async function startHoldoutWriter(prefix: string, taskKey: string): Promise<void> {
+    let hasScenariosList = false;
+    let writerStarted = false;
     try {
       await withTaskLock(`holdouts:${taskKey}`, async () => {
         const factory = await findFactory(prefix);
@@ -4117,6 +4119,8 @@ export default async function plugin(bb: BbPluginApi) {
           question: question.text,
           answer: question.answer.choice === "keep" ? `As assumed: ${question.assumed ?? "the plan's assumption"}` : question.answer.text ?? "A different answer, with no text recorded",
         }]);
+        const config = await settings.get();
+        hasScenariosList = config.quotaPolicy !== "off" && parseProviderChains(config.providerChains).chains.scenarios !== undefined;
         // A seat on a provider this machine doesn't have falls back to QA's, as design review falls back to the Planner's.
         const { execution, fellBack, quotaSource } = await auxiliaryExecution(factory, "scenarios", "qa");
         const thread = await bb.sdk.threads.spawn({
@@ -4158,6 +4162,7 @@ export default async function plugin(bb: BbPluginApi) {
             set.waived = null;
           }
         });
+        writerStarted = true;
         if (saved) {
           await bb.sdk.threads.stop({ threadId: thread.id }).catch(() => undefined);
           return;
@@ -4168,7 +4173,12 @@ export default async function plugin(bb: BbPluginApi) {
       });
     } catch (error) {
       const reason = String(error).slice(0, 300);
+      if (writerStarted) {
+        bb.log.warn(`Scenario writer started for ${taskKey}, but announcing it failed: ${reason}`);
+        return;
+      }
       bb.log.warn(`could not start a Scenario writer for ${taskKey}: ${reason}`);
+      if (!hasScenariosList) return;
       try {
         const factory = await findFactory(prefix);
         const existing = factory.holdouts.find((entry) => entry.taskKey === taskKey);

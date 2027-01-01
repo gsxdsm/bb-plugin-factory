@@ -421,7 +421,10 @@ Holdouts are on for new factories. Existing factories turn them on with
 is from your own terminal only. The Scenario writer seat in Agents defaults to QA's
 provider, Codex; if its provider isn't available, the writer runs on QA's and the task
 says so. If a writer fails, the task isn't blocked: the Lead hears, and QA can still
-pass without scenarios.
+pass without scenarios — except when quota routing is on and a `scenarios` list
+is set in **Provider chains by role**, in which case the failed start is
+recorded so QA can't pass until a writer runs or the person runs
+`bb factory holdouts-waive <TASK> --reason "<why>"`.
 
 How they're kept from agents:
 
