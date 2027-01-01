@@ -374,12 +374,19 @@ function shadowContinues(pr: Pick<Pr, "shadow">, shadowMode: string): boolean {
 function shadowMissing(pr: Pick<Pr, "reviews" | "shadow">, shadowBlocks: boolean, shadowMode: string): boolean {
   return shadowBlocks && shadowMode === "sensitive" && pr.shadow && latestReview(pr, "shadow") === null;
 }
-/** Fail closed: with blocking on, a shadow review that's required or owed holds, and only an explicit approve or dismissal clears one. */
-function shadowHolds(pr: Pick<Pr, "reviews" | "shadow"> & { pushFollowUp?: Pr["pushFollowUp"] }, shadowBlocks: boolean, shadowMode: string): boolean {
+/** Fail closed: with blocking on, a shadow review that's required or owed holds, and only an approval on the head or a dismissal clears one. */
+function shadowHolds(
+  pr: Pick<Pr, "reviews" | "shadow"> & { headSha?: string; pushFollowUp?: Pr["pushFollowUp"] },
+  shadowBlocks: boolean,
+  shadowMode: string,
+  headSha?: string,
+): boolean {
   if (!shadowBlocks) return false;
   if (pr.pushFollowUp?.shadow === true || shadowMissing(pr, shadowBlocks, shadowMode)) return true;
   const shadow = latestReview(pr, "shadow");
-  return shadow !== null && shadow.verdict !== "approve" && shadow.verdict !== "dismissed";
+  if (shadow === null || shadow.verdict === "dismissed") return false;
+  const expected = headSha ?? pr.headSha;
+  return shadow.verdict !== "approve" || (expected !== undefined && shadow.sha !== expected);
 }
 
 /**
@@ -443,7 +450,12 @@ export function mergeBlockers(
     if (review?.verdict !== "approve") blockers.push(`${ROLES[role].label} has not approved`);
     else if (review.sha !== view.headRefOid) blockers.push(`${ROLES[role].label} approved ${review.sha.slice(0, 7)}, not the head ${view.headRefOid.slice(0, 7)}`);
   }
-  if (shadowHolds(pr, shadowBlocks, shadowMode)) blockers.push("the shadow reviewer's block is open");
+  if (shadowHolds(pr, shadowBlocks, shadowMode, view.headRefOid)) {
+    const shadow = latestReview(pr, "shadow");
+    blockers.push(shadow?.verdict === "approve" && shadow.sha !== view.headRefOid
+      ? `the shadow reviewer approved ${shadow.sha.slice(0, 7)}, not the head ${view.headRefOid.slice(0, 7)}`
+      : "the shadow reviewer's block is open");
+  }
   if (pr.scans.some((scan) => scan.status === "running")) blockers.push("a Rafter scan is still running");
   const sorted = sortChecks(view.statusCheckRollup ?? [], required);
   // A head just pushed has no checks yet, so none is not the same as green.
@@ -5385,7 +5397,8 @@ ${sections.join("\n\n---\n\n")}`;
         pr.number,
         role,
         null,
-        `Re-review after new commits (now at ${sha.slice(0, 7)}); an earlier review ${review.verdict === "changes" ? "requested changes" : `approved ${review.sha.slice(0, 7)}`}.`,
+        `Re-review after new commits (now at ${sha}); an earlier review ${review.verdict === "changes" ? "requested changes" : `approved ${review.sha}`}.`,
+        sha,
       );
     }
   }
@@ -5436,6 +5449,31 @@ ${sections.join("\n\n---\n\n")}`;
     if (started !== undefined && latestReview(started, "shadow") === null) await reportShadowCantStart(factory, pr);
   }
 
+  /** Ask the shadow reviewer to check a newer commit: reuse its thread if reachable, otherwise replace it. Returns true if still owed. */
+  async function reRequestShadow(factory: Factory, pr: Pr, review: NonNullable<ReturnType<typeof latestReview>>, sha: string, shadowMode: string): Promise<boolean> {
+    // A dismissed shadow is left alone so it can't re-block, and a trial that's been turned off gets no more of the PR's code.
+    if (review.verdict === "dismissed" || review.threadId === null || !shadowContinues(pr, shadowMode)) return false;
+    const message = reReviewMessage({ role: "shadow", taskKey: pr.taskKey, prNumber: pr.number, sha, findings: null, evidenceContract: factory.evidenceContract });
+    if (await tellThread(review.threadId, message)) {
+      await mutateFactory(factory.prefix, (current) => {
+        const target = current.prs.find((candidate) => candidate.number === pr.number);
+        if (target === undefined) return;
+        target.reviews.push({ role: "shadow", threadId: review.threadId, sha, verdict: "pending", covered: [], at: new Date().toISOString() });
+        // A new pending review can stall again; let it be reported again.
+        target.shadowStallNotifiedAt = null;
+      });
+      return false;
+    }
+    // Its thread is gone. A replacement starts fresh on the same PR, and assign records it as pending.
+    try {
+      await assign({ taskKey: pr.taskKey, role: "shadow", instructions: `Re-review after new commits (now at ${sha}); the earlier shadow reviewer's thread is gone.`, pr: { number: pr.number, url: pr.url, sha }, findings: null });
+      return false;
+    } catch (error) {
+      bb.log.warn(`could not replace the shadow reviewer on PR #${pr.number} at ${sha.slice(0, 7)}: ${String(error)}`);
+      return true;
+    }
+  }
+
   /**
    * Everything a push owes. Each step can run again safely, and whatever isn't done stays owed for the
    * next pass. Shadow work never fails the PR: it only holds the shadow's own gate, so required
@@ -5468,27 +5506,8 @@ ${sections.join("\n\n---\n\n")}`;
       if (review === null || review.sha === sha) continue;
       if (role === "shadow") {
         // The shadow re-reviews every push, not only after REQUEST CHANGES, so its verdict never
-        // stands on an older commit. A dismissed shadow is left alone so it can't re-block, and a
-        // trial that's been turned off gets no more of the PR's code.
-        if (review.verdict === "dismissed" || review.threadId === null || !shadowContinues(pr, shadowMode)) continue;
-        const message = reReviewMessage({ role, taskKey: pr.taskKey, prNumber: pr.number, sha, findings: null, evidenceContract: factory.evidenceContract });
-        if (await tellThread(review.threadId, message)) {
-          await mutateFactory(prefix, (current) => {
-            const target = current.prs.find((candidate) => candidate.number === pr.number);
-            if (target === undefined) return;
-            target.reviews.push({ role, threadId: review.threadId, sha, verdict: "pending", covered: [], at: new Date().toISOString() });
-            // A new pending review can stall again; let it be reported again.
-            target.shadowStallNotifiedAt = null;
-          });
-        } else {
-          // Its thread is gone. A replacement starts fresh on the same PR, and assign records it as pending.
-          try {
-            await assign({ taskKey: pr.taskKey, role: "shadow", instructions: `Re-review after new commits (now at ${sha}); the earlier shadow reviewer's thread is gone.`, pr: { number: pr.number, url: pr.url, sha }, findings: null });
-          } catch (error) {
-            bb.log.warn(`could not replace the shadow reviewer on PR #${pr.number} at ${sha.slice(0, 7)}: ${String(error)}`);
-            shadowOwed = true;
-          }
-        }
+        // stands on an older commit.
+        if (await reRequestShadow(factory, pr, review, sha, shadowMode)) shadowOwed = true;
         continue;
       }
       // Security also re-reviews after an approval, so the approval that counts for merging never
@@ -5692,6 +5711,18 @@ ${sections.join("\n\n---\n\n")}`;
    */
   async function refreshStaleVerdicts(factory: Factory, pr: Pr): Promise<void> {
     if (pr.scans.some((scan) => scan.status === "running")) return;
+    const { shadowBlocks, shadowMode } = await settings.get();
+    const shadow = latestReview(pr, "shadow");
+    if (shadow !== null && shadow.sha !== pr.headSha && (shadow.verdict === "approve" || shadow.verdict === "changes") && shadowContinues(pr, shadowMode)) {
+      const shadowOwed = await reRequestShadow(factory, pr, shadow, pr.headSha, shadowMode);
+      if (shadowOwed && shadowBlocks) {
+        await reportShadowCantStart(factory, pr);
+        await mutateFactory(factory.prefix, (current) => {
+          const target = current.prs.find((candidate) => candidate.number === pr.number);
+          if (target !== undefined) target.pushFollowUp = { notify: target.pushFollowUp?.notify ?? null, shadow: true };
+        });
+      }
+    }
     const latest = requiredReviewRoles(pr).map((role) => ({ role, review: latestReview(pr, role) }));
     if (!latest.every(({ review }) => review?.verdict === "approve" || review?.verdict === "changes")) return;
     const stale = latest.filter(({ review }) => review!.sha !== pr.headSha);
@@ -7187,28 +7218,23 @@ ${sections.join("\n\n---\n\n")}`;
       if (target === undefined) return;
       const entry = { role: args.role, threadId: args.threadId, sha, verdict: args.verdict, covered: account?.covered ?? [], at: new Date().toISOString() };
       // Match unanswered pending entries for (role, threadId, sha) in order so a verdict settles only the oldest open one.
+      // If this thread's latest entry for sha is already a verdict, place the new verdict after it (not before it).
       const openIndices: number[] = [];
+      let lastOwn = -1;
       for (let i = 0; i < target.reviews.length; i++) {
         const review = target.reviews[i]!;
         if (review.role === args.role && review.threadId === args.threadId && review.sha === sha) {
+          lastOwn = i;
           if (review.verdict === "pending") openIndices.push(i);
           else openIndices.shift();
         }
       }
+      const latestOwnIsVerdict = lastOwn !== -1 && target.reviews[lastOwn]!.verdict !== "pending";
       let insertAt = target.reviews.length;
-      if (openIndices.length > 1) {
+      if (!latestOwnIsVerdict && openIndices.length > 1) {
         insertAt = openIndices[1]!;
       } else {
-        let anchor = openIndices[0] ?? -1;
-        if (anchor === -1) {
-          for (let i = target.reviews.length - 1; i >= 0; i--) {
-            const review = target.reviews[i]!;
-            if (review.role === args.role && review.threadId === args.threadId && review.sha === sha) {
-              anchor = i;
-              break;
-            }
-          }
-        }
+        const anchor = latestOwnIsVerdict ? lastOwn : openIndices[0] ?? lastOwn;
         if (anchor !== -1) {
           for (let i = anchor + 1; i < target.reviews.length; i++) {
             const review = target.reviews[i]!;
@@ -7220,9 +7246,9 @@ ${sections.join("\n\n---\n\n")}`;
         }
       }
       target.reviews.splice(insertAt, 0, entry);
-      stillOpenSameSha = Math.max(0, openIndices.length - 1);
+      stillOpenSameSha = latestOwnIsVerdict ? 0 : Math.max(0, openIndices.length - 1);
       const latest = latestReview(target, args.role);
-      newerOpenSha = latest?.verdict === "pending" && latest.sha !== sha ? latest.sha : null;
+      newerOpenSha = latest?.verdict === "pending" && latest.threadId === args.threadId && latest.sha !== sha ? latest.sha : null;
       shadowNewerPendingSha = args.role === "shadow" && latest?.verdict === "pending" ? latest.sha : null;
     });
     const accountNote =

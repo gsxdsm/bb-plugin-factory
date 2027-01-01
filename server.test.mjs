@@ -9475,3 +9475,80 @@ test('shadow block message names the recorded verdict commit and omits dismiss w
   assert.match(msgB.input[0].text, new RegExp(`--sha ${FULL_B}`));
   assert.doesNotMatch(msgB.input[0].text, /bb factory dismiss TEST-1 --reason/);
 });
+
+test('shadow started on an opening scan of A is asked about head B and holds merge until it approves B', async t => {
+  const { bb, harness, spawns, messages, verdict, merges } = await verdictFixture(t, {
+    mergePolicy: 'when-green',
+    shadow: true,
+    settings: { shadowMode: 'sensitive', shadowBlocks: true },
+    scans: [{ phase: 'open', sha: FULL_A, scanId: 'scan_open_a', status: 'running', startedAt: '2026-11-01T00:00:00Z', error: null }],
+    reviews: [{ role: 'review1', threadId: 'thr_r1', sha: FULL_B, verdict: 'approve', covered: [], at: '' }],
+  });
+  await runPasses(harness);
+  const secThread = spawns.find(s => s.pluginMetadata?.role === 'security')?.pluginMetadata;
+  assert.ok(secThread);
+  const secId = 'thr_spawned_1';
+  const shadowId = 'thr_spawned_2';
+  // Both approve the scanned commit A they were started on.
+  assert.equal((await verdict('security', FULL_A, 'approve', secId)).exitCode, 0);
+  assert.equal((await verdict('shadow', FULL_A, 'approve', shadowId)).exitCode, 0);
+
+  // Gate holds even before the next watcher pass re-requests the shadow.
+  const beforePass = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(beforePass.exitCode, 0);
+  assert.match(beforePass.stderr, /shadow/);
+  assert.deepEqual(merges(), []);
+
+  // Next watcher pass asks both Security and the shadow about head B.
+  await runPasses(harness);
+  assert.ok(messages.some(m => m.threadId === secId && m.input[0].text.includes(`--sha ${FULL_B}`)), 'Security asked about B');
+  assert.ok(messages.some(m => m.threadId === shadowId && m.input[0].text.includes(`--sha ${FULL_B}`)), 'shadow asked about B');
+  const lastShadow = (await readPrs(bb))[0].reviews.filter(r => r.role === 'shadow').at(-1);
+  assert.equal(lastShadow.verdict, 'pending');
+  assert.equal(lastShadow.sha, FULL_B);
+
+  // Security approves B; merge is still refused while shadow on B is pending.
+  assert.equal((await verdict('security', FULL_B, 'approve', secId)).exitCode, 0);
+  const stillHeld = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(stillHeld.exitCode, 0);
+  assert.match(stillHeld.stderr, /shadow/);
+  assert.deepEqual(merges(), []);
+
+  // Once the shadow approves B, the merge goes through.
+  assert.equal((await verdict('shadow', FULL_B, 'approve', shadowId)).exitCode, 0);
+  const allowed = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.equal(allowed.exitCode, 0, allowed.stderr);
+  assert.equal(merges().length, 1);
+});
+
+test('a later changes verdict on an old multi-pending commit record becomes latest instead of hiding behind an approval', async t => {
+  const { bb, verdict } = await verdictFixture(t, {
+    headSha: FULL_A,
+    liveHead: FULL_A,
+    reviews: [
+      { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+      { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+      { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+      { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+    ],
+  });
+  const res = await verdict('security', FULL_A, 'changes');
+  assert.equal(res.exitCode, 0, res.stderr);
+  const last = (await readPrs(bb))[0].reviews.filter(r => r.role === 'security').at(-1);
+  assert.equal(last.verdict, 'changes');
+  assert.equal(last.sha, FULL_A);
+});
+
+test('a replaced reviewer thread is not told its replacement\'s request is still open', async t => {
+  const { verdict } = await verdictFixture(t, {
+    headSha: FULL_B,
+    liveHead: FULL_B,
+    reviews: [
+      { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+      { role: 'security', threadId: 'thr_sec_new', sha: FULL_B, verdict: 'pending', covered: [], at: '' },
+    ],
+  });
+  const res = await verdict('security', FULL_A, 'approve', 'thr_sec');
+  assert.equal(res.exitCode, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /still open/i);
+});
