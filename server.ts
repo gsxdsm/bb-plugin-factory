@@ -2319,6 +2319,58 @@ export default async function plugin(bb: BbPluginApi) {
       secret: true,
     },
   });
+  if (bb.pluginId === "desvio-factory") {
+    // This deployment only stages data. Return before registering ANY live
+    // services, RPCs, agent callbacks or scheduler. No activation flag.
+    bb.cli.register(defineCli({
+      name:"desvio-stage",summary:"Verify disabled Factory snapshots without activating any factory",
+      commands:{
+        report:cliCommand({summary:"Staged row counts",async run(){
+          return {exitCode:0,stdout:JSON.stringify(stagedReport(bb.storage.database()))};
+        }}),
+        status:cliCommand({
+          summary:"Read-only staged evidence. No scenario contents, messages or credentials.",
+          positionals:[{name:"prefix",description:"Legacy prefix",required:true}],
+          async run(input){
+            const prefix=input.positionals.prefix.toUpperCase();
+            const result=factorySchema.safeParse(stagedFactory(bb.storage.database(),prefix));
+            if(!result.success)throw new PluginCliError("Snapshot missing or incompatible",{code:"bad_snapshot"});
+            const f=result.data;
+            const tasks=await listTasks(f);
+            const report={
+              active:false,paused:true,prefix,repo:f.repo,leadThreadId:f.leadThreadId,
+              mergePolicy:f.mergePolicy,trackerProjectId:f.trackerProjectId,bbProjectId:f.bbProjectId,
+              archived:f.archivedAt!==null,tracks:f.tracks,
+              agents:listedAgents(f).map(({threadId,taskKey,role})=>({threadId,taskKey,role})),
+              tasks:tasks.map(({key,status})=>({key,status})),
+              plans:f.plans.map(p=>({taskKey:p.taskKey,commentId:p.commentId,reviewedCommentId:p.reviewedCommentId,
+                answers:p.personQuestions.map(q=>({id:q.id,choice:q.answer?.choice}))})),
+              rounds:f.designRounds.map(r=>({taskKey:r.taskKey,round:r.round,outcome:r.outcome,findings:r.findings.length})),
+              holdouts:f.holdouts.map(h=>({taskKey:h.taskKey,total:h.scenarios.length})),
+              prs:f.prs.map(p=>({taskKey:p.taskKey,number:p.number,headSha:p.headSha,state:p.state,
+                qa:p.qa&&{verdict:p.qa.verdict,sha:p.qa.sha},
+                reviews:p.reviews.map(({role,sha,verdict})=>({role,sha,verdict}))})),
+            };
+            return {exitCode:0,stdout:JSON.stringify(report)};
+          },
+        }),
+        "stage-legacy":cliCommand({
+          summary:"Snapshot a disabled Factory into isolated storage (opt-in only)",
+          async run(){
+            if(!(await settings.get()).allowFactoryStage)throw new PluginCliError("Staging is not enabled",{code:"stage_off"});
+            try{
+              return {exitCode:0,stdout:JSON.stringify(await stageLegacy(bb.storage.database(),bb.server.experimental_dataDir,settings))};
+            }catch(e){
+              const error=e as Error & {code?:string};
+              const known=["Source must be installed and disabled","Target setting conflict","Setting verification failed","Snapshot already exists","No legacy factories","Copy mismatch"];
+              throw new PluginCliError("Staging stopped: "+(known.includes(error.message)?error.message:(error.code??"check storage")),{code:"stage_failed"});
+            }
+          },
+        }),
+      },
+    }));
+    return;
+  }
   async function permissionMode(): Promise<"auto" | "accept-edits" | "full"> {
     const { agentPermissions } = await settings.get();
     return agentPermissions === "full" || agentPermissions === "accept-edits" ? agentPermissions : "auto";

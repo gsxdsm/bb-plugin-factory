@@ -8528,7 +8528,7 @@ test('routing never lets supervisor retry a quota handoff without an error class
 
 test('Desvio owns its own plugin ID and can recover its own agents', async t => {
   const manifest = JSON.parse((await import('node:fs')).readFileSync(new URL('./package.json', import.meta.url),'utf8'));
-  assert.equal(manifest.name, 'bb-plugin-desvio');
+  assert.equal(manifest.name, 'bb-plugin-desvio-factory');
   const {harness} = await fixture(t,false,{}, {threads:{
     get:async()=>makeThreadResponse({id:'own',projectId:'proj_test',originPluginId:'desvio',providerId:'codex'}),
     getPluginMetadata:async()=>({factory:'TEST',taskKey:'TEST-1',role:'build'}),
@@ -8562,4 +8562,13 @@ test('staged factories remain read-only and absent from active worker paths', as
   }
   assert.equal(spawns.length+messages.length,0);
   assert.equal(await bb.storage.kv.get('factory:OLD'),undefined);
+});
+
+test('isolated Desvio staging build registers only its non-dispatch CLI',async t=>{
+  const {bb,harness}=createFakePluginHost({pluginId:"desvio-factory"});
+  t.after(()=>harness.lifecycle.dispose());
+  await plugin(bb);
+  assert.equal((await harness.behavior.runCli(["report"])).stdout,"{}");
+  assert.equal((await harness.behavior.runCli(["stage-legacy"])).exitCode,1);
+  assert.equal(await bb.storage.kv.get("agents-migrated"),undefined);
 });
