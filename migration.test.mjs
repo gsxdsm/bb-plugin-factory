@@ -147,9 +147,47 @@ test("cutover recovers safely when the final marker KV write fails",async t=>{
   await assert.rejects(activate(db,dir,flakyKv),/marker write failed/);
   assert.equal(await bb.storage.kv.get("desvio-live-v1"),undefined);
   assert.deepEqual(store.prefixes().sort(),["LAB","SF"]);
+  // Re-enabling either source must block recovery and keep the marker unset.
+  const reopen=new DatabaseSync(join(dir,"bb.db"));
+  reopen.exec("UPDATE plugins SET enabled=1 WHERE id='desvio'");
+  reopen.close();
+  await assert.rejects(activate(db,dir,bb.storage.kv),/disabled/);
+  assert.equal(await bb.storage.kv.get("desvio-live-v1"),undefined);
+  const disableAgain=new DatabaseSync(join(dir,"bb.db"));
+  disableAgain.exec("UPDATE plugins SET enabled=0");
+  disableAgain.close();
   await activate(db,dir,bb.storage.kv);
   assert.equal(await bb.storage.kv.get("desvio-live-v1"),true);
   assert.equal((await store.read("SF")).leadThreadId,"current");
   assert.equal((await store.read("LAB")).leadThreadId,"lead");
   await assert.rejects(activate(db,dir,bb.storage.kv),/already/);
+});
+
+test("activate refuses to overwrite non-empty trial data while allowing a verified empty trial zero placeholder",async t=>{
+  const {activate}=await import("./migration.ts");
+  const {dir,db,settings}=fixture(t);
+  const {bb,harness}=createFakePluginHost({pluginId:"desvio-factory"});
+  t.after(()=>harness.lifecycle.dispose());
+  await stageLegacy(db,dir,settings);
+  const main=new DatabaseSync(join(dir,"bb.db"));
+  main.exec("INSERT INTO plugins VALUES('desvio',0); INSERT INTO plugin_kv VALUES('desvio','agents','{\"live\":true}'),('desvio','agents-migrated','true')");
+  main.close();
+  mkdirSync(join(dir,"plugins","desvio"));
+  const live=new DatabaseSync(join(dir,"plugins","desvio","data.db"));
+  for(const sql of FACTORY_MIGRATIONS)live.exec(sql);
+  live.exec("INSERT INTO factory_metadata VALUES('SF','{\"prefix\":\"SF\",\"leadThreadId\":\"current\"}'); INSERT INTO factory_trials VALUES(0,'{\"comparisonThreadId\":\"thr_real\"}')");
+  live.close();
+  // Real trial data (non-null comparisonThreadId) must never be overwritten.
+  db.exec("INSERT INTO factory_trials VALUES(0,'{\"comparisonThreadId\":\"thr_existing\"}')");
+  await assert.rejects(activate(db,dir,bb.storage.kv),/already populated: factory_trials/);
+  // Trial row with runs must never be overwritten either.
+  db.exec("UPDATE factory_trials SET payload='{\"comparisonThreadId\":null}' WHERE id=0; INSERT INTO factory_trial_runs VALUES(0,0,'{\"pr\":1}')");
+  await assert.rejects(activate(db,dir,bb.storage.kv),/already populated: factory_trials/);
+  // Clearing the run leaves only the verified empty default placeholder, which rehearsal and cutover accept.
+  db.exec("DELETE FROM factory_trial_runs");
+  await activate(db,dir,bb.storage.kv,true);
+  assert.equal(db.prepare("SELECT payload FROM factory_trials WHERE id=0").get().payload,'{"comparisonThreadId":null}');
+  await activate(db,dir,bb.storage.kv);
+  assert.equal(await bb.storage.kv.get("desvio-live-v1"),true);
+  assert.deepEqual(db.prepare("SELECT payload FROM factory_trials").all(),[{payload:'{"comparisonThreadId":"thr_real"}'}]);
 });

@@ -27,6 +27,19 @@ export function hasActiveFactories(db:Db): boolean {
   return !!db.prepare("SELECT 1 FROM factory_metadata LIMIT 1").get();
 }
 
+function isEmptyTrialPlaceholder(db:Db): boolean {
+  const rows=db.prepare("SELECT id, payload FROM factory_trials").all() as {id:number;payload:string}[];
+  if(rows.length!==1 || rows[0]!.id!==0)return false;
+  if(db.prepare("SELECT 1 FROM factory_trial_runs LIMIT 1").get())return false;
+  try {
+    const parsed=JSON.parse(rows[0]!.payload) as Record<string,unknown>;
+    const keys=Object.keys(parsed);
+    return keys.length===1 && keys[0]==="comparisonThreadId" && parsed.comparisonThreadId===null;
+  } catch {
+    return false;
+  }
+}
+
 export function clearStagedFactory(db:Db, prefix:string): void {
   if (!exists(db)) return;
   db.transaction(()=>{
@@ -162,6 +175,7 @@ export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"],
   if(await kv.get("desvio-live-v1"))throw new Error("already live");
   if(hasImportCompleted(db)){
     if(preview)throw new Error("already populated: factory_metadata");
+    await snapshot(dir,"desvio","check",onError);
     await kv.set("desvio-live-v1",true);
     return;
   }
@@ -187,6 +201,7 @@ export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"],
       const rehearsal=Symbol("rehearsal");
       try { db.transaction(()=>{
         for(const name of tables){
+          if(name==="factory_trials" && isEmptyTrialPlaceholder(db))db.prepare("DELETE FROM factory_trials WHERE id=0").run();
           if(db.prepare("SELECT 1 FROM "+name+" LIMIT 1").get())throw new Error("already populated: "+name);
           const fields=(db.prepare("PRAGMA table_info("+name+")").all() as {name:string}[]).map(x=>x.name);
           const insert=db.prepare("INSERT INTO "+name+" VALUES ("+fields.map(()=>"?").join(",")+")");

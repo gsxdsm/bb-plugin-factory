@@ -8827,9 +8827,14 @@ ${findings}`;
             const task = await getTaskByKey(input.positionals.task);
             const factory = await factoryForTaskKey(task.key);
             const thread = await bb.sdk.threads.get({ threadId: input.options.thread });
-            const meta = z.object({ factory: z.string(), role: z.enum(WORKER_ROLE_IDS), taskKey: z.string(), pr: z.number().optional() }).parse(await bb.sdk.threads.getPluginMetadata({ threadId: thread.id }));
             const allowedOrigin = thread.originPluginId === bb.pluginId || (imported && thread.originPluginId === (factory.prefix === "SF" ? "desvio" : "factory"));
-            if (thread.projectId !== factory.bbProjectId || !allowedOrigin || meta.factory !== factory.prefix || meta.taskKey !== task.key) {
+            if (thread.projectId !== factory.bbProjectId || !allowedOrigin || thread.originPluginId === null) {
+              throw new PluginCliError("Thread does not belong to this Factory task.", { code: "wrong_factory_thread" });
+            }
+            const meta = z.object({ factory: z.string(), role: z.enum(WORKER_ROLE_IDS), taskKey: z.string(), pr: z.number().optional() }).parse(
+              await bb.sdk.threads.getPluginMetadata({ threadId: thread.id, pluginId: thread.originPluginId }),
+            );
+            if (meta.factory !== factory.prefix || meta.taskKey !== task.key) {
               throw new PluginCliError("Thread does not belong to this Factory task.", { code: "wrong_factory_thread" });
             }
             await mutateFactory(factory.prefix, current => {

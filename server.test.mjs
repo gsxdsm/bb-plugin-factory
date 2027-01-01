@@ -8835,8 +8835,11 @@ test('imported desvio-factory resolves prior-origin threads and recovers prior-o
           ];
           return [];
         },
-        get: async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: 'proj_test', originPluginId: 'desvio', providerId: 'codex' }),
-        getPluginMetadata: async () => ({ factory: 'SF', taskKey: 'SF-1', role: 'build' }),
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: 'proj_test', originPluginId: threadId === 'thr_foreign' ? 'other-plugin' : 'desvio', providerId: 'codex' }),
+        getPluginMetadata: async ({ threadId, pluginId }) => {
+          if (threadId === 'thr_foreign') throw new Error('should not read metadata for foreign origin');
+          return pluginId === 'desvio' ? { factory: 'SF', taskKey: 'SF-1', role: 'build' } : null;
+        },
       },
       plugins: {
         callRpc: async ({ method }) => {
@@ -8861,4 +8864,51 @@ test('imported desvio-factory resolves prior-origin threads and recovers prior-o
   assert.ok(listedOrigins.includes('desvio-factory') && listedOrigins.includes('desvio'));
   const recovered = await harness.behavior.runCli(['recover-agent', 'SF-1', '--thread', 'thr_sf_recovered']);
   assert.equal(recovered.exitCode, 0, recovered.stderr);
+  const foreign = await harness.behavior.runCli(['recover-agent', 'SF-1', '--thread', 'thr_foreign']);
+  assert.notEqual(foreign.exitCode, 0);
+});
+
+test('clean desvio-factory install can opt into staging and cutover after default pr-watch initializes trial zero', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { FACTORY_MIGRATIONS } = await import('./factory-storage.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'desvio-optin-after-watch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'plugins', 'factory'), { recursive: true });
+  mkdirSync(join(dir, 'plugins', 'desvio'), { recursive: true });
+  const main = new DatabaseSync(join(dir, 'bb.db'));
+  main.exec("CREATE TABLE plugins(id,enabled); CREATE TABLE plugin_kv(plugin_id,key,value); CREATE TABLE plugin_schedules(plugin_id,name,cron,next_run_at,last_run_at,last_status); CREATE TABLE plugin_settings(plugin_id,key,value)");
+  main.exec("INSERT INTO plugins VALUES('factory',0),('desvio',0); INSERT INTO plugin_kv VALUES('factory','agents','{}'),('desvio','agents','{\"live\":true}'),('desvio','agents-migrated','true')");
+  main.close();
+  for (const [id, prefix] of [['factory', 'LAB'], ['desvio', 'SF']]) {
+    const src = new DatabaseSync(join(dir, 'plugins', id, 'data.db'));
+    for (const sql of FACTORY_MIGRATIONS) src.exec(sql);
+    src.prepare("INSERT INTO factory_metadata VALUES(?,?)").run(prefix, JSON.stringify({ prefix, leadThreadId: 'lead_' + prefix }));
+    src.close();
+  }
+  // Default clean startup runs list and one pr-watch pass, initializing the empty trial 0 placeholder.
+  const fresh = createFakePluginHost({ pluginId: 'desvio-factory', settings: { prReviews: true } });
+  t.after(() => fresh.harness.lifecycle.dispose());
+  await fresh.bb.storage.kv.set('agents-migrated', true);
+  await plugin(fresh.bb);
+  assert.equal((await fresh.harness.behavior.runCli(['list'])).exitCode, 0);
+  const service = fresh.harness.behavior.runService('pr-watch');
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.deepEqual(fresh.bb.storage.database().prepare('SELECT id, payload FROM factory_trials').all(), [{ id: 0, payload: '{"comparisonThreadId":null}' }]);
+  // Operator opts into staging on the same database: stage-legacy, rehearse, and cutover all succeed.
+  const staged = createFakePluginHost({ pluginId: 'desvio-factory', settings: { allowFactoryStage: true, migrationHold: 'LAB' } });
+  t.after(() => staged.harness.lifecycle.dispose());
+  Object.defineProperty(staged.bb, 'storage', { value: fresh.bb.storage });
+  Object.defineProperty(staged.bb.server, 'experimental_dataDir', { value: dir });
+  await plugin(staged.bb);
+  assert.equal((await staged.harness.behavior.runCli(['stage-legacy'])).exitCode, 0);
+  const rehearsed = await staged.harness.behavior.runCli(['rehearse']);
+  assert.equal(rehearsed.exitCode, 0, rehearsed.stderr);
+  const cut = await staged.harness.behavior.runCli(['cutover']);
+  assert.equal(cut.exitCode, 0, cut.stderr);
+  assert.equal(await fresh.bb.storage.kv.get('desvio-live-v1'), true);
 });
