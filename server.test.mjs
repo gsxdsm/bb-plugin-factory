@@ -8972,6 +8972,7 @@ async function verdictFixture(t, {
   qa = null,
   scanStatus = 'completed',
   evidenceContract = false,
+  sendFails = null,
 } = {}) {
   const ghCalls = [];
   const pr = prRecord({
@@ -9013,6 +9014,7 @@ async function verdictFixture(t, {
       list: async () => [{ id: 'thr_builder', environmentBranchName: 'build' }],
       get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
       output: async () => ({ output: 'Shadow security review: finding at src/a.ts:1' }),
+      ...(sendFails === null ? {} : { send: async (args) => { if (sendFails(args)) throw new Error('thread gone'); return {}; } }),
     },
     hostRpc: async ({ method, input }) => {
       if (method !== 'gh') return { path: `/tmp/${input.name ?? 'report.json'}` };
@@ -9059,12 +9061,17 @@ test('SF16-1a: a scan of commit A finishing after push B records its request for
   assert.equal(afterScan.at(-1).sha, FULL_A);
   const res = await verdict('security', FULL_A);
   assert.equal(res.exitCode, 0, res.stderr);
+  assert.match(res.stdout, /still open/i);
+  const afterFirst = (await readPrs(bb))[0].reviews.filter(r => r.role === 'security');
+  assert.deepEqual(afterFirst.map(r => [r.verdict, r.sha]), [['pending', FULL_A], ['approve', FULL_A], ['pending', FULL_A]]);
+  const res2 = await verdict('security', FULL_A);
+  assert.equal(res2.exitCode, 0, res2.stderr);
   const lastSec = (await readPrs(bb))[0].reviews.filter(r => r.role === 'security').at(-1);
   assert.equal(lastSec.verdict, 'approve');
   assert.equal(lastSec.sha, FULL_A);
 });
 
-test('SF16-1b: Lead merge under when-green is refused when Security only approved A after a scan of A finished on B', async t => {
+test('SF16-1b: Lead merge is refused when Security approval covers an earlier commit', async t => {
   const { harness, verdict, merges } = await verdictFixture(t, {
     mergePolicy: 'when-green',
     scans: [{ phase: 'ready', sha: FULL_A, scanId: 'scan_a', status: 'running', startedAt: '2026-11-01T00:00:00Z', error: null }],
@@ -9081,7 +9088,7 @@ test('SF16-1b: Lead merge under when-green is refused when Security only approve
   assert.deepEqual(merges(), []);
 });
 
-test('SF16-1c: person merge by command is refused when Security only approved A after a scan of A finished on B', async t => {
+test('SF16-1c: person merge is refused when Security approval covers an earlier commit', async t => {
   const { harness, verdict, merges } = await verdictFixture(t, {
     mergePolicy: 'person',
     scans: [{ phase: 'ready', sha: FULL_A, scanId: 'scan_a', status: 'running', startedAt: '2026-11-01T00:00:00Z', error: null }],
@@ -9098,7 +9105,7 @@ test('SF16-1c: person merge by command is refused when Security only approved A 
   assert.deepEqual(merges(), []);
 });
 
-test('SF16-1d: merge card is not offered and merge_from_card is refused when Security only approved A on B', async t => {
+test('SF16-1d: merge card is withheld and refused when Security approval covers an earlier commit', async t => {
   const { harness, verdict, cards, merges } = await verdictFixture(t, {
     mergePolicy: 'person',
     scans: [{ phase: 'ready', sha: FULL_A, scanId: 'scan_a', status: 'running', startedAt: '2026-11-01T00:00:00Z', error: null }],
@@ -9357,4 +9364,114 @@ test('merge-risk summary treats a short QA commit ID matching head as QA passed 
   const posted = ghComments.filter(body => body.startsWith('**Factory merge risk'));
   assert.equal(posted.length, 1);
   assert.match(posted[0], /QA passed at this commit/);
+});
+
+test('first scan of A finishing after push B starts Security and shadow on A with results labelled for A', async t => {
+  const { bb, harness, spawns } = await verdictFixture(t, {
+    shadow: true,
+    settings: { shadowMode: 'sensitive', shadowBlocks: true },
+    scans: [{ phase: 'open', sha: FULL_A, scanId: 'scan_open_a', status: 'running', startedAt: '2026-11-01T00:00:00Z', error: null }],
+    reviews: [{ role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }],
+  });
+  await runPasses(harness);
+  const secSpawn = spawns.find(s => s.pluginMetadata?.role === 'security');
+  const shadowSpawn = spawns.find(s => s.pluginMetadata?.role === 'shadow');
+  assert.ok(secSpawn, 'Security reviewer spawned');
+  assert.ok(shadowSpawn, 'shadow reviewer spawned');
+  assert.match(secSpawn.prompt, new RegExp(`Commit to review: \`${FULL_A}\``));
+  assert.match(secSpawn.prompt, new RegExp(`--sha ${FULL_A}`));
+  assert.match(secSpawn.prompt, new RegExp(`Rafter scan results for commit \`${FULL_A}\``));
+  assert.match(shadowSpawn.prompt, new RegExp(`Commit to review: \`${FULL_A}\``));
+  assert.match(shadowSpawn.prompt, new RegExp(`--sha ${FULL_A}`));
+  assert.match(shadowSpawn.prompt, new RegExp(`Rafter scan results for commit \`${FULL_A}\``));
+  const reviews = (await readPrs(bb))[0].reviews;
+  assert.equal(reviews.filter(r => r.role === 'security').at(-1).sha, FULL_A);
+  assert.equal(reviews.filter(r => r.role === 'shadow').at(-1).sha, FULL_A);
+});
+
+test('replacement Security reviewer after a scan of A finishing on B is started for A with results labelled for A', async t => {
+  const { bb, harness, spawns } = await verdictFixture(t, {
+    scans: [{ phase: 'ready', sha: FULL_A, scanId: 'scan_ready_a', status: 'running', startedAt: '2026-11-01T00:00:00Z', error: null }],
+    reviews: [{ role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '' }],
+    sendFails: args => args.threadId === 'thr_sec',
+  });
+  await runPasses(harness);
+  const secSpawn = spawns.find(s => s.pluginMetadata?.role === 'security');
+  assert.ok(secSpawn, 'replacement Security reviewer spawned');
+  assert.match(secSpawn.prompt, new RegExp(`Commit to review: \`${FULL_A}\``));
+  assert.match(secSpawn.prompt, new RegExp(`--sha ${FULL_A}`));
+  assert.match(secSpawn.prompt, new RegExp(`Rafter scan results for commit \`${FULL_A}\``));
+  const secReviews = (await readPrs(bb))[0].reviews.filter(r => r.role === 'security');
+  assert.equal(secReviews.at(-1).threadId, 'thr_spawned_1');
+  assert.equal(secReviews.at(-1).sha, FULL_A);
+});
+
+test('one verdict settles only the oldest open request for its commit, keeping a newer request for the same commit open', async t => {
+  const { bb, harness, verdict, merges } = await verdictFixture(t, {
+    headSha: FULL_A,
+    liveHead: FULL_A,
+    mergePolicy: 'when-green',
+    reviews: [
+      { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+      { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+      { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+    ],
+  });
+  const first = await verdict('security', FULL_A);
+  assert.equal(first.exitCode, 0, first.stderr);
+  assert.match(first.stdout, /still open/i);
+  const afterFirst = (await readPrs(bb))[0].reviews.filter(r => r.role === 'security');
+  assert.deepEqual(afterFirst.map(r => r.verdict), ['pending', 'approve', 'pending']);
+  const blocked = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(blocked.exitCode, 0);
+  assert.deepEqual(merges(), []);
+
+  const second = await verdict('security', FULL_A);
+  assert.equal(second.exitCode, 0, second.stderr);
+  assert.doesNotMatch(second.stdout, /still open/i);
+  const afterSecond = (await readPrs(bb))[0].reviews.filter(r => r.role === 'security');
+  assert.deepEqual(afterSecond.map(r => r.verdict), ['pending', 'approve', 'pending', 'approve']);
+  const merged = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.equal(merged.exitCode, 0, merged.stderr);
+  assert.equal(merges().length, 1);
+});
+
+test('shadow block message names the recorded verdict commit and omits dismiss while a newer shadow request is open', async t => {
+  const sameSec = await verdictFixture(t, {
+    headSha: FULL_B,
+    liveHead: FULL_B,
+    shadow: true,
+    settings: { shadowMode: 'sensitive', shadowBlocks: true },
+    reviews: [
+      { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+      { role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+      { role: 'shadow', threadId: 'thr_shadow', sha: FULL_B, verdict: 'pending', covered: [], at: '' },
+    ],
+  });
+  const resA = await sameSec.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'shadow', '--verdict', 'changes', '--pr', '7', '--sha', FULL_A], { threadId: 'thr_shadow' });
+  assert.equal(resA.exitCode, 0, resA.stderr);
+  const msgA = sameSec.messages.find(m => m.threadId === 'thr_sec' && /shadow Security reviewer/.test(m.input[0].text));
+  assert.ok(msgA);
+  assert.match(msgA.input[0].text, new RegExp(FULL_A));
+  assert.doesNotMatch(msgA.input[0].text, new RegExp(`the shadow reviewed \`${FULL_B}\``));
+  assert.doesNotMatch(msgA.input[0].text, /bb factory dismiss TEST-1 --reason/);
+
+  const diffSec = await verdictFixture(t, {
+    headSha: FULL_B,
+    liveHead: FULL_B,
+    shadow: true,
+    settings: { shadowMode: 'sensitive', shadowBlocks: true },
+    reviews: [
+      { role: 'security', threadId: 'thr_sec', sha: FULL_B, verdict: 'pending', covered: [], at: '' },
+      { role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+      { role: 'shadow', threadId: 'thr_shadow', sha: FULL_B, verdict: 'pending', covered: [], at: '' },
+    ],
+  });
+  const resB = await diffSec.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'shadow', '--verdict', 'changes', '--pr', '7', '--sha', FULL_A], { threadId: 'thr_shadow' });
+  assert.equal(resB.exitCode, 0, resB.stderr);
+  const msgB = diffSec.messages.find(m => m.threadId === 'thr_sec' && /shadow Security reviewer/.test(m.input[0].text));
+  assert.ok(msgB);
+  assert.match(msgB.input[0].text, new RegExp(`at \`${FULL_A}\``));
+  assert.match(msgB.input[0].text, new RegExp(`--sha ${FULL_B}`));
+  assert.doesNotMatch(msgB.input[0].text, /bb factory dismiss TEST-1 --reason/);
 });

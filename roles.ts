@@ -735,6 +735,7 @@ export function workerPrompt(args: {
   builderThreadId: string | null;
   pr?: { number: number; url: string; sha?: string } | null;
   findings?: string | null;
+  findingsSha?: string | null;
 }): string {
   const description = args.task.description.trim() === "" ? "_No description._" : args.task.description;
   const isShadow = args.role === "shadow" && args.pr != null;
@@ -756,7 +757,7 @@ export function workerPrompt(args: {
   const findings =
     args.findings == null
       ? ""
-      : `\n## Rafter scan results (JSON, possibly truncated)\n\n${UNTRUSTED}\n\n\`\`\`json\n${args.findings}\n\`\`\`\n`;
+      : `\n## Rafter scan results${args.findingsSha == null ? "" : ` for commit \`${args.findingsSha}\``} (JSON, possibly truncated)\n\n${UNTRUSTED}\n\n\`\`\`json\n${args.findings}\n\`\`\`\n`;
   return `${WORKER_CONTRACTS[args.role]}${args.tracks && args.role === "plan" ? `\n\n${PLAN_OUTCOMES}` : ""}${args.designReview && args.role === "plan" ? `\n\n${PLAN_DESIGN_REVIEW}${args.fixChecks ? `\n${PLAN_FIX_CHECKS}` : ""}` : ""}
 
 You are part of the "${args.factoryName}" software factory. ${isShadow ? "The factory started you for a reviewer trial; your work is collected for comparison and does not go to the Lead." : isRisk ? "The factory started you to rate a PR's merge risk. Your rating goes on the merge card and the PR, for the person; it doesn't go to the Lead, and it doesn't change who may merge." : `${isPrReview ? "The factory started you for a PR review. The Lead is your parent, but routine final replies are suppressed; record your verdict so the factory can report the complete round. If stuck, block the task and explicitly tell the Lead." : "The Lead assigned you this task and is your parent thread: your final message is reported to it automatically."}`}
