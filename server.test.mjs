@@ -49,7 +49,7 @@ async function fixture(t, fallback = false, initial = {}, overrides = {}) {
   const messages = [];
   const task = { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' };
   const { bb, harness } = createFakePluginHost({
-    pluginId: 'factory', settings: { superviseAgents: true, ...overrides.settings },
+    pluginId: 'desvio', settings: { superviseAgents: true, ...overrides.settings },
     experimental_callHostRpc: overrides.hostRpc,
     sdk: {
       ...overrides.routingSdk,
@@ -248,7 +248,7 @@ test('an unrelated or fork PR cannot be attached to a task', async t => {
 });
 
 test('recover-agent reattaches only a matching Factory thread and is idempotent', async t => {
-  const thread = makeThreadResponse({ id: 'orphan', projectId: 'proj_test', providerId: 'codex', originPluginId: 'factory', createdAt: 1000 });
+  const thread = makeThreadResponse({ id: 'orphan', projectId: 'proj_test', providerId: 'codex', originPluginId: 'desvio', createdAt: 1000 });
   let metadata = { factory: 'TEST', taskKey: 'TEST-1', role: 'build' };
   const { bb, harness, spawns, messages } = await fixture(t, false, {}, { threads: {
     get: async () => thread, getPluginMetadata: async () => metadata,
@@ -1311,7 +1311,7 @@ test('a fresh install defaults Reviewer 1 to a second provider only if this mach
     let reloaded;
     const reload = new Promise(resolve => { reloaded = resolve; });
     const { bb, harness } = createFakePluginHost({
-      pluginId: 'factory', settings: {},
+      pluginId: 'desvio', settings: {},
       sdk: { providers: { list: async () => providers, models: async () => ({ models: [] }) }, plugins: { reload: async () => { reloaded(); return {}; } } },
     });
     t.after(() => harness.lifecycle.dispose());
@@ -1770,7 +1770,7 @@ test('a fresh install that cannot read providers keeps Reviewer 1 on the Builder
   let reloaded;
   const reload = new Promise(resolve => { reloaded = resolve; });
   const { bb, harness } = createFakePluginHost({
-    pluginId: 'factory', settings: {},
+    pluginId: 'desvio', settings: {},
     sdk: { providers: { list: async () => { throw new Error('not ready'); }, models: async () => ({ models: [] }) }, plugins: { reload: async () => { reloaded(); return {}; } } },
   });
   t.after(() => harness.lifecycle.dispose());
@@ -1919,7 +1919,7 @@ test('an upgrade from an old install keeps its saved Reviewer 1, whatever provid
   let reloaded;
   const reload = new Promise(resolve => { reloaded = resolve; });
   const { bb, harness } = createFakePluginHost({
-    pluginId: 'factory', settings: { review1Provider: 'acp-cursor' },
+    pluginId: 'desvio', settings: { review1Provider: 'acp-cursor' },
     sdk: { providers: { list: async () => { throw new Error('not ready'); }, models: async () => ({ models: [] }) }, plugins: { reload: async () => { reloaded(); return {}; } } },
   });
   t.after(() => harness.lifecycle.dispose());
@@ -1933,7 +1933,7 @@ test('an old install that never chose keeps running Reviewer 1 on Claude Code', 
   let reloaded;
   const reload = new Promise(resolve => { reloaded = resolve; });
   const { bb, harness } = createFakePluginHost({
-    pluginId: 'factory', settings: {},
+    pluginId: 'desvio', settings: {},
     sdk: { providers: { list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }], models: async () => ({ models: [] }) }, plugins: { reload: async () => { reloaded(); return {}; } } },
   });
   t.after(() => harness.lifecycle.dispose());
@@ -2114,7 +2114,7 @@ test('a saved Reviewer 1 is kept on an old install with no factories left', asyn
   let reloaded;
   const reload = new Promise(resolve => { reloaded = resolve; });
   const { bb, harness } = createFakePluginHost({
-    pluginId: 'factory', settings: { review1Provider: 'acp-cursor' },
+    pluginId: 'desvio', settings: { review1Provider: 'acp-cursor' },
     sdk: { providers: { list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }], models: async () => ({ models: [] }) }, plugins: { reload: async () => { reloaded(); return {}; } } },
   });
   t.after(() => harness.lifecycle.dispose());
@@ -8524,4 +8524,15 @@ test('routing never lets supervisor retry a quota handoff without an error class
   const {harness,failureEffects}=await fixture(t,false,{},routed());
   await harness.behavior.emitThreadEvent('turn.failed',{...makeTurnFailedEvent({errorInfo:null,attemptNumber:1}),threadId:'thr_builder',rateLimits:{kind:'subscription-window',status:'blocked',providerId:'codex',windows:[]}});
   assert.deepEqual(failureEffects,[]);
+});
+
+test('Desvio owns its own plugin ID and can recover its own agents', async t => {
+  const manifest = JSON.parse((await import('node:fs')).readFileSync(new URL('./package.json', import.meta.url),'utf8'));
+  assert.equal(manifest.name, 'bb-plugin-desvio');
+  const {harness} = await fixture(t,false,{}, {threads:{
+    get:async()=>makeThreadResponse({id:'own',projectId:'proj_test',originPluginId:'desvio',providerId:'codex'}),
+    getPluginMetadata:async()=>({factory:'TEST',taskKey:'TEST-1',role:'build'}),
+  }});
+  const result=await harness.behavior.runCli(['recover-agent','TEST-1','--thread','own']);
+  assert.equal(result.exitCode,0,JSON.stringify(result));
 });

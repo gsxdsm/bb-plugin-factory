@@ -303,7 +303,7 @@ preview and let them apply it.
 An unset level follows the model's default. A level the model's catalog doesn't
 list is still sent as the person set it — provider capabilities lag behind what
 a provider accepts — with a warning in the plugin log.
-`bb plugin config factory` shows the rest: agent permissions, automatic PR reviews on or off, the changed-line threshold for
+`bb plugin config desvio` shows the rest: agent permissions, automatic PR reviews on or off, the changed-line threshold for
 Reviewer 2, the secret Rafter API key and optional GitHub token for Rafter, and
 the shadow security reviewer (when it runs: off, the next N
 PRs, or every sensitive PR, judged by changed paths and the PR title). The shadow

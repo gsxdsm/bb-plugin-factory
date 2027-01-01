@@ -16,7 +16,7 @@ function history(count = 250) {
 
 const identity = value => value;
 test('migrates 250 tasks with 12 agents and 15 verdicts each without loss or growing values', async t => {
-  const { bb, harness } = createFakePluginHost({ pluginId: 'factory' });
+  const { bb, harness } = createFakePluginHost({ pluginId: 'desvio' });
   t.after(() => harness.lifecycle.dispose());
   const original = history();
   assert.ok(Buffer.byteLength(JSON.stringify(original)) > 262144);
@@ -42,7 +42,7 @@ test('migrates 250 tasks with 12 agents and 15 verdicts each without loss or gro
 });
 
 test('failed KV cutover resumes from committed rows without losing later updates', async t => {
-  const { bb, harness } = createFakePluginHost({ pluginId: 'factory' });
+  const { bb, harness } = createFakePluginHost({ pluginId: 'desvio' });
   t.after(() => harness.lifecycle.dispose());
   const original = history(1);
   await bb.storage.kv.set('factory:BIG', original);
@@ -61,7 +61,7 @@ test('failed KV cutover resumes from committed rows without losing later updates
 });
 
 test('database transaction failure leaves both legacy state and prior rows intact', async t => {
-  const { bb, harness } = createFakePluginHost({ pluginId: 'factory' });
+  const { bb, harness } = createFakePluginHost({ pluginId: 'desvio' });
   t.after(() => harness.lifecycle.dispose());
   const original = history(1);
   await bb.storage.kv.set('factory:BIG', original);
@@ -79,7 +79,7 @@ test('database transaction failure leaves both legacy state and prior rows intac
 });
 
 test('shadow trial runs and retired history migrate into rows and survive later writes', async t => {
-  const { bb, harness } = createFakePluginHost({ pluginId: 'factory' });
+  const { bb, harness } = createFakePluginHost({ pluginId: 'desvio' });
   t.after(() => harness.lifecycle.dispose());
   const trial = { runs: Array.from({ length: 4000 }, (_, i) => ({ taskKey: `BIG-${i}`, shadowThreadId: `shadow_${i}`, shadowModel: 'test-model', startedAt: '' })), comparisonThreadId: 'comparison', comparedRuns: 100 };
   const legacy = { 'shadow-trial': trial, 'shadow-trial-history': [trial, trial] };
@@ -98,7 +98,7 @@ test('shadow trial runs and retired history migrate into rows and survive later 
 });
 
 test('the run ledger survives factory rewrites, ignores replays, and leaves with its factory', async t => {
-  const { bb, harness } = createFakePluginHost({ pluginId: 'factory' });
+  const { bb, harness } = createFakePluginHost({ pluginId: 'desvio' });
   t.after(() => harness.lifecycle.dispose());
   const store = createFactoryStorage(bb.storage, identity);
   const factory = history(1);
@@ -125,7 +125,7 @@ test('the run ledger survives factory rewrites, ignores replays, and leaves with
 });
 
 test('upgrading clears ledger rows with bad token credit, and only those', async t => {
-  const { bb, harness } = createFakePluginHost({ pluginId: 'factory' });
+  const { bb, harness } = createFakePluginHost({ pluginId: 'desvio' });
   t.after(() => harness.lifecycle.dispose());
   const db = bb.storage.database();
   // The database as it was before the migration that clears bad ledger rows (index 3).
@@ -142,7 +142,7 @@ test('upgrading clears ledger rows with bad token credit, and only those', async
 });
 
 test('tokensByTask sums each task, leaves out cached input and other factories', async t => {
-  const { bb, harness } = createFakePluginHost({ pluginId: 'factory' });
+  const { bb, harness } = createFakePluginHost({ pluginId: 'desvio' });
   t.after(() => harness.lifecycle.dispose());
   const store = createFactoryStorage(bb.storage, identity);
   const row = (threadId, prefix, taskKey, tokensTotal, tokensCached) => ({ threadId, endSeq: 1, prefix, taskKey, role: 'build', providerId: 'codex', model: null, reasoning: null, outcome: 'completed', error: null, startedAt: 1, endedAt: 2, tokensTotal, tokensCached, tokensOutput: 0 });
@@ -156,7 +156,7 @@ test('tokensByTask sums each task, leaves out cached input and other factories',
 });
 
 test('tokenTurns keeps turns that started in a window, with tokens defined as tokensByTask defines them', async t => {
-  const { bb, harness } = createFakePluginHost({ pluginId: 'factory' });
+  const { bb, harness } = createFakePluginHost({ pluginId: 'desvio' });
   t.after(() => harness.lifecycle.dispose());
   const store = createFactoryStorage(bb.storage, identity);
   const run = (endSeq, startedAt, tokens = {}, prefix = 'BIG') => ({ threadId: 'thr', endSeq, prefix, taskKey: 'BIG-1', role: 'build', providerId: 'codex', model: null, reasoning: null, outcome: 'completed', error: 'a long error text', startedAt, endedAt: startedAt + 10, tokensTotal: 100, tokensCached: 30, tokensOutput: 5, ...tokens });
@@ -181,7 +181,7 @@ test('tokenTurns keeps turns that started in a window, with tokens defined as to
 });
 
 test('holdout scenarios are stored as rows of their own, never in the factory metadata', async t => {
-  const { bb, harness } = createFakePluginHost({ pluginId: 'factory' });
+  const { bb, harness } = createFakePluginHost({ pluginId: 'desvio' });
   t.after(() => harness.lifecycle.dispose());
   const store = createFactoryStorage(bb.storage, identity);
   const factory = {
@@ -203,7 +203,7 @@ test('holdout scenarios are stored as rows of their own, never in the factory me
 });
 
 test('a factory with holdout scenarios stays readable by a version that predates them', async t => {
-  const { bb, harness } = createFakePluginHost({ pluginId: 'factory' });
+  const { bb, harness } = createFakePluginHost({ pluginId: 'desvio' });
   t.after(() => harness.lifecycle.dispose());
   const factory = { prefix: 'RB', name: 'Rollback', bbProjectId: 'p', trackerProjectId: 't', blockedLabelId: 'b', leadThreadId: null, createdAt: '', repo: null, archivedAt: null, agents: [], prs: [], plans: [],
     holdouts: [{ taskKey: 'RB-1', writerThreadId: null, startedAt: '', writerEndedAt: null, version: 1, scenarios: [{ id: 'S1', title: 't', body: 'b' }], savedBy: 'person', savedAt: '', results: [] }] };

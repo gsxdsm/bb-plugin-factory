@@ -11,11 +11,12 @@ for the `bb factory` commands agents use.
 
 ## Install
 
-This fork uses the same plugin ID as upstream. Back up your Factory data and test on a separate BB instance before replacing an installation. Install the fork from Git:
-
-```sh
-bb plugin install git:https://github.com/gsxdsm/bb-plugin-factory.git
-```
+The `desvio` branch uses plugin ID `desvio` and the existing `bb factory`
+command. Disable (do not uninstall) the upstream `factory` before activating
+Desvio. Only one should run at a time. The two IDs have separate plugin storage;
+reusing a Tasks tracker alone does not migrate private records or credentials.
+For rollback disable Desvio first, then enable upstream. Use a reviewed commit
+from the desvio branch for deployment; merging upstream does not deploy it.
 
 Then open **Factory** in the left navigation rail, choose **New factory**, pick
 a project and a task prefix, and start the Lead.
@@ -72,7 +73,7 @@ for an unregistered successor. The routing log shows provider and host choices.
 
 ## Settings
 
-Settings → Plugins → Factory, or `bb plugin config factory`:
+Settings → Plugins → Factory, or `bb plugin config desvio`:
 
 - **Agents**: one line per agent (Lead, Planner, Explorer, Builder, QA, Designer,
   Reviewer 1, Reviewer 2, Security, Design reviewer, Scenario writer, Shadow security,

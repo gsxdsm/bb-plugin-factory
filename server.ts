@@ -3516,7 +3516,7 @@ export default async function plugin(bb: BbPluginApi) {
    */
   async function continuingEnvironment(factory: Factory, taskKey: string, openPr: Pr): Promise<{ environmentId: string; threadId: string }> {
     const builders = factory.agents.filter((agent) => agent.role === "build" && agent.taskKey === taskKey).map((agent) => agent.threadId);
-    const listed = await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: "factory", includeHidden: true, limit: 500 });
+    const listed = await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: bb.pluginId, includeHidden: true, limit: 500 });
     // In assignment order, so the last one is the newest Builder on the branch.
     const onBranch = builders
       .map((threadId) => listed.find((thread) => thread.id === threadId))
@@ -5205,7 +5205,7 @@ ${sections.join("\n\n---\n\n")}`;
     }).parse(JSON.parse(await gh(hostId, ["pr", "view", String(number), "--repo", repo, "--json", "number,url,title,headRefName,headRefOid,isDraft,additions,deletions,isCrossRepository,state"])));
     if (gp.isCrossRepository || gp.state !== "OPEN") throw new PluginCliError("Only open PRs from this repository can be tracked for review.", { code: "invalid_pr" });
     // A caller cannot attach an unrelated branch or fork to a trusted builder.
-    const threads = await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: "factory", includeHidden: true, limit: 500 });
+    const threads = await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: bb.pluginId, includeHidden: true, limit: 500 });
     const builders = new Set(factory.agents.filter((agent) => agent.role === "build" && agent.taskKey === taskKey).map((agent) => agent.threadId));
     if (!threads.some((thread) => builders.has(thread.id) && thread.environmentBranchName === gp.headRefName)) {
       throw new PluginCliError(`PR #${number} does not match a tracked builder branch for ${taskKey}.`, { code: "pr_task_mismatch" });
@@ -6792,7 +6792,7 @@ ${sections.join("\n\n---\n\n")}`;
     if (factory.repo !== repo) factory = await mutateFactory(prefix, (current) => ((current.repo = repo), current));
 
     // Each builder's worktree branch identifies its task's PR.
-    const threads = (await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: "factory", includeHidden: true, limit: 500 })) as {
+    const threads = (await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: bb.pluginId, includeHidden: true, limit: 500 })) as {
       id: string;
       environmentBranchName: string | null;
     }[];
@@ -6902,7 +6902,7 @@ ${sections.join("\n\n---\n\n")}`;
       prFailureStreaks.set(key, streak);
       // The error text isn't included: it can quote PR content, and the plugin log has it.
       if (streak === PR_FAILURE_ALERT_PASSES) {
-        await tellLead(factory, `[factory] Automatic handling of PR #${number} has failed ${streak} passes in a row, so its reviews and gates aren't moving. The factory keeps retrying. Tell the person: \`bb plugin logs factory\` has the error.`);
+        await tellLead(factory, `[factory] Automatic handling of PR #${number} has failed ${streak} passes in a row, so its reviews and gates aren't moving. The factory keeps retrying. Tell the person: \`bb plugin logs desvio\` has the error.`);
       }
     }
   }
@@ -9678,7 +9678,7 @@ ${findings}`;
               const value = { factory: await summarize(factory), agents: listedAgents(factory), tasks };
               return { exitCode: 0, stdout: JSON.stringify(value) };
             }
-            const listed = (await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: "factory", includeHidden: true, limit: 500 })) as {
+            const listed = (await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: bb.pluginId, includeHidden: true, limit: 500 })) as {
               id: string;
               environmentBranchName: string | null;
             }[];
