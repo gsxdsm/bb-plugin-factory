@@ -91,8 +91,15 @@ async function fixture(t, fallback = false, initial = {}, overrides = {}) {
   };
   if (Buffer.byteLength(JSON.stringify(factory)) > 262144) await createFactoryStorage(bb.storage, value => value).write(factory);
   else await bb.storage.kv.set('factory:TEST', factory);
+  const logs = [];
+  if (bb.log) {
+    const origInfo = bb.log.info?.bind(bb.log);
+    const origWarn = bb.log.warn?.bind(bb.log);
+    bb.log.info = (...a) => { logs.push(`INFO: ${a.join(' ')}`); origInfo?.(...a); };
+    bb.log.warn = (...a) => { logs.push(`WARN: ${a.join(' ')}`); origWarn?.(...a); };
+  }
   await plugin(bb);
-  return { bb, harness, spawns, failureEffects, comments, messages };
+  return { bb, harness, spawns, failureEffects, comments, messages, logs };
 }
 
 test('failure handler leaves later BB retries alone without blocking the task', async t => {
@@ -8885,13 +8892,324 @@ test('SF-25 criterion 7: bad provider lists are reported clearly and never stop 
 });
 
 test('SF-25 criterion 8: quotaPolicy off keeps default behavior including review1 and logs starts', async t => {
-  const { harness, spawns } = await fixture(t, false, { prs: [trackedPr] }, routed({
+  const { harness, spawns, logs } = await fixture(t, false, { prs: [trackedPr] }, routed({
     settings: { quotaPolicy: 'off', machinePool: '', providerChains: '{bad json' },
   }));
   const assigned = await harness.behavior.runCli(['assign', 'TEST-1', '--role', 'review1', '--pr', '1']);
   assert.equal(assigned.exitCode, 0, JSON.stringify(assigned));
   assert.equal(spawns.length, 1);
   assert.equal(spawns[0].providerId, 'codex');
+  assert.ok(logs.some(line => /review1/.test(line) && /codex/.test(line) && /quotaPolicy=off/.test(line)), `expected start log in: ${logs.join('\n')}`);
+});
+
+test('SF-25 round 2 finding 1: handoff reaches another entry on the same provider and skips spent quotaSource while honoring legacy triedProviders', async t => {
+  const sendAt = Date.now() + 3600000;
+  const makeModel = id => ({ id, model: id, isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] });
+  const ok = usedPercent => ({ status: 'ok', windows: [{ label: 'Weekly', usedPercent, resetsAt: null }] });
+  const providers = ['pi', 'codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' }));
+  const chain = [
+    { provider: 'pi', model: 'go/glm', quotaSource: 'acp-opencode' },
+    { provider: 'pi', model: 'go/deepseek', quotaSource: 'acp-opencode' },
+    { provider: 'pi', model: 'other/x', quotaSource: 'codex' },
+  ];
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const r = await fixture(t, false, {
+    agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'pi', model: 'go/glm', quotaSource: 'acp-opencode', createdAt: '', pr: null }],
+  }, routed({
+    settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: JSON.stringify({ build: chain }) },
+    extra: {
+      providers: { models: async ({ providerId }) => ({ models: providerId === 'pi' ? [makeModel('go/glm'), makeModel('go/deepseek'), makeModel('other/x')] : [] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({ codex: ok(10) }) },
+      },
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'pi' }),
+        events: { list: async () => [{ data: { requestId: 'req' } }] },
+        queuedMessages: { list: async () => queue, delete: async () => { queue.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await r.harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_builder', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'pi', windows: [] } });
+  assert.deepEqual(r.spawns.map(s => [s.providerId, s.model]), [['pi', 'other/x']]);
+
+  // Legacy agent record with triedProviders=['pi'] still skips pi even on another quota source.
+  const queue2 = [{ id: 'retry2', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req2' } }];
+  const legacy = await fixture(t, false, {
+    agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', triedProviders: ['pi'], createdAt: '', pr: null }],
+  }, routed({
+    settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: JSON.stringify({ build: [chain[2], 'claude-code'] }) },
+    extra: {
+      providers: { models: async ({ providerId }) => ({ models: providerId === 'pi' ? [makeModel('other/x')] : [] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({ codex: ok(10) }) },
+      },
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req2', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' }),
+        events: { list: async () => [{ data: { requestId: 'req2' } }] },
+        queuedMessages: { list: async () => queue2, delete: async () => { queue2.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await legacy.harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_builder', requestId: 'req2', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'codex', windows: [] } });
+  assert.deepEqual(legacy.spawns.map(s => s.providerId), ['claude-code']);
+});
+
+test('SF-25 round 2 finding 2: reviewer 1 excludes every builder provider on the task in both assign and handoff', async t => {
+  const b = (threadId, providerId) => ({ threadId, role: 'build', taskKey: 'TEST-1', providerId, createdAt: '', pr: null });
+  const makeModel = id => ({ id, model: id, isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] });
+  const ok = usedPercent => ({ status: 'ok', windows: [{ label: 'Weekly', usedPercent, resetsAt: null }] });
+  const providers = ['codex', 'claude-code', 'pi'].map(providerId => ({ providerId, status: 'ready' }));
+
+  const assigned = await fixture(t, false, {
+    agents: [leadAgent, b('thr_b1', 'codex'), { ...b('thr_b2', 'claude-code'), triedProviders: ['codex'] }],
+    prs: [trackedPr],
+  }, routed({
+    settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: JSON.stringify({ review1: ['claude-code', 'codex', { provider: 'pi', model: 'm1' }] }) },
+    extra: {
+      providers: { models: async ({ providerId }) => ({ models: providerId === 'pi' ? [makeModel('m1')] : [] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({ codex: ok(10) }) },
+      },
+      threads: { get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder', environmentHostId: 'b' }) },
+    },
+  }));
+  const res = await assigned.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'review1', '--pr', '1']);
+  assert.equal(res.exitCode, 0, JSON.stringify(res));
+  assert.equal(assigned.spawns[0].providerId, 'pi');
+
+  // Handoff refuses when only earlier builder providers remain.
+  const sendAt = Date.now() + 3600000;
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const ho = await fixture(t, false, {
+    agents: [
+      leadAgent,
+      b('thr_b1', 'codex'),
+      b('thr_b2', 'claude-code'),
+      { threadId: 'thr_r1', role: 'review1', taskKey: 'TEST-1', providerId: 'pi', createdAt: '', pr: 1 },
+    ],
+    prs: [{ ...trackedPr, reviews: [{ role: 'review1', threadId: 'thr_r1', sha: 'abc123', verdict: 'pending', at: '' }] }],
+  }, routed({
+    settings: { quotaPolicy: 'exhausted', machinePool: '', providerChains: JSON.stringify({ review1: ['codex', 'claude-code'] }) },
+    extra: {
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async ({ threadId }) => threadId === 'thr_r1'
+          ? makeThreadResponse({ id: 'thr_r1', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'pi' })
+          : makeThreadResponse({ id: threadId, environmentId: 'env_builder', environmentHostId: 'b' }),
+        events: { list: async () => [{ data: { requestId: 'req' } }] },
+        queuedMessages: { list: async () => queue, delete: async () => { queue.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await ho.harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_r1', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'pi', windows: [] } });
+  assert.equal(ho.spawns.length, 0);
+});
+
+test('SF-25 round 2 finding 3: unreadable separate quotaSource ranks last with a warning instead of dropping ready provider', async t => {
+  const makeModel = id => ({ id, model: id, isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] });
+  const providers = ['pi', 'codex', 'acp-opencode'].map(providerId => ({ providerId, status: 'ready' }));
+  for (const status of ['unauthenticated', 'not_installed', 'expired', 'error', 'missing']) {
+    const r = await fixture(t, false, {}, routed({
+      settings: {
+        quotaPolicy: 'most_quota',
+        machinePool: '',
+        providerChains: JSON.stringify({ build: [{ provider: 'pi', model: 'go/glm', quotaSource: 'acp-opencode' }] }),
+      },
+      extra: {
+        providers: { models: async ({ providerId }) => ({ models: providerId === 'pi' ? [makeModel('go/glm')] : [] }) },
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'b' }) },
+          hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+          system: {
+            providerStates: async () => ({ providers }),
+            usageLimits: async () => status === 'missing' ? {} : ({ 'acp-opencode': { status } }),
+          },
+        },
+      },
+    }));
+    await assignBuild(r.harness);
+    assert.equal(r.spawns.length, 1, `status=${status} should not drop ready pi`);
+    assert.equal(r.spawns[0].model, 'go/glm');
+    assert.ok(r.logs.some(line => /WARN:/.test(line) && /acp-opencode/.test(line)), `status=${status} should warn: ${r.logs.join('\n')}`);
+  }
+});
+
+test('SF-25 round 2 finding 4: failed scenario writer start blocks QA pass once, notifies task and Lead once, and allows person waive', async t => {
+  const comments = [];
+  const leadMessages = [];
+  const providers = ['codex', 'claude-code', 'pi'].map(providerId => ({ providerId, status: 'ready' }));
+  const r = await fixture(t, false, {
+    holdoutsEnabled: true,
+    agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+    holdouts: [],
+    prs: [{ ...trackedPr, headSha: 'abc1234' }],
+  }, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ scenarios: [{ provider: 'pi', model: 'does-not-exist' }], qa: ['claude-code'] }),
+    },
+    extra: {
+      providers: { models: async () => ({ models: [] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({}) },
+      },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'createComment') {
+          comments.push(input.body);
+          return { comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
+        }
+        return undefined;
+      },
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentHostId: 'b' }),
+        send: async args => { leadMessages.push(args); return {}; },
+      },
+    },
+  }));
+  // Assign QA twice; writer fails twice, but comment and Lead message happen once.
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  const qaThread = r.spawns.filter(s => s.pluginMetadata?.role === 'qa').at(-1);
+  assert.ok(qaThread);
+  assert.equal(comments.filter(c => /Scenario writer couldn't start/.test(c)).length, 1);
+  assert.equal(leadMessages.length, 1);
+  assert.match(leadMessages[0].input[0].text, /Scenario writer couldn't start/);
+
+  // QA pass is refused while failed start is unwaived.
+  const qaId = `thr_spawned_${r.spawns.indexOf(qaThread) + 1}`;
+  const blocked = await r.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', 'abc1234'], { threadId: qaId });
+  assert.notEqual(blocked.exitCode, 0);
+  assert.match(blocked.stderr, /holdouts-waive|Scenario writer could not start/);
+
+  // An agent thread cannot waive.
+  const agentWaive = await r.harness.behavior.runCli(['holdouts-waive', 'TEST-1', '--reason', 'trying'], { threadId: 'thr_lead' });
+  assert.notEqual(agentWaive.exitCode, 0);
+
+  // The person waives it, then QA pass succeeds.
+  const waived = await r.harness.behavior.runCli(['holdouts-waive', 'TEST-1', '--reason', 'quota outage']);
+  assert.equal(waived.exitCode, 0, JSON.stringify(waived));
+  const passed = await r.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', 'abc1234'], { threadId: qaId });
+  assert.equal(passed.exitCode, 0, JSON.stringify(passed));
+});
+
+test('SF-25 round 2 notes: canonical modelEntry.id, missing-model field error, and valid role starts alongside bad role list', async t => {
+  const { parseProviderChains } = await import('./routing.ts');
+  const parsed = parseProviderChains(JSON.stringify({ build: [{ provider: 'pi' }] }));
+  assert.match(parsed.warnings[0], /model/);
+
+  const providers = ['codex', 'claude-code', 'pi'].map(providerId => ({ providerId, status: 'ready' }));
+  const r = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        build: [],
+        qa: [{ provider: 'pi', model: 'alias-name' }],
+      }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi' ? [{ id: 'canonical-id', model: 'alias-name', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] : [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({}) },
+      },
+    },
+  }));
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  assert.equal(r.spawns[0].providerId, 'pi');
+  assert.equal(r.spawns[0].model, 'canonical-id');
+  assert.equal(r.spawns[0].reasoningLevel, 'high');
+});
+
+test('SF-25 round 3: failed writer start only blocks QA with routing on and a scenarios list, and never when only the comment fails', async t => {
+  const provs = ['codex', 'claude-code', 'pi'].map(providerId => ({ providerId, status: 'ready' }));
+  for (const [name, settings] of [
+    ['quotaPolicy off', { quotaPolicy: 'off', machinePool: '', providerChains: '{}' }],
+    ['routing on, no scenarios list', { quotaPolicy: 'most_quota', machinePool: '', providerChains: '{}' }],
+  ]) {
+    const spawned = [];
+    const r = await fixture(t, false, {
+      holdoutsEnabled: true,
+      holdouts: [],
+      agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      prs: [{ ...trackedPr, headSha: 'abc1234' }],
+    }, routed({
+      settings,
+      extra: {
+        providers: { list: async () => provs.map(p => ({ id: p.providerId, available: true })), models: async () => ({ models: [] }) },
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'b' }) },
+          hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+          system: { providerStates: async () => ({ providers: provs }), usageLimits: async () => ({}) },
+        },
+        threads: {
+          get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentHostId: 'b' }),
+          spawn: async a => {
+            if (a.pluginMetadata?.role === 'scenarios') throw new Error('host briefly offline');
+            spawned.push(a);
+            return makeThreadResponse({ id: 'thr_q' + spawned.length });
+          },
+        },
+      },
+    }));
+    await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+    const res = await r.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', 'abc1234'], { threadId: 'thr_q' + spawned.length });
+    assert.equal(res.exitCode, 0, `${name}: ${res.stderr}`);
+  }
+
+  // Writer starts with a scenarios list, but posting its task comment fails: must not record writerStartFailed.
+  const commentFail = await fixture(t, false, {
+    holdoutsEnabled: true,
+    holdouts: [],
+    agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+    prs: [{ ...trackedPr, headSha: 'abc1234' }],
+  }, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ scenarios: [{ provider: 'pi', model: 'm1' }], qa: ['claude-code'] }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi' ? [{ id: 'm1', model: 'm1', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }] : [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers: provs }), usageLimits: async () => ({}) },
+      },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'createComment' && /Scenario writer is writing/.test(input.body)) throw new Error('comment API down');
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadId === 'thr_spawned_2' ? 'active' : 'idle', environmentId: 'env_builder', environmentHostId: 'b' }),
+      },
+    },
+  }));
+  await commentFail.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  const stored = await createFactoryStorage(commentFail.bb.storage, value => value).read('TEST');
+  const set = stored.holdouts.find(entry => entry.taskKey === 'TEST-1');
+  assert.ok(set, 'holdout set should exist');
+  assert.equal(set.writerStartFailed, null);
 });
 
 test('Desvio owns its own plugin ID and can recover its own agents', async t => {
@@ -9843,6 +10161,87 @@ test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without 
     const leadMsgs = sent.filter(m => m.threadId === 'thr_lead');
     assert.equal(leadMsgs.length, 1);
     assert.equal(leadMsgs[0].input[0].text.includes('thr_writer_secret'), false);
+  }
+
+  // Scenarios with SF-25 writerStartFailed set: successful retry clears the block; already-notified failure does not tell Lead twice.
+  {
+    const sent = [];
+    const comments = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      agents: [{ threadId: 'thr_writer_sf25', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      holdouts: [{
+        taskKey: 'TEST-1', writerThreadId: 'thr_writer_sf25', startedAt: '', writerEndedAt: null, version: 0, scenarios: [],
+        savedBy: null, savedAt: null, results: [],
+        writerStartFailed: { reason: 'prior start failure', at: '2027-01-01T00:00:00.000Z', notifiedAt: '2027-01-01T00:00:00.000Z' },
+        waived: null,
+      }],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_proj', providerId: 'codex' }),
+        events: { list: mockEventsList(threadId => eventsByThread.get(threadId)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    // Recovery clears writerStartFailed so holdoutGate no longer blocks QA.
+    eventsByThread.set('thr_writer_sf25', idleTurnEvents('req_sf25_0', SF25_STARTUP_ERROR));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_writer_sf25', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    const rec = await bb.storage.kv.get('startup-retry:thr_writer_sf25');
+    await bb.storage.kv.set('startup-retry:thr_writer_sf25', { ...rec, sendAt: Date.now() - 1 });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    eventsByThread.set('thr_writer_sf25', idleTurnEvents('req_sf25_1', 'Saved 2 scenarios.'));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_writer_sf25', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Saved 2 scenarios.',
+    });
+    const afterRecovery = (await storedFactory(reloaded.bb)).holdouts[0];
+    assert.equal(afterRecovery.writerStartFailed, null);
+    assert.equal(afterRecovery.waived, null);
+    assert.equal(holdoutGate(afterRecovery, 'TEST-1', 'sha123', false), null);
+    assert.equal(comments.length, 1);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+
+    // If writerStartFailed already notified the Lead, a permanent failure does not notify Lead twice.
+    const { bb: bb2, harness: h2 } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      agents: [{ threadId: 'thr_writer_dup', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      holdouts: [{
+        taskKey: 'TEST-1', writerThreadId: 'thr_writer_dup', startedAt: '', writerEndedAt: null, version: 0, scenarios: [],
+        savedBy: null, savedAt: null, results: [],
+        writerStartFailed: { reason: 'prior start failure', at: '2027-01-01T00:00:00.000Z', notifiedAt: '2027-01-01T00:00:00.000Z' },
+        waived: null,
+      }],
+    }, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_proj', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_dup', 'Error: 401 Unauthorized')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await h2.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_writer_dup', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Error: 401 Unauthorized',
+    });
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    assert.notEqual((await bb2.storage.kv.get('startup-retry:thr_writer_dup')).escalatedAt, null);
   }
 
   // Design review: multiple concurrent lenses are both eligible, and maintainDesignRounds suppresses quiet alert while waiting.

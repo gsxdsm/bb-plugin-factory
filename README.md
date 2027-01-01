@@ -124,10 +124,17 @@ Providers can incur charges; this is not a spending limit.
   destination's default model and reasoning; an object entry runs the named
   model and reasoning level (or skips that entry with a warning if the machine
   does not offer that model, never replacing it with the provider's default).
-  When routing is active, Reviewer 1 never starts on the provider that built the
-  PR and fails clearly if its list leaves no other choice. An invalid list is
-  logged as a warning and falls back to defaults for that role without stopping
-  other roles. Every start logs the role, provider, model and reason.
+  When routing is active, Reviewer 1 never starts on any provider that built
+  the PR and fails clearly if its list leaves no other choice. An invalid list
+  is logged as a warning and falls back to defaults for that role without
+  stopping other roles. A `providerChains` entry overrides the model and
+  reasoning level set in **Agents**, including for Security. Note that `pi` and
+  `acp-opencode` may not accept the default `auto` permission mode; choose a
+  permission mode each configured provider supports. If a `scenarios` list has
+  no eligible entry when holdouts are on, the failed start is recorded so QA
+  can't pass until a writer runs or the person runs
+  `bb factory holdouts-waive <TASK> --reason "<why>"`. Every start logs the
+  role, provider, model and reason.
 - **Fresh worktree machine IDs** takes comma-separated BB host IDs. Only
   connected, active hosts with a source for this project are eligible. Configure
   the checkouts first. Blank keeps the default machine. Each new Builder,
@@ -139,11 +146,11 @@ Providers can incur charges; this is not a spending limit.
 
 Keep BB Provider Retry enabled with its `decision.get` RPC. A structured blocked
 subscription window can move a Lead, Builder, Planner, QA, Designer, Security
-or Reviewer 1/2 to a fresh thread on the same environment. Each provider is
-tried at most once per handoff chain; the replacement can move to any eligible
-entry left in the role's current list, even if the failed provider is no longer
-in it (and Reviewer 1 still excludes the provider that built the PR). The
-replacement reads the previous thread and
+or Reviewer 1/2 to a fresh thread on the same environment. Each failed
+`(provider, model)` entry and its spent quota source are skipped so another
+entry on the same provider with a different quota source can still run; older
+records with `triedProviders` remain honored (and Reviewer 1 still excludes
+every provider that built the PR). The replacement reads the previous thread and
 checks actual progress; this is not a transfer of provider session state.
 Existing child threads keep their original parent. Generic 429s, credit limits
 and authentication failures alone do not trigger handoff.
@@ -414,7 +421,10 @@ Holdouts are on for new factories. Existing factories turn them on with
 is from your own terminal only. The Scenario writer seat in Agents defaults to QA's
 provider, Codex; if its provider isn't available, the writer runs on QA's and the task
 says so. If a writer fails, the task isn't blocked: the Lead hears, and QA can still
-pass without scenarios.
+pass without scenarios — except when quota routing is on and a `scenarios` list
+is set in **Provider chains by role**, in which case the failed start is
+recorded so QA can't pass until a writer runs or the person runs
+`bb factory holdouts-waive <TASK> --reason "<why>"`.
 
 How they're kept from agents:
 
