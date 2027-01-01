@@ -88,3 +88,31 @@ test("cutover preserves both originals, keeps live SF over legacy SF and verifie
   }
   await assert.rejects(activate(db,dir,bb.storage.kv),/already/);
 });
+
+test("migration preserves the BB writer lock and integrity on a populated WAL database",async t=>{
+  const {db,dir,settings}=fixture(t);
+  const {default:Database}=await import("better-sqlite3");
+  const {spawnSync}=await import("node:child_process");
+  const file=join(dir,"bb.db");
+  const owner=new Database(file);
+  const legacy=new Database(join(dir,"plugins","factory","data.db"));
+  legacy.pragma("journal_mode = WAL");
+  legacy.transaction(()=>{
+    for(let i=0;i<198;i++)legacy.prepare("INSERT INTO factory_records VALUES(?,?,?,?,?,?)").run("LAB","agent",i,-1,"LAB-1",JSON.stringify({threadId:"worker"+i,padding:"x".repeat(1500)}));
+    for(let i=0;i<246;i++)legacy.prepare("INSERT INTO factory_runs(thread_id,end_seq,prefix,role,provider_id,outcome,started_at,ended_at) VALUES(?,?,?,?,?,?,?,?)").run("worker"+(i%198),i,"LAB","build","example","ok",0,1);
+  })();
+  owner.pragma("journal_mode = WAL");
+  owner.exec("BEGIN IMMEDIATE; INSERT INTO plugin_kv VALUES('other','pending','1')");
+  const locked=()=>spawnSync(process.execPath,["-e",`const d=new(require('node:sqlite').DatabaseSync)(process.argv[1]);try{d.exec('BEGIN IMMEDIATE;ROLLBACK');process.exitCode=1}catch(e){process.exitCode=e.errcode===5?0:2}finally{d.close()}`,file],{timeout:3000}).status===0;
+  try {
+    assert.equal(locked(),true);
+    const counts=await stageLegacy(db,dir,settings);
+    assert.equal(counts.factory_records,198);
+    assert.equal(counts.factory_runs,246);
+    assert.equal(locked(),true,"a reader must not drop BB's writer lock");
+  } finally {
+    owner.exec("ROLLBACK");
+    for(const d of [owner,legacy,db])assert.equal(d.pragma("integrity_check",{simple:true}),"ok");
+    owner.close();legacy.close();
+  }
+});

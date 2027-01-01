@@ -1,6 +1,6 @@
 // Explicit operator migration only. The stage is NOT a Factory registry: no
 // watcher, instruction callback, or worker lookup reads these rows.
-import { DatabaseSync } from "node:sqlite";
+import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { readFileSync, lstatSync } from "node:fs";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -18,18 +18,59 @@ export function stagedReport(db:Db): Record<string,number> {
   return Object.fromEntries((db.prepare("SELECT kind, count(*) AS n FROM desvio_stage GROUP BY kind").all() as {kind:string;n:number}[]).map(r=>[r.kind,r.n]));
 }
 
+// BB uses better-sqlite3. A second SQLite runtime closing bb.db in the
+// SAME process can discard the first runtime's POSIX WAL locks. Never open
+// another connection to any source in this process, even for a read-only check.
+const reader = String.raw`
+const { DatabaseSync }=require("node:sqlite");
+const { join }=require("node:path");
+const [dir,id,mode,names]=process.argv.slice(1);
+if(!["factory","desvio"].includes(id))process.exit(3);
+const main=new DatabaseSync(join(dir,"bb.db"),{readOnly:true});
+let source;
+try {
+  main.exec("BEGIN");
+  const disabled=name=>main.prepare("SELECT enabled FROM plugins WHERE id=?").get(name)?.enabled===0;
+  if(!disabled("factory") || (id==="desvio" && mode!=="preview" && !disabled("desvio"))){
+    process.stdout.write("null");
+  }else if(mode==="check"){
+    process.stdout.write("{}");
+  }else{
+    source=new DatabaseSync(join(dir,"plugins",id,"data.db"),{readOnly:true});
+    source.exec("BEGIN");
+    const rows={};
+    for(const table of JSON.parse(names)){
+      if(!/^factory_[a-z_]+$/.test(table))throw Error("invalid table");
+      rows[table]=source.prepare("SELECT * FROM "+table).all();
+    }
+    rows.plugin_kv=main.prepare("SELECT key,value FROM plugin_kv WHERE plugin_id=?").all(id);
+    if(id==="factory"){
+      rows.plugin_settings=main.prepare("SELECT key,value FROM plugin_settings WHERE plugin_id=? AND key NOT IN ('rafterApiKey','rafterGithubToken')").all(id);
+      rows.plugin_schedules=main.prepare("SELECT name,cron,next_run_at,last_run_at,last_status FROM plugin_schedules WHERE plugin_id=?").all(id);
+    }
+    process.stdout.write(JSON.stringify(rows));
+  }
+}finally{source?.close();main.close()}
+`;
+type Rows=Record<string,Record<string,string|number|null>[]>;
+function snapshot(dir:string,id:"desvio"|"factory",mode:"read"|"preview"|"check"):Promise<Rows>{
+  return new Promise((resolve,reject)=>{
+    execFile(process.execPath,["--no-warnings","-e",reader,dir,id,mode,JSON.stringify(tables)],
+      {env:{},timeout:15000,maxBuffer:64*1024*1024,encoding:"utf8"},(error,out)=>{
+        if(error)return reject(new Error("Isolated source read failed"));
+        try{
+          const data=JSON.parse(out);
+          if(!data)return reject(new Error("Source must be installed and disabled"));
+          resolve(data);
+        }catch{reject(new Error("Incomplete source snapshot"))}
+      });
+  });
+}
+
 export async function stageLegacy(db:Db, dir:string, settings:TargetSettings) {
   if (exists(db)) throw new Error("Snapshot already exists");
   const root=join(dir,"plugins","factory");
-  const main=new DatabaseSync(join(dir,"bb.db"),{readOnly:true});
-  try {
-    function disabled() {
-      if (main.prepare("SELECT enabled FROM plugins WHERE id='factory'").get()?.enabled!==0)
-        throw new Error("Source must be installed and disabled");
-    }
-    disabled();
-    const old=new DatabaseSync(join(root,"data.db"),{readOnly:true});
-    try {
+  const rows=await snapshot(dir,"factory","read");
       const creds: Credentials = {};
       const target=await settings.get();
       for(const name of ["rafterApiKey","rafterGithubToken"] as const) {
@@ -44,31 +85,22 @@ export async function stageLegacy(db:Db, dir:string, settings:TargetSettings) {
         for(const key of ["rafterApiKey","rafterGithubToken"] as const)
           if(creds[key] && saved[key]!==creds[key]) throw new Error("Setting verification failed");
       }
-      disabled();
-      old.exec("BEGIN");
-      main.exec("BEGIN");
-      disabled();
+      await snapshot(dir,"factory","check");
       db.transaction(()=>{
         db.exec("CREATE TABLE desvio_stage(kind TEXT NOT NULL, ordinal INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,ordinal))");
         const put=db.prepare("INSERT INTO desvio_stage VALUES (?,?,?)");
         const read=db.prepare("SELECT data FROM desvio_stage WHERE kind=? AND ordinal=?");
-        const copy=(src:DatabaseSync,kind:string,query:string)=>{
-          const rows=src.prepare(query).all();
-          rows.forEach((row,i)=>{
+        for(const [kind,records] of Object.entries(rows)){
+          records.forEach((row,i)=>{
             const data=JSON.stringify(row);
             put.run(kind,i,data);
             if((read.get(kind,i) as {data:string}).data!==data) throw new Error("Copy mismatch");
           });
         };
-        for(const name of tables) copy(old,name,"SELECT * FROM "+name);
-        copy(main,"plugin_kv","SELECT key,value FROM plugin_kv WHERE plugin_id='factory'");
-        copy(main,"plugin_settings","SELECT key,value FROM plugin_settings WHERE plugin_id='factory' AND key NOT IN ('rafterApiKey','rafterGithubToken')");
-        copy(main,"plugin_schedules","SELECT name,cron,next_run_at,last_run_at,last_status FROM plugin_schedules WHERE plugin_id='factory'");
         if (!stagedReport(db).factory_metadata) throw new Error("No legacy factories");
       })();
       return stagedReport(db);
-    } finally { old.close(); }
-  } finally { main.close(); }
+
 }
 
 export function stagedFactory(db:Db,prefix:string): Factory|undefined {
@@ -98,32 +130,23 @@ export function stagedFactory(db:Db,prefix:string): Factory|undefined {
 export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"],preview=false){
   if(await kv.get("desvio-live-v1"))throw new Error("already live");
   if(!exists(db))throw new Error("no legacy snapshot");
-  const main=new DatabaseSync(join(dir,"bb.db"),{readOnly:true});
-  try {
-    function check(){
-      if(main.prepare("SELECT enabled FROM plugins WHERE id='factory'").get()?.enabled!==0 || (!preview && main.prepare("SELECT enabled FROM plugins WHERE id='desvio'").get()?.enabled!==0))
-        throw new Error("Both sources must be disabled");
-    }
-    check();
-    const live=new DatabaseSync(join(dir,"plugins","desvio","data.db"),{readOnly:true});
-    try {
-      live.exec("BEGIN");
+  const live=await snapshot(dir,"desvio",preview?"preview":"read");
       const staged=(kind:string)=>(db.prepare("SELECT data FROM desvio_stage WHERE kind=? ORDER BY ordinal").all(kind) as {data:string}[]).map(r=>JSON.parse(r.data));
-      const prefixes=live.prepare("SELECT prefix FROM factory_metadata").all().map(row=>row.prefix);
+      const prefixes=live.factory_metadata.map(row=>row.prefix);
       if(prefixes.length!==1 || prefixes[0]!=="SF" || !stagedFactory(db,"LAB"))throw new Error("unexpected source layout");
       const values=new Map<string,unknown>();
-      for(const row of [...staged("plugin_kv"),...main.prepare("SELECT key,value FROM plugin_kv WHERE plugin_id='desvio'").all()]){
+      for(const row of [...staged("plugin_kv"),...live.plugin_kv]){
         if(typeof row.key==="string" && row.key!=="desvio-live-v1")values.set(row.key,JSON.parse(row.value));
       }
       if(!values.get("agents")||!values.get("agents-migrated"))throw new Error("missing roster");
       // The target is still isolated, so interrupted KV writes can be retried.
       if(!preview)for(const [key,value] of values)await kv.set(key,value);
-      check();
+      if(!preview)await snapshot(dir,"desvio","check");
       // Both installs initialize trial zero. Retain the populated trial at zero
       // and shift the other history as a unit, including foreign keys.
       const legacyTrialMax=Math.max(0,...staged("factory_trials").map(r=>r.id));
-      const liveTrialMax=Number(live.prepare("SELECT max(id) AS n FROM factory_trials").get()?.n??0);
-      const preferLive=!!live.prepare("SELECT 1 FROM factory_trial_runs WHERE trial_id=0").get();
+      const liveTrialMax=Math.max(0,...live.factory_trials.map(r=>Number(r.id)));
+      const preferLive=live.factory_trial_runs.some(row=>row.trial_id===0);
       const lessonMax=Math.max(0,...staged("factory_lessons").map(r=>r.id));
       const rehearsal=Symbol("rehearsal");
       try { db.transaction(()=>{
@@ -132,7 +155,7 @@ export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"],
           const fields=(db.prepare("PRAGMA table_info("+name+")").all() as {name:string}[]).map(x=>x.name);
           const insert=db.prepare("INSERT INTO "+name+" VALUES ("+fields.map(()=>"?").join(",")+")");
           const legacy=staged(name).filter(row=>row.prefix!=="SF");
-          const current=live.prepare("SELECT * FROM "+name).all();
+          const current=live[name];
           const key=name==="factory_trials"?"id":name==="factory_trial_runs"?"trial_id":null;
           if(key){
             if(preferLive)for(const row of legacy)row[key]+=liveTrialMax+1;
@@ -153,6 +176,5 @@ export async function activate(db:Db,dir:string,kv:BbPluginApi["storage"]["kv"],
         if(preview)throw rehearsal;
       })(); } catch(error) { if(error===rehearsal && preview)return; throw error; }
       await kv.set("desvio-live-v1",true);
-    } finally { live.close(); }
-  } finally { main.close(); }
+
 }
