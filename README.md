@@ -11,15 +11,65 @@ for the `bb factory` commands agents use.
 
 ## Install
 
-The `desvio` branch uses plugin ID `desvio` and the existing `bb factory`
+The `desvio` branch uses plugin ID `desvio-factory` and the existing `bb factory`
 command. Disable (do not uninstall) the upstream `factory` before activating
 Desvio. Only one should run at a time. The two IDs have separate plugin storage;
 reusing a Tasks tracker alone does not migrate private records or credentials.
 For rollback disable Desvio first, then enable upstream. Use a reviewed commit
 from the desvio branch for deployment; merging upstream does not deploy it.
 
-Then open **Factory** in the left navigation rail, choose **New factory**, pick
-a project and a task prefix, and start the Lead.
+A clean install starts the normal Factory CLI and page immediately: open
+**Factory** in the left navigation rail, choose **New factory**, pick a project
+and a task prefix, and start the Lead. To migrate disabled legacy storage on an
+empty install instead, opt in with **Allow one-time staging from disabled
+Factory** (`allowFactoryStage`); while that option is enabled on an empty
+database, or while staged or uncommitted migration state exists without the
+import marker, startup stays isolated to the `bb desvio-stage` CLI with no
+workers, watchers, or live RPCs until cutover finishes.
+
+### Migration recovery and deliberate limits
+
+Interrupted multi-plugin cutovers are **not** resumed automatically — even if
+source rows look unchanged. If `bb desvio-stage cutover` fails after committing
+SQLite state, or returns an ambiguous error while writing KV or the
+`desvio-live-v1` marker:
+
+- Keep the target isolated and preserve both source installations and the failed
+  target. Do not flip the marker by hand, delete staging/state tables, uninstall
+  sources, rewind the whole server, or run competing watchers.
+- Verify the persisted `desvio-live-v1` marker, database integrity, and backups
+  with the operator first. If `desvio-live-v1` is already durably `true`, the
+  install is live — stop the migration procedure.
+- If the target is unmarked after a commit (or if an earlier build may have
+  partially copied KV before SQL commit), do not reuse that target. Restore a
+  verified empty **target-only** pre-stage backup covering plugin database, KV,
+  and settings/credentials, or provision a separate clean isolated target
+  through an approved recovery process while keeping current source data intact.
+  Then re-stage from the authoritative sources, rehearse, and compare before a
+  separately authorized cutover. If no safe restore or source of truth exists,
+  stop and escalate.
+- This applies only to the one-time `desvio-stage` multi-plugin migration; the
+  ordinary single-plugin KV upgrade recovery described in [Storage and recovery](#storage-and-recovery)
+  below is unchanged.
+
+Deliberate limits of the one-time migration:
+
+- Run cutover only in a maintenance window with no writers to either source or
+  the isolated target throughout the invocation. Independent SQLite databases
+  and KV cannot provide a single cross-store atomic snapshot, and the final
+  both-disabled check cannot detect a transient enable/write/disable during a
+  single run; concurrent live migration is not supported.
+- Rehearsal and cutover re-read `factory` in an isolated child process and
+  require full multiset equality against `desvio_stage` across the reader's
+  persisted projections (all ten factory tables plus `plugin_kv`, non-secret
+  `plugin_settings`, and `plugin_schedules`). Secret files remain governed by
+  existing staging checks and must stay frozen from staging onward; no new
+  credential comparisons or exports are performed.
+- Earlier unmarked targets where an older build may have partially written KV
+  before SQL commit cannot be identified reliably from SQLite alone; require a
+  known-clean starting target for those builds, or raise in-place recovery
+  separately before attempting it (no exception is needed for an already-marked
+  live install).
 
 ## Quota routing and sharding (fork)
 
@@ -73,7 +123,7 @@ for an unregistered successor. The routing log shows provider and host choices.
 
 ## Settings
 
-Settings → Plugins → Factory, or `bb plugin config desvio`:
+Settings → Plugins → Factory, or `bb plugin config desvio-factory`:
 
 - **Agents**: one line per agent (Lead, Planner, Explorer, Builder, QA, Designer,
   Reviewer 1, Reviewer 2, Security, Design reviewer, Scenario writer, Shadow security,

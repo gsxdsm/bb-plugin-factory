@@ -1101,6 +1101,7 @@ async function watchOnce(t, { pr, live, files = ['src/app.ts'], initial = {}, se
       if (input.args[1] === 'list') {
         return { code: 0, stdout: JSON.stringify([{ number: 7, url: 'https://example.org/7', title: 'A change', headRefName: 'build', headRefOid: SHA_A, isDraft: true, additions: 5, deletions: 1, isCrossRepository: false, ...live }]), stderr: '' };
       }
+      if (input.args[1] === 'view' && input.args.includes('headRefOid,state,isCrossRepository')) return {code:0,stdout:JSON.stringify({state:'OPEN',isCrossRepository:false,...live}),stderr:''};
       if (input.args[1] === 'view') return { code: 0, stdout: JSON.stringify({ files: files.map(path => ({ path })) }), stderr: '' };
       return { code: 0, stdout: '', stderr: '' };
     },
@@ -8528,11 +8529,430 @@ test('routing never lets supervisor retry a quota handoff without an error class
 
 test('Desvio owns its own plugin ID and can recover its own agents', async t => {
   const manifest = JSON.parse((await import('node:fs')).readFileSync(new URL('./package.json', import.meta.url),'utf8'));
-  assert.equal(manifest.name, 'bb-plugin-desvio');
+  assert.equal(manifest.name, 'bb-plugin-desvio-factory');
   const {harness} = await fixture(t,false,{}, {threads:{
     get:async()=>makeThreadResponse({id:'own',projectId:'proj_test',originPluginId:'desvio',providerId:'codex'}),
     getPluginMetadata:async()=>({factory:'TEST',taskKey:'TEST-1',role:'build'}),
   }});
   const result=await harness.behavior.runCli(['recover-agent','TEST-1','--thread','own']);
   assert.equal(result.exitCode,0,JSON.stringify(result));
+});
+
+test('staged factories remain read-only and absent from active worker paths', async t=>{
+  const {bb,harness,spawns,messages}=await fixture(t,false,{}, {tasksRpc:async({method})=>method==='listTasks'?{tasks:[]}:undefined});
+  const db=bb.storage.database();
+  db.exec('CREATE TABLE desvio_stage(kind TEXT, ordinal INTEGER, data TEXT)');
+  const insert=db.prepare('INSERT INTO desvio_stage VALUES(?,?,?)');
+  const f={prefix:'OLD',name:'Old',bbProjectId:'proj_test',trackerProjectId:'tracker',blockedLabelId:'blocked',leadThreadId:'thr_old',createdAt:'',archivedAt:null};
+  insert.run('factory_metadata',0,JSON.stringify({prefix:'OLD',payload:JSON.stringify(f)}));
+  insert.run('factory_records',0,JSON.stringify({prefix:'OLD',kind:'agent',position:0,parent:-1,payload:JSON.stringify({threadId:'thr_old',role:'lead',taskKey:null,providerId:'codex',createdAt:''})}));
+  const list=await harness.behavior.runCli(['list']);
+  assert.match(list.stdout,/TEST/);
+  assert.doesNotMatch(list.stdout,/OLD/);
+  const result=await harness.behavior.runCli(['status','OLD','--json']);
+  assert.equal(result.exitCode,0,JSON.stringify(result));
+  const report=JSON.parse(result.stdout);
+  assert.equal(report.migration.active,false);
+  assert.equal(report.factory.leadThreadId,'thr_old');
+  assert.equal(report.agents.length,1);
+  for(const args of [['start','OLD'],['create','--prefix','OLD','--project','proj_test','--name','Existing'],['stage-legacy']]){
+    await assert.rejects(async()=>{
+      const r=await harness.behavior.runCli(args);
+      if(r.exitCode!==0)throw Error('refused');
+    });
+  }
+  assert.equal(spawns.length+messages.length,0);
+  assert.equal(await bb.storage.kv.get('factory:OLD'),undefined);
+});
+
+test('isolated Desvio staging build registers only its non-dispatch CLI',async t=>{
+  // Opt-in staging on an empty install isolates startup to desvio-stage.
+  const optIn=createFakePluginHost({pluginId:"desvio-factory",settings:{allowFactoryStage:true}});
+  t.after(()=>optIn.harness.lifecycle.dispose());
+  await plugin(optIn.bb);
+  assert.equal((await optIn.harness.behavior.runCli(["report"])).stdout,"{}");
+  assert.equal((await optIn.harness.behavior.runCli(["list"])).exitCode,1);
+  assert.equal(await optIn.bb.storage.kv.get("agents-migrated"),undefined);
+  // Person-only guard refuses agent threads even when staging is enabled.
+  for(const cmd of ["rehearse","cutover","stage-legacy"]){
+    const denied=await optIn.harness.behavior.runCli([cmd],{threadId:"thr_agent"});
+    assert.notEqual(denied.exitCode,0);
+    assert.match(denied.stderr,/Only the person/);
+  }
+  // Existing staged data keeps startup isolated even if allowFactoryStage is off.
+  const staged=createFakePluginHost({pluginId:"desvio-factory"});
+  t.after(()=>staged.harness.lifecycle.dispose());
+  staged.bb.storage.database().exec("CREATE TABLE desvio_stage(kind TEXT NOT NULL, ordinal INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,ordinal))");
+  await plugin(staged.bb);
+  assert.equal((await staged.harness.behavior.runCli(["report"])).stdout,"{}");
+  assert.equal((await staged.harness.behavior.runCli(["stage-legacy"])).exitCode,1);
+  assert.equal(await staged.bb.storage.kv.get("agents-migrated"),undefined);
+});
+
+test('historical pending review under a final verdict cannot trigger a quota handoff',async t=>{
+  let lookups=0;
+  const agent={threadId:'thr_reviewer',role:'review1',providerId:'codex',taskKey:'TEST-1',createdAt:'',pr:7};
+  const reviews=['pending','approve'].map(verdict=>({role:'review1',threadId:agent.threadId,sha:'abc',at:'',verdict,covered:[]}));
+  const pr={number:7,taskKey:'TEST-1',url:'https://example.org/7',headSha:'abc',branch:'b',state:'open',isDraft:true,deep:false,readyRequested:false,openedAt:'',scans:[],reviews};
+  const {harness,spawns}=await fixture(t,false,{agents:[agent],prs:[pr]},routed({extra:{threads:{get:async()=>{lookups++;return makeThreadResponse({id:agent.threadId})}}}}));
+  await harness.behavior.emitThreadEvent('turn.failed',{...failure('rate-limit'),threadId:agent.threadId,requestId:'x',rateLimits:{kind:'subscription-window',status:'blocked',providerId:'codex',windows:[]}});
+  assert.equal(lookups,0);
+  assert.equal(spawns.length,0);
+});
+
+test('migration hold allows only existing requested changes reviewers on one exact head once',async t=>{
+  const SHA_B='b'.repeat(40);
+  const reviews=['review1','review2','security','shadow'].map(role=>({role,threadId:'thr_'+role,sha:SHA_A,verdict:role==='review2'?'approve':'changes',covered:[],at:''}));
+  const {spawns,messages,pass,stored,harness}=await watchOnce(t,{
+    pr:{number:7,headSha:SHA_A,deep:true,isDraft:true,reviews},
+    initial:{agents:['review1','security'].map(role=>({role,taskKey:'TEST-1',pr:7,threadId:'thr_'+role,providerId:'codex',createdAt:''}))},
+    live:{headRefOid:SHA_B},settings:{migrationHold:'TEST',migrationReview:'7:'+SHA_B}
+  });
+  assert.equal(spawns.length,0);
+  assert.deepEqual(messages.map(m=>m.threadId).sort(),['thr_review1','thr_security']);
+  await pass();
+  assert.equal(messages.length,2);
+  assert.equal((await stored()).reviews.filter(r=>r.sha===SHA_B).length,2);
+  assert.notEqual((await harness.behavior.runCli(['merge','TEST-1'])).exitCode,0);
+});
+
+test('clean desvio-factory install registers factory CLI and RPCs without migration marker', async t => {
+  const { bb, harness } = createFakePluginHost({ pluginId: 'desvio-factory' });
+  t.after(() => harness.lifecycle.dispose());
+  await bb.storage.kv.set('agents-migrated', true);
+  await plugin(bb);
+  const list = await harness.behavior.runCli(['list']);
+  assert.equal(list.exitCode, 0, list.stderr);
+  assert.match(list.stdout, /No factories/);
+  const rpc = await harness.behavior.callRpc('factories_list', null);
+  assert.deepEqual(rpc, { factories: [] });
+});
+
+test('deleting an imported factory clears staged records and allows recreating the prefix', async t => {
+  const { bb, harness } = createFakePluginHost({
+    pluginId: 'desvio-factory',
+    sdk: {
+      projects: { get: async () => ({ name: 'Old', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: null }] }) },
+      providers: { models: async () => ({ models: [] }) },
+      threads: { list: async () => [], get: async () => makeThreadResponse({ id: 'thr_old' }) },
+      plugins: {
+        callRpc: async ({ method }) => {
+          if (method === 'listProjects') return { projects: [] };
+          if (method === 'listLabels') return { labels: [] };
+          if (method === 'createProject') return { project: { id: 'tracker_new' } };
+          if (method === 'createLabel') return { label: { id: 'blocked_new' } };
+          if (method === 'listTasks') return { tasks: [] };
+          return {};
+        },
+      },
+    },
+  });
+  t.after(() => harness.lifecycle.dispose());
+  await bb.storage.kv.set('agents-migrated', true);
+  await bb.storage.kv.set('desvio-live-v1', true);
+  const db = bb.storage.database();
+  db.exec('CREATE TABLE desvio_stage(kind TEXT NOT NULL, ordinal INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,ordinal))');
+  const f = { prefix: 'OLD', name: 'Old', bbProjectId: 'proj_test', trackerProjectId: 'tracker', blockedLabelId: 'blocked', leadThreadId: 'thr_old', createdAt: '', archivedAt: null, agents: [], prs: [], plans: [], repo: null };
+  db.prepare('INSERT INTO desvio_stage VALUES(?,?,?)').run('factory_metadata', 0, JSON.stringify({ prefix: 'OLD', payload: JSON.stringify(f) }));
+  db.prepare('INSERT INTO desvio_stage VALUES(?,?,?)').run('factory_holdouts', 0, JSON.stringify({ prefix: 'OLD', position: 0, task_key: 'OLD-1', payload: JSON.stringify({ taskKey: 'OLD-1', scenarios: ['secret-scenario'] }) }));
+  await createFactoryStorage(bb.storage, v => v).write(f);
+  await plugin(bb);
+  await harness.behavior.callRpc('factory_delete', { prefix: 'OLD', deleteTasks: false, archiveThreads: false });
+  assert.equal(db.prepare("SELECT count(*) AS n FROM desvio_stage WHERE json_extract(data,'$.prefix')='OLD'").get().n, 0);
+  const status = await harness.behavior.runCli(['status', 'OLD']);
+  assert.notEqual(status.exitCode, 0);
+  const created = await harness.behavior.runCli(['create', '--prefix', 'OLD', '--project', 'proj_test', '--name', 'Again']);
+  assert.equal(created.exitCode, 0, created.stderr);
+});
+
+test('bb factory rafter scan refuses under migration hold instead of reporting success', async t => {
+  const { bb, harness } = await fixture(t, false, {
+    repo: 'owner/repo',
+    prs: [{ number: 7, url: 'https://example.org/7', taskKey: 'TEST-1', branch: 'build', headSha: SHA_A, isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '', reviews: [], scans: [] }],
+  }, {
+    settings: { migrationHold: 'TEST', rafterApiKey: 'dummy-key', rafterScans: true },
+  });
+  const res = await harness.behavior.runCli(['rafter', 'scan', 'TEST-1']);
+  assert.notEqual(res.exitCode, 0);
+  assert.match(res.stderr, /Migration hold/);
+  const stored = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.equal(stored.prs[0].scans.length, 0);
+});
+
+test('docs and skill reference desvio-factory instead of desvio for plugin config', async () => {
+  const fs = await import('node:fs');
+  const readme = fs.readFileSync(new URL('./README.md', import.meta.url), 'utf8');
+  const skill = fs.readFileSync(new URL('./skills/software-factory/SKILL.md', import.meta.url), 'utf8');
+  assert.match(readme, /plugin ID `desvio-factory`/);
+  assert.doesNotMatch(readme, /plugin ID `desvio`/);
+  assert.match(readme, /bb plugin config desvio-factory/);
+  assert.doesNotMatch(readme, /bb plugin config desvio(?![\w-])/);
+  assert.match(skill, /bb plugin config desvio-factory/);
+  assert.doesNotMatch(skill, /bb plugin config desvio(?![\w-])/);
+});
+
+test('mergePr refuses approvals recorded under migration hold until the watcher classifies the new head', async t => {
+  const FULL_A = 'a'.repeat(40);
+  const FULL_B = 'b'.repeat(40);
+  const ghCalls = [];
+  const result = await fixture(t, false, {
+    repo: 'owner/repo',
+    mergePolicy: 'when-green',
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+      { threadId: 'thr_security', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    ],
+    prs: [{
+      number: 7, url: 'https://example.org/7', taskKey: 'TEST-1', branch: 'build',
+      headSha: FULL_A, isDraft: false, state: 'open', deep: false, readyRequested: true,
+      openedAt: '2026-11-01T00:00:00.000Z', scans: [],
+      reviews: [
+        { role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'changes', covered: [], at: '' },
+        { role: 'security', threadId: 'thr_security', sha: FULL_A, verdict: 'changes', covered: [], at: '' },
+      ],
+    }],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_builder', environmentBranchName: 'build' }],
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId }),
+    },
+    hostRpc: async ({ method, input }) => {
+      if (method !== 'gh') throw new Error(`Unexpected host call: ${method}`);
+      ghCalls.push(input.args);
+      if (input.args[1] === 'list') {
+        return { code: 0, stdout: JSON.stringify([{ number: 7, url: 'https://example.org/7', title: 'Fix', headRefName: 'build', headRefOid: FULL_B, isDraft: false, additions: 5, deletions: 1, isCrossRepository: false }]), stderr: '' };
+      }
+      if (input.args[1] === 'view' && input.args.includes('headRefOid,state,isCrossRepository')) {
+        return { code: 0, stdout: JSON.stringify({ state: 'OPEN', isCrossRepository: false, headRefOid: FULL_B }), stderr: '' };
+      }
+      if (input.args[1] === 'view' && input.args.includes('files,changedFiles')) {
+        return { code: 0, stdout: JSON.stringify({ files: [{ path: 'src/auth/session.ts' }], changedFiles: 1 }), stderr: '' };
+      }
+      if (input.args[1] === 'view') {
+        return { code: 0, stdout: JSON.stringify({ state: 'OPEN', isDraft: false, headRefOid: FULL_B, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: greenChecks }), stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  const pass = async () => {
+    const service = result.harness.behavior.runService('pr-watch');
+    await new Promise(resolve => setTimeout(resolve, 80));
+    service.controller.abort();
+    await service.done;
+  };
+  await result.harness.behavior.setSettings({ prReviews: true, migrationHold: 'TEST', migrationReview: `7:${FULL_B}` });
+  await pass();
+  assert.equal((await result.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'review1', '--verdict', 'approve', '--pr', '7'], { threadId: 'thr_review1' })).exitCode, 0);
+  assert.equal((await result.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'approve', '--pr', '7'], { threadId: 'thr_security' })).exitCode, 0);
+  await result.harness.behavior.setSettings({ prReviews: true, migrationHold: '', migrationReview: '' });
+  const beforeWatch = await result.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(beforeWatch.exitCode, 0, 'merge must be refused while stored headSha lags GitHub head');
+  assert.match(beforeWatch.stderr, /hasn't processed the latest push/);
+  assert.equal(ghCalls.filter(args => args[1] === 'merge').length, 0);
+  await pass();
+  const afterWatch = await result.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(afterWatch.exitCode, 0, 'after classifying sensitive push, Reviewer 2 is required');
+  assert.match(afterWatch.stderr, /Reviewer 2/);
+  assert.equal(ghCalls.filter(args => args[1] === 'merge').length, 0);
+});
+
+test('desvio-stage cutover normalizes LAB hold, surfaces redacted diagnostics, keeps interrupted targets isolated, and honors live-first marker', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { FACTORY_MIGRATIONS } = await import('./factory-storage.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'desvio-cli-cutover-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'plugins', 'factory'), { recursive: true });
+  mkdirSync(join(dir, 'plugins', 'desvio'), { recursive: true });
+  const main = new DatabaseSync(join(dir, 'bb.db'));
+  main.exec("CREATE TABLE plugins(id,enabled); CREATE TABLE plugin_kv(plugin_id,key,value); CREATE TABLE plugin_schedules(plugin_id,name,cron,next_run_at,last_run_at,last_status); CREATE TABLE plugin_settings(plugin_id,key,value)");
+  main.exec("INSERT INTO plugins VALUES('factory',0),('desvio',1); INSERT INTO plugin_kv VALUES('factory','agents','{}'),('desvio','agents','{\"live\":true}'),('desvio','agents-migrated','true')");
+  main.close();
+  for (const [id, prefix] of [['factory', 'LAB'], ['desvio', 'SF']]) {
+    const src = new DatabaseSync(join(dir, 'plugins', id, 'data.db'));
+    for (const sql of FACTORY_MIGRATIONS) src.exec(sql);
+    src.prepare("INSERT INTO factory_metadata VALUES(?,?)").run(prefix, JSON.stringify({
+      prefix, name: prefix, bbProjectId: 'proj_' + prefix, trackerProjectId: 'tr_' + prefix, blockedLabelId: 'blk_' + prefix,
+      leadThreadId: 'lead_' + prefix, createdAt: '', archivedAt: null,
+    }));
+    if (id === 'factory') src.prepare("INSERT INTO factory_holdouts VALUES('LAB',0,'LAB-1',?)").run(JSON.stringify({
+      taskKey: 'LAB-1', writerThreadId: null, startedAt: '', scenarios: [{ id: 's1', title: 'S1', body: 'top-secret-holdout' }],
+    }));
+    src.close();
+  }
+  const host = createFakePluginHost({ pluginId: 'desvio-factory', settings: { allowFactoryStage: true, migrationHold: ' lab ' } });
+  t.after(() => host.harness.lifecycle.dispose());
+  Object.defineProperty(host.bb.server, 'experimental_dataDir', { value: dir });
+  await plugin(host.bb);
+  assert.equal((await host.harness.behavior.runCli(['stage-legacy'])).exitCode, 0);
+  // Stale factory source produces fixed redacted diagnostic on both rehearse and cutover without leaking private records.
+  const fEdit = new DatabaseSync(join(dir, 'plugins', 'factory', 'data.db'));
+  fEdit.prepare("UPDATE factory_holdouts SET payload=? WHERE prefix='LAB'").run(JSON.stringify({
+    taskKey: 'LAB-1', writerThreadId: null, startedAt: '', scenarios: [{ id: 's1', title: 'S1', body: 'changed-secret' }],
+  }));
+  fEdit.close();
+  for (const cmd of ['rehearse', 'cutover']) {
+    const stale = await host.harness.behavior.runCli([cmd]);
+    assert.notEqual(stale.exitCode, 0);
+    assert.match(stale.stderr, /Staged source changed\. Stop and stage again on a clean target/);
+    assert.doesNotMatch(stale.stderr, /top-secret-holdout|changed-secret/);
+  }
+  const fRestore = new DatabaseSync(join(dir, 'plugins', 'factory', 'data.db'));
+  fRestore.prepare("UPDATE factory_holdouts SET payload=? WHERE prefix='LAB'").run(JSON.stringify({
+    taskKey: 'LAB-1', writerThreadId: null, startedAt: '', scenarios: [{ id: 's1', title: 'S1', body: 'top-secret-holdout' }],
+  }));
+  fRestore.close();
+  // Padded lowercase " lab " passes the hold gate and surfaces the disabled-source error.
+  const enabledErr = await host.harness.behavior.runCli(['cutover']);
+  assert.notEqual(enabledErr.exitCode, 0);
+  assert.match(enabledErr.stderr, /Source must be installed and disabled/);
+  // Disable desvio, simulate a failed final marker write, then reload and verify isolation + unconditional refusal.
+  const main2 = new DatabaseSync(join(dir, 'bb.db'));
+  main2.exec("UPDATE plugins SET enabled=0");
+  main2.close();
+  const realSet = host.bb.storage.kv.set.bind(host.bb.storage.kv);
+  let failOnce = true;
+  host.bb.storage.kv.set = async (key, value) => {
+    if (key === 'desvio-live-v1' && failOnce) { failOnce = false; throw new Error('disk full: secret-detail'); }
+    return realSet(key, value);
+  };
+  const failed = await host.harness.behavior.runCli(['cutover']);
+  assert.notEqual(failed.exitCode, 0);
+  assert.match(failed.stderr, /Cutover state uncertain\. Stop and verify target before recovery/);
+  assert.doesNotMatch(failed.stderr, /secret-detail|rolled back/i);
+  assert.equal(await host.bb.storage.kv.get('desvio-live-v1'), undefined);
+  // Recreated host with allowFactoryStage off stays isolated in desvio-stage with no live RPCs.
+  const restartOff = createFakePluginHost({ pluginId: 'desvio-factory', settings: { allowFactoryStage: false } });
+  t.after(() => restartOff.harness.lifecycle.dispose());
+  Object.defineProperty(restartOff.bb, 'storage', { value: host.bb.storage });
+  Object.defineProperty(restartOff.bb.server, 'experimental_dataDir', { value: dir });
+  await plugin(restartOff.bb);
+  assert.equal((await restartOff.harness.behavior.runCli(['list'])).exitCode, 1);
+  await assert.rejects(restartOff.harness.behavior.callRpc('factories_list', null), /no rpc method/i);
+  // Recreated host with staging gate open refuses both cutover and rehearse unconditionally.
+  const restartRetry = createFakePluginHost({ pluginId: 'desvio-factory', settings: { allowFactoryStage: true, migrationHold: ' lab ' } });
+  t.after(() => restartRetry.harness.lifecycle.dispose());
+  Object.defineProperty(restartRetry.bb, 'storage', { value: host.bb.storage });
+  Object.defineProperty(restartRetry.bb.server, 'experimental_dataDir', { value: dir });
+  await plugin(restartRetry.bb);
+  for (const cmd of ['rehearse', 'cutover']) {
+    const retry = await restartRetry.harness.behavior.runCli([cmd]);
+    assert.notEqual(retry.exitCode, 0);
+    assert.match(retry.stderr, /Cutover state uncertain\. Stop and verify target before recovery/);
+  }
+  assert.equal(await host.bb.storage.kv.get('desvio-live-v1'), undefined);
+  // A persisted true marker takes the normal live path on restart even with old state present and sources unavailable.
+  await realSet('desvio-live-v1', true);
+  rmSync(dir, { recursive: true, force: true });
+  const liveRestart = createFakePluginHost({
+    pluginId: 'desvio-factory',
+    settings: { allowFactoryStage: true },
+    sdk: { projects: { get: async () => ({ name: 'Test', gitRemoteUrl: null, sources: [] }) }, providers: { models: async () => ({ models: [] }) }, threads: { list: async () => [] } },
+  });
+  t.after(() => liveRestart.harness.lifecycle.dispose());
+  Object.defineProperty(liveRestart.bb, 'storage', { value: host.bb.storage });
+  Object.defineProperty(liveRestart.bb.server, 'experimental_dataDir', { value: dir });
+  await plugin(liveRestart.bb);
+  assert.equal((await liveRestart.harness.behavior.runCli(['list'])).exitCode, 0);
+  const rpc = await liveRestart.harness.behavior.callRpc('factories_list', null);
+  assert.equal(rpc.factories.length, 2);
+});
+
+test('imported desvio-factory resolves prior-origin threads and recovers prior-origin agents', async t => {
+  const listedOrigins = [];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: 'desvio-factory',
+    sdk: {
+      projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: null }] }) },
+      providers: { models: async () => ({ models: [] }) },
+      threads: {
+        list: async ({ originPluginId }) => {
+          listedOrigins.push(originPluginId);
+          if (originPluginId === 'desvio-factory') return [];
+          if (originPluginId === 'desvio') return [
+            { id: 'thr_sf_builder', environmentBranchName: 'sf-branch' },
+            { id: 'thr_unrelated', environmentBranchName: 'other' },
+          ];
+          return [];
+        },
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: 'proj_test', originPluginId: threadId === 'thr_foreign' ? 'other-plugin' : 'desvio', providerId: 'codex' }),
+        getPluginMetadata: async ({ threadId, pluginId }) => {
+          if (threadId === 'thr_foreign') throw new Error('should not read metadata for foreign origin');
+          return pluginId === 'desvio' ? { factory: 'SF', taskKey: 'SF-1', role: 'build' } : null;
+        },
+      },
+      plugins: {
+        callRpc: async ({ method }) => {
+          if (method === 'listTasks') return { tasks: [{ id: 't1', key: 'SF-1', projectId: 'tracker', title: 'Imported', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' }] };
+          if (method === 'getTaskByKey') return { task: { id: 't1', key: 'SF-1', projectId: 'tracker', title: 'Imported', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' } };
+          return {};
+        },
+      },
+    },
+  });
+  t.after(() => harness.lifecycle.dispose());
+  await bb.storage.kv.set('agents-migrated', true);
+  await bb.storage.kv.set('desvio-live-v1', true);
+  await createFactoryStorage(bb.storage, v => v).write({
+    prefix: 'SF', name: 'Software Factory', bbProjectId: 'proj_test', trackerProjectId: 'tracker', blockedLabelId: 'blocked',
+    leadThreadId: 'thr_lead', createdAt: '', archivedAt: null, repo: 'owner/repo', prs: [], plans: [],
+    agents: [{ threadId: 'thr_sf_builder', role: 'build', taskKey: 'SF-1', providerId: 'codex', createdAt: '', pr: null }],
+  });
+  await plugin(bb);
+  const status = await harness.behavior.runCli(['status', 'SF']);
+  assert.equal(status.exitCode, 0, status.stderr);
+  assert.ok(listedOrigins.includes('desvio-factory') && listedOrigins.includes('desvio'));
+  const recovered = await harness.behavior.runCli(['recover-agent', 'SF-1', '--thread', 'thr_sf_recovered']);
+  assert.equal(recovered.exitCode, 0, recovered.stderr);
+  const foreign = await harness.behavior.runCli(['recover-agent', 'SF-1', '--thread', 'thr_foreign']);
+  assert.notEqual(foreign.exitCode, 0);
+});
+
+test('clean desvio-factory install can opt into staging and cutover after default pr-watch initializes trial zero', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { FACTORY_MIGRATIONS } = await import('./factory-storage.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'desvio-optin-after-watch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'plugins', 'factory'), { recursive: true });
+  mkdirSync(join(dir, 'plugins', 'desvio'), { recursive: true });
+  const main = new DatabaseSync(join(dir, 'bb.db'));
+  main.exec("CREATE TABLE plugins(id,enabled); CREATE TABLE plugin_kv(plugin_id,key,value); CREATE TABLE plugin_schedules(plugin_id,name,cron,next_run_at,last_run_at,last_status); CREATE TABLE plugin_settings(plugin_id,key,value)");
+  main.exec("INSERT INTO plugins VALUES('factory',0),('desvio',0); INSERT INTO plugin_kv VALUES('factory','agents','{}'),('desvio','agents','{\"live\":true}'),('desvio','agents-migrated','true')");
+  main.close();
+  for (const [id, prefix] of [['factory', 'LAB'], ['desvio', 'SF']]) {
+    const src = new DatabaseSync(join(dir, 'plugins', id, 'data.db'));
+    for (const sql of FACTORY_MIGRATIONS) src.exec(sql);
+    src.prepare("INSERT INTO factory_metadata VALUES(?,?)").run(prefix, JSON.stringify({ prefix, leadThreadId: 'lead_' + prefix }));
+    src.close();
+  }
+  // Default clean startup runs list and one pr-watch pass, initializing the empty trial 0 placeholder.
+  const fresh = createFakePluginHost({ pluginId: 'desvio-factory', settings: { prReviews: true } });
+  t.after(() => fresh.harness.lifecycle.dispose());
+  await fresh.bb.storage.kv.set('agents-migrated', true);
+  await plugin(fresh.bb);
+  assert.equal((await fresh.harness.behavior.runCli(['list'])).exitCode, 0);
+  const service = fresh.harness.behavior.runService('pr-watch');
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.deepEqual(fresh.bb.storage.database().prepare('SELECT id, payload FROM factory_trials').all(), [{ id: 0, payload: '{"comparisonThreadId":null}' }]);
+  // Operator opts into staging on the same database: stage-legacy, rehearse, and cutover all succeed.
+  const staged = createFakePluginHost({ pluginId: 'desvio-factory', settings: { allowFactoryStage: true, migrationHold: 'LAB' } });
+  t.after(() => staged.harness.lifecycle.dispose());
+  Object.defineProperty(staged.bb, 'storage', { value: fresh.bb.storage });
+  Object.defineProperty(staged.bb.server, 'experimental_dataDir', { value: dir });
+  await plugin(staged.bb);
+  assert.equal((await staged.harness.behavior.runCli(['stage-legacy'])).exitCode, 0);
+  const rehearsed = await staged.harness.behavior.runCli(['rehearse']);
+  assert.equal(rehearsed.exitCode, 0, rehearsed.stderr);
+  const cut = await staged.harness.behavior.runCli(['cutover']);
+  assert.equal(cut.exitCode, 0, cut.stderr);
+  assert.equal(await fresh.bb.storage.kv.get('desvio-live-v1'), true);
 });

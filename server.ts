@@ -1,3 +1,4 @@
+import { activate, clearStagedFactory, hasActiveFactories, hasStagingState, stageLegacy, stagedFactory, stagedReport } from "./migration";
 // bb-plugin-factory: a software factory of bb agent threads.
 //
 // A factory ties one bb project to one Tasks tracker project. Its Lead thread
@@ -2207,6 +2208,19 @@ export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     // Declared only until the old values are copied; see LEGACY_AGENT_SETTINGS.
     ...((agentsMigrated ? {} : LEGACY_AGENT_SETTINGS) as Record<never, never>),
+    migrationReview: {
+      type:"string", label:"Optional held review (PR number:full SHA)",default:"",
+      description:"Only re-request Reviewer 1 and Security from existing idle threads that requested changes on this open PR.",
+    },
+    migrationHold: {
+      type:"string", label:"Hold automatic maintenance for this factory prefix",default:"",
+      description:"Blocks background work and merges on the selected board while the restored records are checked. Clear to resume.",
+    },
+    allowFactoryStage: {
+      type: "boolean", label: "Allow one-time staging from disabled Factory",
+      description: "Permit bb factory stage-legacy to copy records into an isolated snapshot and transfer matching Rafter secrets. Does not start legacy workers.",
+      default: false,
+    },
     quotaPolicy: {
       type: "select", label: "Provider chain policy",
       options: ["off", "most_quota", "exhausted", "balanced", "save_quota", "critical_ops"], default: "off",
@@ -2313,6 +2327,94 @@ export default async function plugin(bb: BbPluginApi) {
       secret: true,
     },
   });
+  const imported = (await bb.storage.kv.get("desvio-live-v1")) === true;
+  const held = async (prefix:string) => (await settings.get()).migrationHold?.trim().toUpperCase() === prefix;
+  const startupDb = bb.storage.database();
+  const stagingMode = !imported && (
+    hasStagingState(startupDb) ||
+    ((await settings.get()).allowFactoryStage === true && !hasActiveFactories(startupDb))
+  );
+  if (bb.pluginId === "desvio-factory" && stagingMode) {
+    // This deployment only stages data. Return before registering ANY live
+    // services, RPCs, agent callbacks or scheduler. No activation flag.
+    const warnMigration = (detail: string) => bb.log.warn(detail);
+    const safeActivateError = /^(Staged source changed\. Stop and stage again on a clean target|Cutover state uncertain\. Stop and verify target before recovery|Source must be installed and disabled|Both sources must be disabled|unexpected source layout|missing roster|already live|no legacy snapshot|relationship mismatch|(?:already populated|schema mismatch|row count mismatch): factory_[a-z_]+|UNIQUE constraint failed: [a-z_., ]+)$/;
+    bb.cli.register(defineCli({
+      name:"desvio-stage",summary:"Verify disabled Factory snapshots without activating any factory",
+      commands:{
+        rehearse:cliCommand({summary:"Verify the merge in a rolled-back transaction",async run(_input, ctx){
+          if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
+          if(!(await settings.get()).allowFactoryStage)throw new PluginCliError("Migration gate closed",{code:"stage_off"});
+          const store=createFactoryStorage(bb.storage, value=>factorySchema.parse(value));
+          try {
+            await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv,true,warnMigration);
+          } catch(e) {
+            const msg=e instanceof Error?e.message:"";
+            throw new PluginCliError(safeActivateError.test(msg)?msg:"Rehearsal failed before activation",{code:"rehearse_failed"});
+          }
+          if(store.prefixes().length)throw Error("Rollback verification failed");
+          return {exitCode:0,stdout:"Trial merge passed; no active records retained."};
+        }}),
+        cutover:cliCommand({summary:"Combine disabled SF with the verified snapshot, then reload to start",async run(_input, ctx){
+          if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
+          const config = await settings.get();
+          if(!config.allowFactoryStage || config.migrationHold?.trim().toUpperCase()!=="LAB")throw new PluginCliError("Migration gate closed",{code:"stage_off"});
+          createFactoryStorage(bb.storage, value=>factorySchema.parse(value));
+          try {
+            await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv,false,warnMigration);
+          } catch(e) {
+            const msg=e instanceof Error?e.message:"";
+            throw new PluginCliError(safeActivateError.test(msg)?msg:"Import failed before activation",{code:"import_failed"});
+          }
+          return {exitCode:0,stdout:"Sources copied. Reload to activate."};
+        }}),
+        report:cliCommand({summary:"Staged row counts",async run(){
+          return {exitCode:0,stdout:JSON.stringify(stagedReport(bb.storage.database()))};
+        }}),
+        status:cliCommand({
+          summary:"Read-only staged evidence. No scenario contents, messages or credentials.",
+          positionals:[{name:"prefix",description:"Legacy prefix",required:true}],
+          async run(input){
+            const prefix=input.positionals.prefix.toUpperCase();
+            const result=factorySchema.safeParse(stagedFactory(bb.storage.database(),prefix));
+            if(!result.success)throw new PluginCliError("Snapshot missing or incompatible",{code:"bad_snapshot"});
+            const f=result.data;
+            const tasks=await listTasks(f);
+            const report={
+              active:false,paused:true,prefix,repo:f.repo,leadThreadId:f.leadThreadId,
+              mergePolicy:f.mergePolicy,trackerProjectId:f.trackerProjectId,bbProjectId:f.bbProjectId,
+              archived:f.archivedAt!==null,tracks:f.tracks,
+              agents:listedAgents(f).map(({threadId,taskKey,role})=>({threadId,taskKey,role})),
+              tasks:tasks.map(({key,status})=>({key,status})),
+              plans:f.plans.map(p=>({taskKey:p.taskKey,commentId:p.commentId,reviewedCommentId:p.reviewedCommentId,
+                answers:p.personQuestions.map(q=>({id:q.id,choice:q.answer?.choice}))})),
+              rounds:f.designRounds.map(r=>({taskKey:r.taskKey,round:r.round,outcome:r.outcome,findings:r.findings.length})),
+              holdouts:f.holdouts.map(h=>({taskKey:h.taskKey,total:h.scenarios.length})),
+              prs:f.prs.map(p=>({taskKey:p.taskKey,number:p.number,headSha:p.headSha,state:p.state,
+                qa:p.qa&&{verdict:p.qa.verdict,sha:p.qa.sha},
+                reviews:p.reviews.map(({role,sha,verdict})=>({role,sha,verdict}))})),
+            };
+            return {exitCode:0,stdout:JSON.stringify(report)};
+          },
+        }),
+        "stage-legacy":cliCommand({
+          summary:"Snapshot a disabled Factory into isolated storage (opt-in only)",
+          async run(_input, ctx){
+            if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
+            if(!(await settings.get()).allowFactoryStage)throw new PluginCliError("Staging is not enabled",{code:"stage_off"});
+            try{
+              return {exitCode:0,stdout:JSON.stringify(await stageLegacy(bb.storage.database(),bb.server.experimental_dataDir,settings,warnMigration))};
+            }catch(e){
+              const error=e as Error & {code?:string};
+              const known=["Source must be installed and disabled","Target setting conflict","Setting verification failed","Snapshot already exists","No legacy factories","Copy mismatch"];
+              throw new PluginCliError("Staging stopped: "+(known.includes(error.message)?error.message:(error.code??"check storage")),{code:"stage_failed"});
+            }
+          },
+        }),
+      },
+    }));
+    return;
+  }
   async function permissionMode(): Promise<"auto" | "accept-edits" | "full"> {
     const { agentPermissions } = await settings.get();
     return agentPermissions === "full" || agentPermissions === "accept-edits" ? agentPermissions : "auto";
@@ -2808,6 +2910,13 @@ export default async function plugin(bb: BbPluginApi) {
   // ----- Factory storage -----
 
   const factoryStorage = createFactoryStorage(bb.storage, (value) => migrateQaResults(factorySchema.parse(value)));
+  async function factoryThreads(factory:Factory) {
+    const live=await bb.sdk.threads.list({projectId:factory.bbProjectId,originPluginId:bb.pluginId,includeHidden:true,limit:500});
+    if(!imported) return live;
+    const ids=new Set(factory.agents.map(agent=>agent.threadId));
+    const prior=await bb.sdk.threads.list({projectId:factory.bbProjectId,originPluginId:factory.prefix==="SF"?"desvio":"factory",includeHidden:true,limit:500});
+    return live.concat(prior.filter(t=>ids.has(t.id)));
+  }
   async function listFactories(): Promise<Factory[]> {
     const factories: Factory[] = [];
     const prefixes = new Set([...(await bb.storage.kv.list(KEY_PREFIX)).map(key => key.slice(KEY_PREFIX.length)), ...factoryStorage.prefixes()]);
@@ -2888,7 +2997,7 @@ export default async function plugin(bb: BbPluginApi) {
     projectMode?: ProjectMode;
     initSpecs?: boolean;
   }): Promise<Factory> {
-    if ((await factoryStorage.read(args.prefix)) !== undefined) {
+    if ((!imported && stagedFactory(bb.storage.database(), args.prefix)) || (await factoryStorage.read(args.prefix)) !== undefined) {
       throw new PluginCliError(`Factory ${args.prefix} already exists.`, { code: "factory_exists" });
     }
     await bb.sdk.projects.get({ projectId: args.bbProjectId });
@@ -3016,6 +3125,7 @@ export default async function plugin(bb: BbPluginApi) {
     const previous = factoryLocks.get(factory.prefix) ?? Promise.resolve();
     await previous;
     await factoryStorage.remove(factory.prefix);
+    clearStagedFactory(bb.storage.database(), factory.prefix);
     await bb.storage.kv.delete(`lead-compaction:${factory.prefix}`).catch(() => undefined);
     indexFactory(factory.prefix, null);
     factoryLocks.delete(factory.prefix);
@@ -3516,7 +3626,7 @@ export default async function plugin(bb: BbPluginApi) {
    */
   async function continuingEnvironment(factory: Factory, taskKey: string, openPr: Pr): Promise<{ environmentId: string; threadId: string }> {
     const builders = factory.agents.filter((agent) => agent.role === "build" && agent.taskKey === taskKey).map((agent) => agent.threadId);
-    const listed = await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: bb.pluginId, includeHidden: true, limit: 500 });
+    const listed = await factoryThreads(factory);
     // In assignment order, so the last one is the newest Builder on the branch.
     const onBranch = builders
       .map((threadId) => listed.find((thread) => thread.id === threadId))
@@ -5107,6 +5217,7 @@ ${sections.join("\n\n---\n\n")}`;
   }
 
   async function startScan(prefix: string, repo: string, prNumber: number, phase: "open" | "ready"): Promise<string | null> {
+    if (await held(prefix)) return null;
     const factory = await findFactory(prefix);
     const pr = factory.prs.find((candidate) => candidate.number === prNumber);
     if (pr === undefined) return null;
@@ -5205,7 +5316,7 @@ ${sections.join("\n\n---\n\n")}`;
     }).parse(JSON.parse(await gh(hostId, ["pr", "view", String(number), "--repo", repo, "--json", "number,url,title,headRefName,headRefOid,isDraft,additions,deletions,isCrossRepository,state"])));
     if (gp.isCrossRepository || gp.state !== "OPEN") throw new PluginCliError("Only open PRs from this repository can be tracked for review.", { code: "invalid_pr" });
     // A caller cannot attach an unrelated branch or fork to a trusted builder.
-    const threads = await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: bb.pluginId, includeHidden: true, limit: 500 });
+    const threads = await factoryThreads(factory);
     const builders = new Set(factory.agents.filter((agent) => agent.role === "build" && agent.taskKey === taskKey).map((agent) => agent.threadId));
     if (!threads.some((thread) => builders.has(thread.id) && thread.environmentBranchName === gp.headRefName)) {
       throw new PluginCliError(`PR #${number} does not match a tracked builder branch for ${taskKey}.`, { code: "pr_task_mismatch" });
@@ -6088,6 +6199,7 @@ ${sections.join("\n\n---\n\n")}`;
    * the merge card, which waits a bounded time for it. Never throws: the card must not depend on it.
    */
   async function maybeAssessRisk(prefix: string, hostId: string, repo: string, prNumber: number): Promise<void> {
+    if (await held(prefix)) return;
     try {
       const factory = await findFactory(prefix);
       const pr = factory.prs.find((candidate) => candidate.number === prNumber);
@@ -6461,6 +6573,7 @@ ${sections.join("\n\n---\n\n")}`;
   }
 
   async function maybeOfferMergeCard(prefix: string, hostId: string, repo: string, prNumber: number): Promise<void> {
+    if (await held(prefix)) return;
     if (!(await settings.get()).mergeCards) return;
     // Fresh, so a PR announced earlier in this pass gets its card now.
     const factory = await findFactory(prefix);
@@ -6546,6 +6659,7 @@ ${sections.join("\n\n---\n\n")}`;
   }
 
   async function maybeMarkReady(factory: Factory, hostId: string, repo: string, pr: Pr): Promise<void> {
+    if (await held(factory.prefix)) return;
     if (!pr.isDraft || pr.readyRequested || pr.state !== "open") return;
     if (pr.scans.some((scan) => scan.status === "running")) return;
     const roles = requiredReviewRoles(pr);
@@ -6654,6 +6768,7 @@ ${sections.join("\n\n---\n\n")}`;
    * Draft is a signal, not a lock: someone can still mark the PR ready and merge it on GitHub.
    */
   async function maybeReturnToDraft(factory: Factory, hostId: string, repo: string, pr: Pr): Promise<boolean> {
+    if (await held(factory.prefix)) return false;
     if (pr.draftNotice !== null) await deliverDraftNotice(factory.prefix, hostId, repo, pr.number);
     if (!factory.evidenceContract || pr.isDraft || !pr.readyRequested) return false;
     const { shadowBlocks, shadowMode } = await settings.get();
@@ -6792,7 +6907,7 @@ ${sections.join("\n\n---\n\n")}`;
     if (factory.repo !== repo) factory = await mutateFactory(prefix, (current) => ((current.repo = repo), current));
 
     // Each builder's worktree branch identifies its task's PR.
-    const threads = (await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: bb.pluginId, includeHidden: true, limit: 500 })) as {
+    const threads = (await factoryThreads(factory)) as {
       id: string;
       environmentBranchName: string | null;
     }[];
@@ -6902,7 +7017,7 @@ ${sections.join("\n\n---\n\n")}`;
       prFailureStreaks.set(key, streak);
       // The error text isn't included: it can quote PR content, and the plugin log has it.
       if (streak === PR_FAILURE_ALERT_PASSES) {
-        await tellLead(factory, `[factory] Automatic handling of PR #${number} has failed ${streak} passes in a row, so its reviews and gates aren't moving. The factory keeps retrying. Tell the person: \`bb plugin logs desvio\` has the error.`);
+        await tellLead(factory, `[factory] Automatic handling of PR #${number} has failed ${streak} passes in a row, so its reviews and gates aren't moving. The factory keeps retrying. Tell the person: \`bb plugin logs desvio-factory\` has the error.`);
       }
     }
   }
@@ -6915,6 +7030,7 @@ ${sections.join("\n\n---\n\n")}`;
    */
   const roundsReporting = new Set<string>();
   async function maybeReportRound(factory: Factory, prNumber: number): Promise<void> {
+    if (await held(factory.prefix)) return;
     const key = `${factory.prefix}#${prNumber}`;
     // A verdict and the watcher can get here together; one report is enough.
     if (roundsReporting.has(key)) return;
@@ -7033,6 +7149,7 @@ ${sections.join("\n\n---\n\n")}`;
   async function mergePr(args: { taskKey: string; pr: number | null; threadId: string | null; expectedHead?: string; via?: "command" | "card" }): Promise<{ pr: Pr; sha: string }> {
     const task = await getTaskByKey(args.taskKey);
     const factory = await factoryForTaskKey(task.key);
+    if (await held(factory.prefix)) throw new PluginCliError("Migration hold: merging is paused.", {code:"migration_hold"});
     const isLead = args.threadId !== null && (args.threadId === factory.leadThreadId || factory.agents.some((agent) => agent.threadId === args.threadId && agent.role === "lead"));
     if (args.threadId !== null && !isLead) {
       throw new PluginCliError("Only the factory's Lead or the person can merge a pull request.", { code: "not_allowed_to_merge" });
@@ -7058,6 +7175,7 @@ ${sections.join("\n\n---\n\n")}`;
     const blockers = mergeBlockers(pr, view, shadowBlocks, shadowMode, await requiredChecks(hostId, repo, pr.number));
     // The watcher hasn't caught up, so what's stored for this PR is from before it closed.
     if (pr.state === "closed" && view.state === "OPEN") blockers.push("it was reopened and the factory hasn't caught up yet, so try again in a couple of minutes");
+    if (view.headRefOid !== pr.headSha) blockers.push("the factory hasn't processed the latest push yet, so try again in a couple of minutes");
     const qa = qaHold(factory, { ...pr, headSha: view.headRefOid });
     const reviewHint = blockers.length > 0 ? "For an approval on an older head, wait: once all required verdicts are approvals, the factory asks that reviewer to check the delta. A verdict recorded without that request stays on the older commit." : null;
     if (qa !== null) blockers.push(qa);
@@ -7177,6 +7295,46 @@ ${findings}`;
     if (endPrWatchWait !== null) endPrWatchWait();
     else prWatchWakeRequested = true;
   }
+  // Do not route held projects through the normal watcher (which can create
+  // workers, update GitHub and progress other tasks). Reuse only idle reviewers.
+  async function heldReviewPass(factory:Factory) {
+    const rule=(await settings.get()).migrationReview?.trim();
+    const match=rule?.match(/^(\d+):([a-f0-9]{40})$/);
+    if(!match) return;
+    const sha=match[2]!;
+    const pr=factory.prs.find(p=>p.number===Number(match[1]) && p.state==="open");
+    if(!pr || !factory.repo) return;
+    const roles=(["review1","security"] as const).filter(role=>{
+      const last=latestReview(pr,role);
+      return last?.verdict==="changes" && last.sha!==sha && !!last.threadId;
+    });
+    if(!roles.length) return;
+    const {hostId,repo}=await projectHost(factory);
+    if(repo!==factory.repo) return;
+    const remote=JSON.parse(await gh(hostId,["pr","view",String(pr.number),"--repo",repo,"--json","headRefOid,state,isCrossRepository"]));
+    if(remote.state!=="OPEN" || remote.isCrossRepository!==false || remote.headRefOid!==sha) return;
+    const task=await getTaskByKey(pr.taskKey);
+    if(task.status!=="in_review")return;
+    for(const role of roles){
+      const threadId=latestReview(pr,role)!.threadId!;
+      const thread=await bb.sdk.threads.get({threadId});
+      if(thread.status!=="idle" || thread.deletedAt!==null || thread.archivedAt!==null || thread.queuedMessageCount || thread.activeBackgroundAgentCount)continue;
+      if(!factory.agents.some(a=>a.threadId===threadId && a.role===role && a.pr===pr.number && a.taskKey===pr.taskKey))continue;
+      const claimed=await mutateFactory(factory.prefix,current=>{
+        const target=current.prs.find(p=>p.number===pr.number && p.state==="open");
+        if(!target)return false;
+        const last=latestReview(target,role);
+        if(last?.threadId!==threadId || last.verdict!=="changes" || last.sha===sha)return false;
+        // Keep the PR's last fully processed head until the normal watcher
+        // can classify the push. A verdict is attributed to its requested SHA.
+        target.reviews.push({role,threadId,sha,verdict:"pending",covered:[],at:new Date().toISOString()});
+        return true;
+      });
+      if(claimed && !await tellThread(threadId,reReviewMessage({role,taskKey:pr.taskKey,prNumber:pr.number,sha,findings:null,evidenceContract:factory.evidenceContract})))
+        bb.log.warn("Check held review delivery before retrying "+threadId);
+    }
+  }
+
   const PR_POLL_MS = 120_000;
   bb.background.service("pr-watch", {
     async start(signal) {
@@ -7187,12 +7345,13 @@ ${findings}`;
             if (factory.archivedAt !== null) continue;
             if ((await bb.storage.kv.get(`pr-watch-paused:${factory.prefix}`)) === true) continue;
             try {
-              await watchPrs(factory.prefix);
+              if(await held(factory.prefix))await heldReviewPass(factory);
+              else await watchPrs(factory.prefix);
             } catch (error) {
               bb.log.warn(`PR watch failed for ${factory.prefix}: ${String(error)}`);
             }
           }
-          await maybeCompareTrial().catch((error: unknown) => bb.log.warn(`trial comparison failed: ${String(error)}`));
+          if (!(await settings.get()).migrationHold) await maybeCompareTrial().catch((error: unknown) => bb.log.warn(`trial comparison failed: ${String(error)}`));
         }
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => {
@@ -7217,7 +7376,7 @@ ${findings}`;
     async start(signal) {
       while (!signal.aborted) {
         for (const factory of await listFactories().catch(() => [])) {
-          if (factory.archivedAt !== null) continue;
+          if (factory.archivedAt !== null || await held(factory.prefix)) continue;
           if (factory.explorations.some(explorationPending)) {
             await maintainExplorations(factory.prefix).catch((error: unknown) => bb.log.warn(`exploration watch failed for ${factory.prefix}: ${String(error)}`));
           }
@@ -7364,7 +7523,7 @@ ${findings}`;
       while (!signal.aborted) {
         cleanupWakeRequested = false;
         for (const factory of await listFactories().catch(() => [])) {
-          if (factory.archivedAt !== null || !factory.taskCleanupEnabled) continue;
+          if (factory.archivedAt !== null || !factory.taskCleanupEnabled || await held(factory.prefix)) continue;
           await cleanUpFinishedTasks(factory.prefix).catch((error: unknown) => bb.log.warn(`cleanup watch failed for ${factory.prefix}: ${String(error)}`));
         }
         await new Promise<void>((resolve) => {
@@ -7458,6 +7617,7 @@ ${findings}`;
   }
   bb.events.on("thread.idle", async ({ thread }) => {
     const entry = agentsByThread.get(thread.id);
+    if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.agent.role !== "lead") return;
     try {
       await maybeCompactLead(await findFactory(entry.factory.prefix), thread.id);
@@ -7470,6 +7630,7 @@ ${findings}`;
   // and a task comment of its that quotes one is flagged to the person, since the Builder reads those.
   bb.events.on("thread.idle", async ({ thread }) => {
     const entry = agentsByThread.get(thread.id);
+    if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.agent.role !== "qa" || entry.agent.relayFinal !== true || entry.agent.taskKey === null) return;
     const taskKey = entry.agent.taskKey;
     try {
@@ -7501,6 +7662,7 @@ ${findings}`;
   // A writer whose turn failed and won't be retried has ended too, though no idle event follows.
   bb.events.on("turn.failed", async (event) => {
     const entry = agentsByThread.get(event.threadId);
+    if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.agent.role !== "scenarios" || entry.agent.taskKey === null) return;
     const action = supervisorAction(event);
     if (action === "leave" || (action === "retry" && (await settings.get()).superviseAgents)) return;
@@ -7515,6 +7677,7 @@ ${findings}`;
   // A view that can't look the writer's thread up still shows whether it's at work.
   bb.events.on("thread.idle", async ({ thread }) => {
     const entry = agentsByThread.get(thread.id);
+    if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.agent.role !== "scenarios" || entry.agent.taskKey === null) return;
     const taskKey = entry.agent.taskKey;
     await mutateFactory(entry.factory.prefix, (current) => {
@@ -7527,6 +7690,7 @@ ${findings}`;
   // Suppressing routine review replies must not hide a reviewer that forgot its verdict.
   bb.events.on("thread.idle", async ({ thread }) => {
     const entry = agentsByThread.get(thread.id);
+    if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.factory.archivedAt !== null || entry.agent.pr === null || entry.agent.role === "shadow") return;
     if (!(PR_REVIEW_ROLES as readonly string[]).includes(entry.agent.role)) return;
     const factory = await findFactory(entry.factory.prefix);
@@ -7566,8 +7730,12 @@ ${findings}`;
     if (agent.role === "lead") return factory.leadThreadId === agent.threadId;
     if (!agent.taskKey) return false;
     if (agent.role === "plan" && !factory.plans.some(p => p.threadId === agent.threadId)) return false;
-    if (agent.pr !== null && !factory.prs.some(pr => pr.number === agent.pr && pr.state === "open" &&
-      pr.reviews.some(r => r.threadId === agent.threadId && r.verdict === "pending" && r.sha === pr.headSha))) return false;
+    if (agent.pr !== null) {
+      const pr=factory.prs.find(p=>p.number===agent.pr && p.state==="open");
+      if (!pr) return false;
+      const last=latestReview(pr, agent.role as PrReviewRole);
+      if (!last || last.threadId!==agent.threadId || last.verdict!=="pending" || last.sha!==pr.headSha) return false;
+    }
     return factory.agents.filter(a => a.role === agent.role && a.taskKey === agent.taskKey && a.pr === agent.pr).at(-1)?.threadId === agent.threadId;
   }
 
@@ -7632,6 +7800,7 @@ ${findings}`;
 
   bb.events.on("turn.failed", async event => {
     const entry = agentsByThread.get(event.threadId);
+    if (entry && await held(entry.factory.prefix)) return;
     if (!entry || event.rateLimits?.kind !== "subscription-window" || event.rateLimits.status !== "blocked" ||
         (event.errorInfo && event.errorInfo.category !== "rate-limit") ||
         !["lead", "build", "qa", "plan", "review1", "review2", "design", "security"].includes(entry.agent.role) ||
@@ -7651,6 +7820,7 @@ ${findings}`;
   // A manual stop leaves the thread idle, so it never reaches this handler.
   bb.events.on("turn.failed", async (event) => {
     const entry = agentsByThread.get(event.threadId);
+    if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.factory.archivedAt !== null) return;
     const policy = await settings.get();
     if (!policy.superviseAgents || (policy.quotaPolicy !== "off" && event.rateLimits?.kind === "subscription-window" &&
@@ -7895,11 +8065,13 @@ ${findings}`;
 
   bb.events.on("thread.idle", async ({ thread }) => {
     const entry = agentsByThread.get(thread.id);
+    if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined) return;
     await syncRuns(entry.factory.prefix, entry.agent).catch((error: unknown) => bb.log.warn(`run ledger could not read ${thread.id}: ${String(error)}`));
   });
   bb.events.on("turn.failed", async (event) => {
     const entry = agentsByThread.get(event.threadId);
+    if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined) return;
     await syncRuns(entry.factory.prefix, entry.agent, event.errorInfo?.category ?? "failed").catch((error: unknown) => bb.log.warn(`run ledger could not read ${event.threadId}: ${String(error)}`));
   });
@@ -7994,7 +8166,7 @@ ${findings}`;
     if (!(await settings.get()).nightlyChecks) return;
     const failed: string[] = [];
     for (const factory of await listFactories()) {
-      if (factory.archivedAt !== null) continue;
+      if (factory.archivedAt !== null || await held(factory.prefix)) continue;
       try {
         await nightlyCheck(factory);
       } catch (error) {
@@ -8297,7 +8469,7 @@ ${findings}`;
       while (!signal.aborted) {
         try {
           for (const factory of await listFactories()) {
-            if (factory.archivedAt !== null) continue;
+            if (factory.archivedAt !== null || await held(factory.prefix)) continue;
             const tasks = await listTasks(factory);
             const signature = tasks
               .map((task) => `${task.id}:${task.status}:${task.updatedAt}:${task.labelIds.join(",")}`)
@@ -8343,6 +8515,24 @@ ${findings}`;
       name: "factory",
       summary: "Run a software factory: a Lead agent, specialist agents, and a task board",
       commands: {
+        "stage-legacy": cliCommand({
+          summary: "Stage the disabled upstream Factory in isolation (requires opt-in)",
+          async run(_input, ctx) {
+            if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
+            if (bb.pluginId !== "desvio" || !(await settings.get()).allowFactoryStage)
+              throw new PluginCliError("One-time staging is not enabled.", {code:"stage_off"});
+            try {
+              const counts=await stageLegacy(bb.storage.database(),bb.server.experimental_dataDir,settings,(detail)=>bb.log.warn(detail));
+              return {exitCode:0,stdout:JSON.stringify({active:false,counts})};
+            } catch (error) {
+              const name = error instanceof Error ? error.name : "Error";
+              const code = (error as {code?:string})?.code;
+              const safe = ["Source must be installed and disabled","Target setting conflict","Setting verification failed","Snapshot already exists","No legacy factories","Copy mismatch"];
+              const message = error instanceof Error && safe.includes(error.message) ? error.message : name + " " + (code ?? "");
+              throw new PluginCliError("Legacy staging stopped: " + message,{code:"stage_failed"});
+            }
+          },
+        }),
         list: cliCommand({
           summary: "List factories",
           options: { json },
@@ -8642,8 +8832,14 @@ ${findings}`;
             const task = await getTaskByKey(input.positionals.task);
             const factory = await factoryForTaskKey(task.key);
             const thread = await bb.sdk.threads.get({ threadId: input.options.thread });
-            const meta = z.object({ factory: z.string(), role: z.enum(WORKER_ROLE_IDS), taskKey: z.string(), pr: z.number().optional() }).parse(await bb.sdk.threads.getPluginMetadata({ threadId: thread.id }));
-            if (thread.projectId !== factory.bbProjectId || thread.originPluginId !== bb.pluginId || meta.factory !== factory.prefix || meta.taskKey !== task.key) {
+            const allowedOrigin = thread.originPluginId === bb.pluginId || (imported && thread.originPluginId === (factory.prefix === "SF" ? "desvio" : "factory"));
+            if (thread.projectId !== factory.bbProjectId || !allowedOrigin || thread.originPluginId === null) {
+              throw new PluginCliError("Thread does not belong to this Factory task.", { code: "wrong_factory_thread" });
+            }
+            const meta = z.object({ factory: z.string(), role: z.enum(WORKER_ROLE_IDS), taskKey: z.string(), pr: z.number().optional() }).parse(
+              await bb.sdk.threads.getPluginMetadata({ threadId: thread.id, pluginId: thread.originPluginId }),
+            );
+            if (meta.factory !== factory.prefix || meta.taskKey !== task.key) {
               throw new PluginCliError("Thread does not belong to this Factory task.", { code: "wrong_factory_thread" });
             }
             await mutateFactory(factory.prefix, current => {
@@ -9611,6 +9807,7 @@ ${findings}`;
           async run(input) {
             const task = await getTaskByKey(input.positionals.task);
             const factory = await factoryForTaskKey(task.key);
+            if (await held(factory.prefix)) throw new PluginCliError("Migration hold: Rafter scans are paused.", { code: "migration_hold" });
             const pr = latestPr(factory, task.key);
             if (pr === null || pr.state !== "open") {
               throw new PluginCliError(`${task.key} has no open pull request the factory is tracking.`, { code: "no_pr" });
@@ -9658,8 +9855,17 @@ ${findings}`;
           options: { json },
           async run(input) {
             let factory: Factory;
+            let staged = false;
             if (input.positionals.factory !== undefined) {
-              factory = await findFactory(input.positionals.factory);
+              const prefix=input.positionals.factory.trim().toUpperCase();
+              const active=await factoryStorage.read(prefix);
+              const snapshot=active || imported ? undefined : stagedFactory(bb.storage.database(),prefix);
+              if (snapshot) {
+                staged=true;
+                const validated=factorySchema.safeParse(snapshot);
+                if (!validated.success) throw new PluginCliError("Staged record incompatible; no action taken.",{code:"bad_snapshot"});
+                factory=migrateQaResults(validated.data);
+              } else factory=active ?? await findFactory(prefix);
             } else {
               const all = (await listFactories()).filter((candidate) => candidate.archivedAt === null);
               if (all.length !== 1 || all[0] === undefined) {
@@ -9675,10 +9881,17 @@ ${findings}`;
               .map((task) => toBoardTask(factory, task));
             if (input.options.json) {
               // The Scenario writer's thread holds the scenarios, so it's left out where agents look.
-              const value = { factory: await summarize(factory), agents: listedAgents(factory), tasks };
+              const value = { factory: await summarize(factory), agents: listedAgents(factory), tasks,
+                ...(staged ? { migration: {
+                  active:false, paused:true, counts:stagedReport(bb.storage.database()),
+                  prs:factory.prs.map(p=>({number:p.number, state:p.state, taskKey:p.taskKey, headSha:p.headSha,
+                    qa:p.qa, reviews:p.reviews.map(r=>({role:r.role,sha:r.sha,verdict:r.verdict}))})),
+                } } : {}) };
               return { exitCode: 0, stdout: JSON.stringify(value) };
             }
-            const listed = (await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: bb.pluginId, includeHidden: true, limit: 500 })) as {
+            if (staged) return {exitCode:0,stdout:"STAGED · PAUSED · read-only · " + factory.prefix + " · Lead " + factory.leadThreadId + "\n" +
+              tasks.map(t=>t.key + " " + t.status).join("\n") + "\nUse --json to verify records. No watches or dispatch."};
+            const listed = (await factoryThreads(factory)) as {
               id: string;
               environmentBranchName: string | null;
             }[];
