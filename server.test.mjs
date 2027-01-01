@@ -10102,6 +10102,92 @@ test('SF-27 permanent billing/auth/permission/policy errors are never retried an
   }
 });
 
+test('SF-27 permanent error on superseded, closed-PR, archived, or deleted threads never blocks or escalates', async t => {
+  // Superseded builder thread.
+  {
+    const sent = [];
+    const blocked = [];
+    const { bb, harness } = await fixture(t, false, {
+      agents: [
+        { threadId: 'thr_old_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '2027-01-01T00:00:00.000Z', pr: null },
+        { threadId: 'thr_new_builder', role: 'build', taskKey: 'TEST-1', providerId: 'claude-code', createdAt: '2027-01-01T00:01:00.000Z', pr: null },
+      ],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return { task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_stale', 'Error: 401 Unauthorized')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_old_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Error: 401 Unauthorized',
+    });
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.length, 0);
+    assert.equal(await bb.storage.kv.get('startup-retry:thr_old_builder'), undefined);
+
+    // Deferred escalation for a superseded thread is cancelled on board-watch without blocking or messaging Lead.
+    await bb.storage.kv.set('startup-retry:thr_old_builder', {
+      threadId: 'thr_old_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_stale', originalRequestId: 'req_stale', attempts: 0, errorText: 'Error: 401 Unauthorized',
+      permanentCategory: 'auth', sendAt: null, status: 'permanent', sentAt: null, recoveryNotedAt: null, escalatedAt: null, note: null,
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.length, 0);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_old_builder')).status, 'cancelled');
+  }
+
+  // Reviewer on closed PR and archived/deleted current builder thread.
+  for (const scenario of ['closed-pr', 'archived', 'deleted']) {
+    const sent = [];
+    const blocked = [];
+    const isClosed = scenario === 'closed-pr';
+    const threadId = isClosed ? 'thr_rev_closed' : 'thr_builder';
+    const { bb, harness } = await fixture(t, false, isClosed ? {
+      agents: [{ threadId, role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 5 }],
+      prs: [{
+        number: 5, taskKey: 'TEST-1', url: 'https://github.com/owner/repo/pull/5', headSha: 'abc1234', state: 'closed', isDraft: false, readyRequested: false,
+        openedAt: '', closedAt: '2027-01-01T00:00:00.000Z', deep: false, branch: 'feat', scans: [], overlapNotified: [],
+        reviews: [{ role: 'review1', threadId, sha: 'abc1234', verdict: 'pending', covered: [], at: '' }],
+      }],
+    } : {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return { task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId: id }) => makeThreadResponse({
+          id, status: 'idle', environmentId: 'env_builder', providerId: 'codex',
+          archivedAt: scenario === 'archived' ? Date.now() : null,
+          deletedAt: scenario === 'deleted' ? Date.now() : null,
+        }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_skip', 'insufficient quota')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: threadId, status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'insufficient quota',
+    });
+    assert.equal(blocked.length, 0, `${scenario} must not block task`);
+    assert.equal(sent.length, 0, `${scenario} must not notify Lead`);
+    assert.equal(await bb.storage.kv.get(`startup-retry:${threadId}`), undefined, `${scenario} must not record permanent failure`);
+  }
+});
+
 test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without leaking holdouts or spamming stalls', async t => {
   // Scenarios: retried, writerEndedAt withheld while waiting, recovery hides thread ID, exhaustion does not block and hides thread ID.
   {

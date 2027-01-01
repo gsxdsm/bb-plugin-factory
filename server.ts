@@ -8360,14 +8360,30 @@ ${findings}`;
         if (existing.status === "waiting") return "retry-pending";
         if (existing.status === "handed-off") return "handed-off";
         if (existing.status === "permanent") {
-          if (existing.escalatedAt === null) await deliverStartupEscalation(factory, agent, existing);
+          if (existing.escalatedAt === null && isRetryableAssignment(factory, agent)) {
+            const currentThread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+            if (currentThread !== null && currentThread.status === "idle" && currentThread.archivedAt === null && currentThread.deletedAt === null) {
+              await deliverStartupEscalation(factory, agent, existing);
+            }
+          }
           return "permanent";
         }
         if (existing.status === "escalated") {
-          if (existing.escalatedAt === null) await deliverStartupEscalation(factory, agent, existing);
+          if (existing.escalatedAt === null && isRetryableAssignment(factory, agent)) {
+            const currentThread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+            if (currentThread !== null && currentThread.status === "idle" && currentThread.archivedAt === null && currentThread.deletedAt === null) {
+              await deliverStartupEscalation(factory, agent, existing);
+            }
+          }
           return "escalated";
         }
         if (existing.status === "sent" || existing.status === "cancelled" || existing.status === "recovered") return "normal";
+      }
+
+      if (!isRetryableAssignment(factory, agent)) return "normal";
+      const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+      if (thread === null || thread.status !== "idle" || thread.archivedAt !== null || thread.deletedAt !== null) {
+        return "normal";
       }
 
       if (classification.kind === "permanent") {
@@ -8394,11 +8410,7 @@ ${findings}`;
         return "permanent";
       }
 
-      const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
-      if (thread === null || thread.status !== "idle" || thread.archivedAt !== null || thread.deletedAt !== null || thread.activeBackgroundAgentCount) {
-        return "normal";
-      }
-      if (!isRetryableAssignment(factory, agent)) return "normal";
+      if (thread.activeBackgroundAgentCount) return "normal";
       const queue = await bb.sdk.threads.queuedMessages.list({ threadId }).catch(() => null);
       if (queue === null || queue.length > 0) return "normal";
       if (await hasProviderRetryDecision(threadId, requestId)) return "normal";
@@ -8492,6 +8504,16 @@ ${findings}`;
           return;
         }
         if ((record.status === "escalated" || record.status === "permanent") && record.escalatedAt === null) {
+          if (!isRetryableAssignment(factory, agent)) {
+            await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
+            return;
+          }
+          const currentThread = await bb.sdk.threads.get({ threadId: record.threadId }).catch(() => null);
+          if (currentThread === null) return;
+          if (currentThread.archivedAt !== null || currentThread.deletedAt !== null) {
+            await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
+            return;
+          }
           await deliverStartupEscalation(factory, agent, record);
           return;
         }
