@@ -2081,6 +2081,239 @@ export function supervisorAction(
   return event.attemptNumber <= 1 ? "retry" : "escalate";
 }
 
+// ----- Provider startup / connection errors reported as completed turns -----
+
+export const MAX_STARTUP_RETRIES = 2;
+export const STARTUP_RETRY_WAIT_MS = 15_000;
+export const STARTUP_RETRY_SECOND_WAIT_MS = 30_000;
+const STARTUP_RETRY_MAX_TEXT = 500;
+const STARTUP_RETRY_KV_PREFIX = "startup-retry:";
+const STARTUP_RETRY_EVENT_LIMIT = 50;
+const NON_WORK_ITEM_TYPES = new Set(["userMessage", "agentMessage"]);
+const HANDOFF_ROLES = ["lead", "build", "qa", "plan", "review1", "review2", "design", "security"] as const;
+
+export type PermanentReplyCategory = "billing" | "auth" | "permission" | "policy";
+export type CompletedErrorClassification =
+  | { kind: "retryable"; errorText: string }
+  | { kind: "permanent"; category: PermanentReplyCategory; errorText: string };
+
+const ERROR_REPLY_PREFIX = "(?:(?:error|provider error|api error|internal error|executor error|request failed|upstream error):\\s*)?";
+const STARTUP_WRAPPER_PREFIX = "(?:failed to (?:construct executor|initialize (?:session|executor|client|agent|provider)|start (?:session|executor|agent|provider)|resume session):\\s*)?";
+const PERMANENT_HTTP_PREFIX = "(?:(?:http\\s+)?(?:401|402|403)(?::|\\s+)\\s*)?";
+const PERMANENT_REPLY_TAIL = "(?::\\s*[\\w ./:@-]+)?\\.?$";
+
+const PERMANENT_REPLY_PATTERNS: readonly [PermanentReplyCategory, RegExp][] = [
+  [
+    "billing",
+    new RegExp(
+      `^${ERROR_REPLY_PREFIX}${STARTUP_WRAPPER_PREFIX}${PERMANENT_HTTP_PREFIX}(?:insufficient quota|quota exceeded|exceeded your current quota|billing (?:hard limit|limit|error|issue|required|disabled|inactive|not active)(?: reached)?|payment required|(?:your )?credit balance (?:is )?too low(?: to access [\\w .-]+)?|out of credits|insufficient (?:credits|funds|balance)|account (?:has )?no credits|(?:http\\s+)?402)${PERMANENT_REPLY_TAIL}`,
+      "i",
+    ),
+  ],
+  [
+    "auth",
+    new RegExp(
+      `^${ERROR_REPLY_PREFIX}${STARTUP_WRAPPER_PREFIX}${PERMANENT_HTTP_PREFIX}(?:unauthorized|unauthenticated|authentication (?:failed|required|error)|auth(?:entication)? token (?:expired|invalid|revoked|missing)|invalid (?:api[_ ]?key|credentials|token|auth)(?:\\.\\s*please (?:run \\/login|check [\\w .-]+))?|api[_ ]?key (?:invalid|expired|revoked|missing|not found|required)|(?:not|no longer) (?:logged in(?:\\s*[·:-]\\s*please run \\/login)?|signed in|authenticated)|(?:login|sign[- ]?in|re-?authenticate|re-?auth) required|oauth (?:error|failed|token expired|invalid)|(?:http\\s+)?401)${PERMANENT_REPLY_TAIL}`,
+      "i",
+    ),
+  ],
+  [
+    "permission",
+    new RegExp(
+      `^${ERROR_REPLY_PREFIX}${STARTUP_WRAPPER_PREFIX}${PERMANENT_HTTP_PREFIX}(?:permission denied|forbidden|access denied|insufficient permissions?|not authorized(?: to (?:access|use|call|run) [\\w./:-]+)?|(?:http\\s+)?403)${PERMANENT_REPLY_TAIL}`,
+      "i",
+    ),
+  ],
+  [
+    "policy",
+    new RegExp(
+      `^${ERROR_REPLY_PREFIX}${STARTUP_WRAPPER_PREFIX}${PERMANENT_HTTP_PREFIX}(?:policy violation|(?:content|safety|usage) policy(?: violation)?|blocked by (?:content |safety |usage |organization )?policy|violat(?:es|ed) (?:our |the )?(?:content |safety |usage )?policy|terms of service violation|account (?:suspended|banned|disabled)|request blocked(?: by (?:policy|safety|content filter))?)${PERMANENT_REPLY_TAIL}`,
+      "i",
+    ),
+  ],
+];
+
+const TRANSPORT_ERROR_CLAUSE = [
+  "net/http:\\s*TLS handshake timeout",
+  "tls handshake timeout",
+  "tls:\\s*handshake failure",
+  "ssl handshake (?:failed|timeout|timed out)",
+  "connection refused",
+  "connection reset(?: by peer)?",
+  "connection closed(?: unexpectedly)?",
+  "connection aborted",
+  "connection timed out",
+  "connect(?:ion)? error",
+  "upstream connect error(?: or disconnect/reset before headers)?",
+  "server closed the connection(?: unexpectedly)?",
+  "stream disconnected(?: before completion)?",
+  "unexpected eof",
+  "socket hang up",
+  "broken pipe",
+  "read:\\s*connection reset by peer",
+  "write:\\s*broken pipe",
+  "i/o timeout",
+  "context deadline exceeded",
+  "request timed out",
+  "timeout awaiting response headers",
+  "no such host",
+  "temporary failure in name resolution",
+  "network (?:is )?unreachable",
+  "network error",
+  "fetch failed",
+  "econnrefused",
+  "econnreset",
+  "etimedout",
+  "enotfound",
+  "epipe",
+  "ehostunreach",
+  "enetunreach",
+  "http\\s+502(?:\\s+bad gateway)?",
+  "502\\s+bad gateway",
+  "http\\s+503(?:\\s+service unavailable)?",
+  "503\\s+service unavailable",
+  "http\\s+504(?:\\s+gateway timeout)?",
+  "504\\s+gateway timeout",
+  "bad gateway",
+  "service unavailable",
+  "gateway timeout",
+  "failed to connect(?: to [A-Za-z0-9._:/-]+)?",
+  "model list (?:request )?(?:failed|timed out)",
+].join("|");
+
+const RETRYABLE_REPLY_PATTERNS: readonly RegExp[] = [
+  // Exact Antigravity/ACP executor lookup failure seen when model listing times out on resume.
+  new RegExp(`^${ERROR_REPLY_PREFIX}failed to construct executor:\\s+unknown model key\\s+[A-Za-z0-9._:/-]+:\\s+model not found\\.?$`, "i"),
+  new RegExp(
+    `^${ERROR_REPLY_PREFIX}failed to (?:construct executor|initialize (?:session|executor|client|agent|provider)|start (?:session|executor|agent|provider)|resume session):\\s+(?:(?:Get|Post|Put|Delete)\\s+"https?://[^\\s"]+":\\s+)?(?:dial tcp\\s+[^\\s:]+(?::\\d+)?:\\s+)?(?:${TRANSPORT_ERROR_CLAUSE})\\.?$`,
+    "i",
+  ),
+  new RegExp(
+    `^${ERROR_REPLY_PREFIX}failed to (?:fetch|load|list|get) models?(?::\\s+(?:(?:Get|Post|Put|Delete)\\s+"https?://[^\\s"]+":\\s+)?(?:dial tcp\\s+[^\\s:]+(?::\\d+)?:\\s+)?(?:${TRANSPORT_ERROR_CLAUSE}))?\\.?$`,
+    "i",
+  ),
+  new RegExp(
+    `^${ERROR_REPLY_PREFIX}(?:(?:Get|Post|Put|Delete)\\s+"https?://[^\\s"]+":\\s+)?(?:dial tcp\\s+[^\\s:]+(?::\\d+)?:\\s+)?(?:${TRANSPORT_ERROR_CLAUSE})\\.?$`,
+    "i",
+  ),
+];
+
+/**
+ * Classifies a completed turn's entire reply narrowly.
+ * Permanent errors (billing, sign-in, permission, policy) are checked first so they are never retried.
+ * Multi-line text, markdown quotes, or prose wrapping an error always return null.
+ */
+export function classifyCompletedErrorReply(text: string | null | undefined): CompletedErrorClassification | null {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  if (trimmed === "" || trimmed.length > STARTUP_RETRY_MAX_TEXT || /[\r\n]/.test(trimmed)) return null;
+  if (/^[>#`*_\[]|^-\s/.test(trimmed)) return null;
+  for (const [category, pattern] of PERMANENT_REPLY_PATTERNS) {
+    if (pattern.test(trimmed)) return { kind: "permanent", category, errorText: trimmed };
+  }
+  for (const pattern of RETRYABLE_REPLY_PATTERNS) {
+    if (pattern.test(trimmed)) return { kind: "retryable", errorText: trimmed };
+  }
+  return null;
+}
+
+const startupRetryRecordSchema = z.object({
+  threadId: z.string(),
+  prefix: z.string(),
+  taskKey: z.string().nullable(),
+  role: z.enum(ROLE_IDS),
+  pr: z.number().nullable(),
+  requestId: z.string(),
+  originalRequestId: z.string(),
+  attempts: z.number().int().min(0).max(MAX_STARTUP_RETRIES),
+  errorText: z.string(),
+  permanentCategory: z.enum(["billing", "auth", "permission", "policy"]).nullable().default(null),
+  sendAt: z.number().nullable(),
+  status: z.enum(["waiting", "sent", "recovered", "handed-off", "escalated", "permanent", "cancelled"]),
+  sentAt: z.number().nullable().default(null),
+  recoveryNotedAt: z.string().nullable().default(null),
+  escalatedAt: z.string().nullable().default(null),
+  note: z.string().nullable().default(null),
+});
+export type StartupRetryRecord = z.infer<typeof startupRetryRecordSchema>;
+
+export type IdleTurnEvent = { type: string; data: unknown };
+const idleTurnRequestSchema = z.object({
+  requestId: z.string(),
+  input: z.array(z.record(z.string(), z.unknown())).min(1).optional(),
+});
+
+/**
+ * Inspects a thread's latest turn events (newest first) to verify whether the latest turn completed
+ * cleanly with zero work and its entire reply matched a provider startup/connection or permanent error.
+ */
+export function analyzeIdleTurn(
+  events: readonly IdleTurnEvent[],
+  lastAssistantText: string | null | undefined,
+):
+  | { kind: "error"; requestId: string; hasInput: boolean; classification: CompletedErrorClassification }
+  | { kind: "completed"; requestId: string }
+  | { kind: "interrupted"; requestId: string }
+  | null {
+  let completedStatus: "completed" | "failed" | "interrupted" | null = null;
+  let didWork = false;
+  const agentMessageIds = new Set<string>();
+  let completedAgentText: string | null = null;
+  let requestId: string | null = null;
+  let hasInput = false;
+
+  for (const event of events) {
+    if (completedStatus === null) {
+      if (event.type === "client/turn/requested" || event.type === "turn/started") return null;
+      if (event.type === "turn/completed") {
+        const parsed = turnCompletedData.safeParse(event.data);
+        if (!parsed.success) return null;
+        completedStatus = parsed.data.status;
+      }
+      continue;
+    }
+    if (event.type === "turn/completed") return null;
+    if (event.type === "client/turn/requested") {
+      const parsed = idleTurnRequestSchema.safeParse(event.data);
+      if (!parsed.success) return null;
+      requestId = parsed.data.requestId;
+      hasInput = parsed.data.input !== undefined && parsed.data.input.length > 0;
+      break;
+    }
+    if (event.type === "item/started" || event.type === "item/completed") {
+      const data = typeof event.data === "object" && event.data !== null ? (event.data as Record<string, unknown>) : {};
+      const item = typeof data.item === "object" && data.item !== null ? (data.item as Record<string, unknown>) : null;
+      const itemType = typeof item?.type === "string" ? item.type : null;
+      if (itemType === null || !NON_WORK_ITEM_TYPES.has(itemType)) {
+        didWork = true;
+      } else if (itemType === "agentMessage") {
+        const id = typeof item?.id === "string" ? item.id : null;
+        if (id !== null) agentMessageIds.add(id);
+        else agentMessageIds.add(`anon-${agentMessageIds.size}`);
+        if (event.type === "item/completed" && typeof item?.text === "string") {
+          if (completedAgentText === null) completedAgentText = item.text;
+          else if (completedAgentText.trim() !== item.text.trim()) didWork = true;
+        }
+      }
+    }
+  }
+
+  if (completedStatus === null || requestId === null) return null;
+  if (completedStatus === "interrupted") return { kind: "interrupted", requestId };
+  if (completedStatus !== "completed") return null;
+  if (didWork || agentMessageIds.size > 1) return { kind: "completed", requestId };
+
+  const replyText = completedAgentText ?? lastAssistantText ?? null;
+  const fallbackTrimmed = typeof lastAssistantText === "string" ? lastAssistantText.trim() : "";
+  const itemTrimmed = typeof completedAgentText === "string" ? completedAgentText.trim() : "";
+  if (itemTrimmed !== "" && fallbackTrimmed !== "" && itemTrimmed !== fallbackTrimmed) {
+    return { kind: "completed", requestId };
+  }
+  const classification = classifyCompletedErrorReply(replyText);
+  if (classification === null) return { kind: "completed", requestId };
+  return { kind: "error", requestId, hasInput, classification };
+}
+
 /** One page of a project's unarchived threads, and how many hidden quiet agents a factory remembers. */
 const QUIET_THREAD_PAGE = 500;
 const QUIET_DISMISSED_KEPT = 50;
@@ -3215,6 +3448,11 @@ export default async function plugin(bb: BbPluginApi) {
     await factoryStorage.remove(factory.prefix);
     clearStagedFactory(bb.storage.database(), factory.prefix);
     await bb.storage.kv.delete(`lead-compaction:${factory.prefix}`).catch(() => undefined);
+    for (const [threadId, record] of startupRetryCache) {
+      if (record.prefix !== factory.prefix) continue;
+      startupRetryCache.delete(threadId);
+      await bb.storage.kv.delete(startupRetryKey(threadId)).catch(() => undefined);
+    }
     indexFactory(factory.prefix, null);
     factoryLocks.delete(factory.prefix);
     signatures.delete(factory.prefix);
@@ -4458,7 +4696,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (ended && (round.outcomeNotifiedAt !== null || round.outcome === "superseded" || round.outcome === "accepted")) continue;
       for (const entry of round.lenses) {
-        if (entry.findingsCommentId !== null || entry.quietNotifiedAt !== null || !(await threadDone(entry.threadId))) continue;
+        if (entry.findingsCommentId !== null || entry.quietNotifiedAt !== null || startupRetrySuppressesIdle(entry.threadId) || !(await threadDone(entry.threadId))) continue;
         const told = await tellLead(factory, `[factory] The ${DESIGN_LENS_LABELS[entry.lens]} design reviewer of ${round.taskKey} (${entry.threadId}) finished without recording findings, so the plan's design review can't finish. Ask it to record them with \`bb thread tell ${entry.threadId}\`, or the person can accept the plan as it is with \`bb factory design-accept ${round.taskKey} --reason "<why>"\`.`);
         if (told) await updateDesignRound(prefix, round.taskKey, round.round, (target) => { target.lenses.find((candidate) => candidate.threadId === entry.threadId)!.quietNotifiedAt = new Date().toISOString(); });
       }
@@ -7740,11 +7978,500 @@ ${findings}`;
       leadCompacting.delete(threadId);
     }
   }
-  bb.events.on("thread.idle", async ({ thread }) => {
+  // ----- Recovery for provider startup/connection errors reported as completed turns -----
+
+  const startupRetryKey = (threadId: string) => `${STARTUP_RETRY_KV_PREFIX}${threadId}`;
+  const startupRetryCache = new Map<string, StartupRetryRecord>();
+  const startupRetryLocks = new Map<string, Promise<unknown>>();
+  function withStartupRetryLock<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
+    const next = (startupRetryLocks.get(threadId) ?? Promise.resolve()).catch(() => {}).then(fn);
+    startupRetryLocks.set(threadId, next);
+    return next.finally(() => {
+      if (startupRetryLocks.get(threadId) === next) startupRetryLocks.delete(threadId);
+    });
+  }
+  async function loadStartupRetries(): Promise<void> {
+    const keys = await bb.storage.kv.list(STARTUP_RETRY_KV_PREFIX).catch(() => [] as string[]);
+    for (const key of keys) {
+      const parsed = startupRetryRecordSchema.safeParse(await bb.storage.kv.get(key));
+      if (parsed.success) startupRetryCache.set(parsed.data.threadId, parsed.data);
+    }
+  }
+  await loadStartupRetries();
+
+  async function saveStartupRetry(record: StartupRetryRecord): Promise<void> {
+    startupRetryCache.set(record.threadId, record);
+    await bb.storage.kv.set(startupRetryKey(record.threadId), record);
+  }
+  function startupRetrySuppressesIdle(threadId: string): boolean {
+    const status = startupRetryCache.get(threadId)?.status;
+    return status === "waiting" || status === "sent" || status === "escalated" || status === "permanent" || status === "handed-off";
+  }
+
+  function isRetryableAssignment(factory: Factory, agent: Agent): boolean {
+    if (factory.archivedAt !== null) return false;
+    if (agent.role === "lead") return factory.leadThreadId === agent.threadId;
+    if (!agent.taskKey) return false;
+    if (agent.role === "designreview") {
+      return factory.designRounds.some((round) => round.outcome === null && round.lenses.some((lens) => lens.threadId === agent.threadId && lens.findingsCommentId === null));
+    }
+    if (agent.role === "scenarios") {
+      const set = factory.holdouts.find((entry) => entry.taskKey === agent.taskKey);
+      return set !== undefined && set.writerThreadId === agent.threadId && set.version === 0;
+    }
+    if (agent.role === "risk") {
+      const pr = factory.prs.find((candidate) => candidate.number === agent.pr && candidate.state === "open");
+      return pr !== undefined && pr.risk?.threadId === agent.threadId && pr.risk.sha === pr.headSha && pr.risk.review === null;
+    }
+    if (agent.role === "explore") {
+      return factory.explorations.some((entry) => entry.threadId === agent.threadId && entry.reportCommentId === null && entry.abandonedAt === null);
+    }
+    return currentAssignment(factory, agent);
+  }
+
+  async function hasProviderRetryDecision(threadId: string, requestId: string): Promise<boolean> {
+    try {
+      const result = await bb.sdk.plugins.callRpc({
+        pluginId: "provider-retry",
+        method: "decision.get",
+        input: { threadId },
+        outputSchema: decisionSchema,
+      });
+      return result?.requestId === requestId && result.decision.kind === "retry";
+    } catch {
+      return false;
+    }
+  }
+
+  async function markScenarioWriterEnded(prefix: string, taskKey: string, threadId: string): Promise<void> {
+    await mutateFactory(prefix, (current) => {
+      const set = current.holdouts.find((candidate) => candidate.taskKey === taskKey);
+      if (set !== undefined && set.writerThreadId === threadId && set.writerEndedAt === null) {
+        set.writerEndedAt = new Date().toISOString();
+      }
+    }).catch((error: unknown) => bb.log.warn(`could not record that Scenario writer ${threadId} ended: ${String(error)}`));
+    bb.realtime.publish(BOARD_CHANGED, { prefix });
+  }
+
+  async function suppressRoleStallSignals(factory: Factory, agent: Agent): Promise<void> {
+    if (agent.role === "scenarios" && agent.taskKey !== null) {
+      await markScenarioWriterEnded(factory.prefix, agent.taskKey, agent.threadId);
+    } else if (agent.role === "designreview" && agent.taskKey !== null) {
+      const round = factory.designRounds.find((candidate) => candidate.taskKey === agent.taskKey && candidate.outcome === null && candidate.lenses.some((lens) => lens.threadId === agent.threadId));
+      if (round !== undefined) {
+        await updateDesignRound(factory.prefix, round.taskKey, round.round, (target) => {
+          const lens = target.lenses.find((candidate) => candidate.threadId === agent.threadId);
+          if (lens !== undefined && lens.quietNotifiedAt === null) lens.quietNotifiedAt = new Date().toISOString();
+        }).catch(() => undefined);
+      }
+    } else if (agent.pr !== null && agent.role !== "shadow" && (PR_REVIEW_ROLES as readonly string[]).includes(agent.role)) {
+      const pr = factory.prs.find((candidate) => candidate.number === agent.pr && candidate.state === "open");
+      if (pr !== undefined) await bb.storage.kv.set(`review-stall:${agent.threadId}`, pr.headSha).catch(() => undefined);
+    }
+  }
+
+  async function deliverStartupEscalation(factory: Factory, agent: Agent, record: StartupRetryRecord): Promise<void> {
+    if (record.escalatedAt !== null) return;
+    await suppressRoleStallSignals(factory, agent);
+    const shortError = asSentence(record.errorText, 240);
+    const who = `${ROLES[agent.role].label}${agent.taskKey === null ? "" : ` for ${agent.taskKey}`}${agent.role === "scenarios" ? "" : ` (\`${agent.threadId}\`)`}`;
+    const tried = record.status === "permanent"
+      ? `a ${record.permanentCategory ?? "permanent"} error (not retried)`
+      : `a provider startup/connection error (${record.attempts} automatic ${record.attempts === 1 ? "retry" : "retries"} failed${record.note ? `; ${record.note}` : ""})`;
+    if (agent.role === "lead" || agent.taskKey === null) {
+      bb.log.warn(`startup recovery: ${who} hit ${tried}: ${shortError}`);
+      await notifyPageAction({
+        title: `${factory.prefix}: ${ROLES[agent.role].label} stopped`,
+        body: `${who} hit ${tried}: ${shortError}`,
+        threadId: null,
+      }, false);
+      await saveStartupRetry({ ...record, escalatedAt: new Date().toISOString() });
+      return;
+    }
+    if (agent.role === "scenarios") {
+      const told = await tellLead(
+        factory,
+        `[factory] ${who} hit ${tried}: ${shortError}. Without holdout scenarios, QA can still pass ${agent.taskKey}. Assigning QA again starts a new writer.`,
+      );
+      if (told) await saveStartupRetry({ ...record, escalatedAt: new Date().toISOString() });
+      return;
+    }
+    if (agent.role === "risk" || agent.role === "shadow") {
+      const extra = agent.role === "risk"
+        ? ` The merge summary for PR #${agent.pr} will settle without its rating.`
+        : "";
+      const told = await tellLead(factory, `[factory] ${who} hit ${tried}: ${shortError}.${extra}`);
+      if (told) await saveStartupRetry({ ...record, escalatedAt: new Date().toISOString() });
+      return;
+    }
+    try {
+      await setBlocked(agent.taskKey, true, `${who} hit ${tried}: ${shortError}`);
+    } catch (error) {
+      bb.log.warn(`startup recovery could not block ${agent.taskKey}: ${String(error)}`);
+    }
+    const reviewer = agent.pr !== null && (PR_REVIEW_ROLES as readonly string[]).includes(agent.role);
+    const next = reviewer
+      ? `Replace it with \`bb factory assign ${agent.taskKey} --role ${agent.role} --pr ${agent.pr}\`, or ask the person`
+      : agent.role === "designreview"
+        ? `Ask the Planner to mark the plan ready again, or ask the person`
+        : `Retry it with \`bb thread retry ${agent.threadId}\`, reassign the task, or ask the person`;
+    const told = await tellLead(factory, `[factory] ${who} hit ${tried}: ${shortError}. ${agent.taskKey} is marked Blocked. ${next}.`);
+    if (told) await saveStartupRetry({ ...record, escalatedAt: new Date().toISOString() });
+  }
+
+  async function tryStartupHandoff(factory: Factory, agent: Agent, record: StartupRetryRecord): Promise<{ ok: true; successorId: string; providerId: string } | { ok: false; reason: string }> {
+    if (!(HANDOFF_ROLES as readonly string[]).includes(agent.role)) {
+      return { ok: false, reason: "handoff not allowed for this role" };
+    }
+    if ((await settings.get()).quotaPolicy === "off") {
+      return { ok: false, reason: "handoff off (quotaPolicy=off)" };
+    }
+    const { threadId } = agent;
+    if (await bb.storage.kv.get("handoff:" + threadId) === record.requestId) {
+      return { ok: false, reason: "handoff already attempted for this turn" };
+    }
+    const old = await bb.sdk.threads.get({ threadId });
+    if (old.status !== "idle" || old.archivedAt !== null || old.deletedAt !== null || old.activeBackgroundAgentCount ||
+        old.providerId !== agent.providerId || !old.environmentId) {
+      return { ok: false, reason: "thread not eligible for handoff" };
+    }
+    const { hostId } = await bb.sdk.environments.get({ environmentId: old.environmentId });
+    const tried = [...(agent.triedProviders ?? []), agent.providerId];
+    let execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel };
+    try {
+      execution = await resolveHandoffExecution(factory, agent, hostId, tried);
+    } catch (error) {
+      return { ok: false, reason: asSentence(String(error), 160) };
+    }
+    const queue = await bb.sdk.threads.queuedMessages.list({ threadId });
+    if (queue.length > 0) return { ok: false, reason: "thread has queued messages" };
+    if (await hasProviderRetryDecision(threadId, record.requestId)) return { ok: false, reason: "BB retry pending" };
+    const [latest] = await bb.sdk.threads.events.list({ threadId, types: ["client/turn/requested"], order: "desc", limit: "1" });
+    if (z.object({ requestId: z.string() }).safeParse(latest?.data).data?.requestId !== record.requestId) {
+      return { ok: false, reason: "thread moved on to a newer request" };
+    }
+    const current = await findFactory(factory.prefix);
+    if (!currentAssignment(current, agent)) return { ok: false, reason: "assignment changed" };
+    await bb.storage.kv.set("handoff:" + threadId, record.requestId);
+    const shortError = asSentence(record.errorText, 240);
+    const spawned = await spawnHandoffSuccessor({
+      factory: current,
+      agent,
+      old,
+      execution,
+      tried,
+      reason: `repeated provider startup/connection errors (${shortError})`,
+      leadMessage: (successorId, providerId) =>
+        `[factory] ${agent.taskKey} ${agent.role} hit a provider startup/connection error (${shortError}) across ${record.attempts} automatic retries and was handed off to ${providerId} in ${successorId}. Do not retry ${threadId}.`,
+    });
+    if (agent.taskKey !== null) {
+      const task = await getTaskByKey(agent.taskKey).catch(() => null);
+      if (task !== null) {
+        await comment(
+          task.id,
+          `**Automatic recovery:** ${ROLES[agent.role].label} (\`${threadId}\`) hit a provider startup/connection error (\`${shortError}\`); after ${record.attempts} automatic retries it was handed off to ${spawned.providerId} (\`${spawned.successorId}\`).`,
+        ).catch(() => undefined);
+      }
+    }
+    return { ok: true, ...spawned };
+  }
+
+  async function noteStartupRecovery(factory: Factory, agent: Agent, record: StartupRetryRecord): Promise<void> {
+    if (record.recoveryNotedAt !== null) return;
+    const notedAt = new Date().toISOString();
+    await saveStartupRetry({ ...record, status: "recovered", sendAt: null, recoveryNotedAt: notedAt });
+    const shortError = asSentence(record.errorText, 240);
+    const retryCount = `${record.attempts} of ${MAX_STARTUP_RETRIES} ${record.attempts === 1 ? "retry" : "retries"}`;
+    bb.log.info(`startup recovery succeeded for ${ROLES[agent.role].label} ${agent.threadId} (${retryCount})`);
+    if (agent.taskKey === null) return;
+    const task = await getTaskByKey(agent.taskKey).catch(() => null);
+    if (task === null) return;
+    const who = agent.role === "scenarios" ? "Scenario writer" : `${ROLES[agent.role].label} (\`${agent.threadId}\`)`;
+    await comment(
+      task.id,
+      `**Automatic recovery:** ${who} hit a provider startup/connection error (\`${shortError}\`); the factory resent the message (${retryCount}) and it completed.`,
+    ).catch((error: unknown) => bb.log.warn(`could not note startup recovery on ${agent.taskKey}: ${String(error)}`));
+  }
+
+  type IdleStartupOutcome = "normal" | "recovered" | "retry-pending" | "handed-off" | "escalated" | "permanent";
+  async function checkIdleStartupError(
+    entry: { factory: Factory; agent: Agent },
+    threadId: string,
+    lastAssistantText: string | null | undefined,
+  ): Promise<IdleStartupOutcome> {
+    const quick = classifyCompletedErrorReply(lastAssistantText);
+    const cached = startupRetryCache.get(threadId);
+    if (quick === null && cached?.status !== "sent" && cached?.status !== "waiting") return "normal";
+    return withStartupRetryLock(threadId, async () => {
+      const factory = await findFactory(entry.factory.prefix).catch(() => null);
+      if (factory === null || factory.archivedAt !== null || await held(factory.prefix)) return "normal";
+      const agent = factory.agents.find((candidate) => candidate.threadId === threadId) ?? entry.agent;
+      const existing = startupRetryCache.get(threadId) ?? null;
+      const events = await bb.sdk.threads.events.list({
+        threadId,
+        types: ["client/turn/requested", "turn/started", "turn/completed", "item/started", "item/completed"],
+        order: "desc",
+        limit: String(STARTUP_RETRY_EVENT_LIMIT),
+      }).catch(() => null);
+      if (events === null) return "normal";
+      const analysis = analyzeIdleTurn(events, lastAssistantText);
+      if (analysis === null) return "normal";
+
+      if (analysis.kind === "interrupted") {
+        if (existing?.status === "waiting" || existing?.status === "sent") {
+          await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
+        }
+        return "normal";
+      }
+
+      if (analysis.kind === "completed") {
+        if (existing?.status === "sent" && analysis.requestId !== existing.requestId) {
+          await noteStartupRecovery(factory, agent, existing);
+          return "recovered";
+        }
+        if (existing?.status === "waiting" && analysis.requestId !== existing.requestId) {
+          await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
+        }
+        return "normal";
+      }
+
+      const { requestId, hasInput, classification } = analysis;
+      if (existing !== null && existing.requestId === requestId) {
+        if (existing.status === "waiting") return "retry-pending";
+        if (existing.status === "handed-off") return "handed-off";
+        if (existing.status === "permanent") {
+          if (existing.escalatedAt === null) await deliverStartupEscalation(factory, agent, existing);
+          return "permanent";
+        }
+        if (existing.status === "escalated") {
+          if (existing.escalatedAt === null) await deliverStartupEscalation(factory, agent, existing);
+          return "escalated";
+        }
+        if (existing.status === "sent" || existing.status === "cancelled" || existing.status === "recovered") return "normal";
+      }
+
+      if (classification.kind === "permanent") {
+        const record: StartupRetryRecord = {
+          threadId,
+          prefix: factory.prefix,
+          taskKey: agent.taskKey,
+          role: agent.role,
+          pr: agent.pr,
+          requestId,
+          originalRequestId: requestId,
+          attempts: 0,
+          errorText: classification.errorText,
+          permanentCategory: classification.category,
+          sendAt: null,
+          status: "permanent",
+          sentAt: null,
+          recoveryNotedAt: null,
+          escalatedAt: null,
+          note: null,
+        };
+        await saveStartupRetry(record);
+        await deliverStartupEscalation(factory, agent, record);
+        return "permanent";
+      }
+
+      const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+      if (thread === null || thread.status !== "idle" || thread.archivedAt !== null || thread.deletedAt !== null || thread.activeBackgroundAgentCount) {
+        return "normal";
+      }
+      if (!isRetryableAssignment(factory, agent)) return "normal";
+      const queue = await bb.sdk.threads.queuedMessages.list({ threadId }).catch(() => null);
+      if (queue === null || queue.length > 0) return "normal";
+      if (await hasProviderRetryDecision(threadId, requestId)) return "normal";
+
+      const isContinuation = existing !== null && existing.status === "sent" && existing.requestId !== requestId;
+      const priorAttempts = isContinuation ? existing.attempts : 0;
+      const originalRequestId = isContinuation ? existing.originalRequestId : requestId;
+
+      if (priorAttempts < MAX_STARTUP_RETRIES && hasInput) {
+        const attempt = priorAttempts + 1;
+        const waitMs = attempt === 1 ? STARTUP_RETRY_WAIT_MS : STARTUP_RETRY_SECOND_WAIT_MS;
+        await saveStartupRetry({
+          threadId,
+          prefix: factory.prefix,
+          taskKey: agent.taskKey,
+          role: agent.role,
+          pr: agent.pr,
+          requestId,
+          originalRequestId,
+          attempts: attempt,
+          errorText: classification.errorText,
+          permanentCategory: null,
+          sendAt: Date.now() + waitMs,
+          status: "waiting",
+          sentAt: null,
+          recoveryNotedAt: null,
+          escalatedAt: null,
+          note: null,
+        });
+        bb.log.info(`startup recovery: scheduled retry ${attempt}/${MAX_STARTUP_RETRIES} for ${ROLES[agent.role].label} ${threadId} in ${Math.round(waitMs / 1000)}s (${asSentence(classification.errorText, 160)})`);
+        return "retry-pending";
+      }
+
+      const exhausted: StartupRetryRecord = {
+        threadId,
+        prefix: factory.prefix,
+        taskKey: agent.taskKey,
+        role: agent.role,
+        pr: agent.pr,
+        requestId,
+        originalRequestId,
+        attempts: priorAttempts,
+        errorText: classification.errorText,
+        permanentCategory: null,
+        sendAt: null,
+        status: "escalated",
+        sentAt: null,
+        recoveryNotedAt: null,
+        escalatedAt: null,
+        note: hasInput ? null : "original request input unavailable",
+      };
+      if (hasInput) {
+        try {
+          const handoff = await tryStartupHandoff(factory, agent, exhausted);
+          if (handoff.ok) {
+            await saveStartupRetry({ ...exhausted, status: "handed-off", escalatedAt: new Date().toISOString(), note: `handed off to ${handoff.providerId}` });
+            return "handed-off";
+          }
+          exhausted.note = handoff.reason;
+        } catch (error) {
+          exhausted.note = `handoff failed: ${asSentence(String(error), 160)}`;
+          bb.log.warn(`startup recovery handoff failed for ${threadId}: ${String(error)}`);
+        }
+      }
+      await saveStartupRetry(exhausted);
+      await deliverStartupEscalation(factory, agent, exhausted);
+      return "escalated";
+    });
+  }
+
+  async function processStartupRetries(): Promise<void> {
+    const due = [...startupRetryCache.values()].filter(
+      (record) =>
+        (record.status === "waiting" && record.sendAt !== null && Date.now() >= record.sendAt) ||
+        ((record.status === "escalated" || record.status === "permanent") && record.escalatedAt === null),
+    );
+    for (const candidate of due) {
+      try {
+        await withStartupRetryLock(candidate.threadId, async () => {
+        const record = startupRetryCache.get(candidate.threadId);
+        if (record === undefined) return;
+        const factory = await findFactory(record.prefix).catch(() => null);
+        if (factory === null || factory.archivedAt !== null) {
+          await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
+          return;
+        }
+        if (await held(factory.prefix)) return;
+        const agent = factory.agents.find((entry) => entry.threadId === record.threadId);
+        if (agent === undefined) {
+          await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
+          return;
+        }
+        if ((record.status === "escalated" || record.status === "permanent") && record.escalatedAt === null) {
+          await deliverStartupEscalation(factory, agent, record);
+          return;
+        }
+        if (record.status !== "waiting" || record.sendAt === null || Date.now() < record.sendAt) return;
+        if (!isRetryableAssignment(factory, agent)) {
+          await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
+          return;
+        }
+        const thread = await bb.sdk.threads.get({ threadId: record.threadId }).catch(() => null);
+        if (thread === null) return;
+        if (thread.status !== "idle" || thread.archivedAt !== null || thread.deletedAt !== null || thread.activeBackgroundAgentCount) {
+          await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
+          return;
+        }
+        const queue = await bb.sdk.threads.queuedMessages.list({ threadId: record.threadId }).catch(() => null);
+        if (queue === null) return;
+        if (queue.length > 0) {
+          await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
+          return;
+        }
+        if (await hasProviderRetryDecision(record.threadId, record.requestId)) {
+          await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
+          return;
+        }
+        const latestEvents = await bb.sdk.threads.events.list({
+          threadId: record.threadId,
+          types: ["client/turn/requested"],
+          order: "desc",
+          limit: "1",
+        }).catch(() => null);
+        if (latestEvents === null) return;
+        const [latest] = latestEvents;
+        const parsed = idleTurnRequestSchema.safeParse(latest?.data);
+        if (!parsed.success || parsed.data.requestId !== record.requestId || !parsed.data.input || parsed.data.input.length === 0) {
+          await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
+          return;
+        }
+        // Persist before dispatch so a restart mid-send never repeats the retry.
+        await saveStartupRetry({ ...record, status: "sent", sendAt: null, sentAt: Date.now() });
+        try {
+          await bb.sdk.threads.send({
+            threadId: record.threadId,
+            mode: "queue-if-active",
+            input: parsed.data.input as Parameters<typeof bb.sdk.threads.send>[0]["input"],
+            originPluginId: bb.pluginId,
+          });
+          bb.log.info(`startup recovery: sent retry ${record.attempts}/${MAX_STARTUP_RETRIES} to ${ROLES[agent.role].label} ${record.threadId}`);
+        } catch (error) {
+          bb.log.warn(`startup recovery could not resend to ${record.threadId}: ${String(error)}`);
+          const [after] = await bb.sdk.threads.events.list({
+            threadId: record.threadId,
+            types: ["client/turn/requested"],
+            order: "desc",
+            limit: "1",
+          }).catch(() => []);
+          const afterId = z.object({ requestId: z.string() }).safeParse(after?.data).data?.requestId;
+          const afterQueue = await bb.sdk.threads.queuedMessages.list({ threadId: record.threadId }).catch(() => []);
+          if (afterId === record.requestId && afterQueue.length === 0) {
+            const failed: StartupRetryRecord = { ...record, status: "escalated", sendAt: null, escalatedAt: null, note: `resend failed: ${asSentence(String(error), 160)}` };
+            await saveStartupRetry(failed);
+            await deliverStartupEscalation(factory, agent, failed);
+          }
+        }
+        });
+      } catch (error) {
+        bb.log.warn(`startup recovery pass failed for ${candidate.threadId}: ${String(error)}`);
+      }
+    }
+  }
+
+  bb.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
+    const entry = agentsByThread.get(thread.id);
+    if (entry && await held(entry.factory.prefix)) return;
+    if (entry === undefined) return;
+    try {
+      await checkIdleStartupError(entry, thread.id, lastAssistantText);
+    } catch (error) {
+      bb.log.warn(`startup recovery check failed for ${thread.id}: ${String(error)}`);
+    }
+  });
+
+  bb.events.on("turn.failed", async (event) => {
+    const existing = startupRetryCache.get(event.threadId);
+    if (existing !== undefined && (existing.status === "waiting" || existing.status === "sent")) {
+      await withStartupRetryLock(event.threadId, async () => {
+        const current = startupRetryCache.get(event.threadId);
+        if (current !== undefined && (current.status === "waiting" || current.status === "sent")) {
+          await saveStartupRetry({ ...current, status: "cancelled", sendAt: null });
+        }
+      });
+    }
+  });
+
+  bb.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
     const entry = agentsByThread.get(thread.id);
     if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.agent.role !== "lead") return;
     try {
+      const outcome = await checkIdleStartupError(entry, thread.id, lastAssistantText);
+      if (outcome !== "normal" && outcome !== "recovered") return;
       await maybeCompactLead(await findFactory(entry.factory.prefix), thread.id);
     } catch (error) {
       bb.log.warn(`could not check the context of Lead ${thread.id}: ${String(error)}`);
@@ -7753,12 +8480,14 @@ ${findings}`;
 
   // QA under holdouts reports through here: its final message reaches the Lead unless it quotes a scenario,
   // and a task comment of its that quotes one is flagged to the person, since the Builder reads those.
-  bb.events.on("thread.idle", async ({ thread }) => {
+  bb.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
     const entry = agentsByThread.get(thread.id);
     if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.agent.role !== "qa" || entry.agent.relayFinal !== true || entry.agent.taskKey === null) return;
     const taskKey = entry.agent.taskKey;
     try {
+      const outcome = await checkIdleStartupError(entry, thread.id, lastAssistantText);
+      if (outcome !== "normal" && outcome !== "recovered") return;
       const factory = await findFactory(entry.factory.prefix);
       const scenarios = factory.holdouts.find((candidate) => candidate.taskKey === taskKey)?.scenarios ?? [];
       const output = ((await outputOf(thread.id)) ?? "").trim();
@@ -7800,24 +8529,23 @@ ${findings}`;
   });
 
   // A view that can't look the writer's thread up still shows whether it's at work.
-  bb.events.on("thread.idle", async ({ thread }) => {
+  bb.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
     const entry = agentsByThread.get(thread.id);
     if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.agent.role !== "scenarios" || entry.agent.taskKey === null) return;
-    const taskKey = entry.agent.taskKey;
-    await mutateFactory(entry.factory.prefix, (current) => {
-      const set = current.holdouts.find((candidate) => candidate.taskKey === taskKey);
-      if (set !== undefined && set.writerThreadId === thread.id && set.writerEndedAt === null) set.writerEndedAt = new Date().toISOString();
-    }).catch((error: unknown) => bb.log.warn(`could not record that Scenario writer ${thread.id} finished: ${String(error)}`));
-    bb.realtime.publish(BOARD_CHANGED, { prefix: entry.factory.prefix });
+    const outcome = await checkIdleStartupError(entry, thread.id, lastAssistantText);
+    if (outcome === "retry-pending") return;
+    await markScenarioWriterEnded(entry.factory.prefix, entry.agent.taskKey, thread.id);
   });
 
   // Suppressing routine review replies must not hide a reviewer that forgot its verdict.
-  bb.events.on("thread.idle", async ({ thread }) => {
+  bb.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
     const entry = agentsByThread.get(thread.id);
     if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.factory.archivedAt !== null || entry.agent.pr === null || entry.agent.role === "shadow") return;
     if (!(PR_REVIEW_ROLES as readonly string[]).includes(entry.agent.role)) return;
+    const outcome = await checkIdleStartupError(entry, thread.id, lastAssistantText);
+    if (outcome !== "normal" && outcome !== "recovered") return;
     const factory = await findFactory(entry.factory.prefix);
     const pr = factory.prs.find((candidate) => candidate.number === entry.agent.pr && candidate.state === "open");
     if (pr === undefined) return;
@@ -7864,13 +8592,7 @@ ${findings}`;
     return factory.agents.filter(a => a.role === agent.role && a.taskKey === agent.taskKey && a.pr === agent.pr).at(-1)?.threadId === agent.threadId;
   }
 
-  async function quotaHandoff(event: PluginTurnFailedEvent, factory: Factory, agent: Agent) {
-    const { threadId, requestId } = event;
-    const old = await bb.sdk.threads.get({ threadId });
-    if (old.status !== "error" || old.archivedAt !== null || old.deletedAt !== null || old.activeBackgroundAgentCount ||
-        old.providerId !== agent.providerId || !old.environmentId) return;
-    const { hostId } = await bb.sdk.environments.get({ environmentId: old.environmentId });
-    const tried = [...(agent.triedProviders ?? []), agent.providerId];
+  async function resolveHandoffExecution(factory: Factory, agent: Agent, hostId: string, tried: string[]) {
     const builder = agent.role === "review1" && agent.taskKey !== null ? await builderEnvironment(factory, agent.taskKey) : null;
     const builderProvider = builder !== null
       ? factory.agents.find((entry) => entry.threadId === builder.threadId)?.providerId
@@ -7883,7 +8605,58 @@ ${findings}`;
       tried,
       builderProvider === undefined ? undefined : { excludeProviders: [builderProvider], excludeReason: `built ${agent.taskKey}` },
     );
+    return execution;
+  }
+
+  async function spawnHandoffSuccessor(args: {
+    factory: Factory;
+    agent: Agent;
+    old: Awaited<ReturnType<typeof bb.sdk.threads.get>>;
+    execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel };
+    tried: string[];
+    reason: string;
+    leadMessage: (successorId: string, providerId: string) => string;
+  }): Promise<{ successorId: string; providerId: string }> {
+    const { factory, agent, old, execution, tried } = args;
     const permissionMode = await permissionModeFor(execution.providerId);
+    const lead = agent.role === "lead";
+    const threadId = agent.threadId;
+    const successor = await bb.sdk.threads.spawn({
+      projectId: factory.bbProjectId, ...execution, permissionMode,
+      environment: { type: "reuse", environmentId: old.environmentId! },
+      ...(lead ? { pinned: true } : { parentThreadId: factory.leadThreadId ?? undefined, parentNotifications: old.parentNotifications }),
+      title: old.title ?? old.titleFallback ?? ROLES[agent.role].label,
+      pluginMetadata: { factory: factory.prefix, role: agent.role, ...(agent.taskKey ? { taskKey: agent.taskKey } : {}),
+        ...(agent.pr === null ? {} : { pr: agent.pr }) },
+      prompt: [
+        "You are the replacement " + ROLES[agent.role].label + " for " + (agent.taskKey ?? factory.prefix) + " after " + args.reason + ".",
+        "Before acting read the original assignment and unfinished requests with bb thread log " + threadId + " --all.",
+        "Follow the same Factory role, gates and constraints. Check git status and existing task/PR state first.",
+        "Continue only unfinished work. Do not repeat external actions or assume prior steps failed. Stop if history cannot be verified.",
+      ].join(" "),
+    });
+    await mutateFactory(factory.prefix, f => {
+      if (!currentAssignment(f, agent)) throw new Error("Assignment changed during handoff: " + successor.id);
+      f.agents.push({ ...agent, threadId: successor.id, providerId: execution.providerId, triedProviders: tried, createdAt: new Date().toISOString() });
+      if (lead) f.leadThreadId = successor.id;
+      for (const plan of f.plans) if (plan.threadId === threadId) plan.threadId = successor.id;
+      for (const pr of f.prs) for (const review of pr.reviews) {
+        if (review.threadId === threadId && review.verdict === "pending") review.threadId = successor.id;
+      }
+    });
+    bb.log.info("Factory handoff " + threadId + " → " + successor.id + " (" + args.reason + ")");
+    if (!lead) await tellLead(factory, args.leadMessage(successor.id, execution.providerId));
+    return { successorId: successor.id, providerId: execution.providerId };
+  }
+
+  async function quotaHandoff(event: PluginTurnFailedEvent, factory: Factory, agent: Agent) {
+    const { threadId, requestId } = event;
+    const old = await bb.sdk.threads.get({ threadId });
+    if (old.status !== "error" || old.archivedAt !== null || old.deletedAt !== null || old.activeBackgroundAgentCount ||
+        old.providerId !== agent.providerId || !old.environmentId) return;
+    const { hostId } = await bb.sdk.environments.get({ environmentId: old.environmentId });
+    const tried = [...(agent.triedProviders ?? []), agent.providerId];
+    const execution = await resolveHandoffExecution(factory, agent, hostId, tried);
     const decision = await retryDecision(event);
     if (!decision) return;
     const queue = await bb.sdk.threads.queuedMessages.list({ threadId });
@@ -7906,32 +8679,16 @@ ${findings}`;
     if (check.status !== "error" || check.archivedAt !== null || check.deletedAt !== null ||
         check.environmentId !== old.environmentId || check.activeBackgroundAgentCount ||
         (await bb.sdk.threads.queuedMessages.list({threadId})).length) return;
-    const lead = agent.role === "lead";
-    const successor = await bb.sdk.threads.spawn({
-      projectId: factory.bbProjectId, ...execution, permissionMode,
-      environment: { type: "reuse", environmentId: old.environmentId },
-      ...(lead ? { pinned: true } : { parentThreadId: current.leadThreadId ?? undefined, parentNotifications: old.parentNotifications }),
-      title: old.title ?? old.titleFallback ?? ROLES[agent.role].label,
-      pluginMetadata: { factory: factory.prefix, role: agent.role, ...(agent.taskKey ? {taskKey:agent.taskKey} : {}),
-        ...(agent.pr === null ? {} : {pr:agent.pr}) },
-      prompt: [
-        "You are the replacement " + ROLES[agent.role].label + " for " + (agent.taskKey ?? factory.prefix) + " after a subscription limit.",
-        "Before acting read the original assignment and unfinished requests with bb thread log " + threadId + " --all.",
-        "Follow the same Factory role, gates and constraints. Check git status and existing task/PR state first.",
-        "Continue only unfinished work. Do not repeat external actions or assume prior steps failed. Stop if history cannot be verified.",
-      ].join(" "),
+    await spawnHandoffSuccessor({
+      factory: current,
+      agent,
+      old,
+      execution,
+      tried,
+      reason: "a subscription limit",
+      leadMessage: (successorId, providerId) =>
+        "[factory] " + agent.taskKey + " " + agent.role + " resumed on " + providerId + " in " + successorId + ". Do not retry " + threadId + ".",
     });
-    await mutateFactory(factory.prefix, f => {
-      if (!currentAssignment(f, agent)) throw new Error("Assignment changed during handoff: " + successor.id);
-      f.agents.push({ ...agent, threadId: successor.id, providerId: execution.providerId, triedProviders: tried, createdAt: new Date().toISOString() });
-      if (lead) f.leadThreadId = successor.id;
-      for (const plan of f.plans) if (plan.threadId === threadId) plan.threadId = successor.id;
-      for (const pr of f.prs) for (const review of pr.reviews) {
-        if (review.threadId === threadId && review.verdict === "pending") review.threadId = successor.id;
-      }
-    });
-    bb.log.info("Factory quota handoff " + threadId + " → " + successor.id);
-    if (!lead) await tellLead(current, "[factory] " + agent.taskKey + " " + agent.role + " resumed on " + execution.providerId + " in " + successor.id + ". Do not retry " + threadId + ".");
   }
 
   bb.events.on("turn.failed", async event => {
@@ -7939,7 +8696,7 @@ ${findings}`;
     if (entry && await held(entry.factory.prefix)) return;
     if (!entry || event.rateLimits?.kind !== "subscription-window" || event.rateLimits.status !== "blocked" ||
         (event.errorInfo && event.errorInfo.category !== "rate-limit") ||
-        !["lead", "build", "qa", "plan", "review1", "review2", "design", "security"].includes(entry.agent.role) ||
+        !(HANDOFF_ROLES as readonly string[]).includes(entry.agent.role) ||
         !currentAssignment(entry.factory, entry.agent) || handingOff.has(event.threadId)) return;
     handingOff.add(event.threadId);
     try {
@@ -8604,6 +9361,7 @@ ${findings}`;
     async start(signal) {
       while (!signal.aborted) {
         try {
+          await processStartupRetries();
           for (const factory of await listFactories()) {
             if (factory.archivedAt !== null || await held(factory.prefix)) continue;
             const tasks = await listTasks(factory);
