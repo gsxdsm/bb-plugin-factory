@@ -2338,6 +2338,7 @@ export default async function plugin(bb: BbPluginApi) {
     // This deployment only stages data. Return before registering ANY live
     // services, RPCs, agent callbacks or scheduler. No activation flag.
     const warnMigration = (detail: string) => bb.log.warn(detail);
+    const safeActivateError = /^(Staged source changed\. Stop and stage again on a clean target|Cutover state uncertain\. Stop and verify target before recovery|Source must be installed and disabled|Both sources must be disabled|unexpected source layout|missing roster|already live|no legacy snapshot|relationship mismatch|(?:already populated|schema mismatch|row count mismatch): factory_[a-z_]+|UNIQUE constraint failed: [a-z_., ]+)$/;
     bb.cli.register(defineCli({
       name:"desvio-stage",summary:"Verify disabled Factory snapshots without activating any factory",
       commands:{
@@ -2345,7 +2346,12 @@ export default async function plugin(bb: BbPluginApi) {
           if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
           if(!(await settings.get()).allowFactoryStage)throw new PluginCliError("Migration gate closed",{code:"stage_off"});
           const store=createFactoryStorage(bb.storage, value=>factorySchema.parse(value));
-          await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv,true,warnMigration);
+          try {
+            await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv,true,warnMigration);
+          } catch(e) {
+            const msg=e instanceof Error?e.message:"";
+            throw new PluginCliError(safeActivateError.test(msg)?msg:"Rehearsal failed before activation",{code:"rehearse_failed"});
+          }
           if(store.prefixes().length)throw Error("Rollback verification failed");
           return {exitCode:0,stdout:"Trial merge passed; no active records retained."};
         }}),
@@ -2358,8 +2364,7 @@ export default async function plugin(bb: BbPluginApi) {
             await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv,false,warnMigration);
           } catch(e) {
             const msg=e instanceof Error?e.message:"";
-            const safe=/^(Source must be installed and disabled|Both sources must be disabled|unexpected source layout|missing roster|already live|no legacy snapshot|relationship mismatch|(?:already populated|schema mismatch|row count mismatch): factory_[a-z_]+|UNIQUE constraint failed: [a-z_., ]+)$/;
-            throw new PluginCliError(safe.test(msg)?msg:"Import failed before activation",{code:"import_failed"});
+            throw new PluginCliError(safeActivateError.test(msg)?msg:"Import failed before activation",{code:"import_failed"});
           }
           return {exitCode:0,stdout:"Sources copied. Reload to activate."};
         }}),

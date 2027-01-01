@@ -8758,7 +8758,7 @@ test('mergePr refuses approvals recorded under migration hold until the watcher 
   assert.equal(ghCalls.filter(args => args[1] === 'merge').length, 0);
 });
 
-test('desvio-stage cutover normalizes LAB hold, surfaces disabled-source error, and recovers after failed marker write', async t => {
+test('desvio-stage cutover normalizes LAB hold, surfaces redacted diagnostics, keeps interrupted targets isolated, and honors live-first marker', async t => {
   const { DatabaseSync } = await import('node:sqlite');
   const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
@@ -8775,7 +8775,13 @@ test('desvio-stage cutover normalizes LAB hold, surfaces disabled-source error, 
   for (const [id, prefix] of [['factory', 'LAB'], ['desvio', 'SF']]) {
     const src = new DatabaseSync(join(dir, 'plugins', id, 'data.db'));
     for (const sql of FACTORY_MIGRATIONS) src.exec(sql);
-    src.prepare("INSERT INTO factory_metadata VALUES(?,?)").run(prefix, JSON.stringify({ prefix, leadThreadId: 'lead_' + prefix }));
+    src.prepare("INSERT INTO factory_metadata VALUES(?,?)").run(prefix, JSON.stringify({
+      prefix, name: prefix, bbProjectId: 'proj_' + prefix, trackerProjectId: 'tr_' + prefix, blockedLabelId: 'blk_' + prefix,
+      leadThreadId: 'lead_' + prefix, createdAt: '', archivedAt: null,
+    }));
+    if (id === 'factory') src.prepare("INSERT INTO factory_holdouts VALUES('LAB',0,'LAB-1',?)").run(JSON.stringify({
+      taskKey: 'LAB-1', writerThreadId: null, startedAt: '', scenarios: [{ id: 's1', title: 'S1', body: 'top-secret-holdout' }],
+    }));
     src.close();
   }
   const host = createFakePluginHost({ pluginId: 'desvio-factory', settings: { allowFactoryStage: true, migrationHold: ' lab ' } });
@@ -8783,39 +8789,77 @@ test('desvio-stage cutover normalizes LAB hold, surfaces disabled-source error, 
   Object.defineProperty(host.bb.server, 'experimental_dataDir', { value: dir });
   await plugin(host.bb);
   assert.equal((await host.harness.behavior.runCli(['stage-legacy'])).exitCode, 0);
+  // Stale factory source produces fixed redacted diagnostic on both rehearse and cutover without leaking private records.
+  const fEdit = new DatabaseSync(join(dir, 'plugins', 'factory', 'data.db'));
+  fEdit.prepare("UPDATE factory_holdouts SET payload=? WHERE prefix='LAB'").run(JSON.stringify({
+    taskKey: 'LAB-1', writerThreadId: null, startedAt: '', scenarios: [{ id: 's1', title: 'S1', body: 'changed-secret' }],
+  }));
+  fEdit.close();
+  for (const cmd of ['rehearse', 'cutover']) {
+    const stale = await host.harness.behavior.runCli([cmd]);
+    assert.notEqual(stale.exitCode, 0);
+    assert.match(stale.stderr, /Staged source changed\. Stop and stage again on a clean target/);
+    assert.doesNotMatch(stale.stderr, /top-secret-holdout|changed-secret/);
+  }
+  const fRestore = new DatabaseSync(join(dir, 'plugins', 'factory', 'data.db'));
+  fRestore.prepare("UPDATE factory_holdouts SET payload=? WHERE prefix='LAB'").run(JSON.stringify({
+    taskKey: 'LAB-1', writerThreadId: null, startedAt: '', scenarios: [{ id: 's1', title: 'S1', body: 'top-secret-holdout' }],
+  }));
+  fRestore.close();
   // Padded lowercase " lab " passes the hold gate and surfaces the disabled-source error.
   const enabledErr = await host.harness.behavior.runCli(['cutover']);
   assert.notEqual(enabledErr.exitCode, 0);
   assert.match(enabledErr.stderr, /Source must be installed and disabled/);
-  // Disable desvio, simulate a failed final marker write, then reload and retry cutover via CLI.
+  // Disable desvio, simulate a failed final marker write, then reload and verify isolation + unconditional refusal.
   const main2 = new DatabaseSync(join(dir, 'bb.db'));
   main2.exec("UPDATE plugins SET enabled=0");
   main2.close();
   const realSet = host.bb.storage.kv.set.bind(host.bb.storage.kv);
   let failOnce = true;
   host.bb.storage.kv.set = async (key, value) => {
-    if (key === 'desvio-live-v1' && failOnce) { failOnce = false; throw new Error('disk full'); }
+    if (key === 'desvio-live-v1' && failOnce) { failOnce = false; throw new Error('disk full: secret-detail'); }
     return realSet(key, value);
   };
-  assert.notEqual((await host.harness.behavior.runCli(['cutover'])).exitCode, 0);
+  const failed = await host.harness.behavior.runCli(['cutover']);
+  assert.notEqual(failed.exitCode, 0);
+  assert.match(failed.stderr, /Cutover state uncertain\. Stop and verify target before recovery/);
+  assert.doesNotMatch(failed.stderr, /secret-detail|rolled back/i);
   assert.equal(await host.bb.storage.kv.get('desvio-live-v1'), undefined);
-  // Restart into a fresh plugin instance sharing the same storage:
-  // even with allowFactoryStage off, desvio_import_state keeps startup isolated in desvio-stage.
+  // Recreated host with allowFactoryStage off stays isolated in desvio-stage with no live RPCs.
   const restartOff = createFakePluginHost({ pluginId: 'desvio-factory', settings: { allowFactoryStage: false } });
   t.after(() => restartOff.harness.lifecycle.dispose());
   Object.defineProperty(restartOff.bb, 'storage', { value: host.bb.storage });
   Object.defineProperty(restartOff.bb.server, 'experimental_dataDir', { value: dir });
   await plugin(restartOff.bb);
   assert.equal((await restartOff.harness.behavior.runCli(['list'])).exitCode, 1);
-  // Restart with staging gate open and retry cutover: publishes the marker without replaying SQL inserts.
+  await assert.rejects(restartOff.harness.behavior.callRpc('factories_list', null), /no rpc method/i);
+  // Recreated host with staging gate open refuses both cutover and rehearse unconditionally.
   const restartRetry = createFakePluginHost({ pluginId: 'desvio-factory', settings: { allowFactoryStage: true, migrationHold: ' lab ' } });
   t.after(() => restartRetry.harness.lifecycle.dispose());
   Object.defineProperty(restartRetry.bb, 'storage', { value: host.bb.storage });
   Object.defineProperty(restartRetry.bb.server, 'experimental_dataDir', { value: dir });
   await plugin(restartRetry.bb);
-  const retry = await restartRetry.harness.behavior.runCli(['cutover']);
-  assert.equal(retry.exitCode, 0, retry.stderr);
-  assert.equal(await host.bb.storage.kv.get('desvio-live-v1'), true);
+  for (const cmd of ['rehearse', 'cutover']) {
+    const retry = await restartRetry.harness.behavior.runCli([cmd]);
+    assert.notEqual(retry.exitCode, 0);
+    assert.match(retry.stderr, /Cutover state uncertain\. Stop and verify target before recovery/);
+  }
+  assert.equal(await host.bb.storage.kv.get('desvio-live-v1'), undefined);
+  // A persisted true marker takes the normal live path on restart even with old state present and sources unavailable.
+  await realSet('desvio-live-v1', true);
+  rmSync(dir, { recursive: true, force: true });
+  const liveRestart = createFakePluginHost({
+    pluginId: 'desvio-factory',
+    settings: { allowFactoryStage: true },
+    sdk: { projects: { get: async () => ({ name: 'Test', gitRemoteUrl: null, sources: [] }) }, providers: { models: async () => ({ models: [] }) }, threads: { list: async () => [] } },
+  });
+  t.after(() => liveRestart.harness.lifecycle.dispose());
+  Object.defineProperty(liveRestart.bb, 'storage', { value: host.bb.storage });
+  Object.defineProperty(liveRestart.bb.server, 'experimental_dataDir', { value: dir });
+  await plugin(liveRestart.bb);
+  assert.equal((await liveRestart.harness.behavior.runCli(['list'])).exitCode, 0);
+  const rpc = await liveRestart.harness.behavior.callRpc('factories_list', null);
+  assert.equal(rpc.factories.length, 2);
 });
 
 test('imported desvio-factory resolves prior-origin threads and recovers prior-origin agents', async t => {
