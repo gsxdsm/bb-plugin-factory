@@ -237,6 +237,7 @@ function parseWindowScope(providerId: string, win: Record<string, unknown>): Quo
   const hasModelProp = Object.prototype.hasOwnProperty.call(win, "model") && win.model !== undefined && win.model !== null;
   const legacyFamily = providerId === "claude-code" ? legacyClaudeLabelFamily(win.label) : null;
   const agLabelGroup = providerId === "acp-antigravity" ? antigravityLabelGroup(win.label) : null;
+  if (providerId === "acp-antigravity" && agLabelGroup === null) return { kind: "global" };
   if (hasModelProp) {
     if (typeof win.model !== "string") return { kind: "global" };
     const normModel = win.model.trim().toLowerCase();

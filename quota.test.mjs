@@ -724,6 +724,20 @@ test("SF-32: unrecognized Antigravity labels, conflicts, incomplete windows, sha
       { label: "Gemini Models: Weekly Limit", model: "Gemini", usedPercent: 10, resetsAt: null },
       { label: "Experimental Models: Weekly Limit", model: "Experimental", usedPercent: 100, resetsAt: null },
     ]),
+    // Unrecognized labels whose model field names a known group (bb strips trailing " models" for model).
+    ...[
+      { label: "Gemini and third-party models: Weekly Limit", model: "Gemini and third-party" },
+      { label: "Non-Gemini models: Weekly Limit", model: "Non-Gemini" },
+      { label: "Gemini and other models: Weekly Limit", model: "Gemini and other" },
+      { label: "Account: Weekly Limit", model: "Gemini" },
+      { label: "All Models: Weekly Limit", model: "Claude and GPT" },
+      { label: "Gemini Models Weekly Limit", model: "Gemini" },
+      { label: "Image Models: Weekly Limit", model: "Gemini Image" },
+    ].map(({ label, model }) => okUsage("acp-antigravity", [
+      { label: "Gemini Models: Weekly Limit", model: "Gemini", usedPercent: 10, resetsAt: null },
+      { label: "Claude and GPT models: Weekly Limit", model: "Claude and GPT", usedPercent: 20, resetsAt: null },
+      { label, model, usedPercent: 100, resetsAt: null },
+    ])),
     okUsage("acp-antigravity", [
       { label: "Gemini Models: Weekly Limit", model: "Claude and GPT", usedPercent: 100, resetsAt: null },
       { label: "Claude and GPT models: Weekly Limit", model: "Claude and GPT", usedPercent: 20, resetsAt: null },

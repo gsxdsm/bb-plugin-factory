@@ -88,10 +88,12 @@ Providers can incur charges; this is not a spending limit.
   pooled per assignment, so exhaustion on one host blocks every matching host
   while stale, future, or unauthenticated observations discard their identity.
   Model-scoped windows (including Claude Opus/Sonnet/Haiku/Fable families, legacy
-  `Weekly Opus limit`/`Weekly Sonnet limit` labels on `claude-code`, and catalog
-  aliases across `models` and `selectedOnlyModels`) exclude a model only when
-  provably disjoint; missing, failed, or ambiguous catalogs retain constraints
-  conservatively. Usage refreshes have a 5s deadline and 30s local freshness
+  `Weekly Opus limit`/`Weekly Sonnet limit` labels on `claude-code`, Antigravity's
+  `Gemini Models:` and `Claude and GPT models:` groups on `acp-antigravity`, and
+  catalog aliases across `models` and `selectedOnlyModels`) exclude a model only
+  when provably disjoint; unrecognized Antigravity labels count for every model
+  regardless of `window.model`, and missing, failed, or ambiguous catalogs retain
+  constraints conservatively. Usage refreshes have a 5s deadline and 30s local freshness
   window from refresh start; provider catalog lookups run concurrently with a
   2s deadline and require `modelLoadError === null` before using either list
   (and only `models` supplies execution defaults). A named-model chain entry is
