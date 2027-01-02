@@ -86,7 +86,7 @@ export type SettingsPageProps = {
 };
 
 type SaveResult =
-  | { ok: true; impact: SettingsImpactDto }
+  | { ok: true; snapshot: SettingsSnapshotDto; impact: SettingsImpactDto }
   | { ok: false; kind: "preview"; impact: SettingsImpactDto; challenge?: SettingsChallengeDto }
   | { ok: false; kind: "invalid"; errors: SettingsErrorDto[] }
   | { ok: false; kind: "conflict"; latest: SettingsSnapshotDto }
@@ -100,6 +100,9 @@ type ChangePayload =
 function scopeKey(scope: SettingsScopeInput): string {
   return scope.kind === "defaults" ? "defaults" : `project:${scope.prefix}`;
 }
+
+// Preserved across key={scopeKey} remounts in app.tsx so keyboard tab navigation keeps focus.
+let pendingScopeTabFocusKey: string | null = null;
 
 function formatError(cause: unknown): string {
   const raw = cause instanceof Error ? cause.message : String(cause);
@@ -316,6 +319,7 @@ export function SettingsPage({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [resetSeqByKey, setResetSeqByKey] = useState<Record<string, number>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingChallenge, setPendingChallenge] = useState<{
@@ -463,6 +467,9 @@ export function SettingsPage({
       }
       if (outcome.kind === "ok") {
         setSnapshot(outcome.snapshot);
+        if (change.kind === "reset") {
+          setResetSeqByKey((prev) => ({ ...prev, [change.key]: (prev[change.key] ?? 0) + 1 }));
+        }
         if (!options?.ownedByDialog) {
           setPendingChallenge(null);
           challengeOriginRef.current = null;
@@ -472,7 +479,7 @@ export function SettingsPage({
         if (activeSection === "quota" && scope.kind === "project") {
           void loadNow(scope.prefix, nowHostId);
         }
-        return { ok: true, impact: outcome.impact };
+        return { ok: true, snapshot: outcome.snapshot, impact: outcome.impact };
       }
       if (outcome.kind === "preview") {
         if (outcome.challenge && !options?.ownedByDialog) {
@@ -517,9 +524,9 @@ export function SettingsPage({
     }
   }, [rpc, snapshot, scope, projectNames, activeSection, loadNow, nowHostId, focusError]);
 
-  const handleScalarChange = useCallback(async (key: string, value: unknown, revision?: string) => {
+  const handleScalarChange = useCallback(async (key: string, value: unknown, revision?: string): Promise<SaveResult> => {
     lastActionRowRef.current = key;
-    await applyChange({ kind: "set", key, value }, revision ? { revision } : undefined);
+    return applyChange({ kind: "set", key, value }, revision ? { revision } : undefined);
   }, [applyChange]);
 
   const handleResetKey = useCallback(async (key: string) => {
@@ -574,6 +581,45 @@ export function SettingsPage({
     ? (snapshot?.projectName ?? projectNames.get(scope.prefix) ?? scope.prefix)
     : null;
 
+  const scopeTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const scopeTabs: SettingsScopeInput[] = [
+    { kind: "defaults" },
+    ...activeFactories.map((f) => ({ kind: "project" as const, prefix: f.prefix })),
+  ];
+  const activeScopeTabIndex = Math.max(
+    0,
+    scopeTabs.findIndex((t) => t.kind === scope.kind && (t.kind === "defaults" || (scope.kind === "project" && t.prefix === scope.prefix))),
+  );
+  const handleScopeTabKeyDown = (index: number, e: React.KeyboardEvent<HTMLButtonElement>) => {
+    let nextIndex = -1;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      nextIndex = (index + 1) % scopeTabs.length;
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      nextIndex = (index - 1 + scopeTabs.length) % scopeTabs.length;
+    } else if (e.key === "Home") {
+      nextIndex = 0;
+    } else if (e.key === "End") {
+      nextIndex = scopeTabs.length - 1;
+    }
+    if (nextIndex === -1) return;
+    e.preventDefault();
+    const target = scopeTabs[nextIndex];
+    if (target) {
+      pendingScopeTabFocusKey = scopeKey(target);
+      onSelectScope(target);
+    }
+    scopeTabRefs.current[nextIndex]?.focus();
+  };
+
+  useEffect(() => {
+    if (snapshot === null) return;
+    if (pendingScopeTabFocusKey !== scopeKey(scope)) return;
+    const targetEl = scopeTabRefs.current[activeScopeTabIndex];
+    if (!targetEl) return;
+    pendingScopeTabFocusKey = null;
+    targetEl.focus();
+  }, [snapshot, scope, activeScopeTabIndex, activeFactories.length]);
+
   const scopeSelector = (
     <div className="flex flex-wrap items-center gap-2">
       <span className="text-sm text-muted-foreground">Settings for</span>
@@ -597,10 +643,13 @@ export function SettingsPage({
       ) : (
         <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Settings scope">
           <button
+            ref={(el) => { scopeTabRefs.current[0] = el; }}
             type="button"
             role="tab"
             aria-selected={scope.kind === "defaults"}
-            onClick={() => onSelectScope({ kind: "defaults" })}
+            tabIndex={activeScopeTabIndex === 0 ? 0 : -1}
+            onKeyDown={(e) => handleScopeTabKeyDown(0, e)}
+            onClick={() => { pendingScopeTabFocusKey = null; onSelectScope({ kind: "defaults" }); }}
             className={cn(
               "inline-flex min-h-10 items-center gap-1.5 rounded-full border px-3.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               scope.kind === "defaults"
@@ -611,15 +660,19 @@ export function SettingsPage({
             <span>Defaults</span>
             <span className={cn("text-xs", scope.kind === "defaults" ? "text-background/80" : "text-muted-foreground")}>all projects</span>
           </button>
-          {activeFactories.map((f) => {
+          {activeFactories.map((f, idx) => {
             const active = scope.kind === "project" && scope.prefix === f.prefix;
+            const tabIdx = idx + 1;
             return (
               <button
+                ref={(el) => { scopeTabRefs.current[tabIdx] = el; }}
                 key={f.prefix}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => onSelectScope({ kind: "project", prefix: f.prefix })}
+                tabIndex={activeScopeTabIndex === tabIdx ? 0 : -1}
+                onKeyDown={(e) => handleScopeTabKeyDown(tabIdx, e)}
+                onClick={() => { pendingScopeTabFocusKey = null; onSelectScope({ kind: "project", prefix: f.prefix }); }}
                 className={cn(
                   "inline-flex min-h-10 items-center gap-1.5 rounded-full border px-3.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   active
@@ -791,6 +844,7 @@ export function SettingsPage({
             projectName={projectDisplayName}
             projectNames={projectNames}
             busy={busyKey !== null}
+            resetSeqByKey={resetSeqByKey}
             onSet={handleScalarChange}
             onReset={handleResetKey}
           />
@@ -815,6 +869,7 @@ export function SettingsPage({
             projectName={projectDisplayName}
             projectNames={projectNames}
             busy={busyKey !== null}
+            resetSeqByKey={resetSeqByKey}
             onSet={handleScalarChange}
             onReset={handleResetKey}
           />
@@ -827,6 +882,7 @@ export function SettingsPage({
             projectName={projectDisplayName}
             projectNames={projectNames}
             busy={busyKey !== null}
+            resetSeqByKey={resetSeqByKey}
             onApply={applyChange}
             onSet={handleScalarChange}
             onReset={handleResetKey}
@@ -875,17 +931,7 @@ export function SettingsPage({
         break;
       }
       resetCount += 1;
-      try {
-        const next = await rpc.call("settings_read", { scope });
-        if (scopeKeyRef.current !== targetScopeKey) return;
-        rev = next.revision;
-        setSnapshot(next);
-      } catch (cause) {
-        if (scopeKeyRef.current !== targetScopeKey) return;
-        failedLabel = row.label;
-        failedReason = formatError(cause);
-        break;
-      }
+      rev = res.snapshot.revision;
     }
     if (scopeKeyRef.current !== targetScopeKey) return;
     if (failedLabel !== null) {
@@ -902,7 +948,7 @@ export function SettingsPage({
     } else if (resetCount > 0) {
       setNotice(`All ${resetCount} setting${resetCount === 1 ? "" : "s"} in this section now use the defaults.`);
     }
-  }, [snapshot, scope, activeSection, applyChange, rpc, focusError]);
+  }, [snapshot, scope, activeSection, applyChange, focusError]);
 
   const showPhoneList = isCompact && section === null;
   const activeNavMeta = SETTINGS_NAV_ITEMS.find((item) => item.slug === activeSection);
@@ -1436,6 +1482,7 @@ function RoleEditDialog({
   const [error, setError] = useState<string | null>(null);
   const [challenge, setChallenge] = useState<{ token: string; reasons: string[]; suggestions: string[]; sharedProvider: string | null } | null>(null);
   const [conflictLatest, setConflictLatest] = useState<SettingsSnapshotDto | null>(null);
+  const [typedCustomCleared, setTypedCustomCleared] = useState<{ model: string; from: string; to: string } | null>(null);
   const errorRef = useRef<HTMLDivElement | null>(null);
   const upRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const downRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -1444,7 +1491,17 @@ function RoleEditDialog({
   const focusErr = () => setTimeout(() => errorRef.current?.focus(), 0);
 
   const applyDraftEdit = (next: (prev: RoleDraft) => RoleDraft) => {
-    setDraft(next);
+    setDraft((prev) => {
+      const updated = next(prev);
+      const prevProv = projectRoleDraft(prev).role.provider;
+      const nextProv = projectRoleDraft(updated).role.provider;
+      if (role === "shadow" && prev.base.role.custom == null && prev.custom !== null && updated.custom === null && prevProv !== nextProv) {
+        setTypedCustomCleared({ model: prev.custom, from: prevProv, to: nextProv });
+      } else {
+        setTypedCustomCleared((curr) => (curr !== null && (nextProv === curr.from || updated.custom !== null) ? null : curr));
+      }
+      return updated;
+    });
     setDirty(true);
     setChallenge(null);
     setError(null);
@@ -1590,7 +1647,8 @@ function RoleEditDialog({
         {models.length > 0 ? (
           <select
             aria-label={`Model for ${pName}${labelSuffix}`}
-            value={entry.model ?? ""}
+            disabled={saving}
+            value={selectedModel ? selectedModel.id : (entry.model ?? "")}
             onChange={(e) => {
               const nextModelId = e.target.value || null;
               if (nextModelId === null) {
@@ -1614,24 +1672,30 @@ function RoleEditDialog({
             ))}
           </select>
         ) : null}
-        {showReasoning ? (
-          <select
-            aria-label={`Reasoning level for ${pName}${labelSuffix}`}
-            value={entry.reasoningLevel ?? selectedModel?.defaultReasoningEffort ?? ""}
-            onChange={(e) => applyDraftEdit((prev) => editRoleDraft(prev, ["reasoningLevel", rowIndex, e.target.value || null]))}
-            className="min-h-10 w-full rounded-md border border-input bg-background px-2 text-xs"
-          >
-            <option value="">Default reasoning</option>
-            {reasoningOptions.map((effort) => {
-              const unverified = selectedModel !== undefined && !efforts.includes(effort);
-              return (
-                <option key={effort} value={effort}>
-                  {unverified ? `${effort} (unverified)` : effort}
-                </option>
-              );
-            })}
-          </select>
-        ) : null}
+        {showReasoning ? (() => {
+          const defaultEffortLabel = selectedModel?.defaultReasoningEffort
+            ?? (entry.model === null ? defaultModel?.defaultReasoningEffort : null)
+            ?? null;
+          return (
+            <select
+              aria-label={`Reasoning level for ${pName}${labelSuffix}`}
+              disabled={saving}
+              value={entry.reasoningLevel ?? ""}
+              onChange={(e) => applyDraftEdit((prev) => editRoleDraft(prev, ["reasoningLevel", rowIndex, e.target.value || null]))}
+              className="min-h-10 w-full rounded-md border border-input bg-background px-2 text-xs"
+            >
+              <option value="">{defaultEffortLabel ? `Default reasoning (${defaultEffortLabel})` : "Default reasoning"}</option>
+              {reasoningOptions.map((effort) => {
+                const unverified = selectedModel !== undefined && !efforts.includes(effort);
+                return (
+                  <option key={effort} value={effort}>
+                    {unverified ? `${effort} (unverified)` : effort}
+                  </option>
+                );
+              })}
+            </select>
+          );
+        })() : null}
       </div>
     );
   };
@@ -1654,30 +1718,33 @@ function RoleEditDialog({
               return (
                 <div className="space-y-2 rounded-lg border border-foreground/40 bg-muted/20 p-3">
                   <div className="text-xs font-medium">Runs now (fallback is off)</div>
+                  <select
+                    aria-label={`Active provider for ${roleDisplayLabel(role)}`}
+                    disabled={saving}
+                    value={active.provider}
+                    onChange={(e) => applyDraftEdit((prev) => editRoleDraft(prev, ["provider", -1, e.target.value]))}
+                    className="min-h-10 w-full rounded-md border border-input bg-background px-2.5 text-sm font-medium"
+                  >
+                    {isUnknown ? (
+                      <option value={active.provider}>{active.provider} (not installed)</option>
+                    ) : null}
+                    {snapshot.catalog.providers.map((p) => {
+                      const issue = describeProviderReadiness(p);
+                      const pCompat = checkProviderPermissionMode(p.id, agentPermissions, p.permissionModes, p.name);
+                      const tags = [
+                        issue?.shortLabel ?? null,
+                        pCompat.state === "incompatible" ? `no "${PERMISSION_LABELS[pCompat.requiredMode]}"` : null,
+                      ].filter((x): x is string => x !== null);
+                      return (
+                        <option key={p.id} value={p.id}>
+                          {p.name}{tags.length > 0 ? ` (${tags.join(", ")})` : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
                   {isUnknown ? (
-                    <div className="text-sm font-medium">{active.provider}</div>
-                  ) : (
-                    <select
-                      aria-label={`Active provider for ${roleDisplayLabel(role)}`}
-                      value={active.provider}
-                      onChange={(e) => applyDraftEdit((prev) => editRoleDraft(prev, ["provider", -1, e.target.value]))}
-                      className="min-h-10 w-full rounded-md border border-input bg-background px-2.5 text-sm font-medium"
-                    >
-                      {snapshot.catalog.providers.map((p) => {
-                        const issue = describeProviderReadiness(p);
-                        const pCompat = checkProviderPermissionMode(p.id, agentPermissions, p.permissionModes, p.name);
-                        const tags = [
-                          issue?.shortLabel ?? null,
-                          pCompat.state === "incompatible" ? `no "${PERMISSION_LABELS[pCompat.requiredMode]}"` : null,
-                        ].filter((x): x is string => x !== null);
-                        return (
-                          <option key={p.id} value={p.id}>
-                            {p.name}{tags.length > 0 ? ` (${tags.join(", ")})` : ""}
-                          </option>
-                        );
-                      })}
-                    </select>
-                  )}
+                    <div className="text-xs text-destructive">bb has no provider with this name</div>
+                  ) : null}
                   {(() => {
                     if (!prov) return null;
                     const pCompat = checkProviderPermissionMode(active.provider, agentPermissions, prov.permissionModes, pName);
@@ -1721,6 +1788,7 @@ function RoleEditDialog({
                           ) : (
                             <select
                               aria-label={`Provider ${idx + 1} for ${roleDisplayLabel(role)}`}
+                              disabled={saving}
                               value={entry.provider}
                               onChange={(e) => applyDraftEdit((prev) => editRoleDraft(prev, ["provider", idx, e.target.value]))}
                               className="min-h-10 w-full rounded-md border border-input bg-background px-2.5 text-sm font-medium"
@@ -1778,6 +1846,7 @@ function RoleEditDialog({
                               <span>Quota source</span>
                               <select
                                 aria-label={`Quota source for ${pName}`}
+                                disabled={saving}
                                 value={entry.quotaSource ?? ""}
                                 onChange={(e) => applyDraftEdit((prev) => editRoleDraft(prev, ["quotaSource", idx, e.target.value || null]))}
                                 className="min-h-10 rounded-md border border-input bg-background px-2 text-xs text-foreground"
@@ -1858,6 +1927,7 @@ function RoleEditDialog({
                   maxLength={200}
                   onChange={(e) => {
                     const nextVal = e.target.value.trim() === "" ? null : e.target.value;
+                    setTypedCustomCleared(null);
                     applyDraftEdit((prev) => editRoleDraft(prev, ["custom", -1, nextVal]));
                   }}
                   placeholder="Overrides the ordinary model for the trial reviewer only"
@@ -1870,6 +1940,12 @@ function RoleEditDialog({
                   {projection.customClearedReason === "moved_first"
                     ? `Moving ${providerDisplayName(draft.base.role.provider, snapshot.catalog.providers)} out of first place will clear its custom model (${draft.base.role.custom}).`
                     : `Replacing ${providerDisplayName(draft.base.role.provider, snapshot.catalog.providers)} will clear its custom model (${draft.base.role.custom}).`}
+                </p>
+              ) : typedCustomCleared !== null ? (
+                <p className="text-xs text-amber-700 dark:text-amber-400">
+                  Cleared custom model ({typedCustomCleared.model}) because the running provider changed from{" "}
+                  {providerDisplayName(typedCustomCleared.from, snapshot.catalog.providers)} to{" "}
+                  {providerDisplayName(typedCustomCleared.to, snapshot.catalog.providers)}.
                 </p>
               ) : projection.customInactive ? (
                 <p className="text-xs text-muted-foreground">
@@ -1890,46 +1966,60 @@ function RoleEditDialog({
             </div>
           )}
 
-          {conflictLatest !== null ? (
-            <div className="flex flex-wrap gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="min-h-10"
-                onClick={() => {
-                  const latestRow = getRow(conflictLatest, role);
-                  const latestQuotaPolicy = (getRow(conflictLatest, "quotaPolicy")?.effective as QuotaPolicy | undefined) ?? quotaPolicy;
-                  if (latestRow) {
-                    setDraft(buildRoleDraftFromRow(role, latestRow, latestQuotaPolicy));
-                  }
-                  openedRevisionRef.current = conflictLatest.revision;
-                  setDirty(false);
-                  setConflictLatest(null);
-                  setChallenge(null);
-                  setError(null);
-                }}
-              >
-                {scope.kind === "project" && getRow(conflictLatest, role)?.source === "project"
-                  ? "Show the latest saved value"
-                  : "Show the new default"}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                className="min-h-10"
-                disabled={saving}
-                onClick={() => {
-                  const rev = conflictLatest.revision;
-                  openedRevisionRef.current = rev;
-                  setConflictLatest(null);
-                  void save(draft, undefined, rev);
-                }}
-              >
-                Save mine{scope.kind === "project" ? ` for ${projectName ?? scope.prefix}` : ""}
-              </Button>
-            </div>
-          ) : null}
+          {conflictLatest !== null ? (() => {
+            const latestQuotaPolicy = (getRow(conflictLatest, "quotaPolicy")?.effective as QuotaPolicy | undefined) ?? quotaPolicy;
+            const quotaModeChanged = draft.base.off !== (latestQuotaPolicy === "off");
+            return (
+              <div className="space-y-2">
+                {quotaModeChanged ? (
+                  <p className="text-xs text-muted-foreground">
+                    Quota fallback changed while you were editing. Show the latest saved value before saving again.
+                  </p>
+                ) : null}
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="min-h-10"
+                    disabled={saving}
+                    onClick={() => {
+                      const latestRow = getRow(conflictLatest, role);
+                      if (latestRow) {
+                        setDraft(buildRoleDraftFromRow(role, latestRow, latestQuotaPolicy));
+                      }
+                      openedRevisionRef.current = conflictLatest.revision;
+                      setDirty(false);
+                      setTypedCustomCleared(null);
+                      setConflictLatest(null);
+                      setChallenge(null);
+                      setError(null);
+                    }}
+                  >
+                    {scope.kind === "project" && getRow(conflictLatest, role)?.source === "project"
+                      ? "Show the latest saved value"
+                      : "Show the new default"}
+                  </Button>
+                  {quotaModeChanged ? null : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="min-h-10"
+                      disabled={saving}
+                      onClick={() => {
+                        const rev = conflictLatest.revision;
+                        openedRevisionRef.current = rev;
+                        setConflictLatest(null);
+                        void save(draft, undefined, rev);
+                      }}
+                    >
+                      Save mine{scope.kind === "project" ? ` for ${projectName ?? scope.prefix}` : ""}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            );
+          })() : null}
 
           {challenge !== null ? (
             <div
@@ -1950,7 +2040,7 @@ function RoleEditDialog({
               Cancel
             </Button>
             {scope.kind === "project" && row.source === "project" && entries.length === 0 ? (
-              <Button type="button" size="sm" variant="outline" className="min-h-10" onClick={() => { onReset(role); onClose(); }}>
+              <Button type="button" size="sm" variant="outline" className="min-h-10" disabled={saving} onClick={() => { onReset(role); onClose(); }}>
                 Use default
               </Button>
             ) : null}
@@ -2223,6 +2313,20 @@ function QuotaSection({
   const { mode, spare } = decomposeQuotaPolicy(currentPolicy);
   const spareOption = QUOTA_SPARE_OPTIONS.find((o) => o.value === spare) ?? QUOTA_SPARE_OPTIONS[2]!;
   const spareLinePercent = quotaSparePercent(currentPolicy);
+  const [clock, setClock] = useState(() => {
+    const now = Date.now();
+    return { nowMs: now, receivedAtMs: now };
+  });
+
+  useEffect(() => {
+    if (!nowData) return;
+    const received = Date.now();
+    setClock({ nowMs: received, receivedAtMs: received });
+    const timer = setInterval(() => {
+      setClock((prev) => ({ nowMs: Date.now(), receivedAtMs: prev.receivedAtMs }));
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [nowData]);
 
   const selectMode = (nextMode: QuotaMode) => {
     const nextPolicy: QuotaPolicy = nextMode === "off" ? "off" : nextMode === "most_quota" ? "most_quota" : spare;
@@ -2378,7 +2482,11 @@ function QuotaSection({
             ) : nowData && nowData.providers.length > 0 ? (
               <div className="divide-y divide-border rounded-lg border border-border bg-card">
                 {nowData.providers.map((p) => {
-                  const age = formatQuotaAge(p.ageMs);
+                  const elapsedMs = Math.max(0, clock.nowMs - clock.receivedAtMs);
+                  const liveAgeMs = p.ageMs !== null
+                    ? p.ageMs + elapsedMs
+                    : (p.observedAtMs !== null ? Math.max(0, clock.nowMs - p.observedAtMs) : null);
+                  const age = formatQuotaAge(liveAgeMs);
                   const belowSpare = spareLinePercent !== null && p.remainingPercent !== null && p.remainingPercent < spareLinePercent;
                   return (
                     <div key={p.providerId} className="space-y-2 p-4">
@@ -2398,7 +2506,9 @@ function QuotaSection({
                           ) : p.status === "error" ? (
                             <div className="space-y-1 text-xs">
                               <p className="text-amber-700 dark:text-amber-400">
-                                {p.note ?? `Couldn\u2019t check ${p.providerName}\u2019s quota.`} {unknownQuotaRuleText(currentPolicy)}.
+                                <strong className="text-foreground">Unknown</strong>{" "}
+                                {p.note && /couldn.?t|fail|error|unable/i.test(p.note) ? p.note : `Couldn\u2019t check ${p.providerName}\u2019s quota.`}{" "}
+                                {unknownQuotaRuleText(currentPolicy)}.
                               </p>
                               <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" onClick={onRefreshNow}>
                                 Check again
@@ -2528,7 +2638,7 @@ function MachinesSection({
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
-  onSet: (key: string, value: unknown) => Promise<void>;
+  onSet: (key: string, value: unknown) => Promise<SaveResult>;
   onReset: (key: string) => void;
 }) {
   const poolRow = getRow(snapshot, "machinePool")!;
@@ -2663,7 +2773,7 @@ function GuardBoolRow({
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
-  onSet: (key: string, value: unknown, revision?: string) => Promise<void>;
+  onSet: (key: string, value: unknown, revision?: string) => Promise<SaveResult>;
   onReset: (key: string) => void;
   turnOffHelp?: { reason: string; command: string | null };
   turnOnHelp?: { reason: string; command: string | null };
@@ -2722,6 +2832,7 @@ function NumberSettingRow({
   onSet,
   onReset,
   tightenOnlyIncreaseBlocked,
+  resetSeq = 0,
 }: {
   snapshot: SettingsSnapshotDto;
   rowKey: string;
@@ -2732,9 +2843,10 @@ function NumberSettingRow({
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
-  onSet: (key: string, value: unknown, revision?: string) => Promise<void>;
+  onSet: (key: string, value: unknown, revision?: string) => Promise<SaveResult>;
   onReset: (key: string) => void;
   tightenOnlyIncreaseBlocked?: boolean;
+  resetSeq?: number;
 }) {
   const row = getRow(snapshot, rowKey);
   const current = Number(row?.effective ?? min);
@@ -2743,17 +2855,41 @@ function NumberSettingRow({
   const [draftError, setDraftError] = useState<string | null>(null);
   const [blockedHelp, setBlockedHelp] = useState<{ reason: string; command: string | null } | null>(null);
   const draftRevisionRef = useRef<string | null>(null);
+  const skipBlurCommitRef = useRef(false);
+  const dirtyRef = useRef(false);
+  const prevResetSeqRef = useRef(resetSeq);
+  const prevCurrentRef = useRef(current);
 
   useEffect(() => {
-    if (!dirty) {
-      setDraft(String(current));
+    // Only clear a dirty draft when this page's own reset succeeded (never on an external reset or reload).
+    if (resetSeq !== prevResetSeqRef.current) {
+      prevResetSeqRef.current = resetSeq;
+      prevCurrentRef.current = current;
+      dirtyRef.current = false;
+      setDirty(false);
       draftRevisionRef.current = null;
+      skipBlurCommitRef.current = false;
+      setDraft(String(current));
+      setDraftError(null);
+      setBlockedHelp(null);
+      return;
     }
-  }, [current, dirty]);
+    if (current !== prevCurrentRef.current) {
+      prevCurrentRef.current = current;
+      // Check the live ref so a queued passive effect never overwrites a keystroke that just arrived.
+      if (!dirtyRef.current) {
+        setDraft(String(current));
+        draftRevisionRef.current = null;
+        skipBlurCommitRef.current = false;
+      }
+    }
+  }, [current, resetSeq]);
 
   if (!row) return null;
 
-  const commit = () => {
+  const commit = async (source: "blur" | "enter") => {
+    if (busy) return;
+    if (source === "blur" && skipBlurCommitRef.current) return;
     const trimmed = draft.trim();
     const num = trimmed === "" ? Number.NaN : Number(trimmed);
     if (!Number.isInteger(num) || num < min || num > max) {
@@ -2765,8 +2901,10 @@ function NumberSettingRow({
       return;
     }
     if (num === current && row.source === "project") {
+      dirtyRef.current = false;
       setDirty(false);
       draftRevisionRef.current = null;
+      skipBlurCommitRef.current = false;
       return;
     }
     if (tightenOnlyIncreaseBlocked && num > current) {
@@ -2775,9 +2913,18 @@ function NumberSettingRow({
     }
     setBlockedHelp(null);
     const rev = draftRevisionRef.current ?? snapshot.revision;
-    setDirty(false);
-    draftRevisionRef.current = null;
-    void onSet(rowKey, num, rev);
+    const result = await onSet(rowKey, num, rev);
+    if (result.ok) {
+      dirtyRef.current = false;
+      setDirty(false);
+      draftRevisionRef.current = null;
+      skipBlurCommitRef.current = false;
+    } else {
+      skipBlurCommitRef.current = true;
+      if (result.kind === "conflict") {
+        draftRevisionRef.current = result.latest.revision;
+      }
+    }
   };
 
   return (
@@ -2801,18 +2948,22 @@ function NumberSettingRow({
             }}
             onChange={(e) => {
               if (draftRevisionRef.current === null) draftRevisionRef.current = snapshot.revision;
+              dirtyRef.current = true;
               setDraft(e.target.value);
               setDirty(true);
+              skipBlurCommitRef.current = false;
               setDraftError(null);
               setBlockedHelp(null);
             }}
-            onBlur={commit}
+            onBlur={() => void commit("blur")}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
-                commit();
+                void commit("enter");
               } else if (/^[0-9]$/.test(e.key) || e.key === "Backspace" || e.key === "Delete") {
                 if (draftRevisionRef.current === null) draftRevisionRef.current = snapshot.revision;
+                dirtyRef.current = true;
                 setDirty(true);
+                skipBlurCommitRef.current = false;
                 setDraftError(null);
                 setBlockedHelp(null);
               }
@@ -2846,7 +2997,8 @@ function ReviewsSection(props: {
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
-  onSet: (key: string, value: unknown, revision?: string) => Promise<void>;
+  resetSeqByKey?: Record<string, number>;
+  onSet: (key: string, value: unknown, revision?: string) => Promise<SaveResult>;
   onReset: (key: string) => void;
 }) {
   const { snapshot, scope, busy, onSet, onReset, projectName, projectNames } = props;
@@ -2868,7 +3020,7 @@ function ReviewsSection(props: {
         <h2 className="text-base font-semibold">Reviews</h2>
         <div className="divide-y divide-border rounded-lg border border-border bg-card">
           <GuardBoolRow {...props} rowKey="prReviews" />
-          <NumberSettingRow {...props} rowKey="deepReviewLines" unit="changed lines" min={1} max={100_000} tightenOnlyIncreaseBlocked />
+          <NumberSettingRow key={`${scopeKey(scope)}:deepReviewLines`} {...props} rowKey="deepReviewLines" unit="changed lines" min={1} max={100_000} tightenOnlyIncreaseBlocked resetSeq={props.resetSeqByKey?.deepReviewLines ?? 0} />
           <GuardBoolRow {...props} rowKey="evidenceContract" turnOffHelp={terminalHelpForSet("evidenceContract", false, scope)} />
           <GuardBoolRow {...props} rowKey="visualProofEnabled" turnOffHelp={terminalHelpForSet("visualProofEnabled", false, scope)} />
           <GuardBoolRow {...props} rowKey="rafterScans" turnOffHelp={terminalHelpForSet("rafterScans", false, scope)} />
@@ -2963,7 +3115,7 @@ function PlanningSection(props: {
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
-  onSet: (key: string, value: unknown, revision?: string) => Promise<void>;
+  onSet: (key: string, value: unknown, revision?: string) => Promise<SaveResult>;
   onReset: (key: string) => void;
 }) {
   const { snapshot, scope, busy, onSet, onReset, projectName, projectNames } = props;
@@ -3021,7 +3173,8 @@ function UpkeepSection(props: {
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
-  onSet: (key: string, value: unknown, revision?: string) => Promise<void>;
+  resetSeqByKey?: Record<string, number>;
+  onSet: (key: string, value: unknown, revision?: string) => Promise<SaveResult>;
   onReset: (key: string) => void;
 }) {
   const { scope } = props;
@@ -3033,7 +3186,7 @@ function UpkeepSection(props: {
         <GuardBoolRow {...props} rowKey="nightlyChecks" />
         <GuardBoolRow {...props} rowKey="outcomesEnabled" turnOffHelp={terminalHelpForSet("outcomesEnabled", false, scope)} />
         <GuardBoolRow {...props} rowKey="taskCleanupEnabled" />
-        <NumberSettingRow {...props} rowKey="leadCompactAtTokens" unit="tokens" min={0} max={2_000_000} />
+        <NumberSettingRow key={`${scopeKey(scope)}:leadCompactAtTokens`} {...props} rowKey="leadCompactAtTokens" unit="tokens" min={0} max={2_000_000} resetSeq={props.resetSeqByKey?.leadCompactAtTokens ?? 0} />
       </div>
     </div>
   );
@@ -3047,8 +3200,9 @@ function TrialSection(props: {
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
+  resetSeqByKey?: Record<string, number>;
   onApply: (change: ChangePayload, options?: { confirm?: string; revision?: string; ownedByDialog?: boolean }) => Promise<SaveResult>;
-  onSet: (key: string, value: unknown, revision?: string) => Promise<void>;
+  onSet: (key: string, value: unknown, revision?: string) => Promise<SaveResult>;
   onReset: (key: string) => void;
 }) {
   const { snapshot, scope, projectName, projectNames, busy, onApply, onSet, onReset } = props;
@@ -3120,7 +3274,7 @@ function TrialSection(props: {
           <InheritorHint row={modeRow} scope={scope} projectNames={projectNames} />
         </div>
 
-        <NumberSettingRow {...props} rowKey="shadowPrs" unit="PRs" min={0} max={50} />
+        <NumberSettingRow key={`${scopeKey(scope)}:shadowPrs`} {...props} rowKey="shadowPrs" unit="PRs" min={0} max={50} resetSeq={props.resetSeqByKey?.shadowPrs ?? 0} />
         <GuardBoolRow {...props} rowKey="shadowBlocks" turnOffHelp={terminalHelpForSet("shadowBlocks", false, scope)} />
 
         {TRIAL_ROLES.map((role) => {
