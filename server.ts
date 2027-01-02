@@ -12,14 +12,22 @@ import { chainEntryId, defaultChain, parseProviderChains, quotaOK, type ChainEnt
 import {
   QUOTA_CATALOG_TIMEOUT_MS,
   QUOTA_MAX_AGE_MS,
+  QUOTA_RECENT_MAX_AGE_MS,
+  QUOTA_START_WAIT_MS,
   QUOTA_USAGE_TIMEOUT_MS,
   catalogKey,
-  normalizeQuotaBatch,
+  formatQuotaAgeShort,
+  pruneQuotaRefusals,
+  resolveQuotaBatch,
+  updateCachedProviderEntries,
+  type CachedProviderUsage,
   type CatalogPair,
   type CatalogProjectionEntry,
   type HostUsageObservation,
   type QuotaCandidateInput,
   type QuotaReasonCode,
+  type QuotaRefusalRecord,
+  type ResolvedQuotaReading,
 } from "./quota";
 import {
   DEFAULT_PROVIDERS,
@@ -51,6 +59,7 @@ import {
   buildScopeWarnings,
   countProjectOverrides,
   settingsChangeSchema,
+  settingsHostQuotaSchema,
   settingsNowSchema,
   settingsOutcomeSchema,
   settingsPresetPreviewSchema,
@@ -58,6 +67,7 @@ import {
   settingsSnapshotSchema,
   type SettingsCatalogModel,
   type SettingsCatalogProvider,
+  type SettingsHostQuotaDto,
   type SettingsMachineDto,
   type SettingsNowDto,
   type SettingsNowProviderDto,
@@ -2448,8 +2458,18 @@ export const rpcContract = defineRpcContract({
     input: z.object({
       prefix: z.string(),
       hostId: z.string().optional(),
+      waitMs: z.number().int().min(0).max(QUOTA_USAGE_TIMEOUT_MS).optional(),
+      startReads: z.boolean().optional(),
     }),
     output: settingsNowSchema,
+  },
+  settings_quota: {
+    input: z.object({
+      hostId: z.string(),
+      refresh: z.boolean().optional(),
+      waitMs: z.number().int().min(0).max(QUOTA_USAGE_TIMEOUT_MS).optional(),
+    }),
+    output: settingsHostQuotaSchema,
   },
   /**
    * A factory's own settings, for the Factory page. Agents can make this call too, so it refuses to
@@ -3410,6 +3430,506 @@ export default async function plugin(bb: BbPluginApi) {
   const RESERVATION_TTL_MS = 2 * 60 * 1000;
   const RUNNING_THREAD_STATUSES = new Set(["active", "starting", "pending", "stopping"]);
   const cursors = new Map<string, number>();
+
+  // In-memory quota read coordinator: one shared in-flight read per machine (hard-aborted at
+  // QUOTA_USAGE_TIMEOUT_MS), per-provider last-good readings kept in memory only, and active
+  // quota refusals so older readings never mask a recent refusal.
+  type CachedHostUsageState = {
+    lastAttempt: HostUsageObservation | null;
+    lastFreshObservation: HostUsageObservation | null;
+    providers: Map<string, CachedProviderUsage>;
+  };
+  type InFlightUsageRead = {
+    readonly hostId: string;
+    readonly startedAtMs: number;
+    readonly promise: Promise<HostUsageObservation>;
+  };
+  const hostUsageCache = new Map<string, CachedHostUsageState>();
+  const inFlightUsageReads = new Map<string, InFlightUsageRead>();
+  const quotaRefusals = new Map<string, QuotaRefusalRecord>();
+
+  function getHostUsageState(hostId: string): CachedHostUsageState {
+    let state = hostUsageCache.get(hostId);
+    if (!state) {
+      state = { lastAttempt: null, lastFreshObservation: null, providers: new Map() };
+      hostUsageCache.set(hostId, state);
+    }
+    return state;
+  }
+
+  function recordQuotaRefusal(args: {
+    hostId: string | null;
+    providerId: string;
+    refusedAtMs?: number;
+    resetsAtMs?: number | null;
+  }): void {
+    const refusedAtMs = args.refusedAtMs ?? Date.now();
+    pruneQuotaRefusals(quotaRefusals, refusedAtMs, QUOTA_RECENT_MAX_AGE_MS);
+    const key = `${args.hostId ?? "*"}\0${args.providerId}`;
+    const existing = quotaRefusals.get(key);
+    const nextReset = args.resetsAtMs ?? null;
+    if (existing && existing.refusedAtMs > refusedAtMs) return;
+    quotaRefusals.set(key, {
+      hostId: args.hostId,
+      providerId: args.providerId,
+      refusedAtMs,
+      resetsAtMs: nextReset,
+    });
+  }
+
+  function extractBlockedResetMs(rateLimits: { windows?: ReadonlyArray<{ status?: string; resetsAtMs?: number | null }> } | null | undefined): number | null {
+    if (!rateLimits?.windows || rateLimits.windows.length === 0) return null;
+    let maxReset: number | null = null;
+    for (const w of rateLimits.windows) {
+      if (w.status === "blocked" && typeof w.resetsAtMs === "number" && Number.isFinite(w.resetsAtMs)) {
+        if (maxReset === null || w.resetsAtMs > maxReset) maxReset = w.resetsAtMs;
+      }
+    }
+    return maxReset;
+  }
+
+  function recordHostUsageResult(hostId: string, obs: HostUsageObservation, completedAtMs: number): void {
+    const state = getHostUsageState(hostId);
+    if (!state.lastAttempt || (obs.startedAtMs ?? 0) >= (state.lastAttempt.startedAtMs ?? 0)) {
+      state.lastAttempt = obs;
+    }
+    if (obs.status === "ok" && obs.startedAtMs !== null && Number.isFinite(obs.startedAtMs)) {
+      if (!state.lastFreshObservation || obs.startedAtMs >= (state.lastFreshObservation.startedAtMs ?? 0)) {
+        state.lastFreshObservation = obs;
+      }
+      const { updatedProviders, clearedProviders, observedAtMs } = updateCachedProviderEntries(
+        state.providers,
+        obs,
+        completedAtMs,
+        completedAtMs,
+      );
+      if (observedAtMs !== null) {
+        for (const pid of [...updatedProviders, ...clearedProviders]) {
+          for (const [key, r] of quotaRefusals) {
+            if (r.providerId === pid && (r.hostId === null || r.hostId === hostId) && observedAtMs > r.refusedAtMs) {
+              quotaRefusals.delete(key);
+            }
+          }
+        }
+      }
+    }
+    pruneQuotaRefusals(quotaRefusals, completedAtMs, QUOTA_RECENT_MAX_AGE_MS);
+  }
+
+  function getOrStartHostUsageRead(
+    hostId: string,
+    options?: { forceRefresh?: boolean },
+  ): { startedAtMs: number; promise: Promise<HostUsageObservation>; inFlight: boolean } {
+    const existing = inFlightUsageReads.get(hostId);
+    if (existing) {
+      return { startedAtMs: existing.startedAtMs, promise: existing.promise, inFlight: true };
+    }
+    const state = hostUsageCache.get(hostId);
+    const nowMs = Date.now();
+    const cachedFresh = state?.lastFreshObservation;
+    if (
+      !options?.forceRefresh &&
+      cachedFresh &&
+      cachedFresh.status === "ok" &&
+      cachedFresh.startedAtMs !== null &&
+      nowMs - cachedFresh.startedAtMs >= 0 &&
+      nowMs - cachedFresh.startedAtMs < QUOTA_MAX_AGE_MS
+    ) {
+      return {
+        startedAtMs: cachedFresh.startedAtMs,
+        promise: Promise.resolve(cachedFresh),
+        inFlight: false,
+      };
+    }
+    const startedAtMs = nowMs;
+    const promise = raceWithDeadline(QUOTA_USAGE_TIMEOUT_MS, (signal) =>
+      bb.sdk.system.usageLimits({ hostId, refresh: true, signal }),
+    )
+      .then((outcome): HostUsageObservation => {
+        const completedAtMs = Date.now();
+        const obs: HostUsageObservation = {
+          hostId,
+          startedAtMs,
+          status: outcome.status,
+          ...(outcome.status === "ok" ? { usage: outcome.value } : {}),
+        };
+        recordHostUsageResult(hostId, obs, completedAtMs);
+        return obs;
+      })
+      .finally(() => {
+        if (inFlightUsageReads.get(hostId)?.promise === promise) {
+          inFlightUsageReads.delete(hostId);
+        }
+      });
+    inFlightUsageReads.set(hostId, { hostId, startedAtMs, promise });
+    return { startedAtMs, promise, inFlight: true };
+  }
+
+  function awaitUpTo<T>(promise: Promise<T>, maxWaitMs: number): Promise<{ done: true; value: T } | { done: false }> {
+    if (maxWaitMs <= 0) return Promise.resolve({ done: false });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return new Promise((resolve) => {
+      let settled = false;
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve({ done: false });
+      }, maxWaitMs);
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) clearTimeout(timer);
+          resolve({ done: true, value });
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) clearTimeout(timer);
+          resolve({ done: false });
+        },
+      );
+    });
+  }
+
+  async function probeHostUsage(
+    hostId: string,
+    options: { waitMs: number; forceRefresh?: boolean; startRead?: boolean },
+  ): Promise<{ observation: HostUsageObservation; checking: boolean }> {
+    const startRead = options.startRead !== false;
+    const state = hostUsageCache.get(hostId);
+    const existing = inFlightUsageReads.get(hostId);
+    if (!startRead) {
+      if (existing) {
+        if (options.waitMs > 0) {
+          const waited = await awaitUpTo(existing.promise, options.waitMs);
+          if (waited.done) return { observation: waited.value, checking: false };
+        }
+        return { observation: { hostId, startedAtMs: existing.startedAtMs, status: "missing" }, checking: true };
+      }
+      if (state?.lastAttempt) {
+        return { observation: state.lastAttempt, checking: false };
+      }
+      return { observation: { hostId, startedAtMs: null, status: "missing" }, checking: false };
+    }
+    const read = getOrStartHostUsageRead(hostId, { forceRefresh: options.forceRefresh });
+    if (!read.inFlight) {
+      return { observation: await read.promise, checking: false };
+    }
+    if (options.waitMs <= 0) {
+      return {
+        observation: { hostId, startedAtMs: read.startedAtMs, status: "missing" },
+        checking: true,
+      };
+    }
+    const waited = await awaitUpTo(read.promise, options.waitMs);
+    if (waited.done) {
+      return { observation: waited.value, checking: false };
+    }
+    // Still running past caller's wait budget: return timeout for starts (which treat a slow read
+    // as a fallback trigger) while the shared read continues up to QUOTA_USAGE_TIMEOUT_MS.
+    return {
+      observation: { hostId, startedAtMs: read.startedAtMs, status: "timeout" },
+      checking: inFlightUsageReads.has(hostId),
+    };
+  }
+
+  function snapshotCachedUsageByHost(): Map<string, Map<string, CachedProviderUsage>> {
+    const out = new Map<string, Map<string, CachedProviderUsage>>();
+    for (const [hostId, state] of hostUsageCache) {
+      if (state.providers.size > 0) out.set(hostId, state.providers);
+    }
+    return out;
+  }
+
+  function snapshotActiveRefusals(nowMs: number): QuotaRefusalRecord[] {
+    pruneQuotaRefusals(quotaRefusals, nowMs, QUOTA_RECENT_MAX_AGE_MS);
+    return [...quotaRefusals.values()];
+  }
+
+  function formatQuotaWindowLabel(w: { durationHours: number | null; scope: { kind: "global" } | { kind: "model"; value: string } }): string {
+    const base = w.durationHours === 5 ? "5-hour limit"
+      : w.durationHours === 168 ? "Weekly limit"
+      : w.durationHours === 24 ? "Daily limit"
+      : "Usage limit";
+    return w.scope.kind === "model" ? `${base} (${w.scope.value})` : base;
+  }
+
+  function formatProviderQuotaDto(args: {
+    hostId: string;
+    hostName: string;
+    providerId: string;
+    providerName: string;
+    providerStatus: string | undefined;
+    reading: ResolvedQuotaReading | undefined;
+    quotaPolicy: QuotaPolicy;
+    hostChecking: boolean;
+    obsStartedAtMs: number | null;
+    nowMs: number;
+    hostNames: ReadonlyMap<string, string>;
+  }): SettingsNowProviderDto {
+    const {
+      hostId, hostName, providerId, providerName, providerStatus, reading, quotaPolicy, hostChecking,
+      obsStartedAtMs, nowMs, hostNames,
+    } = args;
+    const unknownRule = quotaPolicy === "most_quota" ? "Comes last." : "Treated as having enough.";
+    const ageMs = reading?.ageMs ?? (reading?.observedAtMs != null ? Math.max(0, nowMs - reading.observedAtMs) : (obsStartedAtMs != null ? Math.max(0, nowMs - obsStartedAtMs) : null));
+    const sharedWithHosts = reading?.pool.shared
+      ? reading.pool.hostIds.filter((hid) => hid !== hostId).map((hid) => hostNames.get(hid) ?? hid)
+      : [];
+    const stIssue = providerStatus ? describeProviderReadiness({ status: providerStatus }, hostName) : null;
+    if (stIssue) {
+      return {
+        providerId,
+        providerName,
+        status: stIssue.kind === "signed_out" ? "signed_out" : "unavailable",
+        freshness: stIssue.kind === "signed_out" ? "fresh" : "unavailable",
+        observedAtMs: stIssue.kind === "signed_out" ? (reading?.observedAtMs ?? null) : null,
+        ageMs: stIssue.kind === "signed_out" ? ageMs : null,
+        remainingPercent: null,
+        windows: [],
+        reasons: [providerStatus!],
+        sharedWithHosts: [],
+        note: stIssue.quotaNote,
+        checking: false,
+        reused: false,
+        canRetry: false,
+        liveReason: null,
+        refused: false,
+        expiredExhausted: false,
+      };
+    }
+
+    const checking = reading?.checking ?? hostChecking;
+    const windows: SettingsNowWindowDto[] = (reading?.windows ?? []).map((w) => ({
+      label: formatQuotaWindowLabel(w),
+      usedPercent: w.usedPercent,
+      remainingPercent: Math.max(0, 100 - w.usedPercent),
+      resetsAtMs: w.resetsAtMs,
+      durationHours: w.durationHours,
+      scope: w.scope.kind,
+      modelScope: w.scope.kind === "model" ? w.scope.value : null,
+    }));
+
+    if (reading?.reasons.includes("unauthenticated")) {
+      return {
+        providerId,
+        providerName,
+        status: "signed_out",
+        freshness: "fresh",
+        observedAtMs: reading.observedAtMs,
+        ageMs,
+        remainingPercent: null,
+        windows: [],
+        reasons: [...reading.reasons],
+        sharedWithHosts: [],
+        note: `Signed out on ${hostName}.`,
+        checking: false,
+        reused: false,
+        canRetry: false,
+        liveReason: reading.liveReason,
+        refused: false,
+        expiredExhausted: false,
+      };
+    }
+    if (reading?.reasons.includes("unsupported_usage")) {
+      return {
+        providerId,
+        providerName,
+        status: "unsupported",
+        freshness: "fresh",
+        observedAtMs: reading.observedAtMs,
+        ageMs,
+        remainingPercent: null,
+        windows: [],
+        reasons: [...reading.reasons],
+        sharedWithHosts: [],
+        note: `${providerName} doesn't report quota here.`,
+        checking: false,
+        reused: false,
+        canRetry: false,
+        liveReason: reading.liveReason,
+        refused: false,
+        expiredExhausted: false,
+      };
+    }
+    if (reading?.refused) {
+      return {
+        providerId,
+        providerName,
+        status: "error",
+        freshness: reading.freshness,
+        observedAtMs: reading.observedAtMs,
+        ageMs,
+        remainingPercent: null,
+        windows: [],
+        reasons: [...reading.reasons],
+        sharedWithHosts,
+        note: `${providerName} refused a start for quota. Not reusing the older reading.`,
+        checking,
+        reused: false,
+        canRetry: !checking,
+        liveReason: reading.liveReason,
+        refused: true,
+        expiredExhausted: false,
+      };
+    }
+    if (reading?.expiredExhausted) {
+      return {
+        providerId,
+        providerName,
+        status: "unknown",
+        freshness: "stale",
+        observedAtMs: reading.observedAtMs,
+        ageMs,
+        remainingPercent: null,
+        windows: [],
+        reasons: [...reading.reasons],
+        sharedWithHosts,
+        note: `Last reading showed 0% left and its reset time has passed; waiting for a fresh reading.`,
+        checking,
+        reused: false,
+        canRetry: !checking,
+        liveReason: reading.liveReason,
+        refused: false,
+        expiredExhausted: true,
+      };
+    }
+    if (reading && (reading.reused || reading.lastGood) && ((reading.reused && windows.length > 0) || (reading.lastGood && reading.lastGood.windows.length > 0))) {
+      const shownWindows: SettingsNowWindowDto[] = reading.reused
+        ? windows
+        : reading.lastGood!.windows.map((w) => ({
+            label: formatQuotaWindowLabel(w),
+            usedPercent: w.usedPercent,
+            remainingPercent: Math.max(0, 100 - w.usedPercent),
+            resetsAtMs: w.resetsAtMs,
+            durationHours: w.durationHours,
+            scope: w.scope.kind,
+            modelScope: w.scope.kind === "model" ? w.scope.value : null,
+          }));
+      const shownAgeMs = reading.reused ? ageMs : reading.lastGood!.ageMs;
+      const shownObservedAtMs = reading.reused ? reading.observedAtMs : reading.lastGood!.observedAtMs;
+      const shownRemaining = reading.reused ? reading.remainingPercent : reading.lastGood!.remainingPercent;
+      const ageShort = formatQuotaAgeShort(shownAgeMs);
+      const refreshNote = checking
+        ? `Checking for a new reading… Showing last reading (${ageShort} ago), not current.`
+        : reading.liveReason === "usage_timeout"
+          ? `Refresh was too slow. Showing last reading (${ageShort} ago), not current.`
+          : `Couldn't refresh ${providerName}'s quota because of an error. Showing last reading (${ageShort} ago), not current.`;
+      return {
+        providerId,
+        providerName,
+        status: (reading.reused ? reading.state === "known" : shownRemaining !== null) ? "ok" : "unknown",
+        freshness: "stale",
+        observedAtMs: shownObservedAtMs,
+        ageMs: shownAgeMs,
+        remainingPercent: shownRemaining,
+        windows: shownWindows,
+        reasons: [...reading.reasons],
+        sharedWithHosts,
+        note: refreshNote,
+        checking,
+        reused: true,
+        canRetry: reading.canRetry,
+        liveReason: reading.liveReason,
+        refused: false,
+        expiredExhausted: false,
+      };
+    }
+    if (!reading || reading.freshness !== "fresh") {
+      if (checking) {
+        return {
+          providerId,
+          providerName,
+          status: "unknown",
+          freshness: reading?.freshness ?? "unavailable",
+          observedAtMs: null,
+          ageMs: null,
+          remainingPercent: null,
+          windows: [],
+          reasons: reading ? [...reading.reasons] : ["missing_usage"],
+          sharedWithHosts,
+          note: "Checking quota…",
+          checking: true,
+          reused: false,
+          canRetry: false,
+          liveReason: reading?.liveReason ?? "missing_usage",
+          refused: false,
+          expiredExhausted: false,
+        };
+      }
+      const isTimeout = reading?.reasons.includes("usage_timeout") === true || reading?.liveReason === "usage_timeout";
+      const isErr = !isTimeout && reading?.reasons.some((r) => r === "usage_error" || r === "usage_failed" || r === "malformed_provider_entry") === true;
+      return {
+        providerId,
+        providerName,
+        status: isTimeout ? "timeout" : isErr ? "error" : "unknown",
+        freshness: reading?.freshness ?? "unavailable",
+        observedAtMs: reading?.observedAtMs ?? null,
+        ageMs,
+        remainingPercent: null,
+        windows: [],
+        reasons: reading ? [...reading.reasons] : ["missing_usage"],
+        sharedWithHosts,
+        note: isTimeout
+          ? `Checking ${providerName}'s quota was too slow.`
+          : isErr
+            ? `Couldn't check ${providerName}'s quota because of an error.`
+            : unknownRule,
+        checking: false,
+        reused: false,
+        canRetry: reading ? reading.canRetry : true,
+        liveReason: reading?.liveReason ?? null,
+        refused: false,
+        expiredExhausted: false,
+      };
+    }
+    if (reading.reasons.includes("empty_windows")) {
+      return {
+        providerId,
+        providerName,
+        status: "unknown",
+        freshness: reading.freshness,
+        observedAtMs: reading.observedAtMs,
+        ageMs,
+        remainingPercent: null,
+        windows: [],
+        reasons: [...reading.reasons],
+        sharedWithHosts,
+        note: `${providerName} doesn't report quota here.`,
+        checking: false,
+        reused: false,
+        canRetry: false,
+        liveReason: null,
+        refused: false,
+        expiredExhausted: false,
+      };
+    }
+    const isErr = reading.reasons.some((r) => r === "usage_error" || r === "usage_failed" || r === "usage_timeout" || r === "malformed_provider_entry");
+    return {
+      providerId,
+      providerName,
+      status: isErr ? "error" : reading.state === "known" ? "ok" : "unknown",
+      freshness: reading.freshness,
+      observedAtMs: reading.observedAtMs,
+      ageMs,
+      remainingPercent: reading.remainingPercent,
+      windows,
+      reasons: [...reading.reasons],
+      sharedWithHosts,
+      note: isErr
+        ? `Couldn't check ${providerName}'s quota because of an error.`
+        : reading.state === "unknown"
+          ? unknownRule
+          : (reading.remainingPercent === 0 ? "Confirmed 0% remaining." : null),
+      checking: false,
+      reused: false,
+      canRetry: reading.canRetry,
+      liveReason: reading.liveReason,
+      refused: false,
+      expiredExhausted: false,
+    };
+  }
   const reservations: MachineReservation[] = [];
 
   function countReservations(runningIds: Set<string>, now = Date.now()): Map<string, number> {
@@ -3548,6 +4068,9 @@ export default async function plugin(bb: BbPluginApi) {
     state: "known" | "unknown";
     reasons: readonly QuotaReasonCode[];
     observedAtMs: number | null;
+    ageMs: number | null;
+    reused: boolean;
+    liveReason: QuotaReasonCode | null;
   };
 
   /**
@@ -3564,6 +4087,9 @@ export default async function plugin(bb: BbPluginApi) {
     readyByHost: ReadonlyMap<string, RouteReadyHost>;
     observationByHost: ReadonlyMap<string, HostUsageObservation>;
     observations: readonly HostUsageObservation[];
+    checkingHosts?: ReadonlySet<string>;
+    cachedByHost?: ReadonlyMap<string, ReadonlyMap<string, CachedProviderUsage>>;
+    refusals?: readonly QuotaRefusalRecord[];
     catalogs: ReadonlyMap<string, CatalogProjectionEntry>;
     primaryModelsByKey: ReadonlyMap<string, ValidatedCatalogModel[] | null>;
     nowMs: number;
@@ -3581,6 +4107,7 @@ export default async function plugin(bb: BbPluginApi) {
   } {
     const {
       role, effRole, quotaPolicy, chain, ids, readyByHost, observationByHost, observations,
+      checkingHosts, cachedByHost, refusals,
       catalogs, primaryModelsByKey, nowMs, skipEntries, skipQuotaSources, skipProviders,
       hostNames, providerDisplayName, permissionMode: activePermissionMode, permissionModesByHost,
     } = args;
@@ -3666,7 +4193,15 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
 
-    const batch = normalizeQuotaBatch({ observations: [...observations], candidates: batchCandidates, catalogs: catalogs as Map<string, CatalogProjectionEntry>, nowMs });
+    const batch = resolveQuotaBatch({
+      liveObservations: [...observations],
+      checkingHosts,
+      cachedByHost,
+      refusals,
+      candidates: batchCandidates,
+      catalogs: catalogs as Map<string, CatalogProjectionEntry>,
+      nowMs,
+    });
     const eligibleByHost = new Map<string, EligibleRouteCandidate[]>();
     for (let i = 0; i < pending.length; i++) {
       const candidate = pending[i]!;
@@ -3680,7 +4215,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (!quotaOK(quotaPolicy, reading.windows, nowMs)) {
         const pName = labelOf(candidate.hostId, candidate.entry.provider);
         skippedNotes.push(reading.remainingPercent !== null
-          ? `${pName} skipped (${reading.remainingPercent}% left)`
+          ? `${pName} skipped (${reading.remainingPercent}% left${reading.reused ? `, ${formatQuotaAgeShort(reading.ageMs)} ago` : ""})`
           : `${pName} skipped by quota rule`);
         continue;
       }
@@ -3692,6 +4227,9 @@ export default async function plugin(bb: BbPluginApi) {
         state: reading.state,
         reasons: reading.reasons,
         observedAtMs: reading.observedAtMs,
+        ageMs: reading.ageMs,
+        reused: reading.reused,
+        liveReason: reading.liveReason,
       });
       eligibleByHost.set(candidate.hostId, list);
     }
@@ -4186,17 +4724,9 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
 
-    const usageProbes = readyHosts.map((host) => {
-      const startedAtMs = Date.now();
-      return raceWithDeadline(QUOTA_USAGE_TIMEOUT_MS, (signal) =>
-        bb.sdk.system.usageLimits({ hostId: host.hostId, refresh: true, signal }),
-      ).then((outcome): HostUsageObservation => ({
-        hostId: host.hostId,
-        startedAtMs,
-        status: outcome.status,
-        ...(outcome.status === "ok" ? { usage: outcome.value } : {}),
-      }));
-    });
+    const usageProbes = readyHosts.map((host) =>
+      probeHostUsage(host.hostId, { waitMs: QUOTA_START_WAIT_MS, startRead: true, forceRefresh: true }),
+    );
 
     const catalogProbes = catalogTargets.map((target) =>
       raceWithDeadline(QUOTA_CATALOG_TIMEOUT_MS, (signal) =>
@@ -4204,10 +4734,15 @@ export default async function plugin(bb: BbPluginApi) {
       ).then((outcome) => ({ target, outcome })),
     );
 
-    const [observations, catalogResults] = await Promise.all([
+    const [usageResults, catalogResults] = await Promise.all([
       Promise.all(usageProbes),
       Promise.all(catalogProbes),
     ]);
+    const observations = usageResults.map((r) => r.observation);
+    const checkingHosts = new Set<string>();
+    for (const r of usageResults) {
+      if (r.checking) checkingHosts.add(r.observation.hostId);
+    }
     const nowMs = Date.now();
 
     const catalogs = new Map<string, CatalogProjectionEntry>();
@@ -4251,6 +4786,9 @@ export default async function plugin(bb: BbPluginApi) {
       readyByHost,
       observationByHost,
       observations,
+      checkingHosts,
+      cachedByHost: snapshotCachedUsageByHost(),
+      refusals: snapshotActiveRefusals(nowMs),
       catalogs,
       primaryModelsByKey,
       nowMs,
@@ -4292,11 +4830,14 @@ export default async function plugin(bb: BbPluginApi) {
       const unknownCodes = selected.state === "unknown" && selected.reasons.length > 0
         ? selected.reasons.join(",")
         : "";
+      const ageNote = selected.reused && selected.ageMs !== null
+        ? `; reading ${formatQuotaAgeShort(selected.ageMs)} old (recent fallback: ${selected.liveReason ?? "stale_observation"})`
+        : "";
       const baseReason = quotaPolicy === "most_quota"
         ? (selected.remainingPercent !== null
-          ? `${quotaPolicy}: ${selected.remainingPercent}% remaining${sourceNote}`
+          ? `${quotaPolicy}: ${selected.remainingPercent}% remaining${sourceNote}${ageNote}`
           : `${quotaPolicy}: unknown fallback (${unknownCodes || "unknown"})${sourceNote}`)
-        : `${quotaPolicy}${unknownCodes ? ` (unknown: ${unknownCodes})` : ""}${selected.quotaSource !== selected.entry.provider ? ` (quota: ${selected.quotaSource})` : ""}`;
+        : `${quotaPolicy}${unknownCodes ? ` (unknown: ${unknownCodes})` : ""}${selected.quotaSource !== selected.entry.provider ? ` (quota: ${selected.quotaSource})` : ""}${ageNote}`;
       const reason = selectedLoad === null ? baseReason : `${baseReason}; ${formatLoadReason(selectedLoad, loadMode)}`;
       const log = () => logStart(factory.prefix, role, selected.execution, reason, selected.hostId);
       if (!options?.deferLog) log();
@@ -12750,6 +13291,11 @@ ${findings}`;
     if (old.status !== "error" || old.archivedAt !== null || old.deletedAt !== null || old.activeBackgroundAgentCount ||
         old.providerId !== agent.providerId || !old.environmentId) return;
     const { hostId } = await bb.sdk.environments.get({ environmentId: old.environmentId });
+    recordQuotaRefusal({
+      hostId,
+      providerId: event.rateLimits?.providerId ?? agent.providerId,
+      resetsAtMs: extractBlockedResetMs(event.rateLimits),
+    });
     const { routed, triedProviders, triedEntries, triedQuotaSources } = await resolveHandoffExecution(factory, agent, hostId);
     const decision = await retryDecision(event);
     if (!decision) return;
@@ -12799,6 +13345,17 @@ ${findings}`;
 
   bb.events.on("turn.failed", async event => {
     const entry = agentsByThread.get(event.threadId);
+    if (entry) {
+      const quotaBlocked = event.rateLimits?.kind === "subscription-window" && event.rateLimits.status === "blocked";
+      const rateLimited = event.errorInfo?.category === "rate-limit";
+      if (quotaBlocked || rateLimited) {
+        recordQuotaRefusal({
+          hostId: entry.agent.machine?.id ?? null,
+          providerId: event.rateLimits?.providerId ?? entry.agent.providerId,
+          resetsAtMs: extractBlockedResetMs(event.rateLimits),
+        });
+      }
+    }
     if (entry && await held(entry.factory.prefix)) return;
     if (!entry || event.rateLimits?.kind !== "subscription-window" || event.rateLimits.status !== "blocked" ||
         (event.errorInfo && event.errorInfo.category !== "rate-limit") ||
@@ -13483,12 +14040,106 @@ ${findings}`;
     };
   }
 
+  async function buildSettingsQuotaHostDto(
+    hostId: string,
+    options?: { refresh?: boolean; waitMs?: number },
+  ): Promise<SettingsHostQuotaDto> {
+    let hosts: Array<{ id: string; name: string; status: string }> = [];
+    try {
+      hosts = await bb.sdk.hosts.list();
+    } catch {
+      hosts = [];
+    }
+    const hostEntry = hosts.find((h) => h.id === hostId);
+    const hostName = hostEntry?.name || hostId;
+    const hostNames = new Map(hosts.map((h) => [h.id, h.name || h.id]));
+    const stMap = new Map<string, { displayName: string; status: string }>();
+    let stateError = false;
+    try {
+      const res = await bb.sdk.system.providerStates({ hostId });
+      for (const st of res.providers) stMap.set(st.providerId, { displayName: st.displayName, status: st.status });
+    } catch {
+      stateError = true;
+    }
+
+    const waitMs = options?.waitMs ?? QUOTA_USAGE_TIMEOUT_MS;
+    const usageResult = await probeHostUsage(hostId, {
+      waitMs,
+      forceRefresh: options?.refresh === true,
+      startRead: true,
+    });
+    const nowMs = Date.now();
+    const providerIds = new Set<string>(stMap.keys());
+    const cachedProviders = hostUsageCache.get(hostId)?.providers;
+    if (cachedProviders) {
+      for (const pid of cachedProviders.keys()) providerIds.add(pid);
+    }
+    if (usageResult.observation.status === "ok" && isPlainRecord(usageResult.observation.usage)) {
+      for (const pid of Object.keys(usageResult.observation.usage)) providerIds.add(pid);
+    }
+    const displayProviderIds = [...providerIds].sort();
+
+    // Include other hosts' fresh cached observations so shared-account pooling matches starts.
+    const liveObservations: HostUsageObservation[] = [usageResult.observation];
+    for (const [otherHostId, state] of hostUsageCache) {
+      if (otherHostId === hostId || !state.lastFreshObservation) continue;
+      liveObservations.push(state.lastFreshObservation);
+    }
+    const checkingHosts = new Set<string>();
+    if (usageResult.checking) checkingHosts.add(hostId);
+
+    const displayCandidates: QuotaCandidateInput[] = displayProviderIds.map((pid) => ({
+      hostId,
+      providerId: pid,
+      model: null,
+    }));
+    const batch = resolveQuotaBatch({
+      liveObservations,
+      checkingHosts,
+      cachedByHost: snapshotCachedUsageByHost(),
+      refusals: snapshotActiveRefusals(nowMs),
+      candidates: displayCandidates,
+      catalogs: new Map(),
+      nowMs,
+    });
+    const defaultPolicy = (await settingsService.read({ kind: "defaults" }).then((s) => s.resolved.scalars.quotaPolicy).catch(() => "balanced")) as QuotaPolicy;
+    const providers = displayProviderIds.map((pid, idx) => {
+      const st = stMap.get(pid);
+      return formatProviderQuotaDto({
+        hostId,
+        hostName,
+        providerId: pid,
+        providerName: safeProviderLabel(pid, st?.displayName),
+        providerStatus: st?.status,
+        reading: batch.readings[idx],
+        quotaPolicy: defaultPolicy,
+        hostChecking: usageResult.checking,
+        obsStartedAtMs: usageResult.observation.startedAtMs,
+        nowMs,
+        hostNames,
+      });
+    });
+
+    return {
+      hostId,
+      hostName,
+      observedAtMs: nowMs,
+      checking: usageResult.checking,
+      providers,
+      error: stateError ? `Couldn't check provider status on ${hostName}.` : null,
+    };
+  }
+
   /**
    * Side-effect-free preview of quota readings and who would start now for a project.
-   * Reuses production readiness, usageLimits, model validation, normalizeQuotaBatch, and quotaOK
+   * Reuses production readiness, usageLimits, model validation, resolveQuotaBatch, and quotaOK
    * without advancing cursors, mutating state, logging starts, spawning, or notifying.
    */
-  async function buildSettingsNowDto(prefix: string, requestedHostId?: string): Promise<SettingsNowDto> {
+  async function buildSettingsNowDto(
+    prefix: string,
+    requestedHostId?: string,
+    options?: { waitMs?: number; startReads?: boolean },
+  ): Promise<SettingsNowDto> {
     const factory = await findFactory(prefix);
     const eff = await effectiveSettings(factory);
     const quotaPolicy = eff.scalars.quotaPolicy;
@@ -13573,17 +14224,11 @@ ${findings}`;
       for (const entry of eff.roles[role].effectiveChain) providerIdsToShow.add(entry.provider);
     }
 
-    const usageProbes = probeHostIds.map((hid) => {
-      const startedAtMs = Date.now();
-      return raceWithDeadline(QUOTA_USAGE_TIMEOUT_MS, (signal) =>
-        bb.sdk.system.usageLimits({ hostId: hid, refresh: true, signal }),
-      ).then((outcome): HostUsageObservation => ({
-        hostId: hid,
-        startedAtMs,
-        status: outcome.status,
-        ...(outcome.status === "ok" ? { usage: outcome.value } : {}),
-      }));
-    });
+    const usageWaitMs = options?.waitMs ?? QUOTA_START_WAIT_MS;
+    const startReads = options?.startReads !== false;
+    const usageProbes = probeHostIds.map((hid) =>
+      probeHostUsage(hid, { waitMs: usageWaitMs, startRead: startReads }),
+    );
 
     const catalogKeys = new Set<string>();
     const catalogTargets: Array<{ hostId: string; providerId: string; key: string }> = [];
@@ -13603,14 +14248,21 @@ ${findings}`;
       ).then((outcome) => ({ target, outcome })),
     );
 
-    const [observations, catalogResults, providerMeta] = await Promise.all([
+    const [usageResults, catalogResults, providerMeta] = await Promise.all([
       Promise.all(usageProbes),
       Promise.all(catalogProbes),
       loadProviderMetaByHost(probeHostIds, { warn: false }),
     ]);
+    const observations = usageResults.map((r) => r.observation);
+    const checkingHosts = new Set<string>();
+    for (const r of usageResults) {
+      if (r.checking) checkingHosts.add(r.observation.hostId);
+    }
+    const cachedByHost = snapshotCachedUsageByHost();
     const { permissionModesByHost, availableByHost } = providerMeta;
     const activePermissionMode: PermissionMode = eff.scalars.agentPermissions;
     const nowMs = Date.now();
+    const activeRefusals = snapshotActiveRefusals(nowMs);
 
     const catalogs = new Map<string, CatalogProjectionEntry>();
     const primaryModelsByKey = new Map<string, ValidatedCatalogModel[] | null>();
@@ -13637,83 +14289,34 @@ ${findings}`;
       ? displayProviderIds.map((pid) => ({ hostId: selectedHostId, providerId: pid, model: null }))
       : [];
     const displayBatch = selectedHostId
-      ? normalizeQuotaBatch({ observations, candidates: displayCandidates, catalogs, nowMs })
+      ? resolveQuotaBatch({
+          liveObservations: observations,
+          checkingHosts,
+          cachedByHost,
+          refusals: activeRefusals,
+          candidates: displayCandidates,
+          catalogs,
+          nowMs,
+        })
       : null;
 
-    const formatWindowLabel = (w: { durationHours: number | null; scope: { kind: "global" } | { kind: "model"; value: string } }): string => {
-      const base = w.durationHours === 5 ? "5-hour limit"
-        : w.durationHours === 168 ? "Weekly limit"
-        : w.durationHours === 24 ? "Daily limit"
-        : "Usage limit";
-      return w.scope.kind === "model" ? `${base} (${w.scope.value})` : base;
-    };
-
+    const selectedHostName = selectedHostId ? (hostNames.get(selectedHostId) ?? selectedHostId) : "";
     const providerDtos: SettingsNowProviderDto[] = displayProviderIds.map((pid, idx) => {
       const st = selectedHostId ? stateByHost.get(selectedHostId)?.get(pid) : undefined;
-      const name = safeProviderLabel(pid, st?.displayName);
-      const reading = displayBatch?.readings[idx];
       const obs = selectedHostId ? obsByHost.get(selectedHostId) : undefined;
-      const ageMs = reading?.observedAtMs != null ? Math.max(0, nowMs - reading.observedAtMs) : (obs?.startedAtMs != null ? Math.max(0, nowMs - obs.startedAtMs) : null);
-      const sharedWithHosts = reading?.pool.shared
-        ? reading.pool.hostIds.filter((hid) => hid !== selectedHostId).map((hid) => hostNames.get(hid) ?? hid)
-        : [];
-      const stIssue = st ? describeProviderReadiness({ status: st.status }, selectedHostId ? hostNames.get(selectedHostId) ?? selectedHostId : null) : null;
-      if (stIssue) {
-        return {
-          providerId: pid,
-          providerName: name,
-          status: stIssue.kind === "signed_out" ? "signed_out" : "unavailable",
-          freshness: stIssue.kind === "signed_out" ? "fresh" : "unavailable",
-          observedAtMs: stIssue.kind === "signed_out" ? (reading?.observedAtMs ?? null) : null,
-          ageMs: stIssue.kind === "signed_out" ? ageMs : null,
-          remainingPercent: null,
-          windows: [],
-          reasons: [st!.status],
-          sharedWithHosts: [],
-          note: stIssue.quotaNote,
-        };
-      }
-      if (!reading || reading.freshness !== "fresh") {
-        const isErr = reading?.reasons.some((r) => r === "usage_error" || r === "usage_failed" || r === "usage_timeout");
-        return {
-          providerId: pid,
-          providerName: name,
-          status: isErr ? "error" : "unknown",
-          freshness: reading?.freshness ?? "unavailable",
-          observedAtMs: reading?.observedAtMs ?? null,
-          ageMs,
-          remainingPercent: null,
-          windows: [],
-          reasons: reading ? [...reading.reasons] : ["missing_usage"],
-          sharedWithHosts,
-          note: isErr ? `Couldn't check ${name}'s quota.` : (quotaPolicy === "most_quota" ? "Unknown quota; comes last." : "Unknown quota; treated as having enough."),
-        };
-      }
-      const windows: SettingsNowWindowDto[] = reading.windows.map((w) => ({
-        label: formatWindowLabel(w),
-        usedPercent: w.usedPercent,
-        remainingPercent: Math.max(0, 100 - w.usedPercent),
-        resetsAtMs: w.resetsAtMs,
-        durationHours: w.durationHours,
-        scope: w.scope.kind,
-        modelScope: w.scope.kind === "model" ? w.scope.value : null,
-      }));
-      const isErr = reading.reasons.some((r) => r === "usage_error" || r === "usage_failed" || r === "usage_timeout" || r === "malformed_provider_entry");
-      return {
+      return formatProviderQuotaDto({
+        hostId: selectedHostId ?? "",
+        hostName: selectedHostName,
         providerId: pid,
-        providerName: name,
-        status: isErr ? "error" : reading.state === "known" ? "ok" : "unknown",
-        freshness: reading.freshness,
-        observedAtMs: reading.observedAtMs,
-        ageMs,
-        remainingPercent: reading.remainingPercent,
-        windows,
-        reasons: [...reading.reasons],
-        sharedWithHosts,
-        note: reading.state === "unknown"
-          ? (quotaPolicy === "most_quota" ? "Comes last." : "Treated as having enough.")
-          : (reading.remainingPercent === 0 ? "Confirmed 0% remaining." : null),
-      };
+        providerName: safeProviderLabel(pid, st?.displayName),
+        providerStatus: st?.status,
+        reading: displayBatch?.readings[idx],
+        quotaPolicy,
+        hostChecking: selectedHostId ? checkingHosts.has(selectedHostId) : false,
+        obsStartedAtMs: obs?.startedAtMs ?? null,
+        nowMs,
+        hostNames,
+      });
     });
 
     // Simulate each role using the same pure helpers as route() and auxiliaryExecution()
@@ -13918,6 +14521,9 @@ ${findings}`;
         readyByHost,
         observationByHost: obsByHost,
         observations,
+        checkingHosts,
+        cachedByHost,
+        refusals: activeRefusals,
         catalogs,
         primaryModelsByKey,
         nowMs,
@@ -14013,7 +14619,7 @@ ${findings}`;
         };
       }
       const winName = safeProviderLabel(winner.entry.provider, stateByHost.get(winner.hostId)?.get(winner.entry.provider)?.displayName);
-      const winAge = winner.observedAtMs !== null ? Math.max(0, nowMs - winner.observedAtMs) : null;
+      const winAge = winner.ageMs ?? (winner.observedAtMs !== null ? Math.max(0, nowMs - winner.observedAtMs) : null);
       const winPerm = checkProviderPermissionMode(winner.entry.provider, activePermissionMode, permissionModesByHost.get(winner.hostId)?.get(winner.entry.provider), winName);
       const winUnknownNote = winPerm.state === "unknown" ? ` ${winPerm.message}` : "";
       const uniqueWinnerSkipped = dedupeSkippedNotes(evaluated.skippedNotes);
@@ -14022,7 +14628,11 @@ ${findings}`;
         : uniqueWinnerSkipped.slice(0, 2).join("; ") || "Fallback selected";
       const quotaNote = winner.state === "unknown"
         ? (quotaPolicy === "most_quota" ? "unknown quota (comes last)" : "unknown quota (treated as having enough)")
-        : (winner.remainingPercent !== null ? `${winner.remainingPercent}% left` : "");
+        : (winner.remainingPercent !== null
+          ? (winner.reused && winAge !== null
+            ? `${winner.remainingPercent}% left (from ${formatQuotaAgeShort(winAge)} ago, not current)`
+            : `${winner.remainingPercent}% left`)
+          : "");
       const loadNote = pick.selectedLoad !== null ? formatLoadReason(pick.selectedLoad, pick.loadMode) : "";
       const detailParts = [quotaNote, loadNote].filter(Boolean).join("; ");
       return {
@@ -14052,6 +14662,7 @@ ${findings}`;
       providers: providerDtos,
       roles: roleDtos,
       error: null,
+      checkingHostIds: [...checkingHosts],
     };
   }
 
@@ -14324,7 +14935,16 @@ ${findings}`;
         return null;
       });
     },
-    settings_now: async ({ prefix, hostId }) => buildSettingsNowDto(prefix, hostId),
+    settings_now: async ({ prefix, hostId, waitMs, startReads }) =>
+      buildSettingsNowDto(prefix, hostId, {
+        ...(waitMs === undefined ? {} : { waitMs }),
+        ...(startReads === undefined ? {} : { startReads }),
+      }),
+    settings_quota: async ({ hostId, refresh, waitMs }) =>
+      buildSettingsQuotaHostDto(hostId, {
+        ...(refresh === undefined ? {} : { refresh }),
+        ...(waitMs === undefined ? {} : { waitMs }),
+      }),
     task_create: async ({ prefix, title }) => {
       const factory = await findFactory(prefix);
       const task = unwrap(

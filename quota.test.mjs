@@ -11,11 +11,19 @@ registerHooks({ resolve(specifier, context, next) {
 
 const {
   QUOTA_MAX_AGE_MS,
+  QUOTA_RECENT_MAX_AGE_MS,
+  QUOTA_START_WAIT_MS,
+  QUOTA_USAGE_TIMEOUT_MS,
   catalogKey,
+  classifyUsageErrorMessage,
+  formatQuotaAgeShort,
   normalizeQuotaBatch,
   parseResetMs,
   parseWindowDurationHours,
+  pruneQuotaRefusals,
   quotaPolicyAllowsWindows,
+  resolveQuotaBatch,
+  updateCachedProviderEntries,
 } = await import("./quota.ts");
 const { headroom, quotaOK } = await import("./routing.ts");
 
@@ -918,4 +926,223 @@ test("SF-32: unrecognized Antigravity labels, conflicts, incomplete windows, sha
     nowMs: NOW,
   }).readings;
   assert.equal(otherProvider[0].remainingPercent, 0);
+});
+
+test("SF-56: constants, error classification, and short age formatting", () => {
+  assert.equal(QUOTA_USAGE_TIMEOUT_MS, 15_000);
+  assert.equal(QUOTA_START_WAIT_MS, 5_000);
+  assert.equal(QUOTA_MAX_AGE_MS, 30_000);
+  assert.equal(QUOTA_RECENT_MAX_AGE_MS, 10 * 60_000);
+  assert.ok(QUOTA_RECENT_MAX_AGE_MS <= 10 * 60_000);
+
+  assert.equal(
+    classifyUsageErrorMessage("Error: `grok usage` can't show your plan's usage here yet. Run /usage inside grok instead."),
+    "unsupported_usage",
+  );
+  assert.equal(classifyUsageErrorMessage("This provider doesn't report usage"), "unsupported_usage");
+  assert.equal(classifyUsageErrorMessage("Not signed in. Please log in."), "unauthenticated");
+  assert.equal(classifyUsageErrorMessage("502 Bad Gateway from usage endpoint"), "usage_error");
+  assert.equal(classifyUsageErrorMessage(""), "usage_error");
+  assert.equal(classifyUsageErrorMessage(null), "usage_error");
+
+  assert.equal(formatQuotaAgeShort(9_000), "9s");
+  assert.equal(formatQuotaAgeShort(45_000), "45s");
+  assert.equal(formatQuotaAgeShort(125_000), "2m");
+  assert.equal(formatQuotaAgeShort(3_600_000), "1h");
+});
+
+test("SF-56: resolveQuotaBatch reuses recent good readings within 10m, enforces reset time and refusals", () => {
+  const cache = new Map();
+  const initialNow = NOW;
+  const goodObs = {
+    hostId: "h1",
+    startedAtMs: initialNow,
+    status: "ok",
+    usage: {
+      codex: { status: "ok", accountEmail: "secret@example.test", planLabel: "Pro", windows: [{ label: "Weekly", usedPercent: 30, resetsAt: new Date(initialNow + 3_600_000).toISOString() }] },
+      "claude-code": { status: "ok", accountEmail: "secret@example.test", windows: [{ label: "5h", usedPercent: 100, resetsAt: new Date(initialNow + 120_000).toISOString() }] },
+      "acp-antigravity": { status: "ok", windows: [{ label: "Gemini Models: Five Hour Limit", model: "Gemini", usedPercent: 100, resetsAt: new Date(initialNow + 60_000).toISOString() }, { label: "Gemini Models: Weekly Limit", model: "Gemini", usedPercent: 20, resetsAt: new Date(initialNow + 86_400_000).toISOString() }] },
+      muse: { status: "ok", windows: [] },
+    },
+  };
+  const upd = updateCachedProviderEntries(cache, goodObs, initialNow + 1_000, initialNow + 1_000);
+  assert.deepEqual(upd.updatedProviders.sort(), ["acp-antigravity", "claude-code", "codex"]);
+  assert.equal(cache.has("muse"), false, "empty windows must not be cached as a good reading");
+
+  const cachedByHost = new Map([["h1", cache]]);
+  const candidates = [
+    { hostId: "h1", providerId: "codex", model: null },
+    { hostId: "h1", providerId: "claude-code", model: null },
+    { hostId: "h1", providerId: "acp-antigravity", model: "gemini-4-neon" },
+  ];
+
+  // At +90s (before antigravity 60s? No, after 60s, before claude 120s): timeout reuses codex & claude, refuses antigravity (exhausted past reset)!
+  const at90s = resolveQuotaBatch({
+    liveObservations: [{ hostId: "h1", startedAtMs: initialNow + 85_000, status: "timeout" }],
+    cachedByHost,
+    candidates,
+    catalogs: new Map(),
+    nowMs: initialNow + 90_000,
+  });
+  const [codex90, claude90, ag90] = at90s.readings;
+  assert.equal(codex90.reused, true);
+  assert.equal(codex90.freshness, "stale");
+  assert.equal(codex90.ageMs, 90_000);
+  assert.equal(codex90.remainingPercent, 70);
+  assert.equal(codex90.liveReason, "usage_timeout");
+  assert.equal(codex90.canRetry, true);
+
+  assert.equal(claude90.reused, true);
+  assert.equal(claude90.remainingPercent, 0, "0% left before reset time stays 0%");
+
+  assert.equal(ag90.reused, false, "0% exhausted reading past its reset time must not be reused");
+  assert.equal(ag90.expiredExhausted, true);
+  assert.equal(ag90.state, "unknown");
+  assert.deepEqual(ag90.windows, []);
+
+  // At +10m exact ceiling: cached codex is too old and is NOT reused.
+  const at10m = resolveQuotaBatch({
+    liveObservations: [{ hostId: "h1", startedAtMs: initialNow + 10 * 60_000 - 5_000, status: "timeout" }],
+    cachedByHost,
+    candidates: [{ hostId: "h1", providerId: "codex", model: null }],
+    catalogs: new Map(),
+    nowMs: initialNow + 10 * 60_000,
+  });
+  assert.equal(at10m.readings[0].reused, false);
+  assert.equal(at10m.readings[0].state, "unknown");
+  assert.deepEqual(at10m.readings[0].reasons, ["usage_timeout"]);
+
+  // Quota refusal vetoes older cached reading AND even a fresh read started before the refusal.
+  const refusal = { hostId: "h1", providerId: "codex", refusedAtMs: initialNow + 30_000, resetsAtMs: initialNow + 180_000 };
+  const refusedCached = resolveQuotaBatch({
+    liveObservations: [{ hostId: "h1", startedAtMs: initialNow + 60_000, status: "timeout" }],
+    cachedByHost,
+    refusals: [refusal],
+    candidates: [{ hostId: "h1", providerId: "codex", model: null }],
+    catalogs: new Map(),
+    nowMs: initialNow + 65_000,
+  }).readings[0];
+  assert.equal(refusedCached.refused, true);
+  assert.equal(refusedCached.reused, false);
+  assert.equal(refusedCached.state, "unknown");
+  assert.ok(refusedCached.reasons.includes("quota_refused"));
+
+  const refusedStaleFresh = resolveQuotaBatch({
+    liveObservations: [{ hostId: "h1", startedAtMs: initialNow + 20_000, status: "ok", usage: okUsage("codex", [{ label: "Weekly", usedPercent: 10, resetsAt: null }]) }],
+    refusals: [refusal],
+    candidates: [{ hostId: "h1", providerId: "codex", model: null }],
+    catalogs: new Map(),
+    nowMs: initialNow + 40_000,
+  }).readings[0];
+  assert.equal(refusedStaleFresh.refused, true);
+  assert.equal(refusedStaleFresh.state, "unknown");
+
+  // Newer fresh read started after the refusal clears it for that batch.
+  const newerFresh = resolveQuotaBatch({
+    liveObservations: [{ hostId: "h1", startedAtMs: initialNow + 31_000, status: "ok", usage: okUsage("codex", [{ label: "Weekly", usedPercent: 10, resetsAt: null }]) }],
+    refusals: [refusal],
+    candidates: [{ hostId: "h1", providerId: "codex", model: null }],
+    catalogs: new Map(),
+    nowMs: initialNow + 40_000,
+  }).readings[0];
+  assert.equal(newerFresh.refused, false);
+  assert.equal(newerFresh.state, "known");
+  assert.equal(newerFresh.remainingPercent, 90);
+
+  // Refusal expires after resetsAtMs.
+  const refusalMap = new Map([["h1\0codex", refusal]]);
+  pruneQuotaRefusals(refusalMap, initialNow + 180_000);
+  assert.equal(refusalMap.size, 0);
+
+  // No emails or plan labels leak in resolved output.
+  assert.doesNotMatch(JSON.stringify(at90s), /secret@example\.test|Pro/);
+});
+
+test("SF-56: partly failing host, Grok unsupported, signed-out, checking, and fresh shared exhaustion veto", () => {
+  const cache = new Map();
+  updateCachedProviderEntries(cache, {
+    hostId: "h1",
+    startedAtMs: NOW - 60_000,
+    status: "ok",
+    usage: {
+      codex: { status: "ok", accountEmail: "shared@example.test", windows: [{ label: "Weekly", usedPercent: 25, resetsAt: futureIso(86_400_000) }] },
+    },
+  }, NOW - 59_000, NOW - 59_000);
+
+  const res = resolveQuotaBatch({
+    liveObservations: [
+      {
+        hostId: "h1",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: {
+          "claude-code": { status: "ok", windows: [{ label: "Weekly", usedPercent: 20, resetsAt: futureIso(86_400_000) }] },
+          codex: { status: "error", message: "502 temporary outage" },
+          "acp-grok": { status: "error", message: "Error: `grok usage` can't show your plan's usage here yet. Run /usage inside grok instead." },
+          "acp-cursor": { status: "unauthenticated" },
+          muse: { status: "ok", windows: [] },
+        },
+      },
+      {
+        hostId: "h2",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: {
+          codex: { status: "ok", accountEmail: "shared@example.test", windows: [{ label: "Weekly", usedPercent: 100, resetsAt: futureIso(86_400_000) }] },
+        },
+      },
+    ],
+    cachedByHost: new Map([["h1", cache]]),
+    candidates: [
+      { hostId: "h1", providerId: "claude-code", model: null },
+      { hostId: "h1", providerId: "codex", model: null },
+      { hostId: "h1", providerId: "acp-grok", model: null },
+      { hostId: "h1", providerId: "acp-cursor", model: null },
+      { hostId: "h1", providerId: "muse", model: null },
+    ],
+    catalogs: new Map(),
+    nowMs: NOW,
+  });
+
+  const [claude, codex, grok, cursor, muse] = res.readings;
+  assert.equal(claude.state, "known");
+  assert.equal(claude.remainingPercent, 80);
+  assert.equal(claude.canRetry, false);
+
+  // codex returned a fresh provider-level error without accountEmail: routing stays unknown (no stale reuse),
+  // while lastGood (which has the shared email) is vetoed to 0% by h2's fresh shared exhaustion.
+  assert.equal(codex.reused, false);
+  assert.equal(codex.state, "unknown");
+  assert.equal(codex.remainingPercent, null);
+  assert.equal(codex.canRetry, true);
+  assert.equal(codex.lastGood?.remainingPercent, 0);
+  assert.equal(codex.lastGood?.ageMs, 60_000);
+
+  assert.equal(grok.state, "unknown");
+  assert.deepEqual(grok.reasons, ["unsupported_usage"]);
+  assert.equal(grok.canRetry, false);
+
+  assert.equal(cursor.state, "unknown");
+  assert.deepEqual(cursor.reasons, ["unauthenticated"]);
+  assert.equal(cursor.canRetry, false);
+
+  assert.equal(muse.state, "unknown");
+  assert.deepEqual(muse.reasons, ["empty_windows"]);
+  assert.equal(muse.canRetry, false);
+
+  assert.doesNotMatch(JSON.stringify(res), /shared@example\.test|502 temporary outage|grok usage/);
+
+  // While checking is true, cached reading stays reused with checking: true and canRetry: false.
+  const checkingRes = resolveQuotaBatch({
+    liveObservations: [{ hostId: "h1", startedAtMs: NOW, status: "missing" }],
+    checkingHosts: new Set(["h1"]),
+    cachedByHost: new Map([["h1", cache]]),
+    candidates: [{ hostId: "h1", providerId: "codex", model: null }],
+    catalogs: new Map(),
+    nowMs: NOW,
+  }).readings[0];
+  assert.equal(checkingRes.reused, true);
+  assert.equal(checkingRes.checking, true);
+  assert.equal(checkingRes.canRetry, false);
+  assert.equal(checkingRes.remainingPercent, 75);
 });
