@@ -19,6 +19,7 @@ const { shareBarWidth, sharePercent } = await import('./token-profile.ts');
 const { leadCharter, leadPrompt, reReviewMessage, workerPrompt, workerReminder, designReviewPrompt, parseHoldoutScenarios, formatHoldoutScenarios, scenarioWriterPrompt, WORKER_ROLE_IDS, MERGE_CHOICES, mergeChoice } = await import('./roles.ts');
 const { holdoutCounts, holdoutPassRate } = await import('./holdout-text.ts');
 const { createFactoryStorage } = await import('./factory-storage.ts');
+const { QUOTA_POLICIES } = await import('./settings.ts');
 
 const failure = (category, httpStatusCode = null, attemptNumber = 1) =>
   makeTurnFailedEvent({ attemptNumber, errorInfo: { category, httpStatusCode } });
@@ -15299,21 +15300,37 @@ test('SF-4 PR 2 review: reservation survives concurrent newer snapshot, off wait
   assert.equal(rNull.spawns[1].environment.hostId, 'b', 'reservation must remain active while thread hostId is null');
 });
 
-test('SF-4 PR 2 review: all active quota policies balance by free slots when one machine quota is unreadable', async t => {
-  for (const policy of ['most_quota', 'exhausted', 'balanced', 'save_quota', 'critical_ops']) {
+// Every policy from the one list, so a new policy can't be left out. Policies named here prefer a machine
+// whose quota can be read; every other policy must place work by free slots alone.
+const PREFERS_READABLE_QUOTA = new Set(['most_quota']);
+const readableQuota = { codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } };
+for (const policy of QUOTA_POLICIES) {
+  for (const unreadable of ['a', 'b']) {
+    test(`quota policy ${policy}: picks the right machine when only ${unreadable}'s quota is unreadable`, async t => {
+      const pf = poolFixture({
+        settings: { quotaPolicy: policy, machinePool: 'a,b' },
+        limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+        running: makeRunning({ a: 9, b: 0 }),
+        usage: hostId => hostId === unreadable ? { codex: { status: 'error' } } : readableQuota,
+      });
+      const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
+      await assignBuild(harness);
+      const expected = PREFERS_READABLE_QUOTA.has(policy) && unreadable === 'b' ? 'a' : 'b';
+      assert.equal(spawns[0].environment.hostId, expected);
+    });
+  }
+  test(`quota policy ${policy}: names each machine whose provider is signed out`, async t => {
     const pf = poolFixture({
       settings: { quotaPolicy: policy, machinePool: 'a,b' },
-      limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
-      running: makeRunning({ a: 9, b: 0 }),
-      usage: (hostId) => hostId === 'a'
-        ? { codex: { status: 'error' } }
-        : { codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } },
+      providersByHost: { a: [], b: [] },
+      limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
     });
     const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
-    await assignBuild(harness);
-    assert.equal(spawns[0].environment.hostId, 'b', `${policy} must pick idle host b`);
-  }
-});
+    await assert.rejects(assignBuild(harness), err =>
+      /Host A: chosen provider is not ready/.test(err.message) && /Host B: chosen provider is not ready/.test(err.message));
+    assert.equal(spawns.length, 0);
+  });
+}
 
 test('SF-4 PR 2 review: failed thread read refuses second Builder/Designer unless thread is gone', async t => {
   for (const role of ['build', 'design']) {
@@ -15385,8 +15402,8 @@ test('SF-4 PR 2 review: accurate load reasons, listRunning failure, any-work rea
   assert.match(fMixed.agents[0].machine.why, /fewest busy: 1 busy/);
   assert.doesNotMatch(fMixed.agents[0].machine.why, /most free/);
 
-  // For any work with machinePool and no ready provider under off, most_quota, or exhausted, per-machine reasons are preserved.
-  for (const policy of ['off', 'most_quota', 'exhausted']) {
+  // For any work with machinePool and mixed machine/provider failures across every policy, per-machine reasons are preserved.
+  for (const policy of QUOTA_POLICIES) {
     const noProv = poolFixture({
       settings: { quotaPolicy: policy, machinePool: 'a,b' },
       problems: { a: ['wrong_repo'] },
@@ -15403,20 +15420,6 @@ test('SF-4 PR 2 review: accurate load reasons, listRunning failure, any-work rea
       `${policy}: must include per-machine reasons`,
     );
   }
-  // When both machines pass machine_check but neither has a signed-in provider under most_quota.
-  const bothSignedOut = poolFixture({
-    settings: { quotaPolicy: 'most_quota', machinePool: 'a,b' },
-    providersByHost: { a: [], b: [] },
-    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
-  });
-  const rSignedOut = await fixture(t, false, {
-    agents: [],
-    taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
-  }, bothSignedOut.overrides);
-  await assert.rejects(
-    assignBuild(rSignedOut.harness),
-    (err) => /Host A: chosen provider is not ready/.test(err.message) && /Host B: chosen provider is not ready/.test(err.message),
-  );
 
   // Re-saving mac on a task already mac with a PR confirmed on a Mac must not seed a hold.
   let releaseCheck;

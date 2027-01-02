@@ -23,6 +23,7 @@ import {
 } from "./quota";
 import {
   DEFAULT_PROVIDERS,
+  QUOTA_POLICIES,
   builderReview1Overlap,
   createProviderChainsSettingSchema,
   factorySettingsOverridesSchema,
@@ -2528,7 +2529,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     quotaPolicy: {
       type: "select", label: "Provider chain policy",
-      options: ["off", "most_quota", "exhausted", "balanced", "save_quota", "critical_ops"], default: "off",
+      options: [...QUOTA_POLICIES], default: "off",
       description: "Opt in to cross-provider routing and workspace/history handoffs. See README for chains and quota thresholds.",
     },
     providerChains: {
