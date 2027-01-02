@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { CompositionEvent, FormEvent, KeyboardEvent } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { BoardTask, rpcContract } from "./server";
@@ -279,9 +279,10 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           aria-label="New task title"
           aria-invalid={error !== null || undefined}
           aria-describedby={error !== null ? errorId : notice !== null ? noticeId : undefined}
+          aria-busy={pending || undefined}
           enterKeyHint="done"
           autoComplete="off"
-          disabled={pending}
+          readOnly={pending}
           className={cn(
             "h-8 min-h-8 w-full min-w-0 flex-1 resize-none rounded-md border border-input bg-transparent px-2.5 py-1.5 text-xs leading-[18px] placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 max-md:pointer-coarse:h-10 max-md:pointer-coarse:min-h-10 max-md:pointer-coarse:py-2 max-md:pointer-coarse:text-base max-md:pointer-coarse:leading-[22px]",
             /[\r\n]/.test(title) ? "overflow-y-auto whitespace-pre" : "overflow-x-auto overflow-y-hidden whitespace-nowrap",
@@ -333,12 +334,32 @@ export function NewTaskDialog({
   const [error, setError] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const inFlightRef = useRef(false);
-  const titleInputRef = useRef<HTMLInputElement>(null);
+  const shouldFocusTitleRef = useRef(false);
+  const focusAfterErrorRef = useRef(false);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
   const keepEditingRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const titleErrorId = useId();
   const descriptionId = useId();
   const priorityId = useId();
+
+  const focusTitleIfReady = useCallback((el: HTMLInputElement | null) => {
+    if (el === null || !shouldFocusTitleRef.current) return;
+    if (!el.isConnected || el.closest('[aria-hidden="true"], [inert]') !== null) return;
+    shouldFocusTitleRef.current = false;
+    el.focus();
+  }, []);
+
+  const setTitleInputEl = useCallback(
+    (el: HTMLInputElement | null) => {
+      titleInputRef.current = el;
+      if (el !== null && shouldFocusTitleRef.current) {
+        // Run after PersistentResponsiveDrawerShell's useLayoutEffect focuses the drawer panel.
+        queueMicrotask(() => focusTitleIfReady(el));
+      }
+    },
+    [focusTitleIfReady],
+  );
 
   const isDirty = title.trim() !== "" || description.trim() !== "" || priority !== "none";
   const trimmedTitleLength = title.trim().length;
@@ -350,18 +371,27 @@ export function NewTaskDialog({
     setPriority("none");
     setError(null);
     setConfirmDiscard(false);
+    focusAfterErrorRef.current = false;
   };
 
   useEffect(() => {
     if (!open) {
+      shouldFocusTitleRef.current = false;
       reset();
       return;
     }
-    const frame = requestAnimationFrame(() => {
-      titleInputRef.current?.focus();
-    });
+    shouldFocusTitleRef.current = true;
+    const frame = requestAnimationFrame(() => focusTitleIfReady(titleInputRef.current));
+    focusTitleIfReady(titleInputRef.current);
     return () => cancelAnimationFrame(frame);
-  }, [open]);
+  }, [open, focusTitleIfReady]);
+
+  useEffect(() => {
+    if (!pending && error !== null && focusAfterErrorRef.current) {
+      focusAfterErrorRef.current = false;
+      titleInputRef.current?.focus();
+    }
+  }, [pending, error]);
 
   useEffect(() => {
     if (confirmDiscard) {
@@ -451,6 +481,7 @@ export function NewTaskDialog({
       onCreated(created);
       onClose();
     } catch (cause) {
+      focusAfterErrorRef.current = true;
       setError(formatTaskCreateError(cause));
     } finally {
       inFlightRef.current = false;
@@ -496,7 +527,7 @@ export function NewTaskDialog({
               ) : null}
             </div>
             <Input
-              ref={titleInputRef}
+              ref={setTitleInputEl}
               id={titleId}
               type="text"
               value={title}

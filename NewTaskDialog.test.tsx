@@ -89,9 +89,11 @@ describe("QuickAdd", () => {
     expect(button).toBeDisabled();
   });
 
-  it("submits once on Enter and clears the input", async () => {
+  it("submits once on Enter and clears the input while keeping focus", async () => {
     const onCreated = vi.fn();
-    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "Fix mobile add" }));
+    rpcCallMock
+      .mockResolvedValueOnce(createdTask({ title: "Fix mobile add" }))
+      .mockResolvedValueOnce(createdTask({ title: "Second quick task" }));
     render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
 
     const input = screen.getByRole("textbox", { name: "New task title" });
@@ -105,7 +107,13 @@ describe("QuickAdd", () => {
     await waitFor(() => {
       expect(input).toHaveValue("");
     });
+    expect(input).toHaveFocus();
     expect(onCreated).toHaveBeenCalledTimes(1);
+
+    await userEvent.keyboard("Second quick task{Enter}");
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(2));
+    expect(rpcCallMock).toHaveBeenLastCalledWith("task_create", { prefix: "DEMO", title: "Second quick task" });
+    expect(input).toHaveFocus();
   });
 
   it("submits once when tapping the visible Add button", async () => {
@@ -299,6 +307,7 @@ describe("QuickAdd", () => {
     expect(alert).toHaveTextContent(/Could not create the task/i);
     expect(input).toHaveValue("Fails to save");
     expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(input).toHaveFocus();
     expect(onCreated).not.toHaveBeenCalled();
 
     await userEvent.type(input, "!");
@@ -467,6 +476,7 @@ describe("NewTaskDialog", () => {
     expect(screen.getByLabelText(/Title/i)).toHaveValue("Keep my work");
     expect(screen.getByLabelText("Description")).toHaveValue("Important notes");
     expect(screen.getByLabelText("Priority")).toHaveValue("urgent");
+    await waitFor(() => expect(screen.getByLabelText(/Title/i)).toHaveFocus());
     expect(onClose).not.toHaveBeenCalled();
   });
 
@@ -711,6 +721,136 @@ describe("shortenTitle and planQuickAdd", () => {
     if (!plan.ok) {
       expect(plan.error).toMatch(/30,000 characters or fewer/);
     }
+  });
+});
+
+describe("Phone layout (compact viewport)", () => {
+  beforeEach(() => {
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes("max-width"),
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    if (typeof PointerEvent === "undefined") {
+      Object.defineProperty(globalThis, "PointerEvent", {
+        writable: true,
+        value: class FakePointerEvent extends MouseEvent {
+          pointerId: number;
+          constructor(type: string, init: PointerEventInit = {}) {
+            super(type, init);
+            this.pointerId = init.pointerId ?? 1;
+          }
+        },
+      });
+    }
+  });
+
+  function swipeHandleDown() {
+    const handle = document.querySelector("[data-persistent-drawer-handle]") as HTMLElement;
+    expect(handle).not.toBeNull();
+    const panel = document.querySelector("[data-persistent-drawer-content]") as HTMLElement;
+    Object.defineProperty(panel, "clientHeight", { value: 500, configurable: true });
+    handle.setPointerCapture = vi.fn();
+    fireEvent.pointerDown(handle, { pointerId: 1, button: 0, clientY: 100 });
+    fireEvent.pointerMove(handle, { pointerId: 1, button: 0, clientY: 400 });
+    fireEvent.pointerUp(handle, { pointerId: 1, button: 0, clientY: 400 });
+    return {
+      panel,
+      backdrop: document.querySelector("[data-persistent-drawer-backdrop]") as HTMLElement,
+    };
+  }
+
+  it("focuses the Title input on first open in the phone drawer", async () => {
+    render(
+      <NewTaskDialog
+        open
+        prefix="DEMO"
+        projectName="Demo Project"
+        onCreated={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const titleInput = await screen.findByLabelText(/Title/i);
+    await waitFor(() => expect(titleInput).toHaveFocus());
+  });
+
+  it("restores the drawer and backdrop when swiped down with an unsaved draft", async () => {
+    const onClose = vi.fn();
+    render(
+      <NewTaskDialog
+        open
+        prefix="DEMO"
+        projectName="Demo Project"
+        onCreated={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    const titleInput = await screen.findByLabelText(/Title/i);
+    fireEvent.change(titleInput, { target: { value: "Unsaved mobile draft" } });
+
+    const { panel, backdrop } = swipeHandleDown();
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(await screen.findByRole("alert", { name: "Discard draft?" })).toBeInTheDocument();
+    expect(panel.style.transform).toBe("translate3d(0px, 0px, 0px)");
+    expect(backdrop.style.opacity).toBe("1");
+  });
+
+  it("restores the drawer and backdrop when swiped down while a save is pending", async () => {
+    const pending = deferred<ReturnType<typeof createdTask>>();
+    rpcCallMock.mockReturnValueOnce(pending.promise);
+    const onClose = vi.fn();
+    render(
+      <NewTaskDialog
+        open
+        prefix="DEMO"
+        projectName="Demo Project"
+        onCreated={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    const titleInput = await screen.findByLabelText(/Title/i);
+    fireEvent.change(titleInput, { target: { value: "Saving draft" } });
+    fireEvent.submit(titleInput.closest("form")!);
+
+    const { panel, backdrop } = swipeHandleDown();
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(panel.style.transform).toBe("translate3d(0px, 0px, 0px)");
+    expect(backdrop.style.opacity).toBe("1");
+
+    pending.reject(new Error("Network dropped"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Network dropped");
+    expect(titleInput).toHaveValue("Saving draft");
+    await waitFor(() => expect(titleInput).toHaveFocus());
+  });
+
+  it("closes immediately when swiped down on a clean phone drawer", async () => {
+    const onClose = vi.fn();
+    render(
+      <NewTaskDialog
+        open
+        prefix="DEMO"
+        projectName="Demo Project"
+        onCreated={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    await screen.findByLabelText(/Title/i);
+    swipeHandleDown();
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
 

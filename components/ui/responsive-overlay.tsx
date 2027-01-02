@@ -804,7 +804,11 @@ export function PersistentResponsiveDrawerShell({
         (offsetY >= drag.height * PERSISTENT_DRAWER_CLOSE_RATIO ||
           drag.velocityY >= PERSISTENT_DRAWER_CLOSE_VELOCITY_PX_PER_SEC);
       if (shouldClose) {
-        setDragPosition(drag.height, drag.height, true);
+        // Restore inline drag styles before requesting close so a refused close
+        // (e.g. unsaved draft or save in flight) never leaves the panel off-screen
+        // behind an invisible backdrop; an accepted close still animates from React's
+        // open=false transform and opacity.
+        setDragPosition(0, drag.height, true);
         requestClose();
       } else {
         setDragPosition(0, drag.height, true);
