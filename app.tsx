@@ -82,9 +82,10 @@ function errorText(cause: unknown): string {
 
 type AgentState = { label: string; tone: "working" | "attention" | "error" | "idle" };
 
-export type LiveThreadView = Omit<LiveThread, "indicator" | "statusChangedAt"> & {
+export type LiveThreadView = Omit<LiveThread, "indicator" | "statusChangedAt" | "pendingPrompt"> & {
   indicator: PluginSidebarThread["indicator"];
   statusChangedAt?: number | null;
+  pendingPrompt?: { text: string; createdAt: number | null } | null;
 };
 
 export function agentState(thread: LiveThreadView): AgentState {
@@ -120,12 +121,17 @@ function useLiveAgents(agents: Agent[], fallbackThreads: LiveThread[]) {
     const byId = new Map<string, LiveThreadView>(fallbackThreads.map((thread) => [thread.id, thread]));
     for (const thread of threads) {
       const fallback = byId.get(thread.id);
+      const sameWait =
+        fallback !== undefined &&
+        fallback.hasPendingInteraction === thread.hasPendingInteraction &&
+        fallback.latestAttentionAt === thread.latestAttentionAt;
       byId.set(thread.id, {
         ...thread,
         statusChangedAt:
           fallback !== undefined && fallback.status === thread.status
             ? (fallback.statusChangedAt ?? null)
             : null,
+        pendingPrompt: sameWait ? (fallback.pendingPrompt ?? null) : null,
       });
     }
     return agents
@@ -987,6 +993,7 @@ function FactoryView({ prefix, showFactory }: { prefix: string; showFactory: boo
             tasks: board.tasks,
             live,
             doctor,
+            liveThreadsError: board.liveThreadsError === true,
             getAgentState: agentState,
           }),
     [board, live, doctor],
@@ -1028,9 +1035,10 @@ function FactoryView({ prefix, showFactory }: { prefix: string; showFactory: boo
     const waitingChanged = prevWaitingKeyRef.current !== waitingRefreshKey;
     prevWaitingKeyRef.current = waitingRefreshKey;
     if (waitingChanged || openMetricKey === "attention") {
+      refetch();
       refetchDoctor();
     }
-  }, [openMetricKey, waitingRefreshKey, refetchDoctor]);
+  }, [openMetricKey, waitingRefreshKey, refetch, refetchDoctor]);
 
   const move = useCallback(
     (taskId: string, column: Column) => {

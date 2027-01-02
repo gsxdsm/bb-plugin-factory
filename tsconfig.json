@@ -33,6 +33,7 @@
     "SettingsPage.test.tsx",
     "MetricDialog.tsx",
     "MetricDialog.test.tsx",
+    "pending-interaction.ts",
     "vitest.config.ts",
     "app.tsx",
     "components",

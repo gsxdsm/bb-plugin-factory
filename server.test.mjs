@@ -8359,6 +8359,19 @@ test('SF-38: factory_board fetches hidden unarchived agents by threadIds, exclud
       ],
     },
     threads: {
+      interactions: {
+        list: async ({ threadId }) => threadId === 'thr_hidden_qa' ? [{
+          id: 'int_1',
+          status: 'pending',
+          createdAt: 1700000005000,
+          payload: {
+            kind: 'approval',
+            subject: { kind: 'command', itemId: 'item_1', command: 'echo secret-token', cwd: null, actions: [], sessionGrant: null },
+            reason: 'Verify output',
+            availableDecisions: ['allow_once', 'deny'],
+          },
+        }] : [],
+      },
       list: async ({ threadIds, includeHidden, archived }) => {
         listCalls.push({ threadIds, includeHidden, archived });
         assert.equal(includeHidden, true, 'factory_board lists hidden agent threads');
@@ -8384,6 +8397,12 @@ test('SF-38: factory_board fetches hidden unarchived agents by threadIds, exclud
   assert.equal(board.liveThreads.find(e => e.id === 'thr_builder').statusChangedAt, 1700000000000);
   assert.equal(board.liveThreads.find(e => e.id === 'thr_lead').statusChangedAt, null);
   assert.equal(board.liveThreads.find(e => e.id === 'thr_hidden_qa').indicator, 'waiting-for-input');
+  assert.deepEqual(board.liveThreads.find(e => e.id === 'thr_hidden_qa').pendingPrompt, {
+    text: 'Needs your approval to run a command: echo secret-token',
+    createdAt: 1700000005000,
+  });
+  const logText = JSON.stringify(fx.harness.logs ?? []);
+  assert.ok(!logText.includes('secret-token'), 'never logs pending interaction commands or questions');
 
   failList = true;
   const failed = await fx.harness.behavior.callRpc('factory_board', { prefix: 'TEST' });

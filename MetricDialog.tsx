@@ -30,6 +30,7 @@ export type MetricLiveThread = {
   runtimeStatus: string | null;
   statusChangedAt?: number | null;
   hasPendingInteraction: boolean;
+  pendingPrompt?: { text: string; createdAt: number | null } | null;
   displayTitle: string;
   latestAttentionAt: number;
   indicator: PluginSidebarThread["indicator"];
@@ -190,8 +191,10 @@ function compareOldestRow(a: MetricAgentRow, b: MetricAgentRow): number {
 
 function waitingReason(
   entry: MetricLiveAgent,
+  pendingText: string | null,
   quiet: { last: string; since: string } | undefined,
 ): string {
+  if (pendingText !== null) return pendingText;
   if (quiet !== undefined) {
     const trimmed = quiet.last.trim();
     if (trimmed === "" || trimmed.toLowerCase() === "a question") {
@@ -210,12 +213,14 @@ export function buildMetricViews({
   tasks,
   live,
   doctor,
+  liveThreadsError = false,
   getAgentState,
 }: {
   factory: Pick<FactorySummary, "name" | "prefix">;
   tasks: BoardTask[];
   live: MetricLiveAgent[];
   doctor: FactoryDoctorReport | null;
+  liveThreadsError?: boolean;
   getAgentState: (thread: MetricLiveThread) => MetricAgentState;
 }): MetricView[] {
   const factoryLabel = `${factory.name} (${factory.prefix})`;
@@ -245,6 +250,7 @@ export function buildMetricViews({
     const createdMs = parseTimeMs(entry.agent.createdAt) ?? parseTimeMs(entry.thread.createdAt);
 
     let quiet: { last: string; since: string } | undefined;
+    let pendingText: string | null = null;
     let sinceMs: number | null;
     let sinceKind: MetricAgentRow["sinceKind"];
     if (mode === "working") {
@@ -257,18 +263,23 @@ export function buildMetricViews({
         sinceKind = createdMs === null ? null : "started";
       }
     } else {
+      const latestAttentionMs = parseTimeMs(entry.thread.latestAttentionAt);
+      const pending = entry.thread.pendingPrompt;
+      if (pending !== undefined && pending !== null && pending.text.trim() !== "") {
+        pendingText = pending.text.trim();
+      }
       const candidate = quietWaitingByThread.get(entry.agent.threadId);
       const candidateMs = parseTimeMs(candidate?.since);
-      const latestAttentionMs = parseTimeMs(entry.thread.latestAttentionAt);
       // Never show a question recorded before the current wait began.
       if (
+        pendingText === null &&
         candidate !== undefined &&
         candidateMs !== null &&
         (latestAttentionMs === null || candidateMs >= latestAttentionMs)
       ) {
         quiet = candidate;
       }
-      const waitMs = parseTimeMs(quiet?.since) ?? latestAttentionMs;
+      const waitMs = parseTimeMs(pending?.createdAt) ?? parseTimeMs(quiet?.since) ?? latestAttentionMs;
       sinceMs = waitMs ?? createdMs;
       sinceKind = sinceMs === null ? null : waitMs !== null ? "waiting" : "started";
     }
@@ -287,7 +298,7 @@ export function buildMetricViews({
       providerId: entry.agent.providerId,
       model: entry.agent.model ?? null,
       state,
-      attentionReason: mode === "attention" ? waitingReason(entry, quiet) : null,
+      attentionReason: mode === "attention" ? waitingReason(entry, pendingText, quiet) : null,
       sinceMs,
       sinceKind,
       indicator: entry.thread.indicator,
@@ -317,11 +328,11 @@ export function buildMetricViews({
     const chosenState = chosen === undefined ? null : getAgentState(chosen.thread);
     const chosenRole = chosen === undefined ? null : ROLES[chosen.agent.role].label;
 
-    let agentSummary = "No active agent";
+    let agentSummary = liveThreadsError ? "Agent status unknown" : "No active agent";
     let target: MetricTarget = {
       kind: "task",
       taskId: task.id,
-      note: "No active thread · opens task",
+      note: liveThreadsError ? "Agent status unknown · opens task" : "No active thread · opens task",
     };
     if (chosen !== undefined && chosenState !== null && chosenRole !== null) {
       const stateWord = chosenState.label.toLowerCase();

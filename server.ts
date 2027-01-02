@@ -80,6 +80,7 @@ import {
 import { z } from "zod";
 import { blockerKeys, describeClearedBlocker } from "./blockers";
 import { describeQuietAgent, lastAction, openQuestion, quietKey, SILENCE_LIMIT_MS, type QuietAgent } from "./silence";
+import { describePendingInteraction } from "./pending-interaction";
 import { hostContract, isDisposableBranch, repoInspectionSchema, type MachineCheckProblem, type MachinePlatform, type RepoInspection } from "./host-contract";
 import {
   PLATFORM_BY,
@@ -2221,6 +2222,8 @@ const liveThreadSchema = z.object({
   runtimeStatus: z.string().nullable().default(null),
   statusChangedAt: z.number().nullable().default(null),
   hasPendingInteraction: z.boolean(),
+  /** Plain-text summary for the "Need you" dialog only; may hold private text so never log or forward it. */
+  pendingPrompt: z.object({ text: z.string(), createdAt: z.number().nullable() }).nullable().default(null),
   displayTitle: z.string(),
   latestAttentionAt: z.number(),
   indicator: z.enum(["none", "waiting-for-input", "unread-error", "unread-success", "runtime"]),
@@ -5102,6 +5105,35 @@ export default async function plugin(bb: BbPluginApi) {
         const agent = byId.get(thread.id);
         if (agent === undefined || thread.archivedAt !== null || thread.deletedAt !== null) continue;
         const hasPendingInteraction = thread.hasPendingInteraction === true;
+        let pendingPrompt: LiveThread["pendingPrompt"] = null;
+        if (hasPendingInteraction && typeof bb.sdk.threads.interactions?.list === "function") {
+          try {
+            const items = await bb.sdk.threads.interactions.list({ threadId: thread.id });
+            const pending = items
+              .filter((item) => {
+                const status = (item as { status?: unknown }).status;
+                return status === undefined || status === "pending";
+              })
+              .sort((a, b) => {
+                const aAt = typeof (a as { createdAt?: unknown }).createdAt === "number" ? (a as { createdAt: number }).createdAt : Number.MAX_SAFE_INTEGER;
+                const bAt = typeof (b as { createdAt?: unknown }).createdAt === "number" ? (b as { createdAt: number }).createdAt : Number.MAX_SAFE_INTEGER;
+                return aAt - bAt;
+              });
+            const first = pending[0] as { payload?: unknown; createdAt?: unknown } | undefined;
+            if (first !== undefined) {
+              const text = describePendingInteraction(first.payload);
+              if (text !== null) {
+                const extra = pending.length > 1 && !/\(\+\d+ more\)$/.test(text) ? ` (+${pending.length - 1} more)` : "";
+                pendingPrompt = {
+                  text: `${text}${extra}`,
+                  createdAt: typeof first.createdAt === "number" && first.createdAt > 0 ? first.createdAt : null,
+                };
+              }
+            }
+          } catch {
+            // Keep pendingPrompt null on read errors; never log interaction payloads or secrets.
+          }
+        }
         const rawStatusChangedAt = (thread as { statusChangedAt?: unknown }).statusChangedAt;
         found.push({
           id: thread.id,
@@ -5109,6 +5141,7 @@ export default async function plugin(bb: BbPluginApi) {
           runtimeStatus: (thread as { runtimeStatus?: string | null }).runtimeStatus ?? null,
           statusChangedAt: typeof rawStatusChangedAt === "number" && rawStatusChangedAt > 0 ? rawStatusChangedAt : null,
           hasPendingInteraction,
+          pendingPrompt,
           displayTitle: thread.title ?? thread.titleFallback ?? ROLES[agent.role].label,
           latestAttentionAt: typeof thread.latestAttentionAt === "number" ? thread.latestAttentionAt : 0,
           indicator: hasPendingInteraction ? "waiting-for-input" : thread.status === "error" ? "unread-error" : "none",

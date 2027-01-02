@@ -46,6 +46,7 @@ import {
   type MetricLiveAgent,
   type MetricLiveThread,
 } from "./MetricDialog";
+import { describePendingInteraction } from "./pending-interaction";
 
 function makeTask(overrides: Partial<BoardTask> = {}): BoardTask {
   return {
@@ -85,6 +86,7 @@ function makeThread(overrides: Partial<MetricLiveThread> & { id: string }): Metr
     runtimeStatus: overrides.runtimeStatus ?? null,
     statusChangedAt: overrides.statusChangedAt ?? null,
     hasPendingInteraction: overrides.hasPendingInteraction ?? false,
+    pendingPrompt: overrides.pendingPrompt ?? null,
     displayTitle: overrides.displayTitle ?? "Agent thread",
     latestAttentionAt: overrides.latestAttentionAt ?? 0,
     indicator: overrides.indicator ?? "none",
@@ -130,6 +132,7 @@ function TestHarness({
     tasks,
     live,
     doctor,
+    liveThreadsError,
     getAgentState: agentState,
   });
   const active = views.find((view) => view.key === openKey) ?? null;
@@ -168,6 +171,117 @@ describe("formatElapsed", () => {
     expect(formatElapsed(135 * 60_000)).toBe("2 h 15 min");
     expect(formatElapsed(24 * 60 * 60_000)).toBe("1 d");
     expect(formatElapsed(51 * 60 * 60_000)).toBe("2 d 3 h");
+  });
+});
+
+describe("describePendingInteraction", () => {
+  it("formats real bb user_question, approval, and unknown payloads as plain shortened text", () => {
+    // Single user_question (real bb schema: no title field, prompt in questions[])
+    expect(
+      describePendingInteraction({
+        kind: "user_question",
+        questions: [
+          {
+            id: "q1",
+            prompt: "Which database should we migrate first?",
+            multiSelect: false,
+            allowFreeText: true,
+            required: true,
+          },
+        ],
+      }),
+    ).toBe("Which database should we migrate first?");
+
+    // Multiple user_questions
+    expect(
+      describePendingInteraction({
+        kind: "user_question",
+        questions: [
+          { id: "q1", prompt: "Keep the old URL?", multiSelect: false, allowFreeText: true, required: true },
+          { id: "q2", prompt: "Enable redirects?", multiSelect: false, allowFreeText: true, required: true },
+        ],
+      }),
+    ).toBe("Keep the old URL? (+1 more)");
+
+    // Long user_question is shortened
+    const longQ = `Should we keep ${"x".repeat(200)}?`;
+    const shortenedQ = describePendingInteraction({
+      kind: "user_question",
+      questions: [{ id: "q1", prompt: longQ, multiSelect: false, allowFreeText: true, required: true }],
+    })!;
+    expect(shortenedQ.length).toBeLessThanOrEqual(140);
+    expect(shortenedQ.endsWith("…")).toBe(true);
+
+    // Command approval (real bb schema)
+    expect(
+      describePendingInteraction({
+        kind: "approval",
+        subject: {
+          kind: "command",
+          itemId: "item_1",
+          command: "npm run deploy -- --env staging",
+          cwd: "/repo",
+          actions: [],
+          sessionGrant: null,
+        },
+        reason: "Deploy staging build",
+        availableDecisions: ["allow_once", "allow_for_session", "deny"],
+      }),
+    ).toBe("Needs your approval to run a command: npm run deploy -- --env staging");
+
+    // Long command approval is shortened
+    const longCmd = `curl -H "Authorization: token-secret" https://example.invalid/${"a".repeat(140)}`;
+    const shortenedCmd = describePendingInteraction({
+      kind: "approval",
+      subject: { kind: "command", itemId: "i", command: longCmd, cwd: null, actions: [], sessionGrant: null },
+      reason: null,
+      availableDecisions: ["allow_once", "deny"],
+    })!;
+    expect(shortenedCmd.startsWith("Needs your approval to run a command: ")).toBe(true);
+    expect(shortenedCmd.endsWith("…")).toBe(true);
+
+    // Other real approval subject kinds
+    expect(
+      describePendingInteraction({
+        kind: "approval",
+        subject: { kind: "file_change", itemId: "i", writeScope: "/repo", sessionGrant: null },
+        reason: null,
+        availableDecisions: ["allow_once", "deny"],
+      }),
+    ).toBe("Needs your approval to change files");
+    expect(
+      describePendingInteraction({
+        kind: "approval",
+        subject: {
+          kind: "permission_grant",
+          itemId: "i",
+          toolName: "shell",
+          permissions: { network: null, fileSystem: null },
+        },
+        reason: null,
+        availableDecisions: ["allow_once", "deny"],
+      }),
+    ).toBe("Needs your approval for permissions (shell)");
+    expect(
+      describePendingInteraction({
+        kind: "approval",
+        subject: { kind: "plan", itemId: "i", plan: "Do step 1", planFilePath: null },
+        reason: null,
+        availableDecisions: ["allow_once", "deny"],
+      }),
+    ).toBe("Needs your approval for a plan");
+    expect(
+      describePendingInteraction({
+        kind: "approval",
+        subject: { kind: "future_kind", itemId: "i" },
+        reason: null,
+        availableDecisions: ["allow_once", "deny"],
+      }),
+    ).toBe("Needs your approval");
+
+    // Unknown interaction kind returns null (dialog shows plain fallback)
+    expect(describePendingInteraction({ kind: "unknown_future_interaction", extra: 123 })).toBeNull();
+    expect(describePendingInteraction(null)).toBeNull();
   });
 });
 
@@ -525,7 +639,7 @@ describe("Metrics + MetricDialog", () => {
     expect(screen.getByRole("status")).toHaveTextContent("No tasks are in progress or in review.");
   });
 
-  it("shows error alerts when live threads or board data cannot be read", async () => {
+  it("shows error alerts when live threads or board data cannot be read and marks in-flight agent status unknown", async () => {
     const user = userEvent.setup();
     const tasks = [makeTask({ id: "t1", key: "APP-1", title: "Live task", column: "in_progress" })];
     render(
@@ -546,6 +660,35 @@ describe("Metrics + MetricDialog", () => {
     await user.click(screen.getByRole("button", { name: "1 in flight. Show details" }));
     expect(screen.getByText(/Could not read live agent status, so active agent threads may be missing/)).toBeInTheDocument();
     expect(screen.getByText("APP-1")).toBeInTheDocument();
+    expect(screen.getByText("Agent status unknown")).toBeInTheDocument();
+    expect(screen.getByText("Agent status unknown · opens task")).toBeInTheDocument();
+    expect(screen.queryByText("No active agent")).not.toBeInTheDocument();
+    expect(screen.queryByText("No active thread · opens task")).not.toBeInTheDocument();
+  });
+
+  it("passes liveThreadsError through buildMetricViews to in-flight rows and renders pendingPrompt as plain text", async () => {
+    const user = userEvent.setup();
+    const live: MetricLiveAgent[] = [
+      {
+        agent: makeAgent({ threadId: "th_cmd", role: "build", taskKey: null }),
+        thread: makeThread({
+          id: "th_cmd",
+          status: "idle",
+          hasPendingInteraction: true,
+          pendingPrompt: {
+            text: "Needs your approval to run a command: echo <img src=x onerror=alert(1)>",
+            createdAt: Date.parse("2027-01-02T10:09:00.000Z"),
+          },
+          latestAttentionAt: Date.parse("2027-01-02T10:09:00.000Z"),
+          displayTitle: "Builder",
+        }),
+      },
+    ];
+    render(<TestHarness tasks={[]} live={live} />);
+    await user.click(screen.getByRole("button", { name: "1 need you. Show details" }));
+    const dialog = screen.getByRole("dialog", { name: /Need you/ });
+    expect(within(dialog).getByText("Needs your approval to run a command: echo <img src=x onerror=alert(1)>")).toBeInTheDocument();
+    expect(dialog.querySelector("img")).toBeNull();
   });
 
   it("opens the thread on row click and falls back to opening the task when there is no thread", async () => {
