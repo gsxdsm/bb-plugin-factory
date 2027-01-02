@@ -292,12 +292,16 @@ Recovery commands:
   `--track-only`, assignment also starts the reviewer. Forks and unrelated builder
   branches are rejected.
 - `bb factory reviews pause APP` pauses automatic PR actions for that factory
-  during local recovery; `bb factory reviews resume APP` starts them again.
+  during local recovery; `bb factory reviews resume APP` starts them again
+  (person-only, refused from agent threads — ask the person to run them).
   Verdict recording and manual assignments remain available while paused.
+- Passing `--mode` to `bb factory start APP` or `bb factory init-specs APP`
+  changes the project's saved `projectMode` setting, so it is also person-only
+  and refused from agent threads.
 
 `bb factory agents` shows the provider, model and reasoning level each agent
 runs on (every role plus the reviewer-trial comparison); the person changes them
-in the Agents section of the plugin settings, or with `bb factory agents set <agent> --provider … --model … --reasoning … [--confirm <token>]` (refused from an agent thread). It and
+on the Factory settings page (`Settings` button on the board, or `factory/settings`), or with `bb factory agents set <agent> --provider … --model … --reasoning … [--confirm <token>]` (refused from an agent thread). It and
 `bb factory doctor` warn when the Builder, Reviewer 1 and Security share a provider, or
 a seat's provider isn't available (and when a configured machine or listed provider is unknown).
 `bb factory agents preset balanced|lower-cost|max-depth` previews a roster
