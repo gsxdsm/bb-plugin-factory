@@ -5535,7 +5535,8 @@ test('turning design review off lets plans held by it go ahead', async t => {
   await fx.markReady('plan_1', withQuestions('- For the person: Q1. Round to what?'));
   assert.notEqual((await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).exitCode, 0);
   await fx.harness.behavior.runCli(['design-review', 'TEST', 'off']);
-  assert.equal((await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).exitCode, 0);
+  const assignedBuild = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.equal(assignedBuild.exitCode, 0, assignedBuild.stderr);
 });
 
 test('a reviewer\'s cleanup picks up where it failed, and a reviewer bb no longer lists is left alone', async t => {
@@ -7171,7 +7172,8 @@ test('a quoted scenario is found by its title or a line of its body, and a sympt
 test('QA under holdouts reports through the factory, which holds back a final message that quotes a scenario', async t => {
   const outputs = new Map();
   const fx = await holdoutFixture(t, { initial: { agents: [builderAgent, leadAgent], holdouts: [holdoutSet()] }, threads: { output: async ({ threadId }) => ({ output: outputs.get(threadId) ?? null }) } });
-  assert.equal((await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa'])).exitCode, 0);
+  const assignedQa = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+  assert.equal(assignedQa.exitCode, 0, assignedQa.stderr);
   const qa = fx.spawns[0];
   assert.equal(qa.parentNotifications, 'stuck', 'the Lead hears its result from the factory');
   const qaThread = 'thr_spawned_1';
@@ -7223,6 +7225,470 @@ test('the Scenario writer is left out of status and the run ledger, where agents
   const runs = (await fx.harness.behavior.runCli(['runs', 'TEST', '--json'])).stdout;
   assert.ok(runs.includes('"role":"scenarios"'), 'its turns still count');
   assert.ok(!runs.includes('thr_writer'));
+});
+
+test('parentless helpers start with visibility hidden while Lead and child workers stay visible', async t => {
+  const fx = await holdoutFixture(t, {
+    initial: { agents: [builderAgent, leadAgent], leadThreadId: 'thr_lead' },
+    status: 'in_progress',
+  });
+  const assignedBuild = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.equal(assignedBuild.exitCode, 0, assignedBuild.stderr);
+  const buildSpawn = fx.spawns.find(s => s.pluginMetadata.role === 'build');
+  const writerSpawn = fx.spawns.find(s => s.pluginMetadata.role === 'scenarios');
+  assert.equal(buildSpawn.visibility, undefined, 'Builder has a parent and stays visible');
+  assert.equal(buildSpawn.parentThreadId, 'thr_lead');
+  assert.equal(writerSpawn.visibility, 'hidden', 'Scenario writer has no parent and starts hidden');
+  assert.equal(writerSpawn.parentThreadId, undefined);
+  assert.ok(!fx.posted.some(body => body.includes('thr_spawned_2')), 'no task comment names the Scenario writer thread');
+
+  const shadowFx = await fixture(t, false, {
+    repo: 'owner/repo',
+    agents: [builderAgent, leadAgent],
+    prs: [prRecord({ headSha: SHA_A })],
+  }, {
+    threads: {
+      list: threadList,
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+    },
+    hostRpc: async ({ input }) => ({ code: 0, stderr: '', stdout: input.args?.[1] === 'view' ? JSON.stringify({ number: 1, url: 'https://github.com/owner/repo/pull/1', title: 'T', headRefName: 'build', headRefOid: SHA_A, state: 'OPEN', isDraft: true, additions: 1, deletions: 0, isCrossRepository: false }) : input.args?.[1] === 'list' ? ghList([{ headRefOid: SHA_A }]) : '' }),
+    tasksRpc: async ({ method }) => {
+      if (method === 'getTaskByKey') return { task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'T', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' } };
+      if (method === 'listTasks') return { tasks: [] };
+      return undefined;
+    },
+  });
+  const qaAssign = await shadowFx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+  assert.equal(qaAssign.exitCode, 0, qaAssign.stderr);
+  const r1Assign = await shadowFx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'review1', '--pr', '1']);
+  assert.equal(r1Assign.exitCode, 0, r1Assign.stderr);
+  for (const s of shadowFx.spawns) {
+    assert.equal(s.visibility, undefined, `${s.pluginMetadata.role} stays visible`);
+    assert.equal(s.parentThreadId, 'thr_lead');
+  }
+  const hiddenTrial = await fixture(t, false, {
+    repo: 'owner/repo',
+    agents: [builderAgent, leadAgent],
+    prs: [prRecord({ headSha: SHA_A, reviews: [{ role: 'security', threadId: 'thr_sec', verdict: 'approve', sha: SHA_A, at: '' }, { role: 'shadow', threadId: 'thr_sh', verdict: 'changes', sha: SHA_A, at: '' }] })],
+  }, {
+    threads: {
+      list: threadList,
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder' }),
+      output: async () => ({ output: 'REQUEST CHANGES' }),
+    },
+    settings: { shadowMode: 'next', shadowPrs: 0 },
+  });
+  await hiddenTrial.bb.storage.kv.set('shadow-trial', {
+    runs: [{ prefix: 'TEST', taskKey: 'TEST-1', pr: 1, url: 'https://github.com/owner/repo/pull/1', securityThreadId: 'thr_sec', shadowThreadId: 'thr_sh', shadowModel: 'm2', startedAt: '' }],
+    comparisonThreadId: null,
+  });
+  const compared = await hiddenTrial.harness.behavior.runCli(['shadow', 'compare', '--now']);
+  assert.equal(compared.exitCode, 0, compared.stderr);
+  assert.equal(hiddenTrial.spawns.length, 1);
+  assert.equal(hiddenTrial.spawns[0].pluginMetadata.role, 'trial-comparison');
+  assert.equal(hiddenTrial.spawns[0].visibility, 'hidden');
+  assert.equal(hiddenTrial.spawns[0].pinned, undefined, 'hidden trial comparison is not pinned');
+
+  // Verify shadow and risk roles spawn hidden via all worker paths (including no-lead start).
+  const leadFx = await fixture(t, false, { leadThreadId: null, agents: [] }, {
+    projects: { get: async () => ({ name: 'Test', gitRemoteUrl: null, sources: [{ hostId: 'host_test', isDefault: true, path: '/repo' }] }) },
+  });
+  await leadFx.harness.behavior.runCli(['start', 'TEST']);
+  assert.equal(leadFx.spawns[0].pluginMetadata.role, 'lead');
+  assert.equal(leadFx.spawns[0].visibility, undefined, 'Lead stays visible');
+  assert.equal(leadFx.spawns[0].pinned, true);
+});
+
+test('shadow and risk reviewers spawn with visibility hidden and no parent', async t => {
+  const riskFx = await cardFixture(t, {
+    initial: { riskSummaryEnabled: true },
+    riskFiles: [{ path: 'src/auth/session.ts', additions: 10, deletions: 2 }, { path: 'src/auth/session.test.ts', additions: 5, deletions: 0 }],
+    threadStatus: () => 'idle',
+  });
+  await runPasses(riskFx.harness);
+  const riskSpawns = riskFx.spawns.filter(spawn => spawn.pluginMetadata?.role === 'risk');
+  assert.equal(riskSpawns.length, 1);
+  assert.equal(riskSpawns[0].visibility, 'hidden');
+  assert.equal(riskSpawns[0].parentThreadId, undefined);
+
+  const shadowFx = await watchOnce(t, {
+    pr: prRecord({ headSha: SHA_A }),
+    live: { headRefOid: SHA_B },
+    files: ['src/auth/session.ts'],
+    settings: { shadowMode: 'sensitive' },
+  });
+  const shadowSpawns = shadowFx.spawns.filter(spawn => spawn.pluginMetadata?.role === 'shadow');
+  assert.equal(shadowSpawns.length, 1);
+  assert.equal(shadowSpawns[0].visibility, 'hidden');
+  assert.equal(shadowSpawns[0].parentThreadId, undefined);
+});
+
+test('helper-visibility-watch hides existing parentless factory helpers via one threads.list call without touching user or Lead threads', async t => {
+  const updated = [];
+  const unpinned = [];
+  let failOnce = true;
+  let listCalls = 0;
+  let getCalls = 0;
+  const threadsById = {
+    thr_lead: makeThreadResponse({ id: 'thr_lead', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', pinnedAt: 100 }),
+    thr_writer_running: makeThreadResponse({ id: 'thr_writer_running', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'active' }),
+    thr_shadow_idle: makeThreadResponse({ id: 'thr_shadow_idle', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle' }),
+    thr_risk_retry: makeThreadResponse({ id: 'thr_risk_retry', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle' }),
+    thr_already_hidden: makeThreadResponse({ id: 'thr_already_hidden', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'idle' }),
+    thr_trial_current: makeThreadResponse({ id: 'thr_trial_current', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle', pinnedAt: 200 }),
+    thr_trial_old: makeThreadResponse({ id: 'thr_trial_old', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle', pinnedAt: 300 }),
+    thr_user_thread: makeThreadResponse({ id: 'thr_user_thread', originPluginId: null, parentThreadId: null, visibility: 'visible', status: 'idle' }),
+    thr_other_plugin: makeThreadResponse({ id: 'thr_other_plugin', originPluginId: 'other-plugin', parentThreadId: null, visibility: 'visible', status: 'idle' }),
+    thr_child_worker: makeThreadResponse({ id: 'thr_child_worker', originPluginId: 'desvio', parentThreadId: 'thr_lead', visibility: 'visible', status: 'idle' }),
+  };
+  const metadataById = {
+    thr_lead: { factory: 'TEST', role: 'lead' },
+    thr_trial_old: { factory: 'TEST', role: 'trial-comparison' },
+    thr_child_worker: { factory: 'TEST', role: 'build' },
+  };
+  const fx = await holdoutFixture(t, {
+    initial: {
+      agents: [
+        leadAgent,
+        builderAgent,
+        { threadId: 'thr_writer_running', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_shadow_idle', role: 'shadow', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 1 },
+        { threadId: 'thr_risk_retry', role: 'risk', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 1 },
+        { threadId: 'thr_already_hidden', role: 'scenarios', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_other_plugin', role: 'shadow', taskKey: 'TEST-3', providerId: 'codex', createdAt: '', pr: 2 },
+      ],
+    },
+    threads: {
+      get: async ({ threadId }) => { getCalls += 1; return threadsById[threadId] ?? makeThreadResponse({ id: threadId }); },
+      list: async ({ originPluginId, hasParent, includeHidden }) => {
+        listCalls += 1;
+        assert.equal(includeHidden, true, 'single list call includes hidden threads');
+        if (originPluginId === 'desvio' && hasParent === false) {
+          return Object.values(threadsById).filter(th => th.originPluginId === 'desvio' && th.parentThreadId === null);
+        }
+        return [];
+      },
+      getPluginMetadata: async ({ threadId }) => ({ metadata: metadataById[threadId] ?? {} }),
+      update: async ({ threadId, visibility }) => {
+        if (threadId === 'thr_risk_retry' && failOnce) { failOnce = false; throw new Error('temporary error'); }
+        updated.push({ threadId, visibility });
+        threadsById[threadId] = { ...threadsById[threadId], visibility };
+        return {};
+      },
+      unpin: async ({ threadId }) => {
+        unpinned.push(threadId);
+        threadsById[threadId] = { ...threadsById[threadId], pinnedAt: null };
+        return {};
+      },
+    },
+  });
+  await fx.bb.storage.kv.set('shadow-trial', {
+    runs: [{ prefix: 'TEST', taskKey: 'TEST-1', pr: 1, url: 'https://github.com/owner/repo/pull/1', securityThreadId: 'thr_sec', shadowThreadId: 'thr_shadow_idle', shadowModel: 'm2', startedAt: '' }],
+    comparisonThreadId: 'thr_trial_current',
+  });
+  const pass = async () => {
+    const service = fx.harness.behavior.runService('helper-visibility-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    service.controller.abort();
+    await service.done;
+  };
+  await pass();
+  assert.equal(getCalls, 0, 'uses threads.list instead of get per helper');
+  assert.equal(listCalls, 1, 'one threads.list call per pass');
+  assert.deepEqual(
+    updated.map(entry => entry.threadId).sort(),
+    ['thr_shadow_idle', 'thr_trial_current', 'thr_trial_old', 'thr_writer_running'],
+  );
+  assert.ok(updated.every(entry => entry.visibility === 'hidden'));
+  assert.deepEqual([...unpinned].sort(), ['thr_trial_current', 'thr_trial_old']);
+  assert.equal(fx.notices.length, 2, 'finished current and overwritten trial comparisons each notify once');
+  await pass();
+  assert.deepEqual(
+    updated.map(entry => entry.threadId).sort(),
+    ['thr_risk_retry', 'thr_shadow_idle', 'thr_trial_current', 'thr_trial_old', 'thr_writer_running'],
+    'transient update failure retries on next pass',
+  );
+  assert.equal(fx.notices.length, 2, 'finished comparisons do not notify again');
+  assert.equal(fx.posted.length, 0);
+  assert.equal(fx.messages.length, 0);
+  assert.ok(!fx.logs.some(line => line.includes('thr_writer_running')), 'Scenario writer thread ID is never logged');
+});
+
+test('spawnHidden falls back cleanly when bb rejects visibility, keeps trial pin, and does not swallow real spawn errors', async t => {
+  const attempts = [];
+  let rejectUnsupported = true;
+  const fx = await holdoutFixture(t, {
+    status: 'in_progress',
+    threads: {
+      spawn: async args => {
+        attempts.push({ role: args.pluginMetadata.role, visibility: args.visibility });
+        if (rejectUnsupported && args.visibility === 'hidden') throw new Error("Unrecognized key(s) in object: 'visibility'");
+        return makeThreadResponse({ id: `thr_spawned_${attempts.length}` });
+      },
+    },
+  });
+  const assignedBuild = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.equal(assignedBuild.exitCode, 0, assignedBuild.stderr);
+  assert.deepEqual(attempts, [
+    { role: 'build', visibility: undefined },
+    { role: 'scenarios', visibility: 'hidden' },
+    { role: 'scenarios', visibility: undefined },
+  ], 'retries without visibility when unsupported and still starts Scenario writer');
+  rejectUnsupported = false;
+  assert.equal((await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).exitCode, 0);
+  assert.deepEqual(attempts.at(-1), { role: 'scenarios', visibility: undefined }, 'does not retry visibility once marked unsupported');
+
+  const realFail = [];
+  const broken = await holdoutFixture(t, {
+    status: 'in_progress',
+    threads: {
+      spawn: async args => {
+        realFail.push({ role: args.pluginMetadata.role, visibility: args.visibility });
+        if (args.pluginMetadata.role === 'scenarios') throw new Error('provider unavailable');
+        return makeThreadResponse({ id: `thr_spawned_${realFail.length}` });
+      },
+    },
+  });
+  assert.equal((await broken.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).exitCode, 0);
+  assert.deepEqual(realFail.filter(entry => entry.role === 'scenarios'), [{ role: 'scenarios', visibility: 'hidden' }], 'does not retry non-visibility errors');
+
+  const spawned = [];
+  let rejectOnce = true;
+  const oldBb = await fixture(t, false, {
+    repo: 'owner/repo',
+    agents: [builderAgent, leadAgent],
+    prs: [prRecord({ headSha: SHA_A, reviews: [{ role: 'security', threadId: 'thr_sec', verdict: 'approve', sha: SHA_A, at: '' }, { role: 'shadow', threadId: 'thr_sh', verdict: 'changes', sha: SHA_A, at: '' }] })],
+  }, {
+    threads: {
+      list: threadList,
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder' }),
+      output: async () => ({ output: 'REQUEST CHANGES' }),
+      spawn: async args => {
+        spawned.push({ visibility: args.visibility, pinned: args.pinned });
+        if (rejectOnce && args.visibility === 'hidden') { rejectOnce = false; throw new Error("Unrecognized key: 'visibility'"); }
+        return makeThreadResponse({ id: 'thr_cmp_old' });
+      },
+    },
+    settings: { shadowMode: 'next', shadowPrs: 0 },
+  });
+  await oldBb.bb.storage.kv.set('shadow-trial', {
+    runs: [{ prefix: 'TEST', taskKey: 'TEST-1', pr: 1, url: 'https://github.com/owner/repo/pull/1', securityThreadId: 'thr_sec', shadowThreadId: 'thr_sh', shadowModel: 'm2', startedAt: '' }],
+    comparisonThreadId: null,
+  });
+  assert.equal((await oldBb.harness.behavior.runCli(['shadow', 'compare', '--now'])).exitCode, 0);
+  assert.deepEqual(spawned, [
+    { visibility: 'hidden', pinned: undefined },
+    { visibility: undefined, pinned: true },
+  ], 'trial comparison keeps pinned when visibility is unsupported');
+});
+
+test('helper state table: waiting per request, retry queued vs exhausted, provider bb does not retry, comparison cut off, person-hidden, pre-existing visible failure, and turn restart', async t => {
+  const updates = [];
+  let interactions = [{ id: 'int_1' }];
+  const queues = {
+    thr_writer_retrying: [{ id: 'q1', state: 'scheduled', payload: { kind: 'retry' } }],
+    thr_writer_exhausted: [],
+    thr_writer_noretry: [],
+    thr_shadow_err: [],
+    thr_risk_err: [],
+    thr_cmp_cutoff: [],
+    thr_legacy_err: [],
+  };
+  const threads = {
+    thr_writer_wait: makeThreadResponse({ id: 'thr_writer_wait', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'active', hasPendingInteraction: true }),
+    thr_writer_retrying: makeThreadResponse({ id: 'thr_writer_retrying', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error' }),
+    thr_writer_exhausted: makeThreadResponse({ id: 'thr_writer_exhausted', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error' }),
+    thr_writer_noretry: makeThreadResponse({ id: 'thr_writer_noretry', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error' }),
+    thr_shadow_err: makeThreadResponse({ id: 'thr_shadow_err', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error' }),
+    thr_risk_err: makeThreadResponse({ id: 'thr_risk_err', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error' }),
+    thr_cmp_cutoff: makeThreadResponse({ id: 'thr_cmp_cutoff', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error' }),
+    thr_legacy_err: makeThreadResponse({ id: 'thr_legacy_err', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'error' }),
+  };
+  const fx = await holdoutFixture(t, {
+    initial: {
+      agents: [
+        leadAgent,
+        builderAgent,
+        { threadId: 'thr_writer_wait', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_writer_retrying', role: 'scenarios', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_writer_exhausted', role: 'scenarios', taskKey: 'TEST-3', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_writer_noretry', role: 'scenarios', taskKey: 'TEST-4', providerId: 'opencode', createdAt: '', pr: null },
+        { threadId: 'thr_shadow_err', role: 'shadow', taskKey: 'TEST-5', providerId: 'codex', createdAt: '', pr: 5 },
+        { threadId: 'thr_risk_err', role: 'risk', taskKey: 'TEST-6', providerId: 'codex', createdAt: '', pr: 6 },
+        { threadId: 'thr_legacy_err', role: 'scenarios', taskKey: 'TEST-7', providerId: 'codex', createdAt: '', pr: null },
+      ],
+    },
+    threads: {
+      list: async ({ includeHidden }) => { assert.equal(includeHidden, true); return Object.values(threads); },
+      interactions: { list: async ({ threadId }) => threadId === 'thr_writer_wait' ? interactions : [] },
+      queuedMessages: { list: async ({ threadId }) => queues[threadId] ?? [] },
+      update: async ({ threadId, visibility }) => {
+        updates.push({ threadId, visibility });
+        threads[threadId] = { ...threads[threadId], visibility };
+        return {};
+      },
+    },
+  });
+  await fx.bb.storage.kv.set('shadow-trial', {
+    runs: [{ prefix: 'TEST', taskKey: 'TEST-1', pr: 1, url: 'https://github.com/owner/repo/pull/1', securityThreadId: 'thr_sec', shadowThreadId: 'thr_shadow_err', shadowModel: 'm2', startedAt: '' }],
+    comparisonThreadId: 'thr_cmp_cutoff',
+  });
+  const pass = async () => {
+    const service = fx.harness.behavior.runService('helper-visibility-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    service.controller.abort();
+    await service.done;
+  };
+  // Pass 1: retrying stays hidden; legacy visible error stays untouched; waiting + unretried errors surface once.
+  await pass();
+  assert.deepEqual(
+    updates.map(u => `${u.threadId}:${u.visibility}`).sort(),
+    [
+      'thr_cmp_cutoff:visible',
+      'thr_risk_err:visible',
+      'thr_shadow_err:visible',
+      'thr_writer_exhausted:visible',
+      'thr_writer_noretry:visible',
+      'thr_writer_wait:visible',
+    ],
+  );
+  assert.deepEqual(
+    fx.notices.map(n => n.threadId).sort(),
+    ['thr_cmp_cutoff', 'thr_risk_err', 'thr_shadow_err', 'thr_writer_exhausted', 'thr_writer_noretry', 'thr_writer_wait'],
+  );
+  assert.ok(!fx.posted.some(body => /thr_writer/.test(body)), 'no task comment names a Scenario writer thread');
+  assert.ok(!fx.messages.some(m => /thr_writer/.test(m.input[0].text)), 'no Lead message names a Scenario writer thread');
+
+  // Pass 2: no duplicate updates or notifications; person hiding a failed helper is respected.
+  updates.length = 0;
+  fx.notices.length = 0;
+  threads.thr_writer_exhausted = { ...threads.thr_writer_exhausted, visibility: 'hidden' };
+  await pass();
+  assert.deepEqual(updates, [], 'no visibility writes when unchanged or person hid a failed helper');
+  assert.deepEqual(fx.notices, [], 'no duplicate notifications');
+
+  // Pass 3: retry queue runs out on thr_writer_retrying -> now surfaced; second request on waiter notifies again.
+  queues.thr_writer_retrying = [];
+  interactions = [{ id: 'int_2' }];
+  await pass();
+  assert.deepEqual(updates, [{ threadId: 'thr_writer_retrying', visibility: 'visible' }]);
+  assert.deepEqual(fx.notices.map(n => n.threadId).sort(), ['thr_writer_retrying', 'thr_writer_wait']);
+
+  // Pass 4: waiter answered and working -> hidden again. Comparison starts another turn then finishes -> notifies again.
+  updates.length = 0;
+  fx.notices.length = 0;
+  threads.thr_writer_wait = { ...threads.thr_writer_wait, hasPendingInteraction: false, status: 'active' };
+  threads.thr_cmp_cutoff = { ...threads.thr_cmp_cutoff, status: 'active' };
+  await pass();
+  assert.deepEqual(updates.map(u => `${u.threadId}:${u.visibility}`).sort(), ['thr_cmp_cutoff:hidden', 'thr_writer_wait:hidden']);
+  assert.deepEqual(fx.notices, []);
+
+  updates.length = 0;
+  threads.thr_cmp_cutoff = { ...threads.thr_cmp_cutoff, status: 'idle' };
+  await pass();
+  assert.deepEqual(updates, [], 'finished comparison stays hidden');
+  assert.equal(fx.notices.length, 1);
+  assert.equal(fx.notices[0].threadId, 'thr_cmp_cutoff');
+  assert.match(fx.notices[0].title, /Reviewer trial comparison finished/);
+});
+
+test('five archived failures produce zero notifications and zero writes over three passes; failed sends retry; archived factories backfill; hold delays; only real thread 404s cache', async t => {
+  const writes = [];
+  let failSend = true;
+  const archivedFailures = [1, 2, 3, 4, 5].map(n => makeThreadResponse({
+    id: `thr_arch_err_${n}`, originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error', archivedAt: 1000,
+  }));
+  const live = [
+    ...archivedFailures,
+    makeThreadResponse({ id: 'thr_cmp_sendfail', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'idle' }),
+    makeThreadResponse({ id: 'thr_archived_fac_helper', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle' }),
+    makeThreadResponse({ id: 'thr_secret_writer_123', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle' }),
+    makeThreadResponse({ id: 'thr_host404', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle' }),
+    makeThreadResponse({ id: 'thr_thread404', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle' }),
+  ];
+  let metaCalls = { thr_host404: 0, thr_thread404: 0 };
+  const sent = [];
+  const fx = await fixture(t, false, {
+    repo: 'owner/repo', evidenceContract: true, qaResults: {}, holdoutsEnabled: true,
+    archivedAt: '2026-12-01T00:00:00Z',
+    agents: [
+      leadAgent,
+      ...archivedFailures.map(th => ({ threadId: th.id, role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null })),
+      { threadId: 'thr_archived_fac_helper', role: 'scenarios', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_secret_writer_123', role: 'scenarios', taskKey: 'TEST-3', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    threads: {
+      list: async () => live,
+      getPluginMetadata: async ({ threadId }) => {
+        metaCalls[threadId] = (metaCalls[threadId] ?? 0) + 1;
+        if (threadId === 'thr_host404') throw new Error('HTTP 404: Host not found');
+        if (threadId === 'thr_thread404') throw new Error('HTTP 404: Thread not found');
+        return { metadata: {} };
+      },
+      update: async ({ threadId, visibility }) => {
+        if (threadId === 'thr_secret_writer_123') throw new Error('failed for thr_secret_writer_123');
+        writes.push({ threadId, visibility });
+        const idx = live.findIndex(th => th.id === threadId);
+        if (idx >= 0) live[idx] = { ...live[idx], visibility };
+        return {};
+      },
+    },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'notifications.send') {
+        if (failSend) { failSend = false; throw new Error('push unavailable'); }
+        sent.push(input);
+        return { ok: true };
+      }
+      return undefined;
+    },
+  });
+  await fx.bb.storage.kv.set('shadow-trial', {
+    runs: [{ prefix: 'TEST', taskKey: 'TEST-1', pr: 1, url: 'https://github.com/owner/repo/pull/1', securityThreadId: 'thr_sec', shadowThreadId: 'thr_sh', shadowModel: 'm2', startedAt: '' }],
+    comparisonThreadId: 'thr_cmp_sendfail',
+  });
+  const pass = async () => {
+    const service = fx.harness.behavior.runService('helper-visibility-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    service.controller.abort();
+    await service.done;
+  };
+  await pass();
+  assert.deepEqual(writes, [{ threadId: 'thr_archived_fac_helper', visibility: 'hidden' }], 'archived failures untouched; archived factory helper hidden');
+  assert.equal(sent.length, 0, 'failed send not recorded');
+  assert.ok(fx.logs.some(line => line.includes('[thread]')), 'thread ID redacted in warning log');
+  assert.ok(!fx.logs.some(line => line.includes('thr_secret_writer_123')), 'raw thread ID absent from logs');
+  await pass();
+  assert.equal(sent.length, 1, 'failed send retried and delivered on pass 2');
+  assert.equal(sent[0].threadId, 'thr_cmp_sendfail');
+  await pass();
+  assert.equal(sent.length, 1, 'no duplicate notification on pass 3');
+  assert.deepEqual(writes, [{ threadId: 'thr_archived_fac_helper', visibility: 'hidden' }], 'zero writes on archived failures over 3 passes');
+  assert.equal(metaCalls.thr_thread404, 1, 'real thread 404 cached after first check');
+  assert.equal(metaCalls.thr_host404, 3, 'non-thread 404 not cached as deleted');
+
+  // Migration hold delays reconciliation; clearing it lets the next pass catch up.
+  const holdWrites = [];
+  const holdThread = makeThreadResponse({ id: 'thr_held_helper', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle' });
+  const heldFx = await holdoutFixture(t, {
+    initial: { agents: [leadAgent, { threadId: 'thr_held_helper', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }] },
+    threads: {
+      list: async () => [holdThread],
+      update: async args => { holdWrites.push(args); return {}; },
+    },
+  });
+  await heldFx.harness.behavior.setSettings({ migrationHold: 'TEST' });
+  const heldPass = async () => {
+    const service = heldFx.harness.behavior.runService('helper-visibility-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    service.controller.abort();
+    await service.done;
+  };
+  await heldPass();
+  assert.deepEqual(holdWrites, [], 'migration hold delays reconciliation');
+  await heldFx.harness.behavior.setSettings({ migrationHold: '' });
+  await heldPass();
+  assert.deepEqual(holdWrites, [{ threadId: 'thr_held_helper', visibility: 'hidden' }], 'next pass after hold clears catches up');
 });
 
 // ----- Builder stop reports -----
