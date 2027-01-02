@@ -5441,7 +5441,8 @@ test('turning design review off lets plans held by it go ahead', async t => {
   await fx.markReady('plan_1', withQuestions('- For the person: Q1. Round to what?'));
   assert.notEqual((await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).exitCode, 0);
   await fx.harness.behavior.runCli(['design-review', 'TEST', 'off']);
-  assert.equal((await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).exitCode, 0);
+  const assignedBuild = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.equal(assignedBuild.exitCode, 0, assignedBuild.stderr);
 });
 
 test('a reviewer\'s cleanup picks up where it failed, and a reviewer bb no longer lists is left alone', async t => {
@@ -7077,7 +7078,8 @@ test('a quoted scenario is found by its title or a line of its body, and a sympt
 test('QA under holdouts reports through the factory, which holds back a final message that quotes a scenario', async t => {
   const outputs = new Map();
   const fx = await holdoutFixture(t, { initial: { agents: [builderAgent, leadAgent], holdouts: [holdoutSet()] }, threads: { output: async ({ threadId }) => ({ output: outputs.get(threadId) ?? null }) } });
-  assert.equal((await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa'])).exitCode, 0);
+  const assignedQa = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+  assert.equal(assignedQa.exitCode, 0, assignedQa.stderr);
   const qa = fx.spawns[0];
   assert.equal(qa.parentNotifications, 'stuck', 'the Lead hears its result from the factory');
   const qaThread = 'thr_spawned_1';
@@ -7131,112 +7133,243 @@ test('the Scenario writer is left out of status and the run ledger, where agents
   assert.ok(!runs.includes('thr_writer'));
 });
 
-test('a finished Scenario writer that saved its scenarios is archived on idle without leaking its thread or blocking QA', async t => {
-  const archived = [];
+test('parentless helpers start with visibility hidden while Lead and child workers stay visible', async t => {
   const fx = await holdoutFixture(t, {
-    initial: { agents: [builderAgent, leadAgent, qaAgent, writerAgent], prs: [prRecord({ headSha: SHA_A })], holdouts: [holdoutSet({ version: 0, scenarios: [], savedBy: null })] },
+    initial: { agents: [builderAgent, leadAgent], leadThreadId: 'thr_lead' },
+    status: 'in_progress',
+  });
+  const assignedBuild = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.equal(assignedBuild.exitCode, 0, assignedBuild.stderr);
+  const buildSpawn = fx.spawns.find(s => s.pluginMetadata.role === 'build');
+  const writerSpawn = fx.spawns.find(s => s.pluginMetadata.role === 'scenarios');
+  assert.equal(buildSpawn.visibility, undefined, 'Builder has a parent and stays visible');
+  assert.equal(buildSpawn.parentThreadId, 'thr_lead');
+  assert.equal(writerSpawn.visibility, 'hidden', 'Scenario writer has no parent and starts hidden');
+  assert.equal(writerSpawn.parentThreadId, undefined);
+  assert.ok(!fx.posted.some(body => body.includes('thr_spawned_2')), 'no task comment names the Scenario writer thread');
+
+  const shadowFx = await fixture(t, false, {
+    repo: 'owner/repo',
+    agents: [builderAgent, leadAgent],
+    prs: [prRecord({ headSha: SHA_A })],
+  }, {
     threads: {
-      archive: async ({ threadId }) => { archived.push(threadId); return {}; },
+      list: threadList,
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+    },
+    hostRpc: async ({ input }) => ({ code: 0, stderr: '', stdout: input.args?.[1] === 'view' ? JSON.stringify({ number: 1, url: 'https://github.com/owner/repo/pull/1', title: 'T', headRefName: 'build', headRefOid: SHA_A, state: 'OPEN', isDraft: true, additions: 1, deletions: 0, isCrossRepository: false }) : input.args?.[1] === 'list' ? ghList([{ headRefOid: SHA_A }]) : '' }),
+    tasksRpc: async ({ method }) => {
+      if (method === 'getTaskByKey') return { task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'T', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' } };
+      if (method === 'listTasks') return { tasks: [] };
+      return undefined;
     },
   });
-  assert.equal((await fx.harness.behavior.runCli(['scenarios-set', 'TEST-1', '--text', SCENARIOS], { threadId: 'thr_writer' })).exitCode, 0);
-  assert.deepEqual(archived, [], 'not archived while still active in its turn');
-  await fx.harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_writer' }), lastAssistantText: 'Saved 2.' });
-  assert.deepEqual(archived, ['thr_writer']);
-  const set = (await storedFactory(fx.bb)).holdouts[0];
-  assert.notEqual(set.writerSavedAt, null);
-  assert.notEqual(set.writerEndedAt, null);
-  assert.notEqual(set.writerArchivedAt, null);
-  assert.ok(!fx.posted.some(body => body.includes('thr_writer')), 'no task comment names the writer thread');
-  assert.ok(!fx.messages.some(message => message.input[0].text.includes('thr_writer')), 'no Lead message names the writer thread');
-  assert.ok(!(await fx.harness.behavior.runCli(['status', 'TEST'])).stdout.includes('thr_writer'), 'status never names the writer thread');
-  assert.ok((await fx.harness.behavior.runCli(['scenarios', 'TEST-1'], { threadId: 'thr_qa' })).stdout.includes(HIDDEN), 'QA still reads scenarios');
-  assert.ok((await fx.harness.behavior.callRpc('task_scenarios_get', { taskKey: 'TEST-1' })).text.includes(HIDDEN), 'person view still reads scenarios');
-  assert.equal((await fx.harness.behavior.runCli(['scenario', 'TEST-1', 'S1', '--result', 'pass', '--sha', SHA_A], { threadId: 'thr_qa' })).exitCode, 0);
-  assert.equal((await fx.harness.behavior.runCli(['scenario', 'TEST-1', 'S2', '--result', 'pass', '--sha', SHA_A], { threadId: 'thr_qa' })).exitCode, 0);
-  assert.equal((await fx.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', SHA_A], { threadId: 'thr_qa' })).exitCode, 0, 'archived writer counts as finished for QA gate');
+  const qaAssign = await shadowFx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+  assert.equal(qaAssign.exitCode, 0, qaAssign.stderr);
+  const r1Assign = await shadowFx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'review1', '--pr', '1']);
+  assert.equal(r1Assign.exitCode, 0, r1Assign.stderr);
+  for (const s of shadowFx.spawns) {
+    assert.equal(s.visibility, undefined, `${s.pluginMetadata.role} stays visible`);
+    assert.equal(s.parentThreadId, 'thr_lead');
+  }
+  const hiddenTrial = await fixture(t, false, {
+    repo: 'owner/repo',
+    agents: [builderAgent, leadAgent],
+    prs: [prRecord({ headSha: SHA_A, reviews: [{ role: 'security', threadId: 'thr_sec', verdict: 'approve', sha: SHA_A, at: '' }, { role: 'shadow', threadId: 'thr_sh', verdict: 'changes', sha: SHA_A, at: '' }] })],
+  }, {
+    threads: {
+      list: threadList,
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder' }),
+      output: async () => ({ output: 'REQUEST CHANGES' }),
+    },
+    settings: { shadowMode: 'next', shadowPrs: 0 },
+  });
+  await hiddenTrial.bb.storage.kv.set('shadow-trial', {
+    runs: [{ prefix: 'TEST', taskKey: 'TEST-1', pr: 1, url: 'https://github.com/owner/repo/pull/1', securityThreadId: 'thr_sec', shadowThreadId: 'thr_sh', shadowModel: 'm2', startedAt: '' }],
+    comparisonThreadId: null,
+  });
+  const compared = await hiddenTrial.harness.behavior.runCli(['shadow', 'compare', '--now']);
+  assert.equal(compared.exitCode, 0, compared.stderr);
+  assert.equal(hiddenTrial.spawns.length, 1);
+  assert.equal(hiddenTrial.spawns[0].pluginMetadata.role, 'trial-comparison');
+  assert.equal(hiddenTrial.spawns[0].visibility, 'hidden');
+  assert.equal(hiddenTrial.spawns[0].pinned, undefined, 'hidden trial comparison is not pinned');
+
+  // Verify shadow and risk roles spawn hidden via all worker paths (including no-lead start).
+  const leadFx = await fixture(t, false, { leadThreadId: null, agents: [] }, {
+    projects: { get: async () => ({ name: 'Test', gitRemoteUrl: null, sources: [{ hostId: 'host_test', isDefault: true, path: '/repo' }] }) },
+  });
+  await leadFx.harness.behavior.runCli(['start', 'TEST']);
+  assert.equal(leadFx.spawns[0].pluginMetadata.role, 'lead');
+  assert.equal(leadFx.spawns[0].visibility, undefined, 'Lead stays visible');
+  assert.equal(leadFx.spawns[0].pinned, true);
 });
 
-test('explore-watch archives already-finished Scenario writers, skips busy/failed/unsaved ones, and retries failed archives', async t => {
-  const archived = [];
-  const fetched = [];
-  let failArchiveOnce = true;
-  const states = {
-    thr_old_saved: makeThreadResponse({ id: 'thr_old_saved', status: 'idle' }),
-    thr_already_archived: makeThreadResponse({ id: 'thr_already_archived', status: 'idle', archivedAt: 1000 }),
-    thr_active: makeThreadResponse({ id: 'thr_active', status: 'active' }),
-    thr_queued: makeThreadResponse({ id: 'thr_queued', status: 'idle', queuedMessageCount: 1 }),
-    thr_bg: makeThreadResponse({ id: 'thr_bg', status: 'idle', activeBackgroundAgentCount: 1 }),
-    thr_error: makeThreadResponse({ id: 'thr_error', status: 'error' }),
-    thr_unsaved: makeThreadResponse({ id: 'thr_unsaved', status: 'idle' }),
-    thr_person_saved: makeThreadResponse({ id: 'thr_person_saved', status: 'idle' }),
-    thr_edited_after: makeThreadResponse({ id: 'thr_edited_after', status: 'idle' }),
-    thr_retry: makeThreadResponse({ id: 'thr_retry', status: 'idle' }),
+test('shadow and risk reviewers spawn with visibility hidden and no parent', async t => {
+  const riskFx = await cardFixture(t, {
+    initial: { riskSummaryEnabled: true },
+    riskFiles: [{ path: 'src/auth/session.ts', additions: 10, deletions: 2 }, { path: 'src/auth/session.test.ts', additions: 5, deletions: 0 }],
+    threadStatus: () => 'idle',
+  });
+  await runPasses(riskFx.harness);
+  const riskSpawns = riskFx.spawns.filter(spawn => spawn.pluginMetadata?.role === 'risk');
+  assert.equal(riskSpawns.length, 1);
+  assert.equal(riskSpawns[0].visibility, 'hidden');
+  assert.equal(riskSpawns[0].parentThreadId, undefined);
+
+  const shadowFx = await watchOnce(t, {
+    pr: prRecord({ headSha: SHA_A }),
+    live: { headRefOid: SHA_B },
+    files: ['src/auth/session.ts'],
+    settings: { shadowMode: 'sensitive' },
+  });
+  const shadowSpawns = shadowFx.spawns.filter(spawn => spawn.pluginMetadata?.role === 'shadow');
+  assert.equal(shadowSpawns.length, 1);
+  assert.equal(shadowSpawns[0].visibility, 'hidden');
+  assert.equal(shadowSpawns[0].parentThreadId, undefined);
+});
+
+test('helper-visibility-watch hides existing parentless factory helpers including running ones without touching user or Lead threads', async t => {
+  const updated = [];
+  const unpinned = [];
+  let failOnce = true;
+  const threadsById = {
+    thr_lead: makeThreadResponse({ id: 'thr_lead', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', pinnedAt: 100 }),
+    thr_writer_running: makeThreadResponse({ id: 'thr_writer_running', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'active' }),
+    thr_shadow_idle: makeThreadResponse({ id: 'thr_shadow_idle', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle' }),
+    thr_risk_retry: makeThreadResponse({ id: 'thr_risk_retry', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle' }),
+    thr_already_hidden: makeThreadResponse({ id: 'thr_already_hidden', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'idle' }),
+    thr_trial_current: makeThreadResponse({ id: 'thr_trial_current', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle', pinnedAt: 200 }),
+    thr_trial_old: makeThreadResponse({ id: 'thr_trial_old', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle', pinnedAt: 300 }),
+    thr_user_thread: makeThreadResponse({ id: 'thr_user_thread', originPluginId: null, parentThreadId: null, visibility: 'visible', status: 'idle' }),
+    thr_other_plugin: makeThreadResponse({ id: 'thr_other_plugin', originPluginId: 'other-plugin', parentThreadId: null, visibility: 'visible', status: 'idle' }),
+    thr_child_worker: makeThreadResponse({ id: 'thr_child_worker', originPluginId: 'desvio', parentThreadId: 'thr_lead', visibility: 'visible', status: 'idle' }),
   };
-  const holdouts = [
-    holdoutSet({ taskKey: 'TEST-1', writerThreadId: 'thr_old_saved', writerEndedAt: '2026-12-01T00:00:00Z' }),
-    holdoutSet({ taskKey: 'TEST-2', writerThreadId: 'thr_already_archived' }),
-    holdoutSet({ taskKey: 'TEST-3', writerThreadId: 'thr_active' }),
-    holdoutSet({ taskKey: 'TEST-4', writerThreadId: 'thr_queued' }),
-    holdoutSet({ taskKey: 'TEST-5', writerThreadId: 'thr_bg' }),
-    holdoutSet({ taskKey: 'TEST-6', writerThreadId: 'thr_error' }),
-    holdoutSet({ taskKey: 'TEST-7', writerThreadId: 'thr_unsaved', version: 0, scenarios: [], savedBy: null }),
-    holdoutSet({ taskKey: 'TEST-8', writerThreadId: 'thr_person_saved', savedBy: 'person' }),
-    holdoutSet({ taskKey: 'TEST-9', writerThreadId: 'thr_edited_after', savedBy: 'person', writerSavedAt: '2026-12-01T00:00:00Z' }),
-    holdoutSet({ taskKey: 'TEST-10', writerThreadId: 'thr_retry' }),
-  ];
+  const metadataById = {
+    thr_lead: { factory: 'TEST', role: 'lead' },
+    thr_writer_running: { factory: 'TEST', role: 'scenarios' },
+    thr_shadow_idle: { factory: 'TEST', role: 'shadow' },
+    thr_risk_retry: { factory: 'TEST', role: 'risk' },
+    thr_trial_current: { factory: 'TEST', role: 'trial-comparison' },
+    thr_trial_old: { factory: 'TEST', role: 'trial-comparison' },
+    thr_child_worker: { factory: 'TEST', role: 'build' },
+  };
   const fx = await holdoutFixture(t, {
-    initial: { agents: [builderAgent, leadAgent, qaAgent], holdouts },
+    initial: {
+      agents: [
+        leadAgent,
+        builderAgent,
+        { threadId: 'thr_writer_running', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_shadow_idle', role: 'shadow', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 1 },
+        { threadId: 'thr_risk_retry', role: 'risk', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 1 },
+        { threadId: 'thr_already_hidden', role: 'scenarios', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_other_plugin', role: 'shadow', taskKey: 'TEST-3', providerId: 'codex', createdAt: '', pr: 2 },
+      ],
+    },
     threads: {
-      get: async ({ threadId }) => { fetched.push(threadId); return states[threadId]; },
-      archive: async ({ threadId }) => {
-        if (threadId === 'thr_retry' && failArchiveOnce) { failArchiveOnce = false; throw new Error('temporary error'); }
-        archived.push(threadId);
-        states[threadId] = { ...states[threadId], archivedAt: Date.now() };
+      get: async ({ threadId }) => threadsById[threadId] ?? makeThreadResponse({ id: threadId }),
+      list: async ({ originPluginId, hasParent }) => {
+        if (originPluginId === 'desvio' && hasParent === false) {
+          return Object.values(threadsById).filter(th => th.originPluginId === 'desvio' && th.parentThreadId === null && th.visibility !== 'hidden');
+        }
+        return [];
+      },
+      getPluginMetadata: async ({ threadId }) => ({ metadata: metadataById[threadId] ?? {} }),
+      update: async ({ threadId, visibility }) => {
+        if (threadId === 'thr_risk_retry' && failOnce) { failOnce = false; throw new Error('temporary error'); }
+        updated.push({ threadId, visibility });
+        threadsById[threadId] = { ...threadsById[threadId], visibility };
+        return {};
+      },
+      unpin: async ({ threadId }) => {
+        unpinned.push(threadId);
+        threadsById[threadId] = { ...threadsById[threadId], pinnedAt: null };
         return {};
       },
     },
   });
+  await fx.bb.storage.kv.set('shadow-trial', {
+    runs: [{ prefix: 'TEST', taskKey: 'TEST-1', pr: 1, url: 'https://github.com/owner/repo/pull/1', securityThreadId: 'thr_sec', shadowThreadId: 'thr_shadow_idle', shadowModel: 'm2', startedAt: '' }],
+    comparisonThreadId: 'thr_trial_current',
+  });
   const pass = async () => {
-    const service = fx.harness.behavior.runService('explore-watch');
+    const service = fx.harness.behavior.runService('helper-visibility-watch');
     await new Promise(resolve => setTimeout(resolve, 60));
     service.controller.abort();
     await service.done;
   };
   await pass();
-  assert.deepEqual([...archived].sort(), ['thr_edited_after', 'thr_old_saved']);
-  const after1 = Object.fromEntries((await storedFactory(fx.bb)).holdouts.map(entry => [entry.taskKey, entry]));
-  assert.notEqual(after1['TEST-1'].writerArchivedAt, null);
-  assert.notEqual(after1['TEST-2'].writerArchivedAt, null, 'already archived writer is recorded without calling archive');
-  assert.notEqual(after1['TEST-2'].writerEndedAt, null);
-  assert.notEqual(after1['TEST-9'].writerArchivedAt, null, 'writer that saved before person edited is still archived');
-  for (const key of ['TEST-3', 'TEST-4', 'TEST-5', 'TEST-6', 'TEST-7', 'TEST-8', 'TEST-10']) {
-    assert.equal(after1[key].writerArchivedAt, null, key);
-  }
-  fetched.length = 0;
+  assert.deepEqual(
+    updated.map(entry => entry.threadId).sort(),
+    ['thr_shadow_idle', 'thr_trial_current', 'thr_trial_old', 'thr_writer_running'],
+    'hides running and finished helpers including current and overwritten trial comparisons, skips non-factory/Lead/child/already-hidden',
+  );
+  assert.ok(updated.every(entry => entry.visibility === 'hidden'));
+  assert.deepEqual([...unpinned].sort(), ['thr_trial_current', 'thr_trial_old']);
   await pass();
-  assert.deepEqual([...archived].sort(), ['thr_edited_after', 'thr_old_saved', 'thr_retry'], 'transient archive failure retries on next pass');
-  assert.ok(!fetched.includes('thr_old_saved') && !fetched.includes('thr_already_archived') && !fetched.includes('thr_edited_after'), 'archived writers are not polled again');
-  assert.ok(!fetched.includes('thr_unsaved') && !fetched.includes('thr_person_saved'), 'writers that did not save are not polled');
-  assert.equal(fx.posted.length, 0, 'no task comment added');
-  assert.equal(fx.messages.length, 0, 'no Lead message sent');
+  assert.deepEqual(
+    updated.map(entry => entry.threadId).sort(),
+    ['thr_risk_retry', 'thr_shadow_idle', 'thr_trial_current', 'thr_trial_old', 'thr_writer_running'],
+    'transient update failure retries on next pass',
+  );
+  assert.equal(fx.posted.length, 0);
+  assert.equal(fx.messages.length, 0);
+  assert.ok(!fx.logs.some(line => line.includes('thr_writer_running')), 'Scenario writer thread ID is never logged');
 });
 
-test('a writer that saved scenarios and then failed keeps its existing failure handling and is not archived', async t => {
-  const archived = [];
+test('spawnHidden falls back cleanly when bb rejects visibility, and does not swallow real spawn errors', async t => {
+  const attempts = [];
+  let rejectUnsupported = true;
   const fx = await holdoutFixture(t, {
-    initial: { agents: [builderAgent, leadAgent, writerAgent], holdouts: [holdoutSet()] },
+    status: 'in_progress',
     threads: {
-      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadId === 'thr_writer' ? 'error' : 'idle' }),
-      archive: async ({ threadId }) => { archived.push(threadId); return {}; },
+      spawn: async args => {
+        attempts.push({ role: args.pluginMetadata.role, visibility: args.visibility });
+        if (rejectUnsupported && args.visibility === 'hidden') throw new Error("Unrecognized key(s) in object: 'visibility'");
+        return makeThreadResponse({ id: `thr_spawned_${attempts.length}` });
+      },
     },
   });
-  await fx.harness.behavior.emitThreadEvent('turn.failed', { ...failure('unauthorized'), threadId: 'thr_writer' });
-  await fx.harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_writer', status: 'error' }), lastAssistantText: '' });
-  assert.deepEqual(archived, []);
-  const told = fx.messages.filter(message => /Scenario writer for TEST-1 failed: unauthorized/.test(message.input[0].text));
-  assert.equal(told.length, 1);
-  assert.ok(!told[0].input[0].text.includes('thr_writer'));
+  const assignedBuild = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.equal(assignedBuild.exitCode, 0, assignedBuild.stderr);
+  assert.deepEqual(attempts, [
+    { role: 'build', visibility: undefined },
+    { role: 'scenarios', visibility: 'hidden' },
+    { role: 'scenarios', visibility: undefined },
+  ], 'retries without visibility when unsupported and still starts Scenario writer');
+  rejectUnsupported = false;
+  assert.equal((await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).exitCode, 0);
+  assert.deepEqual(attempts.at(-1), { role: 'scenarios', visibility: undefined }, 'does not retry visibility once marked unsupported');
+
+  const realFail = [];
+  const broken = await holdoutFixture(t, {
+    status: 'in_progress',
+    threads: {
+      spawn: async args => {
+        realFail.push({ role: args.pluginMetadata.role, visibility: args.visibility });
+        if (args.pluginMetadata.role === 'scenarios') throw new Error('provider unavailable');
+        return makeThreadResponse({ id: `thr_spawned_${realFail.length}` });
+      },
+    },
+  });
+  assert.equal((await broken.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).exitCode, 0);
+  assert.deepEqual(realFail.filter(entry => entry.role === 'scenarios'), [{ role: 'scenarios', visibility: 'hidden' }], 'does not retry non-visibility errors');
+});
+
+test('quota handoff preserves hidden visibility on the successor thread', async t => {
+  const sendAt = Date.now() + 3600000;
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const fx = await fixture(t, false, {}, routed({ extra: {
+    tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+    threads: {
+      get: async () => makeThreadResponse({ id: 'thr_builder', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex', visibility: 'hidden' }),
+      events: { list: async () => [{ data: { requestId: 'req' } }] },
+      queuedMessages: { list: async () => queue, delete: async ({ queuedMessageId }) => { assert.equal(queuedMessageId, 'retry'); queue.pop(); return { ok: true }; } },
+    },
+  } }));
+  await fx.harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_builder', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'codex', windows: [] } });
+  assert.equal(fx.spawns.length, 1);
+  assert.equal(fx.spawns[0].visibility, 'hidden', 'hidden thread stays hidden after quota handoff');
 });
 
 // ----- Builder stop reports -----

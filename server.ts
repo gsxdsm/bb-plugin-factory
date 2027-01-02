@@ -1462,10 +1462,6 @@ const holdoutSetSchema = z.object({
   startedAt: z.string(),
   /** When the writer's turn ended, for views that can't look the thread up. The gate always looks it up. */
   writerEndedAt: z.string().nullable().default(null),
-  /** When the writer itself saved scenarios; kept even if the person later edits them. */
-  writerSavedAt: z.string().nullable().default(null),
-  /** When the finished writer's thread was archived (or found already archived/deleted). */
-  writerArchivedAt: z.string().nullable().default(null),
   version: z.number().default(0),
   scenarios: z.array(z.object({ id: z.string(), title: z.string(), body: z.string() })).default([]),
   /** Who saved the current version. page: the Factory page, which can't tell the person from an agent. */
@@ -4366,7 +4362,8 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       ({ execution, fellBack, quotaSource } = await auxiliaryExecution(factory, "designreview", "plan"));
       for (const lens of lenses) {
-        const thread = await bb.sdk.threads.spawn({
+        const spawn = factory.leadThreadId === null ? spawnHidden : (spawnArgs: Parameters<typeof bb.sdk.threads.spawn>[0]) => bb.sdk.threads.spawn(spawnArgs);
+        const thread = await spawn({
           projectId: factory.bbProjectId,
           ...execution,
           permissionMode: await permissionModeFor(execution.providerId),
@@ -4470,7 +4467,7 @@ export default async function plugin(bb: BbPluginApi) {
         hasScenariosList = config.quotaPolicy !== "off" && parseProviderChains(config.providerChains).chains.scenarios !== undefined;
         // A seat on a provider this machine doesn't have falls back to QA's, as design review falls back to the Planner's.
         const { execution, fellBack, quotaSource } = await auxiliaryExecution(factory, "scenarios", "qa");
-        const thread = await bb.sdk.threads.spawn({
+        const thread = await spawnHidden({
           projectId: factory.bbProjectId,
           ...execution,
           permissionMode: await permissionModeFor(execution.providerId),
@@ -4500,13 +4497,11 @@ export default async function plugin(bb: BbPluginApi) {
           });
           const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
           if (set === undefined) {
-            current.holdouts.push({ taskKey, writerThreadId: thread.id, startedAt: now, writerEndedAt: null, writerSavedAt: null, writerArchivedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, waived: null });
+            current.holdouts.push({ taskKey, writerThreadId: thread.id, startedAt: now, writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, waived: null });
           } else {
             set.writerThreadId = thread.id;
             set.startedAt = now;
             set.writerEndedAt = null;
-            set.writerSavedAt = null;
-            set.writerArchivedAt = null;
             set.writerStartFailed = null;
             set.waived = null;
           }
@@ -4539,7 +4534,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (set !== undefined && set.version > 0) return;
           const record = { reason, at: now, notifiedAt: alreadyTold ? set!.writerStartFailed!.notifiedAt : now };
           if (set === undefined) {
-            current.holdouts.push({ taskKey, writerThreadId: null, startedAt: now, writerEndedAt: now, writerSavedAt: null, writerArchivedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: record, waived: null });
+            current.holdouts.push({ taskKey, writerThreadId: null, startedAt: now, writerEndedAt: now, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: record, waived: null });
           } else {
             set.writerStartFailed = record;
           }
@@ -4575,7 +4570,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (set.version > 0) throw new PluginCliError(`${task.key}'s holdout scenarios are already saved. Only the person can change them now.`, { code: "scenarios_saved" });
       }
       if (set === undefined) {
-        set = { taskKey: task.key, writerThreadId: null, startedAt: now, writerEndedAt: null, writerSavedAt: null, writerArchivedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, waived: null };
+        set = { taskKey: task.key, writerThreadId: null, startedAt: now, writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, waived: null };
         current.holdouts.push(set);
       }
       ranBefore = set.version > 0 && set.results.some((entry) => entry.version === set!.version);
@@ -4583,7 +4578,6 @@ export default async function plugin(bb: BbPluginApi) {
       set.scenarios = scenarios;
       set.savedBy = by;
       set.savedAt = now;
-      if (by === "writer") set.writerSavedAt = now;
       version = set.version;
     });
     const count = `${scenarios.length} scenario${scenarios.length === 1 ? "" : "s"}`;
@@ -4597,48 +4591,150 @@ export default async function plugin(bb: BbPluginApi) {
     return version;
   }
 
-  const archivingHoldoutWriters = new Set<string>();
-  const holdoutArchiveWarned = new Set<string>();
-  function holdoutWriterArchivePending(set: HoldoutSet): boolean {
-    return set.writerThreadId !== null &&
-      set.version > 0 &&
-      (set.savedBy === "writer" || set.writerSavedAt !== null) &&
-      set.writerArchivedAt === null;
+  // ----- Hidden parentless helper threads -----
+
+  /** Plugin metadata roles for parentless helper threads that shouldn't appear in the sidebar or Needs you. */
+  const HIDDEN_HELPER_ROLES = new Set(["scenarios", "shadow", "risk", "trial-comparison"]);
+  /** Set once this bb rejects `visibility: "hidden"` as unsupported, so helpers start visible without failing. */
+  let hiddenUnsupported = false;
+  const hideWarned = new Set<string>();
+  const helperThreadsChecked = new Set<string>();
+  const helperFactoriesScanned = new Set<string>();
+  function isVisibilityUnsupportedError(error: unknown): boolean {
+    const message = String(error);
+    return /\bvisibility\b/i.test(message) && /\b(unrecogni[sz]ed|unknown|unsupported|not supported|unexpected|invalid|not allowed|extra|strict|forbidden)\b/i.test(message);
   }
-  /** Archives a Scenario writer once it has saved its scenarios and finished idle, so it leaves Needs you. */
-  async function archiveHoldoutWriter(prefix: string, set: HoldoutSet, now = Date.now()): Promise<void> {
-    const threadId = set.writerThreadId;
-    if (threadId === null || !holdoutWriterArchivePending(set) || archivingHoldoutWriters.has(threadId)) return;
-    archivingHoldoutWriters.add(threadId);
+  function isFactoryOrigin(factory: Factory, originPluginId: string | null | undefined): boolean {
+    return originPluginId === bb.pluginId || (imported && originPluginId === (factory.prefix === "SF" ? "desvio" : "factory"));
+  }
+  async function spawnHidden(args: Parameters<typeof bb.sdk.threads.spawn>[0]) {
+    if (hiddenUnsupported) return bb.sdk.threads.spawn(args);
     try {
-      const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
-      if (thread === null) return;
-      if (thread.deletedAt === null && thread.archivedAt === null) {
-        if (thread.status !== "idle" || thread.queuedMessageCount || thread.activeBackgroundAgentCount) return;
-        try {
-          await bb.sdk.threads.archive({ threadId });
-        } catch (error) {
-          if (!holdoutArchiveWarned.has(threadId)) bb.log.warn(`could not archive Scenario writer of ${set.taskKey}: ${String(error)}`);
-          holdoutArchiveWarned.add(threadId);
-          return;
+      return await bb.sdk.threads.spawn({ ...args, visibility: "hidden" });
+    } catch (error) {
+      if (!isVisibilityUnsupportedError(error)) throw error;
+      hiddenUnsupported = true;
+      bb.log.warn(`this bb doesn't support hidden threads; starting helper visible instead: ${String(error).slice(0, 200)}`);
+      return bb.sdk.threads.spawn(args);
+    }
+  }
+  async function hideThread(threadId: string, label: string): Promise<boolean> {
+    if (hiddenUnsupported) return false;
+    if (typeof bb.sdk.threads.update !== "function") {
+      hiddenUnsupported = true;
+      bb.log.warn(`this bb doesn't support hiding threads; leaving ${label} visible`);
+      return false;
+    }
+    try {
+      await bb.sdk.threads.update({ threadId, visibility: "hidden" });
+      return true;
+    } catch (error) {
+      if (isVisibilityUnsupportedError(error)) {
+        hiddenUnsupported = true;
+        bb.log.warn(`this bb doesn't support hidden threads; leaving ${label} visible: ${String(error).slice(0, 200)}`);
+        return false;
+      }
+      if (!hideWarned.has(threadId)) {
+        hideWarned.add(threadId);
+        bb.log.warn(`could not hide ${label}: ${String(error).slice(0, 200)}`);
+      }
+      return false;
+    }
+  }
+  async function hideHelperById(factory: Factory, threadId: string, label: string): Promise<void> {
+    if (hiddenUnsupported || helperThreadsChecked.has(threadId)) return;
+    const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+    if (thread === null) return;
+    if (thread.deletedAt !== null || thread.visibility === "hidden" || thread.parentThreadId !== null || !isFactoryOrigin(factory, thread.originPluginId)) {
+      helperThreadsChecked.add(threadId);
+      return;
+    }
+    if (!(await hideThread(threadId, label))) return;
+    if (thread.pinnedAt !== null && typeof bb.sdk.threads.unpin === "function") {
+      await bb.sdk.threads.unpin({ threadId }).catch(() => undefined);
+    }
+    helperThreadsChecked.add(threadId);
+  }
+  /** Hides parentless helper threads created before this change (including running ones) without touching non-factory threads. */
+  async function maintainHiddenHelpers(factory: Factory): Promise<void> {
+    if (hiddenUnsupported) return;
+    const failedThisPass = new Set<string>();
+    for (const agent of factory.agents) {
+      if (!HIDDEN_HELPER_ROLES.has(agent.role) || helperThreadsChecked.has(agent.threadId) || failedThisPass.has(agent.threadId)) continue;
+      const label = agent.role === "scenarios" ? `Scenario writer of ${agent.taskKey ?? factory.prefix}` : `${agent.role} helper of ${agent.taskKey ?? factory.prefix}`;
+      const before = helperThreadsChecked.has(agent.threadId);
+      await hideHelperById(factory, agent.threadId, label);
+      if (hiddenUnsupported) return;
+      if (!before && !helperThreadsChecked.has(agent.threadId)) failedThisPass.add(agent.threadId);
+    }
+    const trial = await readTrial();
+    if (trial.comparisonThreadId !== null && !helperThreadsChecked.has(trial.comparisonThreadId) && !failedThisPass.has(trial.comparisonThreadId) && (trial.runs.length === 0 || trial.runs[0]!.prefix === factory.prefix)) {
+      const candidate = await bb.sdk.threads.get({ threadId: trial.comparisonThreadId }).catch(() => null);
+      if (candidate !== null && candidate.originPluginId !== null && isFactoryOrigin(factory, candidate.originPluginId)) {
+        const meta = typeof bb.sdk.threads.getPluginMetadata === "function"
+          ? await bb.sdk.threads.getPluginMetadata({ threadId: candidate.id, pluginId: candidate.originPluginId }).catch(() => null)
+          : null;
+        if ((meta?.metadata as { role?: unknown; factory?: unknown } | undefined)?.role === "trial-comparison" &&
+            (meta?.metadata as { role?: unknown; factory?: unknown } | undefined)?.factory === factory.prefix) {
+          await hideHelperById(factory, candidate.id, `trial comparison of ${factory.prefix}`);
+          if (hiddenUnsupported) return;
+          if (!helperThreadsChecked.has(candidate.id)) failedThisPass.add(candidate.id);
         }
       }
-      const stamp = new Date(now).toISOString();
-      await mutateFactory(prefix, (current) => {
-        const target = current.holdouts.find((candidate) => candidate.taskKey === set.taskKey);
-        if (target === undefined || target.writerThreadId !== threadId) return;
-        target.writerEndedAt ??= stamp;
-        target.writerArchivedAt ??= stamp;
-      });
-    } finally {
-      archivingHoldoutWriters.delete(threadId);
     }
-  }
-  async function maintainHoldoutWriters(prefix: string, now = Date.now()): Promise<void> {
-    const factory = await findFactory(prefix);
-    for (const set of factory.holdouts) {
-      if (holdoutWriterArchivePending(set)) await archiveHoldoutWriter(prefix, set, now);
+    if (helperFactoriesScanned.has(factory.prefix)) return;
+    const origins = imported ? [bb.pluginId, factory.prefix === "SF" ? "desvio" : "factory"] : [bb.pluginId];
+    let scanClean = true;
+    for (const origin of origins) {
+      const seen = new Set<string>();
+      const toHide: { threadId: string; role: string; pinned: boolean }[] = [];
+      for (let offset = 0; ; offset += QUIET_THREAD_PAGE) {
+        let page;
+        try {
+          page = await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: origin, hasParent: false, archived: false, includeHidden: false, limit: QUIET_THREAD_PAGE, offset });
+        } catch {
+          scanClean = false;
+          break;
+        }
+        let added = 0;
+        for (const thread of page) {
+          if (seen.has(thread.id)) continue;
+          seen.add(thread.id);
+          added += 1;
+          if (helperThreadsChecked.has(thread.id) || failedThisPass.has(thread.id)) continue;
+          if (thread.originPluginId !== origin || thread.parentThreadId !== null || thread.deletedAt !== null || thread.visibility === "hidden") continue;
+          if (typeof bb.sdk.threads.getPluginMetadata !== "function") {
+            scanClean = false;
+            continue;
+          }
+          const meta = await bb.sdk.threads.getPluginMetadata({ threadId: thread.id, pluginId: origin }).catch(() => null);
+          if (meta === null) {
+            scanClean = false;
+            continue;
+          }
+          const data = meta.metadata as { factory?: unknown; role?: unknown } | undefined;
+          if (typeof data?.role !== "string" || !HIDDEN_HELPER_ROLES.has(data.role) || data.factory !== factory.prefix) {
+            if (data?.factory === factory.prefix) helperThreadsChecked.add(thread.id);
+            continue;
+          }
+          toHide.push({ threadId: thread.id, role: data.role, pinned: thread.pinnedAt !== null });
+        }
+        if (page.length < QUIET_THREAD_PAGE || added === 0) break;
+      }
+      for (const item of toHide) {
+        const label = item.role === "scenarios" ? `Scenario writer of ${factory.prefix}` : `${item.role} helper of ${factory.prefix}`;
+        if (!(await hideThread(item.threadId, label))) {
+          if (hiddenUnsupported) return;
+          scanClean = false;
+          continue;
+        }
+        if (item.pinned && typeof bb.sdk.threads.unpin === "function") {
+          await bb.sdk.threads.unpin({ threadId: item.threadId }).catch(() => undefined);
+        }
+        helperThreadsChecked.add(item.threadId);
+      }
     }
+    if (scanClean && failedThisPass.size === 0) helperFactoriesScanned.add(factory.prefix);
   }
 
   async function recordDesignFindings(taskKey: string, commentId: string, threadId: string | null): Promise<{ lens: DesignLens; count: number }> {
@@ -5311,18 +5407,19 @@ export default async function plugin(bb: BbPluginApi) {
       }),
       pluginMetadata: { factory: factory.prefix, role: args.role, taskKey: task.key, ...(pr === null ? {} : { pr: pr.number }) },
     };
+    const spawn = (spawnArgs: Parameters<typeof bb.sdk.threads.spawn>[0]) => isShadow ? spawnHidden(spawnArgs) : bb.sdk.threads.spawn(spawnArgs);
     let thread;
     let ownWorktree = false;
     if (role.environment === "project") {
-      thread = await bb.sdk.threads.spawn({ ...base, environment: { type: "project-default" } });
+      thread = await spawn({ ...base, environment: { type: "project-default" } });
     } else if (builder !== null || continuing !== null) {
-      thread = await bb.sdk.threads.spawn({
+      thread = await spawn({
         ...base,
         environment: { type: "reuse", environmentId: (builder ?? continuing)!.environmentId },
       });
     } else {
       try {
-        thread = await bb.sdk.threads.spawn({
+        thread = await spawn({
           ...base,
           environment: {
             type: "host",
@@ -5335,7 +5432,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (shard) throw error;
         // Not a Git project (or no commits yet): work in the project checkout.
         bb.log.warn(`worktree spawn failed; using the project checkout: ${String(error)}`);
-        thread = await bb.sdk.threads.spawn({ ...base, environment: { type: "project-default" } });
+        thread = await spawn({ ...base, environment: { type: "project-default" } });
       }
     }
     await mutateFactory(factory.prefix, (current) => {
@@ -5828,7 +5925,7 @@ Don't post on the PRs, don't message other agents, and don't change code.
 
 ${sections.join("\n\n---\n\n")}`;
     const { execution } = await auxiliaryExecution(factory, "comparison");
-    const thread = await bb.sdk.threads.spawn({
+    const thread = await spawnHidden({
       projectId: factory.bbProjectId,
       ...execution,
       permissionMode: await permissionModeFor(execution.providerId),
@@ -5838,7 +5935,6 @@ ${sections.join("\n\n---\n\n")}`;
         workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
       },
       title: `Reviewer trial: ${first.shadowModel} vs ${await agentLabel("security")} on ${trial.runs.length} PRs`,
-      pinned: true,
       prompt,
       pluginMetadata: { factory: factory.prefix, role: "trial-comparison" },
     });
@@ -8130,14 +8226,29 @@ ${findings}`;
           if (designPending) {
             await maintainDesignRounds(factory.prefix).catch((error: unknown) => bb.log.warn(`design review watch failed for ${factory.prefix}: ${String(error)}`));
           }
-          if (factory.holdouts.some(holdoutWriterArchivePending)) {
-            await maintainHoldoutWriters(factory.prefix).catch((error: unknown) => bb.log.warn(`Scenario writer watch failed for ${factory.prefix}: ${String(error)}`));
-          }
           // Questions for the person that didn't reach the Lead when the plan was marked ready.
           for (const plan of factory.plans) {
             if (plan.commentId !== null && plan.personQuestions.some((question) => question.notifiedAt === null && question.answer === null)) {
               await announcePersonQuestions(factory.prefix, plan.taskKey).catch((error: unknown) => bb.log.warn(`could not send ${plan.taskKey}'s questions: ${String(error)}`));
             }
+          }
+        }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, EXPLORE_POLL_MS);
+          signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+      }
+    },
+  });
+
+  bb.background.service("helper-visibility-watch", {
+    async start(signal) {
+      while (!signal.aborted) {
+        if (!hiddenUnsupported) {
+          for (const factory of await listFactories().catch(() => [])) {
+            if (factory.archivedAt !== null || await held(factory.prefix)) continue;
+            await maintainHiddenHelpers(factory).catch((error: unknown) => bb.log.warn(`hidden helper watch failed for ${factory.prefix}: ${String(error)}`));
+            if (hiddenUnsupported) break;
           }
         }
         await new Promise<void>((resolve) => {
@@ -8429,19 +8540,10 @@ ${findings}`;
     if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.agent.role !== "scenarios" || entry.agent.taskKey === null) return;
     const taskKey = entry.agent.taskKey;
-    const savedSet = await mutateFactory(entry.factory.prefix, (current) => {
+    await mutateFactory(entry.factory.prefix, (current) => {
       const set = current.holdouts.find((candidate) => candidate.taskKey === taskKey);
       if (set !== undefined && set.writerThreadId === thread.id && set.writerEndedAt === null) set.writerEndedAt = new Date().toISOString();
-      return current.archivedAt === null && set !== undefined ? { ...set } : undefined;
-    }).catch((error: unknown) => {
-      bb.log.warn(`could not record that Scenario writer ${thread.id} finished: ${String(error)}`);
-      return undefined;
-    });
-    if (savedSet !== undefined && savedSet.writerThreadId === thread.id && holdoutWriterArchivePending(savedSet)) {
-      await archiveHoldoutWriter(entry.factory.prefix, savedSet).catch((error: unknown) => {
-        bb.log.warn(`could not archive Scenario writer of ${taskKey}: ${String(error)}`);
-      });
-    }
+    }).catch((error: unknown) => bb.log.warn(`could not record that Scenario writer ${thread.id} finished: ${String(error)}`));
     bb.realtime.publish(BOARD_CHANGED, { prefix: entry.factory.prefix });
   });
 
@@ -8565,7 +8667,8 @@ ${findings}`;
       : [
           `Pending review request${pendingReviews.length === 1 ? "" : "s"} moved to you: ${pendingReviews.map((item) => `PR #${item.prNumber} at \`${item.sha}\` (\`bb factory verdict ${agent.taskKey} --role ${agent.role} --verdict approve|changes${coverage} --sha ${item.sha}\`)`).join("; ")}.`,
         ];
-    const successor = await bb.sdk.threads.spawn({
+    const spawnSuccessor = !lead && old.visibility === "hidden" ? spawnHidden : (spawnArgs: Parameters<typeof bb.sdk.threads.spawn>[0]) => bb.sdk.threads.spawn(spawnArgs);
+    const successor = await spawnSuccessor({
       projectId: factory.bbProjectId, ...execution, permissionMode,
       environment: { type: "reuse", environmentId: old.environmentId },
       ...(lead ? { pinned: true } : { parentThreadId: current.leadThreadId ?? undefined, parentNotifications: old.parentNotifications }),
