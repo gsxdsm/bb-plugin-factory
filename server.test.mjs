@@ -25973,6 +25973,107 @@ test("SF-30 ruling seq 8: Security and QA both fail on base change -> one combin
   assert.deepEqual(fivePassSteps(fx.messages), ['Security, QA']);
 });
 
+test("SF-30 + SF-13: required reviewer and Scenario writer refused by permission check still count as failed starts (can't start suite)", async t => {
+  // 1. Required reviewer (review1) refused by incompatible permission mode in route(): counts in per-step streak and alerts on pass 5.
+  const revFx = await fixture(t, false, {
+    repo: 'owner/repo',
+    prs: [prRecord({ headSha: SHA_A, reviews: [approved('security', SHA_A)] })],
+  }, {
+    settings: { prReviews: true, quotaPolicy: 'off', agentPermissions: 'auto', machinePool: '' },
+    providers: {
+      list: async () => [
+        { id: 'codex', available: true, capabilities: { permissionModes: ['accept-edits', 'full'] } },
+        { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+      ],
+      models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+    },
+    threads: {
+      list: threadList,
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+    },
+    hostRpc: ghFor([{ headRefOid: SHA_A }]),
+  });
+  await runPasses(revFx.harness, 4);
+  assert.deepEqual(fivePassSteps(revFx.messages), [], 'no alert before pass 5');
+  await runPasses(revFx.harness, 1);
+  assert.deepEqual(fivePassSteps(revFx.messages), ['Reviewer 1'], 'permission refusal counts as Reviewer 1 failed start');
+  assert.ok(revFx.logs.some(line => /does not support "Ask first"/.test(line)), 'log records the permission refusal reason');
+
+  // 2. Scenario writer refused by incompatible permission mode in auxiliaryExecution(): recorded, Lead told once, task comment posted once.
+  const posted = [];
+  const task = { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: 'Build it.', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' };
+  const scFx = await fixture(t, false, {
+    repo: 'owner/repo',
+    platform: 'any',
+    holdoutsEnabled: true,
+    holdouts: [],
+    prs: [],
+    agents: [leadAgent],
+  }, {
+    settings: { quotaPolicy: 'off', agentPermissions: 'auto', machinePool: '' },
+    providers: {
+      list: async () => [
+        { id: 'codex', available: true, capabilities: { permissionModes: ['accept-edits', 'full'] } },
+        { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+      ],
+      models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+    },
+    projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+      },
+    },
+    threads: {
+      list: threadList,
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+      spawn: async args => makeThreadResponse({ id: `thr_${args.pluginMetadata?.role}_new` }),
+    },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'getTaskByKey') return { task };
+      if (method === 'listTasks') return { tasks: [task] };
+      if (method === 'createComment') { posted.push(input.body); return { comment: { id: `c_${posted.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+      if (method === 'updateTask') return { task: { ...task, ...input } };
+      return undefined;
+    },
+    hostRpc: ghFor([{ headRefOid: SHA_A }]),
+  });
+  await scFx.bb.storage.kv.set('agents', {
+    roles: {
+      lead: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      plan: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      explore: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      build: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      design: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      review1: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review2: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      security: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      designreview: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'codex', model: null, reasoningLevel: null },
+      shadow: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      risk: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      comparison: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    },
+  });
+  const assignRes = await scFx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.equal(assignRes.exitCode, 0, assignRes.stderr);
+  const writerAlerts = scFx.messages.filter(m => m.threadId === 'thr_lead' && /Scenario writer couldn't start/.test(m.input[0].text));
+  assert.equal(writerAlerts.length, 1, 'Lead told once about permission-refused Scenario writer');
+  assert.match(writerAlerts[0].input[0].text, /change permissions in Machines and permissions/i);
+  assert.equal(posted.filter(body => /Scenario writer couldn't start/.test(body)).length, 1, 'task comment posted once');
+  const stored = await createFactoryStorage(scFx.bb.storage, value => value).read('TEST');
+  const holdout = stored.holdouts.find(h => h.taskKey === 'TEST-1');
+  assert.ok(holdout?.writerStartFailed, 'writerStartFailed recorded');
+  assert.equal(holdout.writerStartFailed.holdsQa, false, 'without a scenarios list, QA can still pass');
+});
+
 // ----- Every merge hold has a way out -----
 // Whatever holds a merge, the agents the factory started and the Lead can clear it by doing only what the
 // factory told them. Each row covers `evidenceContract` on and off, small PRs under `when-green`, and small
