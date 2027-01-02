@@ -152,11 +152,25 @@ Providers can incur charges; this is not a spending limit.
   `bb factory holdouts-waive <TASK> --reason "<why>"`. Every start logs the
   role, provider, model and reason.
 - **Fresh worktree machine IDs** takes comma-separated BB host IDs. Only
-  connected, active hosts with a source for this project are eligible. Configure
-  the checkouts first. Blank keeps the default machine. Each new Builder,
-  Explorer or Designer gets one worktree; parallel assignments are the shards,
-  not duplicate attempts at the same task. QA, PR checks and continuing Builders
-  stay on the worktree. Planning and coordination stay on the default host.
+  connected, active hosts with a source for this project that pass
+  `machine_check` are eligible. Configure the checkouts first. Blank keeps the
+  default machine for `any` work. When a list is set, Xcode detection inspects
+  healthy allowed machines (so an offline default machine does not block work
+  when another allowed machine is up), machines whose thread limit is `0` are
+  paused and skipped (`no_machine` if none remain), and among machines offering
+  the chosen provider entry (within 10 quota points of its best under
+  `most_quota`, or every machine offering that entry under the other policies),
+  the factory picks the largest free share of thread slots (using
+  `threads.listRunning()`, `concurrency-limit`'s `getConfiguration`, and
+  short-lived in-flight reservations so concurrent assignments spread out). If
+  any tied machine has an unknown limit, it compares by fewest running plus
+  reserved threads instead.
+  Each new Builder, Explorer or Designer gets one worktree; a second Builder or
+  Designer for the same task is refused with `agent_running` while the latest
+  one is active, starting, pending or stopping. A failed start releases its
+  reservation and never tries another machine. QA, PR checks and continuing
+  Builders stay on the worktree. Planning and coordination stay on the default
+  host.
 
 ### Platform rules (Mac-only builds)
 

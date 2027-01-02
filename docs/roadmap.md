@@ -17,7 +17,7 @@ The routing code already supports provider chains, quota checks and machine sele
 | SF-9 verify registration and repository alignment | None | Done |
 | SF-12 bring the live migration branch into `desvio` with review | None | Done (PR #1 merged) |
 | SF-11 fill in and commit the project alignment docs | None recorded (sequenced after SF-12) | Done when this page is on `desvio` |
-| SF-1 prove migration continuity and rehearse rollback, SF-4 shard independent work, SF-5 harden provider failover | None | SF-4 PR 1 (Mac-only rule) in review (PR #8); SF-1 and SF-5 open |
+| SF-1 prove migration continuity and rehearse rollback, SF-4 shard independent work, SF-5 harden provider failover | None | SF-4 PR 1 (Mac-only rule) merged (PR #8); SF-4 PR 2 (load balancing) in progress; SF-1 and SF-5 open |
 | SF-2 normalize quota readings | None (built on SF-12 and SF-25) | Done (PR #6 merged) |
 | SF-13 make factory settings clear and allow per-project overrides | PR 1 of 4 (`settings.ts`, `settings-service.ts`, effective values & sparse overrides) | In review (PR 1 only; PRs 2–4 follow separately) |
 | SF-3 rank eligible candidates by quota | SF-2 | Open (Backlog) |
