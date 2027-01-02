@@ -153,8 +153,125 @@ describe("QuickAdd", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     expect(rpcCallMock).not.toHaveBeenCalled();
 
-    fireEvent.compositionEnd(input);
+    const breakWhileComposing = new InputEvent("beforeinput", {
+      inputType: "insertLineBreak",
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(breakWhileComposing);
+    expect(rpcCallMock).not.toHaveBeenCalled();
+
+    // Ending composition with Enter/229 commits the word without submitting the task.
     fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    expect(rpcCallMock).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(input);
+    expect(rpcCallMock).not.toHaveBeenCalled();
+
+    // A subsequent Enter after composition ends submits once.
+    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "Composing" }));
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(rpcCallMock).toHaveBeenCalledTimes(1);
+    expect(rpcCallMock).toHaveBeenCalledWith("task_create", { prefix: "DEMO", title: "Composing" });
+  });
+
+  it("submits once on Android keyCode 229 / Unidentified followed by beforeinput insertLineBreak", async () => {
+    const onCreated = vi.fn();
+    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "Android task" }));
+    render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    fireEvent.change(input, { target: { value: "Android task" } });
+    fireEvent.keyDown(input, { key: "Unidentified", keyCode: 229 });
+    expect(rpcCallMock).not.toHaveBeenCalled();
+
+    const ev = new InputEvent("beforeinput", {
+      inputType: "insertLineBreak",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(true);
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(1));
+    expect(rpcCallMock).toHaveBeenCalledWith("task_create", { prefix: "DEMO", title: "Android task" });
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(onCreated).toHaveBeenCalledTimes(1);
+  });
+
+  it("submits once on beforeinput insertParagraph and bare insertText newline", async () => {
+    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "Paragraph task" }));
+    render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    fireEvent.change(input, { target: { value: "Paragraph task" } });
+    const paragraph = new InputEvent("beforeinput", {
+      inputType: "insertParagraph",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(paragraph);
+    expect(paragraph.defaultPrevented).toBe(true);
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(input).toHaveValue(""));
+
+    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "Newline text task" }));
+    fireEvent.change(input, { target: { value: "Newline text task" } });
+    const bareNewline = new InputEvent("beforeinput", {
+      inputType: "insertText",
+      data: "\n",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(bareNewline);
+    expect(bareNewline.defaultPrevented).toBe(true);
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(2));
+  });
+
+  it("submits only once when both Enter keydown and beforeinput insertLineBreak fire", async () => {
+    const onCreated = vi.fn();
+    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "Both events" }));
+    render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    fireEvent.change(input, { target: { value: "Both events" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    const ev = new InputEvent("beforeinput", {
+      inputType: "insertLineBreak",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(true);
+    fireEvent.keyUp(input, { key: "Enter" });
+
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(onCreated).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not submit on Shift+Enter beforeinput or multi-line paste beforeinput", () => {
+    render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    fireEvent.change(input, { target: { value: "Line 1" } });
+
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    const shiftBreak = new InputEvent("beforeinput", {
+      inputType: "insertLineBreak",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(shiftBreak);
+    expect(shiftBreak.defaultPrevented).toBe(false);
+    expect(rpcCallMock).not.toHaveBeenCalled();
+
+    const paste = new InputEvent("beforeinput", {
+      inputType: "insertFromPaste",
+      data: "Line 1\nLine 2\nLine 3",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(paste);
+    expect(paste.defaultPrevented).toBe(false);
     expect(rpcCallMock).not.toHaveBeenCalled();
   });
 

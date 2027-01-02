@@ -146,8 +146,12 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const inFlightRef = useRef(false);
   const composingRef = useRef(false);
+  const shiftEnterRef = useRef(false);
+  const suppressBreakRef = useRef(false);
+  const submitRef = useRef<() => Promise<void>>(async () => {});
   const errorId = useId();
   const noticeId = useId();
 
@@ -179,6 +183,33 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
       setPending(false);
     }
   };
+  submitRef.current = submit;
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (el === null) return;
+    const handleBeforeInput = (event: InputEvent) => {
+      const isLineBreak =
+        event.inputType === "insertLineBreak" ||
+        event.inputType === "insertParagraph" ||
+        (event.inputType === "insertText" && event.data === "\n");
+      if (!isLineBreak) return;
+      if (shiftEnterRef.current) {
+        shiftEnterRef.current = false;
+        return;
+      }
+      if (suppressBreakRef.current) {
+        suppressBreakRef.current = false;
+        event.preventDefault();
+        return;
+      }
+      if (composingRef.current || event.isComposing) return;
+      event.preventDefault();
+      void submitRef.current();
+    };
+    el.addEventListener("beforeinput", handleBeforeInput);
+    return () => el.removeEventListener("beforeinput", handleBeforeInput);
+  }, []);
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -186,11 +217,29 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== "Enter") return;
-    if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key !== "Enter") {
+      shiftEnterRef.current = event.shiftKey;
+      suppressBreakRef.current = false;
+      return;
+    }
+    if (event.shiftKey) {
+      shiftEnterRef.current = true;
+      suppressBreakRef.current = false;
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (composingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    shiftEnterRef.current = false;
+    suppressBreakRef.current = true;
     event.preventDefault();
     void submit();
+  };
+
+  const handleKeyUp = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Enter") {
+      suppressBreakRef.current = false;
+      shiftEnterRef.current = false;
+    }
   };
 
   const handleCompositionStart = (_event: CompositionEvent<HTMLTextAreaElement>) => {
@@ -204,6 +253,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
     <form onSubmit={handleSubmit} className="space-y-1.5" noValidate>
       <div className="flex items-start gap-1.5">
         <textarea
+          ref={textareaRef}
           rows={1}
           value={title}
           onChange={(event) => {
@@ -212,6 +262,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
             if (notice !== null) setNotice(null);
           }}
           onKeyDown={handleKeyDown}
+          onKeyUp={handleKeyUp}
           onCompositionStart={handleCompositionStart}
           onCompositionEnd={handleCompositionEnd}
           placeholder="+ Add a task"
