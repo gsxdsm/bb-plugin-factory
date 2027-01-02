@@ -23,11 +23,13 @@ import {
 } from "./quota";
 import {
   DEFAULT_PROVIDERS,
+  builderReview1Overlap,
   createProviderChainsSettingSchema,
   factorySettingsOverridesSchema,
   formatChainTuple,
   machinePoolSettingSchema,
   promotePresetList,
+  safeProviderChainWarnings,
   type ResolvedSettings,
   type SettingsCaller,
   type SettingsScope,
@@ -3219,6 +3221,15 @@ export default async function plugin(bb: BbPluginApi) {
       ? null
       : await Promise.resolve().then(() => bb.sdk.hosts.list()).catch(() => null);
     const warnings = await rosterCheck(agents);
+    warnings.push(...safeProviderChainWarnings(currentProviderChainsRaw));
+    const overlap = builderReview1Overlap(defaults);
+    if (overlap.overlaps) {
+      warnings.push({
+        id: "builder-review1-overlap",
+        title: "Builder and Reviewer 1 share a provider",
+        detail: overlap.detail,
+      });
+    }
     if (hosts !== null) {
       const hostIds = new Set(hosts.map((h) => h.id));
       for (const id of defaults.scalars.machinePool) {

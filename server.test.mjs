@@ -10808,7 +10808,8 @@ test('SF-13 PR 1: legacy adoption keeps omitted false checks, equal values inher
   assert.equal(testStored.settingsOverrides?.values?.visualProofEnabled, undefined);
 
   // One project's override never changes the other project.
-  assert.equal((await harness.behavior.runCli(['evidence-contract', 'TEST', 'on'])).exitCode, 0);
+  const res = await harness.behavior.runCli(['evidence-contract', 'TEST', 'on']);
+  assert.equal(res.exitCode, 0, res.stderr);
   const testList = JSON.parse((await harness.behavior.runCli(['list', '--json'])).stdout);
   assert.equal(testList.find(f => f.prefix === 'TEST').evidenceContract, true);
   assert.equal(testList.find(f => f.prefix === 'TWO').evidenceContract, true);
@@ -10856,7 +10857,8 @@ test('SF-13 PR 1: native settings.onChange wakes listeners and refreshes synchro
   await harness.behavior.setSettings({ quotaPolicy: 'balanced' });
   // Trigger a guard change through the CLI and assert the synchronous instructions reflect it immediately.
   const before = harness.registrations.instructionProvider({ threadId: 'thr_lead_sync', projectId: 'proj_test' });
-  assert.equal((await harness.behavior.runCli(['evidence-contract', 'TEST', 'on'])).exitCode, 0);
+  const res = await harness.behavior.runCli(['evidence-contract', 'TEST', 'on']);
+  assert.equal(res.exitCode, 0, res.stderr);
   const after = harness.registrations.instructionProvider({ threadId: 'thr_lead_sync', projectId: 'proj_test' });
   assert.notEqual(after, before);
   assert.match(after, /evidence/i);
@@ -11706,6 +11708,81 @@ test('R7-spawn: exact provider/model/effort match without quotaSource moves as-i
   assert.equal(spawns[0].model, 'glm');
   assert.equal(spawns[0].reasoningLevel, 'max');
   assert.equal(logs.some(line => line.includes('spent-src')), false, `should not route via spent-src: ${logs.join('\n')}`);
+});
+
+test('R10-warnings: Builder/Reviewer 1 overlap and malformed saved providerChains warn visibly in Agents view and CLI without raw values', async t => {
+  // 1. Builder/Reviewer 1 overlap from native providerChains (quota balanced) persists in warnings.
+  {
+    const { harness } = await fixture(t, false, {}, {
+      settings: {
+        quotaPolicy: 'balanced',
+        providerChains: JSON.stringify({ build: ['codex'], review1: ['codex'] }),
+      },
+      providers: {
+        list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async () => ({ models: [] }),
+      },
+    });
+    const view = await harness.behavior.callRpc('agents_get', null);
+    assert.ok(
+      view.warnings.some(w => /Builder and Reviewer 1/i.test(w.title) && /codex/i.test(w.detail)),
+      `expected overlap warning in agents_get, got ${JSON.stringify(view.warnings)}`,
+    );
+    const cli = await harness.behavior.runCli(['agents']);
+    assert.equal(cli.exitCode, 0, cli.stderr);
+    assert.match(cli.stdout, /Builder and Reviewer 1/i);
+    assert.match(cli.stdout, /codex/i);
+  }
+
+  // 2. Malformed saved JSON shows a safe warning without quoting the raw secret/value.
+  {
+    const sentinel = 'RAW_SENTINEL_VALUE_999';
+    const { harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'balanced', providerChains: `{bad ${sentinel}` },
+      providers: {
+        list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async () => ({ models: [] }),
+      },
+    });
+    const view = await harness.behavior.callRpc('agents_get', null);
+    assert.ok(
+      view.warnings.some(w => /provider list|providerChains/i.test(w.title + ' ' + w.detail)),
+      `expected malformed JSON warning in agents_get, got ${JSON.stringify(view.warnings)}`,
+    );
+    assert.equal(
+      JSON.stringify(view.warnings).includes(sentinel),
+      false,
+      `warning must not include raw value: ${JSON.stringify(view.warnings)}`,
+    );
+    const cli = await harness.behavior.runCli(['agents']);
+    assert.equal(cli.exitCode, 0, cli.stderr);
+    assert.match(cli.stdout, /not valid JSON/i);
+    assert.equal(cli.stdout.includes(sentinel), false);
+  }
+
+  // 3. Invalid role list & unknown role show safe warnings without raw values.
+  {
+    const { harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'balanced', providerChains: '{"qa":[],"reviewer1":["codex"]}' },
+      providers: {
+        list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async () => ({ models: [] }),
+      },
+    });
+    const view = await harness.behavior.callRpc('agents_get', null);
+    assert.ok(
+      view.warnings.some(w => /QA/i.test(w.title + ' ' + w.detail) && /invalid/i.test(w.title + ' ' + w.detail)),
+      `expected invalid QA list warning, got ${JSON.stringify(view.warnings)}`,
+    );
+    assert.ok(
+      view.warnings.some(w => /reviewer1/i.test(w.title + ' ' + w.detail)),
+      `expected unknown role warning, got ${JSON.stringify(view.warnings)}`,
+    );
+    const cli = await harness.behavior.runCli(['agents']);
+    assert.equal(cli.exitCode, 0, cli.stderr);
+    assert.match(cli.stdout, /QA/);
+    assert.match(cli.stdout, /reviewer1/);
+  }
 });
 
 // ----- Verdict commit binding (SF-18) -----

@@ -186,6 +186,54 @@ export function createProviderChainsSettingSchema(getCurrentRaw?: () => string |
 
 export const providerChainsSettingSchema: z.ZodType<string, string> = createProviderChainsSettingSchema();
 
+/**
+ * Inspect saved `providerChains` JSON and return safe human-readable warnings without quoting
+ * raw JSON values or parser error snippets that could echo stored data.
+ */
+export function safeProviderChainWarnings(json: string): Array<{ id: string; title: string; detail: string }> {
+  const trimmed = (json || "").trim();
+  if (!trimmed) return [];
+  let raw: unknown;
+  try {
+    raw = JSON.parse(trimmed);
+  } catch {
+    return [{
+      id: "provider-chains-invalid-json",
+      title: "Saved provider list could not be read",
+      detail: "The saved providerChains setting is not valid JSON. All role lists are ignored and defaults are used until it is repaired.",
+    }];
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return [{
+      id: "provider-chains-invalid-shape",
+      title: "Saved provider list has an invalid format",
+      detail: "The saved providerChains setting must be a JSON object mapping role names to lists. All role lists are ignored and defaults are used until it is repaired.",
+    }];
+  }
+  const warnings: Array<{ id: string; title: string; detail: string }> = [];
+  for (const [key, value] of Object.entries(raw)) {
+    if (!AGENT_KEYS.some((role) => role === key)) {
+      const safeKey = /^[a-zA-Z0-9_-]{1,40}$/.test(key) ? `"${key}"` : "(invalid key name)";
+      warnings.push({
+        id: `provider-chains-unknown-role:${/^[a-zA-Z0-9_-]{1,40}$/.test(key) ? key : "invalid"}`,
+        title: `Unknown role ${safeKey} in saved provider list`,
+        detail: `The unrecognized role key ${safeKey} in providerChains is ignored until it is removed or corrected.`,
+      });
+      continue;
+    }
+    const validated = validateChainEntries(value);
+    if (!validated.ok) {
+      const role = key as AgentKey;
+      warnings.push({
+        id: `provider-chains-invalid-role:${role}`,
+        title: `Invalid saved provider list for ${AGENT_LABELS[role]}`,
+        detail: `The saved provider list for ${AGENT_LABELS[role]} is invalid (must be 1 to 8 valid entries); using defaults for ${AGENT_LABELS[role]} until it is repaired.`,
+      });
+    }
+  }
+  return warnings;
+}
+
 export const roleExecValueSchema = z.object({
   providerId: z.string().trim().min(1).max(100),
   model: z.string().trim().min(1).max(200).nullable(),
