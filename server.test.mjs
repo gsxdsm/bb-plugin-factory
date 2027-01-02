@@ -8323,10 +8323,12 @@ test('SF-38: board-changed is published on agent lifecycle events and watch visi
   await fx.harness.behavior.emitThreadEvent('thread.active', { thread: threads.thr_lead });
   await fx.harness.behavior.emitThreadEvent('thread.idle', { thread: threads.thr_lead, lastAssistantText: 'ok' });
   assert.equal(signals().length - beforeLead, 0, 'routine Lead turns do not publish board-changed');
+  await fx.harness.behavior.emitThreadEvent('interaction.pending', { thread: threads.thr_lead, interaction: { id: 'ask_lead' } });
+  assert.equal(signals().length - beforeLead, 1, 'Lead interaction.pending publishes board-changed');
   await fx.harness.behavior.emitThreadEvent('thread.archived', { thread: threads.thr_lead });
   await fx.harness.behavior.emitThreadEvent('thread.unarchived', { thread: threads.thr_lead });
   await fx.harness.behavior.emitThreadEvent('thread.deleted', { thread: threads.thr_lead });
-  assert.equal(signals().length - beforeLead, 3, 'Lead archive, unarchive and delete publish board-changed');
+  assert.equal(signals().length - beforeLead, 4, 'Lead interaction.pending, archive, unarchive and delete publish board-changed');
 
   const beforeScenarios = signals().length;
   await fx.harness.behavior.emitThreadEvent('thread.active', { thread: threads.thr_secret_writer });
@@ -8364,6 +8366,19 @@ test('SF-38: factory_board fetches hidden unarchived agents by threadIds, exclud
       ],
     },
     threads: {
+      interactions: {
+        list: async ({ threadId }) => threadId === 'thr_hidden_qa' ? [{
+          id: 'int_1',
+          status: 'pending',
+          createdAt: 1700000005000,
+          payload: {
+            kind: 'approval',
+            subject: { kind: 'command', itemId: 'item_1', command: 'echo secret-token', cwd: null, actions: [], sessionGrant: null },
+            reason: 'Verify output',
+            availableDecisions: ['allow_once', 'deny'],
+          },
+        }] : [],
+      },
       list: async ({ threadIds, includeHidden, archived }) => {
         listCalls.push({ threadIds, includeHidden, archived });
         assert.equal(includeHidden, true, 'factory_board lists hidden agent threads');
@@ -8372,8 +8387,8 @@ test('SF-38: factory_board fetches hidden unarchived agents by threadIds, exclud
         assert.ok(!threadIds.includes('thr_secret_writer'), 'never queries scenario writer thread');
         if (failList) throw new Error('bb unavailable');
         return [
-          makeThreadResponse({ id: 'thr_lead', visibility: 'visible', status: 'idle', title: 'Lead' }),
-          makeThreadResponse({ id: 'thr_builder', visibility: 'hidden', status: 'active', title: 'Builder' }),
+          makeThreadResponse({ id: 'thr_lead', visibility: 'visible', status: 'idle', title: 'Lead', statusChangedAt: 0 }),
+          makeThreadResponse({ id: 'thr_builder', visibility: 'hidden', status: 'active', title: 'Builder', statusChangedAt: 1700000000000 }),
           makeThreadResponse({ id: 'thr_hidden_qa', visibility: 'hidden', status: 'error', title: 'QA', hasPendingInteraction: true }),
           makeThreadResponse({ id: 'thr_arch_agent', visibility: 'hidden', status: 'idle', archivedAt: 100 }),
           makeThreadResponse({ id: 'thr_secret_writer', visibility: 'hidden', status: 'active', title: 'Scenario writer' }),
@@ -8386,12 +8401,123 @@ test('SF-38: factory_board fetches hidden unarchived agents by threadIds, exclud
   const ids = board.liveThreads.map(entry => entry.id).sort();
   assert.deepEqual(ids, ['thr_builder', 'thr_hidden_qa', 'thr_lead']);
   assert.equal(board.liveThreads.find(e => e.id === 'thr_builder').status, 'active');
+  assert.equal(board.liveThreads.find(e => e.id === 'thr_builder').statusChangedAt, 1700000000000);
+  assert.equal(board.liveThreads.find(e => e.id === 'thr_lead').statusChangedAt, null);
   assert.equal(board.liveThreads.find(e => e.id === 'thr_hidden_qa').indicator, 'waiting-for-input');
+  assert.deepEqual(board.liveThreads.find(e => e.id === 'thr_hidden_qa').pendingPrompt, {
+    text: 'Needs your approval to run a command: echo secret-token',
+    createdAt: 1700000005000,
+  });
+  const logText = JSON.stringify(fx.logs ?? []);
+  assert.ok(!logText.includes('secret-token'), 'never logs pending interaction commands or questions');
 
   failList = true;
   const failed = await fx.harness.behavior.callRpc('factory_board', { prefix: 'TEST' });
   assert.equal(failed.liveThreadsError, true, 'signals error instead of pretending there are no agents');
   assert.deepEqual(failed.liveThreads, []);
+});
+
+test('SF-51: factory_board leaves pendingPrompt null for relayFinal QA (question or command), reads in parallel, and logs failures without payload', async t => {
+  let qaInteractionReads = 0;
+  let maxConcurrent = 0;
+  let inFlight = 0;
+  const threads = {
+    thr_lead: makeThreadResponse({ id: 'thr_lead', visibility: 'visible', status: 'idle', title: 'Lead', hasPendingInteraction: true }),
+    thr_builder: makeThreadResponse({ id: 'thr_builder', visibility: 'hidden', status: 'idle', title: 'Builder', hasPendingInteraction: true }),
+    thr_qa_q: makeThreadResponse({ id: 'thr_qa_q', visibility: 'hidden', status: 'idle', title: 'QA Q', hasPendingInteraction: true }),
+    thr_qa_cmd: makeThreadResponse({ id: 'thr_qa_cmd', visibility: 'hidden', status: 'idle', title: 'QA Cmd', hasPendingInteraction: true }),
+    thr_rev: makeThreadResponse({ id: 'thr_rev', visibility: 'hidden', status: 'idle', title: 'Rev', hasPendingInteraction: true }),
+  };
+  const fx = await holdoutFixture(t, {
+    initial: {
+      leadThreadId: 'thr_lead',
+      agents: [
+        leadAgent,
+        builderAgent,
+        { threadId: 'thr_qa_q', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, relayFinal: true },
+        { threadId: 'thr_qa_cmd', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, relayFinal: true },
+        { threadId: 'thr_rev', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      ],
+    },
+    threads: {
+      list: async () => Object.values(threads),
+      interactions: {
+        list: async ({ threadId }) => {
+          inFlight += 1;
+          maxConcurrent = Math.max(maxConcurrent, inFlight);
+          try {
+            await new Promise(resolve => setTimeout(resolve, 25));
+            if (threadId === 'thr_qa_q') {
+              qaInteractionReads += 1;
+              return [{
+                id: 'int_q',
+                status: 'pending',
+                createdAt: 1700000001000,
+                payload: {
+                  kind: 'user_question',
+                  questions: [{ id: 'q1', prompt: 'Expected: the dialog says no agents are working right now. It does not; fail it?', multiSelect: false, allowFreeText: true, required: true }],
+                },
+              }];
+            }
+            if (threadId === 'thr_qa_cmd') {
+              qaInteractionReads += 1;
+              return [{
+                id: 'int_cmd',
+                status: 'pending',
+                createdAt: 1700000002000,
+                payload: {
+                  kind: 'approval',
+                  subject: { kind: 'command', itemId: 'i1', command: 'echo Expected: hidden scenario S1', cwd: null, actions: [], sessionGrant: null },
+                  reason: null,
+                  availableDecisions: ['allow_once', 'deny'],
+                },
+              }];
+            }
+            if (threadId === 'thr_rev') {
+              throw new Error('boom with SECRET_DO_NOT_LOG');
+            }
+            if (threadId === 'thr_builder') {
+              return [{
+                id: 'int_b',
+                status: 'pending',
+                createdAt: 1700000003000,
+                payload: {
+                  kind: 'approval',
+                  subject: { kind: 'command', itemId: 'i2', command: 'curl -H "Authorization: Bearer TOPSECRET123" https://user:pw@example.invalid/api', cwd: null, actions: [], sessionGrant: null },
+                  reason: null,
+                  availableDecisions: ['allow_once', 'deny'],
+                },
+              }];
+            }
+            return [{
+              id: 'int_l',
+              status: 'pending',
+              createdAt: 1700000004000,
+              payload: { kind: 'user_question', questions: [{ id: 'q1', prompt: 'Ship it?', multiSelect: false, allowFreeText: true, required: true }] },
+            }];
+          } finally {
+            inFlight -= 1;
+          }
+        },
+      },
+    },
+  });
+
+  const board = await fx.harness.behavior.callRpc('factory_board', { prefix: 'TEST' });
+  assert.equal(qaInteractionReads, 0, 'never reads interactions for relayFinal QA agents');
+  assert.equal(board.liveThreads.find(e => e.id === 'thr_qa_q').pendingPrompt, null, 'QA quoting question stays null');
+  assert.equal(board.liveThreads.find(e => e.id === 'thr_qa_cmd').pendingPrompt, null, 'QA command approval stays null');
+  assert.equal(board.liveThreads.find(e => e.id === 'thr_rev').pendingPrompt, null, 'failed interaction read falls back to null');
+  assert.ok(maxConcurrent >= 2, `reads waiting interactions in parallel (maxConcurrent=${maxConcurrent})`);
+  assert.equal(
+    board.liveThreads.find(e => e.id === 'thr_builder').pendingPrompt.text,
+    'Needs your approval to run a command: curl -H "Authorization: [redacted]" https://user:[redacted]@example.invalid/api',
+  );
+  assert.equal(board.liveThreads.find(e => e.id === 'thr_lead').pendingPrompt.text, 'Ship it?');
+
+  const warnLogs = (fx.logs ?? []).filter(line => line.startsWith('WARN:'));
+  assert.ok(warnLogs.some(msg => msg.includes('could not read pending interaction for TEST')), 'logs a warning line on interaction read failure');
+  assert.ok(!warnLogs.some(msg => msg.includes('SECRET_DO_NOT_LOG')), 'warning never includes error payload or secrets');
 });
 
 test('SF-38: every agent instruction and the software-factory skill require hidden throwaway test threads', async () => {
