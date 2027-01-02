@@ -4600,6 +4600,16 @@ export default async function plugin(bb: BbPluginApi) {
   const hideWarned = new Set<string>();
   const helperThreadsChecked = new Set<string>();
   const helperFactoriesScanned = new Set<string>();
+  const helperSurfaced = new Set<string>();
+  const helperNotifying = new Set<string>();
+  type HiddenHelperInfo = { prefix: string | null; taskKey: string | null; role: string; label: string };
+  function redactThreadIds(text: string): string {
+    return text.replace(/\bthr_[A-Za-z0-9_-]+/g, "[thread]");
+  }
+  function isNotFoundError(error: unknown): boolean {
+    const message = String(error);
+    return /\b404\b/.test(message) || /\bnot found\b/i.test(message) || /\bNOT_FOUND\b/.test(message);
+  }
   function isVisibilityUnsupportedError(error: unknown): boolean {
     const message = String(error);
     return /\bvisibility\b/i.test(message) && /\b(unrecogni[sz]ed|unknown|unsupported|not supported|unexpected|invalid|not allowed|extra|strict|forbidden)\b/i.test(message);
@@ -4607,15 +4617,42 @@ export default async function plugin(bb: BbPluginApi) {
   function isFactoryOrigin(factory: Factory, originPluginId: string | null | undefined): boolean {
     return originPluginId === bb.pluginId || (imported && originPluginId === (factory.prefix === "SF" ? "desvio" : "factory"));
   }
-  async function spawnHidden(args: Parameters<typeof bb.sdk.threads.spawn>[0]) {
-    if (hiddenUnsupported) return bb.sdk.threads.spawn(args);
+  function helperLabel(role: string, taskKey: string | null, prefix: string | null): string {
+    if (role === "trial-comparison") return "Reviewer trial comparison";
+    const where = taskKey ?? prefix ?? "factory";
+    if (role === "scenarios") return `${where}: Scenario writer`;
+    return `${where}: ${ROLES[role as RoleId]?.label ?? role}`;
+  }
+  async function resolveHiddenHelper(threadId: string): Promise<HiddenHelperInfo | null> {
+    const entry = agentsByThread.get(threadId);
+    if (entry !== undefined) {
+      if (!HIDDEN_HELPER_ROLES.has(entry.agent.role)) return null;
+      return {
+        prefix: entry.factory.prefix,
+        taskKey: entry.agent.taskKey,
+        role: entry.agent.role,
+        label: helperLabel(entry.agent.role, entry.agent.taskKey, entry.factory.prefix),
+      };
+    }
+    const trial = await readTrial();
+    if (trial.comparisonThreadId === threadId) {
+      const prefix = trial.runs[0]?.prefix ?? null;
+      return { prefix, taskKey: null, role: "trial-comparison", label: helperLabel("trial-comparison", null, prefix) };
+    }
+    return null;
+  }
+  async function spawnHidden(
+    args: Parameters<typeof bb.sdk.threads.spawn>[0],
+    fallbackExtra?: { pinned?: boolean },
+  ) {
+    if (hiddenUnsupported) return bb.sdk.threads.spawn(fallbackExtra === undefined ? args : { ...args, ...fallbackExtra });
     try {
       return await bb.sdk.threads.spawn({ ...args, visibility: "hidden" });
     } catch (error) {
       if (!isVisibilityUnsupportedError(error)) throw error;
       hiddenUnsupported = true;
-      bb.log.warn(`this bb doesn't support hidden threads; starting helper visible instead: ${String(error).slice(0, 200)}`);
-      return bb.sdk.threads.spawn(args);
+      bb.log.warn(`this bb doesn't support hidden threads; starting helper visible instead: ${redactThreadIds(String(error)).slice(0, 200)}`);
+      return bb.sdk.threads.spawn(fallbackExtra === undefined ? args : { ...args, ...fallbackExtra });
     }
   }
   async function hideThread(threadId: string, label: string): Promise<boolean> {
@@ -4631,21 +4668,108 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (error) {
       if (isVisibilityUnsupportedError(error)) {
         hiddenUnsupported = true;
-        bb.log.warn(`this bb doesn't support hidden threads; leaving ${label} visible: ${String(error).slice(0, 200)}`);
+        bb.log.warn(`this bb doesn't support hidden threads; leaving ${label} visible: ${redactThreadIds(String(error)).slice(0, 200)}`);
         return false;
       }
       if (!hideWarned.has(threadId)) {
         hideWarned.add(threadId);
-        bb.log.warn(`could not hide ${label}: ${String(error).slice(0, 200)}`);
+        bb.log.warn(`could not hide ${label}: ${redactThreadIds(String(error)).slice(0, 200)}`);
       }
       return false;
     }
   }
-  async function hideHelperById(factory: Factory, threadId: string, label: string): Promise<void> {
-    if (hiddenUnsupported || helperThreadsChecked.has(threadId)) return;
-    const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+  async function setThreadVisible(threadId: string, label: string): Promise<void> {
+    if (hiddenUnsupported || typeof bb.sdk.threads.update !== "function") return;
+    try {
+      await bb.sdk.threads.update({ threadId, visibility: "visible" });
+    } catch (error) {
+      if (isVisibilityUnsupportedError(error)) {
+        hiddenUnsupported = true;
+        bb.log.warn(`this bb doesn't support hidden threads; leaving ${label} as is: ${redactThreadIds(String(error)).slice(0, 200)}`);
+        return;
+      }
+      if (!hideWarned.has(`show:${threadId}`)) {
+        hideWarned.add(`show:${threadId}`);
+        bb.log.warn(`could not show ${label}: ${redactThreadIds(String(error)).slice(0, 200)}`);
+      }
+    }
+  }
+  /** Surfaces a failed or waiting hidden helper to the person: unhides it and notifies once. */
+  async function surfaceHiddenHelper(helper: HiddenHelperInfo, threadId: string, reason: "failed" | "waiting", detail?: string): Promise<void> {
+    helperThreadsChecked.delete(threadId);
+    helperSurfaced.add(threadId);
+    await setThreadVisible(threadId, helper.label);
+    const key = `helper-notice:${threadId}:${reason}`;
+    if (helperNotifying.has(key)) return;
+    helperNotifying.add(key);
+    try {
+      if ((await bb.storage.kv.get(key)) === true) return;
+      await bb.storage.kv.set(key, true);
+      const title = reason === "failed" ? `${helper.label} failed` : `${helper.label} needs your answer`;
+      const body = reason === "failed"
+        ? `${helper.label} stopped with an error${detail ? ` (${detail})` : ""}. Open the thread to inspect or retry it.`
+        : `${helper.label} is ${detail ?? "waiting for an approval or question"}. Open the thread to respond.`;
+      await notifyPageAction({ title, body, threadId }, false);
+    } finally {
+      helperNotifying.delete(key);
+    }
+  }
+  /** Keeps a finished trial comparison hidden, and notifies the person once with a way to open it. */
+  async function notifyTrialComparisonDone(threadId: string): Promise<void> {
+    const key = `helper-notice:${threadId}:done`;
+    if (helperNotifying.has(key)) return;
+    helperNotifying.add(key);
+    try {
+      if ((await bb.storage.kv.get(key)) === true) return;
+      await bb.storage.kv.set(key, true);
+      await notifyPageAction({
+        title: "Reviewer trial comparison finished",
+        body: "Its scorecard and recommendation are ready. Open the notification to read it.",
+        threadId,
+      }, false);
+    } finally {
+      helperNotifying.delete(key);
+    }
+  }
+  async function clearHelperNotice(threadId: string): Promise<void> {
+    for (const reason of ["failed", "waiting"] as const) {
+      const key = `helper-notice:${threadId}:${reason}`;
+      if ((await bb.storage.kv.get(key)) === true) await bb.storage.kv.delete(key);
+    }
+  }
+  async function hideHelperById(factory: Factory, threadId: string, role: string, taskKey: string | null, label: string): Promise<void> {
+    if (hiddenUnsupported || (helperThreadsChecked.has(threadId) && !helperSurfaced.has(threadId))) return;
+    let thread;
+    try {
+      thread = await bb.sdk.threads.get({ threadId });
+    } catch (error) {
+      if (isNotFoundError(error)) helperThreadsChecked.add(threadId);
+      return;
+    }
     if (thread === null) return;
-    if (thread.deletedAt !== null || thread.visibility === "hidden" || thread.parentThreadId !== null || !isFactoryOrigin(factory, thread.originPluginId)) {
+    if (thread.deletedAt !== null || thread.parentThreadId !== null || !isFactoryOrigin(factory, thread.originPluginId)) {
+      helperSurfaced.delete(threadId);
+      helperThreadsChecked.add(threadId);
+      return;
+    }
+    const helper: HiddenHelperInfo = { prefix: factory.prefix, taskKey, role, label: helperLabel(role, taskKey, factory.prefix) };
+    if (thread.status === "error") {
+      await surfaceHiddenHelper(helper, threadId, "failed");
+      return;
+    }
+    const waiting = typeof bb.sdk.threads.interactions?.list === "function"
+      ? await bb.sdk.threads.interactions.list({ threadId }).then((items) => items.length > 0, () => null)
+      : false;
+    if (waiting === null) return;
+    if (waiting) {
+      await surfaceHiddenHelper(helper, threadId, "waiting");
+      return;
+    }
+    if (helperSurfaced.delete(threadId)) await clearHelperNotice(threadId);
+    if (role === "trial-comparison" && thread.status === "idle") {
+      await notifyTrialComparisonDone(threadId);
+    }
+    if (thread.visibility === "hidden") {
       helperThreadsChecked.add(threadId);
       return;
     }
@@ -4660,25 +4784,30 @@ export default async function plugin(bb: BbPluginApi) {
     if (hiddenUnsupported) return;
     const failedThisPass = new Set<string>();
     for (const agent of factory.agents) {
-      if (!HIDDEN_HELPER_ROLES.has(agent.role) || helperThreadsChecked.has(agent.threadId) || failedThisPass.has(agent.threadId)) continue;
+      if (!HIDDEN_HELPER_ROLES.has(agent.role) || (helperThreadsChecked.has(agent.threadId) && !helperSurfaced.has(agent.threadId)) || failedThisPass.has(agent.threadId)) continue;
       const label = agent.role === "scenarios" ? `Scenario writer of ${agent.taskKey ?? factory.prefix}` : `${agent.role} helper of ${agent.taskKey ?? factory.prefix}`;
-      const before = helperThreadsChecked.has(agent.threadId);
-      await hideHelperById(factory, agent.threadId, label);
+      await hideHelperById(factory, agent.threadId, agent.role, agent.taskKey, label);
       if (hiddenUnsupported) return;
-      if (!before && !helperThreadsChecked.has(agent.threadId)) failedThisPass.add(agent.threadId);
+      if (!helperThreadsChecked.has(agent.threadId) && !helperSurfaced.has(agent.threadId)) failedThisPass.add(agent.threadId);
     }
     const trial = await readTrial();
-    if (trial.comparisonThreadId !== null && !helperThreadsChecked.has(trial.comparisonThreadId) && !failedThisPass.has(trial.comparisonThreadId) && (trial.runs.length === 0 || trial.runs[0]!.prefix === factory.prefix)) {
-      const candidate = await bb.sdk.threads.get({ threadId: trial.comparisonThreadId }).catch(() => null);
+    if (trial.comparisonThreadId !== null && (!helperThreadsChecked.has(trial.comparisonThreadId) || helperSurfaced.has(trial.comparisonThreadId)) && !failedThisPass.has(trial.comparisonThreadId) && (trial.runs.length === 0 || trial.runs[0]!.prefix === factory.prefix)) {
+      let candidate = null;
+      try {
+        candidate = await bb.sdk.threads.get({ threadId: trial.comparisonThreadId });
+      } catch (error) {
+        if (isNotFoundError(error)) helperThreadsChecked.add(trial.comparisonThreadId);
+        else failedThisPass.add(trial.comparisonThreadId);
+      }
       if (candidate !== null && candidate.originPluginId !== null && isFactoryOrigin(factory, candidate.originPluginId)) {
         const meta = typeof bb.sdk.threads.getPluginMetadata === "function"
           ? await bb.sdk.threads.getPluginMetadata({ threadId: candidate.id, pluginId: candidate.originPluginId }).catch(() => null)
           : null;
         if ((meta?.metadata as { role?: unknown; factory?: unknown } | undefined)?.role === "trial-comparison" &&
             (meta?.metadata as { role?: unknown; factory?: unknown } | undefined)?.factory === factory.prefix) {
-          await hideHelperById(factory, candidate.id, `trial comparison of ${factory.prefix}`);
+          await hideHelperById(factory, candidate.id, "trial-comparison", null, `trial comparison of ${factory.prefix}`);
           if (hiddenUnsupported) return;
-          if (!helperThreadsChecked.has(candidate.id)) failedThisPass.add(candidate.id);
+          if (!helperThreadsChecked.has(candidate.id) && !helperSurfaced.has(candidate.id)) failedThisPass.add(candidate.id);
         }
       }
     }
@@ -4688,6 +4817,7 @@ export default async function plugin(bb: BbPluginApi) {
     for (const origin of origins) {
       const seen = new Set<string>();
       const toHide: { threadId: string; role: string; pinned: boolean }[] = [];
+      const toSurface: { threadId: string; role: string; reason: "failed" | "waiting" }[] = [];
       for (let offset = 0; ; offset += QUIET_THREAD_PAGE) {
         let page;
         try {
@@ -4701,25 +4831,36 @@ export default async function plugin(bb: BbPluginApi) {
           if (seen.has(thread.id)) continue;
           seen.add(thread.id);
           added += 1;
-          if (helperThreadsChecked.has(thread.id) || failedThisPass.has(thread.id)) continue;
+          if ((helperThreadsChecked.has(thread.id) && !helperSurfaced.has(thread.id)) || failedThisPass.has(thread.id)) continue;
           if (thread.originPluginId !== origin || thread.parentThreadId !== null || thread.deletedAt !== null || thread.visibility === "hidden") continue;
           if (typeof bb.sdk.threads.getPluginMetadata !== "function") {
             scanClean = false;
             continue;
           }
-          const meta = await bb.sdk.threads.getPluginMetadata({ threadId: thread.id, pluginId: origin }).catch(() => null);
-          if (meta === null) {
-            scanClean = false;
+          let meta = null;
+          try {
+            meta = await bb.sdk.threads.getPluginMetadata({ threadId: thread.id, pluginId: origin });
+          } catch (error) {
+            if (isNotFoundError(error)) helperThreadsChecked.add(thread.id);
+            else scanClean = false;
             continue;
           }
-          const data = meta.metadata as { factory?: unknown; role?: unknown } | undefined;
+          const data = meta?.metadata as { factory?: unknown; role?: unknown } | undefined;
           if (typeof data?.role !== "string" || !HIDDEN_HELPER_ROLES.has(data.role) || data.factory !== factory.prefix) {
             if (data?.factory === factory.prefix) helperThreadsChecked.add(thread.id);
+            continue;
+          }
+          if (thread.status === "error" || thread.hasPendingInteraction) {
+            toSurface.push({ threadId: thread.id, role: data.role, reason: thread.status === "error" ? "failed" : "waiting" });
             continue;
           }
           toHide.push({ threadId: thread.id, role: data.role, pinned: thread.pinnedAt !== null });
         }
         if (page.length < QUIET_THREAD_PAGE || added === 0) break;
+      }
+      for (const item of toSurface) {
+        const helper: HiddenHelperInfo = { prefix: factory.prefix, taskKey: null, role: item.role, label: helperLabel(item.role, null, factory.prefix) };
+        await surfaceHiddenHelper(helper, item.threadId, item.reason);
       }
       for (const item of toHide) {
         const label = item.role === "scenarios" ? `Scenario writer of ${factory.prefix}` : `${item.role} helper of ${factory.prefix}`;
@@ -5937,7 +6078,7 @@ ${sections.join("\n\n---\n\n")}`;
       title: `Reviewer trial: ${first.shadowModel} vs ${await agentLabel("security")} on ${trial.runs.length} PRs`,
       prompt,
       pluginMetadata: { factory: factory.prefix, role: "trial-comparison" },
-    });
+    }, { pinned: true });
     await mutateTrial((current) => {
       current.comparisonThreadId = thread.id;
       current.comparedRuns = trial.runs.length;
@@ -8246,8 +8387,9 @@ ${findings}`;
       while (!signal.aborted) {
         if (!hiddenUnsupported) {
           for (const factory of await listFactories().catch(() => [])) {
-            if (factory.archivedAt !== null || await held(factory.prefix)) continue;
-            await maintainHiddenHelpers(factory).catch((error: unknown) => bb.log.warn(`hidden helper watch failed for ${factory.prefix}: ${String(error)}`));
+            // Archived factories still have unarchived helper threads in Needs you; held factories wait until the migration hold clears.
+            if (await held(factory.prefix)) continue;
+            await maintainHiddenHelpers(factory).catch((error: unknown) => bb.log.warn(`hidden helper watch failed for ${factory.prefix}: ${redactThreadIds(String(error))}`));
             if (hiddenUnsupported) break;
           }
         }
@@ -8517,6 +8659,35 @@ ${findings}`;
     } catch (error) {
       bb.log.warn(`could not relay QA ${thread.id}'s result: ${String(error)}`);
     }
+  });
+
+  // Keep hidden helpers visible and tell the person when one waits for an approval/question, fails for good, or a trial comparison finishes.
+  bb.events.on("interaction.pending", async ({ thread, interaction }) => {
+    const helper = await resolveHiddenHelper(thread.id);
+    if (helper === null) return;
+    if (helper.prefix !== null && await held(helper.prefix)) return;
+    const kind = interaction.payload.kind === "approval" ? "an approval" : "a question";
+    await surfaceHiddenHelper(helper, thread.id, "waiting", `waiting for ${kind}`);
+  });
+  bb.events.on("turn.failed", async (event) => {
+    const helper = await resolveHiddenHelper(event.threadId);
+    if (helper === null) return;
+    if (helper.prefix !== null && await held(helper.prefix)) return;
+    const action = supervisorAction(event);
+    // Skip transient errors bb retries, and errors the supervisor retries when supervision is on.
+    if (action === "leave" || (action === "retry" && (await settings.get()).superviseAgents)) return;
+    const why = event.errorInfo === null
+      ? "no error details"
+      : `${event.errorInfo.category}${event.errorInfo.httpStatusCode === null ? "" : ` (HTTP ${event.errorInfo.httpStatusCode})`}`;
+    await surfaceHiddenHelper(helper, event.threadId, "failed", why);
+  });
+  bb.events.on("thread.idle", async ({ thread }) => {
+    if (thread.status !== "idle") return;
+    const trial = await readTrial();
+    if (trial.comparisonThreadId !== thread.id) return;
+    const prefix = trial.runs[0]?.prefix ?? null;
+    if (prefix !== null && await held(prefix)) return;
+    await notifyTrialComparisonDone(thread.id);
   });
 
   // A writer whose turn failed and won't be retried has ended too, though no idle event follows.

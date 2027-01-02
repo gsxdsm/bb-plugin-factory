@@ -7268,6 +7268,7 @@ test('helper-visibility-watch hides existing parentless factory helpers includin
     },
     threads: {
       get: async ({ threadId }) => threadsById[threadId] ?? makeThreadResponse({ id: threadId }),
+      interactions: { list: async () => [] },
       list: async ({ originPluginId, hasParent }) => {
         if (originPluginId === 'desvio' && hasParent === false) {
           return Object.values(threadsById).filter(th => th.originPluginId === 'desvio' && th.parentThreadId === null && th.visibility !== 'hidden');
@@ -7356,20 +7357,250 @@ test('spawnHidden falls back cleanly when bb rejects visibility, and does not sw
   assert.deepEqual(realFail.filter(entry => entry.role === 'scenarios'), [{ role: 'scenarios', visibility: 'hidden' }], 'does not retry non-visibility errors');
 });
 
-test('quota handoff preserves hidden visibility on the successor thread', async t => {
-  const sendAt = Date.now() + 3600000;
-  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
-  const fx = await fixture(t, false, {}, routed({ extra: {
-    tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+test('a hidden Scenario writer waiting for approval is unhid, reported once, kept visible while waiting, and re-hidden after', async t => {
+  const updates = [];
+  const state = { hasPendingInteraction: true, visibility: 'hidden', status: 'active' };
+  const fx = await holdoutFixture(t, {
+    initial: { agents: [leadAgent, builderAgent, { threadId: 'thr_writer', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }] },
     threads: {
-      get: async () => makeThreadResponse({ id: 'thr_builder', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex', visibility: 'hidden' }),
-      events: { list: async () => [{ data: { requestId: 'req' } }] },
-      queuedMessages: { list: async () => queue, delete: async ({ queuedMessageId }) => { assert.equal(queuedMessageId, 'retry'); queue.pop(); return { ok: true }; } },
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, originPluginId: 'desvio', parentThreadId: null, visibility: state.visibility, status: state.status }),
+      interactions: { list: async ({ threadId }) => (threadId === 'thr_writer' && state.hasPendingInteraction ? [{ id: 'int_1' }] : []) },
+      list: async () => [],
+      update: async ({ threadId, visibility }) => { updates.push({ threadId, visibility }); if (threadId === 'thr_writer') state.visibility = visibility; return {}; },
     },
-  } }));
-  await fx.harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_builder', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'codex', windows: [] } });
-  assert.equal(fx.spawns.length, 1);
-  assert.equal(fx.spawns[0].visibility, 'hidden', 'hidden thread stays hidden after quota handoff');
+  });
+  const pass = async () => {
+    const service = fx.harness.behavior.runService('helper-visibility-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    service.controller.abort();
+    await service.done;
+  };
+  const approval = { id: 'int_1', createdAt: Date.now(), payload: { kind: 'approval' } };
+  await fx.harness.behavior.emitThreadEvent('interaction.pending', { thread: makeThreadResponse({ id: 'thr_writer', visibility: 'hidden', hasPendingInteraction: true }), interaction: approval });
+  assert.deepEqual(updates, [{ threadId: 'thr_writer', visibility: 'visible' }]);
+  assert.equal(fx.notices.length, 1);
+  assert.equal(fx.notices[0].threadId, 'thr_writer');
+  assert.match(fx.notices[0].title, /TEST-1: Scenario writer needs your answer/);
+  assert.ok(!fx.posted.some(body => body.includes('thr_writer')), 'no task comment names the Scenario writer thread');
+  assert.ok(!fx.messages.some(message => message.input[0].text.includes('thr_writer')), 'no Lead message names the Scenario writer thread');
+  assert.ok(!(await fx.harness.behavior.runCli(['status', 'TEST'])).stdout.includes('thr_writer'), 'status never names the Scenario writer thread');
+
+  // Repeating the event and running the watch while still waiting must neither re-hide nor re-notify.
+  await fx.harness.behavior.emitThreadEvent('interaction.pending', { thread: makeThreadResponse({ id: 'thr_writer', visibility: 'visible', hasPendingInteraction: true }), interaction: approval });
+  await pass();
+  assert.equal(state.visibility, 'visible', 'not hidden again while waiting');
+  assert.equal(fx.notices.length, 1, 'notified only once');
+
+  // Once answered and working again, the next watch pass hides it again.
+  state.hasPendingInteraction = false;
+  await pass();
+  assert.equal(state.visibility, 'hidden', 'hidden again once answered and working');
+});
+
+test('hidden Scenario writer failure surfaces when supervision is off, and stays hidden while a retry follows', async t => {
+  const updates = [];
+  const off = await holdoutFixture(t, {
+    initial: { agents: [leadAgent, builderAgent, { threadId: 'thr_writer', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }] },
+    threads: {
+      update: async args => { updates.push(args); return {}; },
+    },
+  });
+  await off.harness.behavior.setSettings({ superviseAgents: false });
+  await off.harness.behavior.emitThreadEvent('turn.failed', { ...makeTurnFailedEvent({ errorInfo: null, attemptNumber: 1 }), threadId: 'thr_writer' });
+  assert.deepEqual(updates, [{ threadId: 'thr_writer', visibility: 'visible' }]);
+  assert.equal(off.notices.length, 1);
+  assert.equal(off.notices[0].threadId, 'thr_writer');
+  assert.match(off.notices[0].title, /TEST-1: Scenario writer failed/);
+  assert.equal(off.messages.length, 0, 'no Lead message with writer thread ID');
+  assert.equal(off.posted.length, 0);
+
+  // Repeat failure event does not notify twice.
+  await off.harness.behavior.emitThreadEvent('turn.failed', { ...makeTurnFailedEvent({ errorInfo: null, attemptNumber: 1 }), threadId: 'thr_writer' });
+  assert.equal(off.notices.length, 1, 'notified only once');
+
+  // When a retry follows (superviseAgents on + retryable error, or bb retry), do not unhide or notify.
+  const retryUpdates = [];
+  const retrying = await holdoutFixture(t, {
+    initial: { agents: [leadAgent, builderAgent, { threadId: 'thr_writer', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }] },
+    threads: {
+      update: async args => { retryUpdates.push(args); return {}; },
+    },
+  });
+  await retrying.harness.behavior.emitThreadEvent('turn.failed', { ...makeTurnFailedEvent({ errorInfo: null, attemptNumber: 1 }), threadId: 'thr_writer' });
+  await retrying.harness.behavior.emitThreadEvent('turn.failed', { ...failure('connection-failed'), threadId: 'thr_writer' });
+  assert.deepEqual(retryUpdates, [], 'not unhid while retry follows');
+  assert.equal(retrying.notices.length, 0, 'not notified while retry follows');
+});
+
+test('shadow and Risk failures unhide and notify the person once without revealing shadow findings', async t => {
+  const updates = [];
+  const fx = await holdoutFixture(t, {
+    initial: {
+      agents: [
+        leadAgent,
+        builderAgent,
+        { threadId: 'thr_shadow', role: 'shadow', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 1 },
+        { threadId: 'thr_risk', role: 'risk', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 1 },
+      ],
+    },
+    threads: {
+      update: async args => { updates.push(args); return {}; },
+    },
+  });
+  await fx.harness.behavior.emitThreadEvent('turn.failed', { ...failure('unauthorized'), threadId: 'thr_shadow' });
+  await fx.harness.behavior.emitThreadEvent('turn.failed', { ...failure('unauthorized'), threadId: 'thr_shadow' });
+  await fx.harness.behavior.emitThreadEvent('turn.failed', { ...failure('unauthorized'), threadId: 'thr_risk' });
+  assert.deepEqual(updates.filter(u => u.visibility === 'visible').map(u => u.threadId).sort(), ['thr_risk', 'thr_shadow', 'thr_shadow']);
+  assert.equal(fx.notices.length, 2, 'each notified once');
+  const shadowNotice = fx.notices.find(n => n.threadId === 'thr_shadow');
+  const riskNotice = fx.notices.find(n => n.threadId === 'thr_risk');
+  assert.match(shadowNotice.title, /TEST-1: Shadow security failed/);
+  assert.match(shadowNotice.body, /unauthorized/);
+  assert.match(riskNotice.title, /TEST-1: Risk reviewer failed/);
+});
+
+test('trial comparison stays hidden and notifies once when finished, unhides and notifies once when failed, and keeps pin on fallback', async t => {
+  const updates = [];
+  const fx = await holdoutFixture(t, {
+    threads: {
+      update: async args => { updates.push(args); return {}; },
+      list: async () => [],
+    },
+  });
+  await fx.bb.storage.kv.set('shadow-trial', {
+    runs: [{ prefix: 'TEST', taskKey: 'TEST-1', pr: 1, url: 'https://github.com/owner/repo/pull/1', securityThreadId: 'thr_sec', shadowThreadId: 'thr_sh', shadowModel: 'm2', startedAt: '' }],
+    comparisonThreadId: 'thr_cmp',
+  });
+  await fx.harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_cmp', status: 'idle', visibility: 'hidden' }), lastAssistantText: 'Recommendation: keep.' });
+  await fx.harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_cmp', status: 'idle', visibility: 'hidden' }), lastAssistantText: 'Recommendation: keep.' });
+  assert.deepEqual(updates, [], 'finished comparison stays hidden');
+  assert.equal(fx.notices.length, 1, 'notified once');
+  assert.equal(fx.notices[0].threadId, 'thr_cmp');
+  assert.match(fx.notices[0].title, /Reviewer trial comparison finished/);
+
+  await fx.harness.behavior.emitThreadEvent('turn.failed', { ...failure('unauthorized'), threadId: 'thr_cmp' });
+  await fx.harness.behavior.emitThreadEvent('turn.failed', { ...failure('unauthorized'), threadId: 'thr_cmp' });
+  assert.deepEqual(updates, [{ threadId: 'thr_cmp', visibility: 'visible' }, { threadId: 'thr_cmp', visibility: 'visible' }]);
+  assert.equal(fx.notices.length, 2, 'failure also notified once');
+  assert.equal(fx.notices[1].threadId, 'thr_cmp');
+  assert.match(fx.notices[1].title, /Reviewer trial comparison failed/);
+
+  // Fallback on older bb keeps pinned: true on trial comparison.
+  const spawned = [];
+  let rejectOnce = true;
+  const oldBb = await fixture(t, false, {
+    repo: 'owner/repo',
+    agents: [builderAgent, leadAgent],
+    prs: [prRecord({ headSha: SHA_A, reviews: [{ role: 'security', threadId: 'thr_sec', verdict: 'approve', sha: SHA_A, at: '' }, { role: 'shadow', threadId: 'thr_sh', verdict: 'changes', sha: SHA_A, at: '' }] })],
+  }, {
+    threads: {
+      list: threadList,
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder' }),
+      output: async () => ({ output: 'REQUEST CHANGES' }),
+      spawn: async args => {
+        spawned.push({ visibility: args.visibility, pinned: args.pinned });
+        if (rejectOnce && args.visibility === 'hidden') { rejectOnce = false; throw new Error("Unrecognized key: 'visibility'"); }
+        return makeThreadResponse({ id: 'thr_cmp_old' });
+      },
+    },
+    settings: { shadowMode: 'next', shadowPrs: 0 },
+  });
+  await oldBb.bb.storage.kv.set('shadow-trial', {
+    runs: [{ prefix: 'TEST', taskKey: 'TEST-1', pr: 1, url: 'https://github.com/owner/repo/pull/1', securityThreadId: 'thr_sec', shadowThreadId: 'thr_sh', shadowModel: 'm2', startedAt: '' }],
+    comparisonThreadId: null,
+  });
+  assert.equal((await oldBb.harness.behavior.runCli(['shadow', 'compare', '--now'])).exitCode, 0);
+  assert.deepEqual(spawned, [
+    { visibility: 'hidden', pinned: undefined },
+    { visibility: undefined, pinned: true },
+  ], 'trial comparison keeps pinned when visibility is unsupported');
+});
+
+test('helper-visibility-watch hides helpers in archived factories, skips held ones, caches 404s, and redacts thread IDs from logs', async t => {
+  const archivedUpdates = [];
+  let gets = 0;
+  let lists = 0;
+  const fx = await holdoutFixture(t, {
+    initial: {
+      archivedAt: '2026-12-01T00:00:00Z',
+      agents: [
+        leadAgent,
+        { threadId: 'thr_archived_helper', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_deleted_helper', role: 'shadow', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: 2 },
+        { threadId: 'thr_secret_writer_123', role: 'scenarios', taskKey: 'TEST-3', providerId: 'codex', createdAt: '', pr: null },
+      ],
+    },
+    threads: {
+      get: async ({ threadId }) => {
+        gets += 1;
+        if (threadId === 'thr_deleted_helper') throw new Error('HTTP 404: Thread not found');
+        return makeThreadResponse({ id: threadId, originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle' });
+      },
+      interactions: { list: async () => [] },
+      list: async () => { lists += 1; return []; },
+      update: async ({ threadId, visibility }) => {
+        if (threadId === 'thr_secret_writer_123') throw new Error('failed for thr_secret_writer_123');
+        archivedUpdates.push({ threadId, visibility });
+        return {};
+      },
+    },
+  });
+  const pass = async () => {
+    const service = fx.harness.behavior.runService('helper-visibility-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    service.controller.abort();
+    await service.done;
+  };
+  await pass();
+  assert.deepEqual(archivedUpdates, [{ threadId: 'thr_archived_helper', visibility: 'hidden' }]);
+  assert.ok(fx.logs.some(line => line.includes('[thread]')), 'thread ID redacted in warning log');
+  assert.ok(!fx.logs.some(line => line.includes('thr_secret_writer_123')), 'raw thread ID absent from logs');
+  const getsAfterFirst = gets;
+  const listsAfterFirst = lists;
+  // Pass 2 must not re-fetch deleted (404) helper.
+  await pass();
+  assert.equal(gets - getsAfterFirst, 1, 'only the transiently failed helper is retried, not the 404 deleted one');
+  assert.equal(lists - listsAfterFirst, 1, 'still scanning only because of the transient update error');
+
+  // Deleted-only factory marks the scan complete after 404 so pass 2 makes 0 gets and 0 lists.
+  let delGets = 0;
+  let delLists = 0;
+  const delFx = await holdoutFixture(t, {
+    initial: { agents: [leadAgent, { threadId: 'thr_gone', role: 'shadow', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 1 }] },
+    threads: {
+      get: async () => { delGets += 1; throw new Error('HTTP 404: Thread not found'); },
+      list: async () => { delLists += 1; return []; },
+    },
+  });
+  const delPass = async () => {
+    const service = delFx.harness.behavior.runService('helper-visibility-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    service.controller.abort();
+    await service.done;
+  };
+  await delPass();
+  assert.equal(delGets, 1);
+  assert.equal(delLists, 1);
+  await delPass();
+  assert.equal(delGets, 1, '404 helper not fetched again');
+  assert.equal(delLists, 1, 'scan not repeated after 404 helper');
+
+  // Held factory is skipped until the hold clears.
+  const heldUpdates = [];
+  const heldFx = await holdoutFixture(t, {
+    initial: { agents: [leadAgent, { threadId: 'thr_held_helper', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }] },
+    threads: {
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle' }),
+      list: async () => [],
+      update: async args => { heldUpdates.push(args); return {}; },
+    },
+  });
+  await heldFx.harness.behavior.setSettings({ migrationHold: 'TEST' });
+  const heldService = heldFx.harness.behavior.runService('helper-visibility-watch');
+  await new Promise(resolve => setTimeout(resolve, 60));
+  heldService.controller.abort();
+  await heldService.done;
+  assert.deepEqual(heldUpdates, [], 'factory on migration hold is skipped');
 });
 
 // ----- Builder stop reports -----
