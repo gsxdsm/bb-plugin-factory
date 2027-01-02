@@ -1768,6 +1768,7 @@ const presetPreviewSchema = z.object({
     changed: z.boolean(),
     ticked: z.boolean(),
     reviewer: z.boolean(),
+    listChoices: z.array(z.string()).optional(),
   })),
   /** The roster check's warnings for the roster as proposed, default ticks applied. */
   warnings: z.array(z.object({ id: z.string(), title: z.string(), detail: z.string() })),
@@ -2777,16 +2778,28 @@ export default async function plugin(bb: BbPluginApi) {
     return { providers, models };
   }
   async function presetPreview(preset: RosterPreset, catalog?: RosterCatalog): Promise<PresetPreview> {
-    const agents = await readAgents();
+    const [agents, defaults] = await Promise.all([readAgents(), settingsService.effectiveDefaults()]);
     catalog ??= await rosterCatalog();
     const seats = computePreset(preset, agents.roles, catalog);
     const proposed = { ...agents.roles };
     for (const seat of seats) if (seat.ticked) proposed[seat.key as AgentKey] = seat.proposed;
-    const shadowOn = (await settings.get()).shadowMode !== "off";
+    const shadowOn = defaults.scalars.shadowMode !== "off";
     return {
       preset,
       label: ROSTER_PRESET_LABELS[preset],
-      seats: seats.map((seat) => ({ ...seat, key: seat.key as AgentKey, label: AGENT_LABELS[seat.key as AgentKey] })),
+      seats: seats.map((seat) => {
+        const key = seat.key as AgentKey;
+        const explicit = defaults.roles[key]?.explicitEntries ?? [];
+        const listChoices = explicit
+          .filter((entry) => entry.model !== undefined && entry.model !== seat.proposed.model)
+          .map((entry) => `${entry.provider}/${entry.model}${entry.reasoningLevel ? ` · ${entry.reasoningLevel}` : ""}${entry.quotaSource ? ` (quota: ${entry.quotaSource})` : ""}`);
+        return {
+          ...seat,
+          key,
+          label: AGENT_LABELS[key],
+          ...(listChoices.length === 0 ? {} : { listChoices }),
+        };
+      }),
       warnings: rosterWarnings(proposed, catalog.providers, { shadowOn }),
       roster: agents.roles,
       providers: [...catalog.providers],
@@ -8800,19 +8813,13 @@ ${findings}`;
     agents_preset_preview: async ({ preset }) => presetPreview(preset),
     agents_preset_apply: async ({ preset, seats, confirm }, ctx) => {
       const result = await pageAction(ctx, "Only the plugin settings page can apply a preset.", async () => {
-        const snap = await settingsService.read({ kind: "defaults" });
-        const outcome = await settingsService.apply(
-          snap,
+        const outcome = await runSettingChange(
+          { kind: "defaults" },
           { kind: "preset", preset, seats: seats.map(({ key, proposed }) => ({ key: key as AgentKey, proposed })) },
           { kind: "page" },
           confirm,
         );
-        if (outcome.kind === "preview" && outcome.challenge) return { applied: [] as string[], challenge: outcome.challenge };
-        if (outcome.kind === "invalid") {
-          const first = outcome.errors[0];
-          throw new PluginCliError(first?.message ?? "Invalid preset change.", { code: first?.code ?? "invalid_setting" });
-        }
-        if (outcome.kind === "conflict") throw new PluginCliError("Settings changed while saving; reload and try again.", { code: "settings_conflict" });
+        if (outcome.challenge) return { applied: [] as string[], challenge: outcome.challenge };
         return { applied: (outcome.impact.presetProposals ?? []).filter((seat) => seat.changed).map((seat) => seat.key), challenge: undefined };
       }, ({ applied }) => applied.length === 0 ? null : {
         title: "Factory agents changed",
@@ -8828,15 +8835,7 @@ ${findings}`;
         const change: SettingsChange = input.kind === "exec"
           ? { kind: "set", key: input.key, value: input.exec }
           : { kind: "set", key: "shadow", value: { ...(await readAgents()).roles.shadow, shadowCustomModel: input.model } };
-        const snap = await settingsService.read({ kind: "defaults" });
-        const outcome = await settingsService.apply(snap, change, { kind: "page" }, input.confirm);
-        if (outcome.kind === "preview" && outcome.challenge) return outcome.challenge;
-        if (outcome.kind === "invalid") {
-          const first = outcome.errors[0];
-          throw new PluginCliError(first?.message ?? "Invalid agent setting.", { code: first?.code ?? "invalid_setting" });
-        }
-        if (outcome.kind === "conflict") throw new PluginCliError("Settings changed while saving; reload and try again.", { code: "settings_conflict" });
-        return undefined;
+        return (await runSettingChange({ kind: "defaults" }, change, { kind: "page" }, input.confirm)).challenge;
       }, (pending) => pending !== undefined ? null : {
         title: "Factory agents changed",
         body: input.kind === "exec"
@@ -8849,7 +8848,7 @@ ${findings}`;
     },
   });
 
-  async function applySettingChange(
+  async function runSettingChange(
     scope: SettingsScope,
     change: SettingsChange,
     caller: SettingsCaller,
@@ -8868,13 +8867,25 @@ ${findings}`;
     if (outcome.kind === "conflict") {
       throw new PluginCliError("Settings changed while saving; reload and try again.", { code: "settings_conflict" });
     }
-    if (outcome.kind === "preview" && outcome.challenge) {
-      throw new PluginCliError(outcome.challenge.reasons.join(" "), {
+    return outcome.kind === "preview"
+      ? { impact: outcome.impact, challenge: outcome.challenge }
+      : { impact: outcome.impact, challenge: undefined };
+  }
+  async function applySettingChange(
+    scope: SettingsScope,
+    change: SettingsChange,
+    caller: SettingsCaller,
+    confirm?: string,
+    options?: { catalog?: RosterCatalog },
+  ) {
+    const result = await runSettingChange(scope, change, caller, confirm, options);
+    if (result.challenge) {
+      throw new PluginCliError(result.challenge.reasons.join(" "), {
         code: "settings_confirm_required",
-        hint: `${outcome.challenge.suggestions.join(" ")} To confirm, re-run with --confirm ${outcome.challenge.token}.`.trim(),
+        hint: `${result.challenge.suggestions.join(" ")} To confirm, re-run with --confirm ${result.challenge.token}.`.trim(),
       });
     }
-    return outcome;
+    return result;
   }
   const FACTORY_OPTION_SETTING_KEY: Record<FactoryOptionChange["kind"], string> = {
     tracks: "tracksEnabled",
@@ -9014,9 +9025,16 @@ ${findings}`;
             if (!input.options.apply) {
               if (input.options.json) return { exitCode: 0, stdout: JSON.stringify(preview) };
               const show = showExec;
-              const lines = [`${preview.label} preset. Ticked seats change with --apply; reviewer seats only when you name them with --seats.`, ""];
+              const lines = [
+                `${preview.label} preset. Ticked seats change with --apply; reviewer seats only when you name them with --seats.`,
+                "When quota policy is off, each role choice below is used. When routing is enabled, another model or effort from the saved list can be used instead.",
+                "",
+              ];
               for (const seat of preview.seats) {
-                lines.push(`${seat.changed ? (seat.ticked ? "[x]" : "[ ]") : "   "} ${seat.label}: ${seat.changed ? `${show(seat.current)} → ${show(seat.proposed)}` : `no change (${show(seat.current)})`}`);
+                lines.push(`${seat.changed ? (seat.ticked ? "[x]" : "[ ]") : "   "} ${seat.label} — Role choice: ${seat.changed ? `${show(seat.current)} → ${show(seat.proposed)}` : `no change (${show(seat.current)})`}`);
+                if (seat.listChoices?.length) {
+                  lines.push(`      List choice (routing only, not guaranteed): ${seat.listChoices.join(", ")}.`);
+                }
                 lines.push(`      ${seat.why.join(". ")}.`);
               }
               for (const warning of preview.warnings) lines.push("", `Warning: ${warning.title}. ${warning.detail}`);

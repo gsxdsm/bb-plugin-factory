@@ -3028,6 +3028,9 @@ function PresetPicker({ onApplied }: { onApplied: (view: AgentsView) => void }) 
       {preview === null ? null : (
         <>
           {refreshed ? <p className="text-xs text-muted-foreground">The roster changed, so this preview was updated.</p> : null}
+          <p className="text-xs text-muted-foreground">
+            When quota policy is off, each role choice below is used. When routing is enabled, another model or effort from the saved list can be used instead.
+          </p>
           <ul className="divide-y divide-border text-xs">
             {preview.seats.map((seat) => (
               <li key={seat.key} className="flex items-start gap-2 py-1.5">
@@ -3039,7 +3042,10 @@ function PresetPicker({ onApplied }: { onApplied: (view: AgentsView) => void }) 
                 />
                 <div className="min-w-0">
                   <div className="font-medium">{seat.label}{seat.reviewer ? " (reviewer: your choice)" : ""}</div>
-                  <div className="text-muted-foreground">{seat.changed ? `${showExec(seat.current)} → ${showExec(seat.proposed)}` : `No change: ${showExec(seat.current)}`}</div>
+                  <div className="text-muted-foreground">Role choice: {seat.changed ? `${showExec(seat.current)} → ${showExec(seat.proposed)}` : `No change (${showExec(seat.current)})`}</div>
+                  {seat.listChoices?.length ? (
+                    <div className="text-muted-foreground">List choice (routing only, not guaranteed): {seat.listChoices.join(", ")}</div>
+                  ) : null}
                   <div className="text-muted-foreground">{seat.why.join(". ")}.</div>
                 </div>
               </li>

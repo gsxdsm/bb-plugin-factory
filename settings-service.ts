@@ -614,20 +614,20 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         const key = seat.key as AgentKey;
         changedKeys.add(key);
         const currentRole = currentSnapshot.resolved.roles[key];
-        let nextExec: Exec = seat.proposed;
+        const nextExec: Exec = seat.proposed;
         let nextEntries: ChainEntry[] | null = currentRole.explicitEntries;
         if (currentRole.explicitEntries !== null) {
           // Promote via applyChainWithRoster so bound models on retained entries are preserved and deduped.
+          // When the preset keeps the same provider with no specific model, keep the existing list order intact.
           const promoted = seat.proposed.model !== null
             ? { provider: seat.proposed.providerId, model: seat.proposed.model, ...(seat.proposed.reasoningLevel !== null ? { reasoningLevel: seat.proposed.reasoningLevel } : {}) }
             : seat.proposed.providerId;
-          const applied = applyChainWithRoster(key, currentRole.exec, currentRole.shadowCustomModel, currentRole.explicitEntries, [promoted, ...currentRole.explicitEntries]);
+          const keepOrder = seat.proposed.model === null && currentRole.explicitEntries.some((entry) => entry.provider === seat.proposed.providerId);
+          const wireExisting = toWireChainEntries(currentRole.explicitEntries);
+          const applied = applyChainWithRoster(key, currentRole.exec, currentRole.shadowCustomModel, currentRole.explicitEntries, keepOrder ? wireExisting : [promoted, ...wireExisting]);
           if (!applied.ok) return { ok: false, errors: [{ field: key, code: "chain_too_long", message: `${AGENT_LABELS[key]}: ${applied.error}` }] };
           nextEntries = applied.entries;
           displacedChoices.push(...applied.displaced);
-          if (applied.exec.model !== null && seat.proposed.model === null && applied.exec.providerId === seat.proposed.providerId) {
-            nextExec = { providerId: applied.exec.providerId, model: applied.exec.model, reasoningLevel: seat.proposed.reasoningLevel ?? applied.exec.reasoningLevel };
-          }
         }
         if (scope.kind === "defaults") {
           nextRoster.roles[key] = nextExec;

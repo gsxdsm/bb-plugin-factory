@@ -5610,9 +5610,9 @@ test('bb factory agents preset previews each seat with why, and only the person 
   const { harness, roles } = await presetFixture(t);
   const preview = await harness.behavior.runCli(['agents', 'preset', 'lower-cost']);
   assert.equal(preview.exitCode, 0, preview.stderr);
-  assert.match(preview.stdout, /\[x\] QA: claude-code · claude-sonnet-5-5 · high → claude-code · claude-sonnet-5-5 · low/);
-  assert.match(preview.stdout, /\n    Reviewer 1: no change \(claude-code · claude-opus-5-5 · high\)\n/);
-  assert.match((await harness.behavior.runCli(['agents', 'preset', 'max-depth'])).stdout, /\[ \] Reviewer 1: claude-code · claude-opus-5-5 · high → claude-code · claude-opus-5-5 · max/);
+  assert.match(preview.stdout, /\[x\] QA — Role choice: claude-code · claude-sonnet-5-5 · high → claude-code · claude-sonnet-5-5 · low/);
+  assert.match(preview.stdout, /\n    Reviewer 1 — Role choice: no change \(claude-code · claude-opus-5-5 · high\)\n/);
+  assert.match((await harness.behavior.runCli(['agents', 'preset', 'max-depth'])).stdout, /\[ \] Reviewer 1 — Role choice: claude-code · claude-opus-5-5 · high → claude-code · claude-opus-5-5 · max/);
   assert.match(preview.stdout, /Lowest reasoning level its model offers \(low\)/);
   assert.match((await harness.behavior.runCli(['agents', 'preset', 'cheap'])).stderr, /The preset is balanced, lower-cost, max-depth/);
   const agent = await harness.behavior.runCli(['agents', 'preset', 'lower-cost', '--apply'], { threadId: 'thr_lead' });
@@ -10038,3 +10038,54 @@ test('R3-start: startLead does not pin projectMode when it already matches the e
   const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
   assert.equal(stored.settingsOverrides?.values?.projectMode, undefined);
 });
+
+// ----- PR #7 round 4 regression tests -----
+
+for (const mode of ['off', 'balanced']) {
+  test(`R4-1 (${mode}): max-depth preset saves exact proposed role, spawns right model, and labels Role choice vs List choice`, async t => {
+    const chainEntry = { provider: 'claude-code', model: 'claude-sonnet-5-5', reasoningLevel: 'low', quotaSource: 'shared-claude' };
+    const { bb, harness, spawns } = await fixture(t, false, {}, routed({
+      settings: { quotaPolicy: mode, providerChains: JSON.stringify({ plan: [chainEntry], build: ['codex'], review1: ['claude-code'] }) },
+      extra: {
+        providers: {
+          list: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: true }],
+          models: async ({ providerId }) => ({
+            models: providerId === 'claude-code'
+              ? [
+                { id: 'claude-opus-5-5', model: 'claude-opus-5-5', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }, { reasoningEffort: 'max' }] },
+                { id: 'claude-sonnet-5-5', model: 'claude-sonnet-5-5', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+              ]
+              : [{ id: 'gpt-5-codex', model: 'gpt-5-codex', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }],
+          }),
+        },
+      },
+    }));
+    await bb.storage.kv.set('agents', {
+      roles: { plan: { providerId: 'claude-code', model: null, reasoningLevel: 'high' } },
+      shadowCustomModel: null,
+    });
+    const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+    const planSeat = preview.seats.find(s => s.key === 'plan');
+    assert.deepEqual(planSeat.proposed, { providerId: 'claude-code', model: null, reasoningLevel: 'max' });
+    assert.ok(planSeat.listChoices?.some(line => line.includes('claude-sonnet-5-5')), `expected listChoices on preview, got ${JSON.stringify(planSeat.listChoices)}`);
+
+    const cliPreview = await harness.behavior.runCli(['agents', 'preset', 'max-depth']);
+    assert.equal(cliPreview.exitCode, 0, cliPreview.stderr);
+    assert.match(cliPreview.stdout, /Role choice:/);
+    assert.match(cliPreview.stdout, /List choice.*claude-sonnet-5-5/);
+
+    await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'plan', proposed: planSeat.proposed }] });
+    const saved = await bb.storage.kv.get('agents');
+    assert.deepEqual(saved.roles.plan, { providerId: 'claude-code', model: null, reasoningLevel: 'max' });
+
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'plan', instructions: null });
+    assert.equal(spawns.length, 1);
+    if (mode === 'off') {
+      assert.equal(spawns[0].model, 'claude-opus-5-5');
+      assert.equal(spawns[0].reasoningLevel, 'max');
+    } else {
+      assert.equal(spawns[0].model, 'claude-sonnet-5-5');
+      assert.equal(spawns[0].reasoningLevel, 'low');
+    }
+  });
+}

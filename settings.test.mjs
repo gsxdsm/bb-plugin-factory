@@ -629,13 +629,13 @@ test('R2-7: editing one role preserves malformed and unknown entries for other r
   assert.equal(badRaw.providerChains, '{not-json');
 });
 
-test('R2-8: preset promotion preserves provider-bound model and avoids duplicate chain entries', async () => {
+test('R2-8: preset promotion preserves full provider-bound tuple and saves exact proposed role', async () => {
   const chains = JSON.stringify({
     build: ['claude-code'],
     review1: ['codex'],
-    plan: [{ provider: 'claude-code', model: 'claude-opus-4' }],
+    plan: [{ provider: 'claude-code', model: 'claude-opus-4', reasoningLevel: 'low', quotaSource: 'shared-pool' }],
   });
-  const { service, nativeRaw } = makeMemoryService({
+  const { service, nativeRaw, getRoster } = makeMemoryService({
     native: { quotaPolicy: 'balanced', providerChains: chains },
     factories: [makeFactory('APP')],
   });
@@ -647,10 +647,9 @@ test('R2-8: preset promotion preserves provider-bound model and avoids duplicate
     seats: [{ key: 'plan', proposed: { providerId: 'claude-code', model: null, reasoningLevel: 'high' } }],
   }, { kind: 'page' });
   assert.equal(res.kind, 'ok');
+  assert.deepEqual(getRoster().roles.plan, { providerId: 'claude-code', model: null, reasoningLevel: 'high' });
   const after = JSON.parse(nativeRaw.providerChains);
-  assert.equal(after.plan.length, 1);
-  assert.equal(after.plan[0].provider, 'claude-code');
-  assert.equal(after.plan[0].model, 'claude-opus-4');
+  assert.deepEqual(after.plan, [{ provider: 'claude-code', model: 'claude-opus-4', reasoningLevel: 'low', quotaSource: 'shared-pool' }]);
 });
 
 test('R2-9: unreadable provider or model catalog rejects role changes with catalog_unavailable', async () => {
@@ -889,4 +888,37 @@ test('R3-sec: archived project role edit still enforces authority when it drops 
   }, { kind: 'page' });
   assert.equal(byComparison.kind, 'invalid');
   assert.equal(byComparison.errors[0].code, 'terminal_only');
+});
+
+// ----- PR #7 round 4 regression tests -----
+
+test('R4-2: preset apply accepts plain and mixed saved lists in both off and balanced modes without altering exact proposal', async () => {
+  const cases = [
+    ['claude-code'],
+    ['claude-code', 'codex'],
+    [{ provider: 'claude-code', model: 'claude-opus-4' }, 'claude-code', 'codex'],
+    [{ provider: 'claude-code', model: 'claude-opus-4' }],
+  ];
+  for (const mode of ['off', 'balanced']) {
+    for (const savedList of cases) {
+      const { service, nativeRaw, getRoster } = makeMemoryService({
+        native: {
+          quotaPolicy: mode,
+          providerChains: JSON.stringify({ build: ['codex'], review1: ['claude-code'], security: savedList }),
+        },
+        factories: [makeFactory('APP')],
+      });
+      await service.initializeExistingFactories();
+      const snap = await service.read({ kind: 'defaults' });
+      const proposed = { providerId: 'claude-code', model: null, reasoningLevel: 'high' };
+      const res = await service.apply(snap, {
+        kind: 'preset',
+        preset: 'max-depth',
+        seats: [{ key: 'security', proposed }],
+      }, { kind: 'page' });
+      assert.equal(res.kind, 'ok', `mode=${mode} list=${JSON.stringify(savedList)} got ${JSON.stringify(res)}`);
+      assert.deepEqual(getRoster().roles.security, proposed, `mode=${mode} list=${JSON.stringify(savedList)} role must equal previewed proposal`);
+      assert.deepEqual(JSON.parse(nativeRaw.providerChains).security, savedList, `mode=${mode} list=${JSON.stringify(savedList)} list must stay intact`);
+    }
+  }
 });
