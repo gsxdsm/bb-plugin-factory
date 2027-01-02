@@ -174,6 +174,7 @@ import {
 
 const TASK_STATUSES = ["backlog", "todo", "in_progress", "in_review", "done", "canceled"] as const;
 type TaskStatus = (typeof TASK_STATUSES)[number];
+const TASK_PRIORITIES = ["urgent", "high", "medium", "low", "none"] as const;
 
 const taskSchema = z.object({
   id: z.string(),
@@ -182,7 +183,7 @@ const taskSchema = z.object({
   title: z.string(),
   description: z.string(),
   status: z.enum(TASK_STATUSES),
-  priority: z.enum(["urgent", "high", "medium", "low", "none"]),
+  priority: z.enum(TASK_PRIORITIES),
   position: z.number(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -2335,7 +2336,12 @@ export const rpcContract = defineRpcContract({
     output: z.object({ threadId: z.string() }),
   },
   task_create: {
-    input: z.object({ prefix: z.string(), title: z.string().trim().min(1).max(200) }),
+    input: z.object({
+      prefix: z.string(),
+      title: z.string().trim().min(1).max(200),
+      description: z.string().max(30_000).optional(),
+      priority: z.enum(TASK_PRIORITIES).optional(),
+    }).strict(),
     output: boardTaskSchema,
   },
   task_move: {
@@ -14136,12 +14142,18 @@ ${findings}`;
       });
     },
     settings_now: async ({ prefix, hostId }) => buildSettingsNowDto(prefix, hostId),
-    task_create: async ({ prefix, title }) => {
+    task_create: async ({ prefix, title, description, priority }) => {
       const factory = await findFactory(prefix);
       const task = unwrap(
         await tasksRpc(
           "createTask",
-          { projectId: factory.trackerProjectId, title, status: "backlog" },
+          {
+            projectId: factory.trackerProjectId,
+            title,
+            ...(description === undefined ? {} : { description }),
+            ...(priority === undefined ? {} : { priority }),
+            status: "backlog",
+          },
           taskResultSchema,
         ),
       );

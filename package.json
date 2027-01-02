@@ -3,7 +3,7 @@
   "version": "0.9.1",
   "type": "module",
   "scripts": {
-    "test:ui": "vitest run --environment jsdom SettingsPage.test.tsx"
+    "test:ui": "vitest run --environment jsdom SettingsPage.test.tsx NewTaskDialog.test.tsx"
   },
   "engines": {
     "bb": ">=0.47",

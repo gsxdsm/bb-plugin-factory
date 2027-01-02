@@ -31,6 +31,8 @@
     "settings-page-helpers.ts",
     "SettingsPage.tsx",
     "SettingsPage.test.tsx",
+    "NewTaskDialog.tsx",
+    "NewTaskDialog.test.tsx",
     "vitest.config.ts",
     "app.tsx",
     "components",

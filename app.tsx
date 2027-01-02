@@ -39,6 +39,7 @@ import type { RepoInspection } from "./host-contract";
 import { DESIGN_LENS_LABELS, ROLES, TRACKS, WORKER_ROLE_IDS, type AssignableRoleId, type ProjectMode, type Track } from "./roles";
 import { TOKEN_OUTCOME_LABELS, shareBarWidth, sharePercent } from "./token-profile";
 import { holdoutCounts, holdoutPassRate } from "./holdout-text";
+import { NewTaskDialog, QuickAdd } from "./NewTaskDialog";
 import { SettingsPage } from "./SettingsPage";
 import { buildSettingsSubPath, parseFactorySubPath } from "./settings-page-helpers";
 import { Button } from "@/components/ui/button";
@@ -952,6 +953,7 @@ function FactoryView({ prefix }: { prefix: string }) {
   const live = useLiveAgents(board?.agents ?? EMPTY_AGENTS, board?.liveThreads ?? EMPTY_LIVE_THREADS);
   const navigate = useBbNavigate();
   const [openTaskId, setOpenTaskId] = useState<string | null>(null);
+  const [showNewTask, setShowNewTask] = useState(false);
   const [showAlignment, setShowAlignment] = useState(false);
   const [showRuns, setShowRuns] = useState(false);
   const [showHealth, setShowHealth] = useState(false);
@@ -986,6 +988,10 @@ function FactoryView({ prefix }: { prefix: string }) {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Metrics tasks={board.tasks} live={live} />
           <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" onClick={() => setShowNewTask(true)}>
+              <Icon name="Plus" className="size-3.5" />
+              New task
+            </Button>
             <Button size="sm" variant="secondary" onClick={() => setShowHealth(true)}>
               Health
             </Button>
@@ -1025,6 +1031,13 @@ function FactoryView({ prefix }: { prefix: string }) {
         live={live.filter((entry) => openTask !== null && entry.agent.taskKey === openTask.key)}
         onMove={move}
         onClose={() => setOpenTaskId(null)}
+      />
+      <NewTaskDialog
+        open={showNewTask}
+        prefix={prefix}
+        projectName={board.factory.name}
+        onCreated={refreshAll}
+        onClose={() => setShowNewTask(false)}
       />
       <RunsDialog open={showRuns} prefix={prefix} onClose={() => setShowRuns(false)} />
       <HealthDialog open={showHealth} prefix={prefix} onClose={() => setShowHealth(false)} />
@@ -2230,36 +2243,6 @@ const TaskCard = memo(function TaskCard({
     </button>
   );
 });
-
-function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: () => void }) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [title, setTitle] = useState("");
-  const [pending, setPending] = useState(false);
-  const add = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const next = title.trim();
-    if (next === "" || pending) return;
-    setPending(true);
-    try {
-      await rpc.call("task_create", { prefix, title: next });
-      setTitle("");
-      onCreated();
-    } finally {
-      setPending(false);
-    }
-  };
-  return (
-    <form onSubmit={add}>
-      <Input
-        value={title}
-        onChange={(event) => setTitle(event.target.value)}
-        placeholder="+ Add a task"
-        aria-label="New task title"
-        className="h-8 text-xs"
-      />
-    </form>
-  );
-}
 
 // ---------- Task detail ----------
 
