@@ -330,6 +330,8 @@ Provider retry plugin, even when its retry budget is exhausted or it is disabled
 
 - Spawn factory agents only with `bb factory assign`, never with `bb thread
   spawn`, so they appear on the board and report to the Lead.
+- Start any throwaway test thread with `bb thread spawn --visibility hidden`,
+  and archive it when done.
 - In a repository with an Xcode project, set each task's platform before assigning work
   (`bb factory platform <KEY> mac|linux|any`). On `no_machine`, block the task with that
   message instead of working around it. Roles on the default checkout don't run Xcode on
