@@ -19,6 +19,7 @@ const { shareBarWidth, sharePercent } = await import('./token-profile.ts');
 const { leadCharter, leadPrompt, reReviewMessage, workerPrompt, workerReminder, designReviewPrompt, parseHoldoutScenarios, formatHoldoutScenarios, scenarioWriterPrompt, WORKER_ROLE_IDS, MERGE_CHOICES, mergeChoice } = await import('./roles.ts');
 const { holdoutCounts, holdoutPassRate } = await import('./holdout-text.ts');
 const { createFactoryStorage } = await import('./factory-storage.ts');
+const { QUOTA_POLICIES } = await import('./settings.ts');
 
 const failure = (category, httpStatusCode = null, attemptNumber = 1) =>
   makeTurnFailedEvent({ attemptNumber, errorInfo: { category, httpStatusCode } });
@@ -15582,21 +15583,44 @@ test('SF-4 PR 2 review: reservation survives concurrent newer snapshot, off wait
   assert.equal(rNull.spawns[1].environment.hostId, 'b', 'reservation must remain active while thread hostId is null');
 });
 
-test('SF-4 PR 2 review: all active quota policies balance by free slots when one machine quota is unreadable', async t => {
-  for (const policy of ['most_quota', 'exhausted', 'balanced', 'save_quota', 'critical_ops']) {
+// Every policy from the one list, so a new policy can't be left out. Policies named here prefer a machine
+// whose quota can be read; every other policy must place work by free slots alone.
+const PREFERS_READABLE_QUOTA = new Set(['most_quota']);
+const readableQuota = { codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } };
+for (const policy of QUOTA_POLICIES) {
+  for (const unreadable of ['a', 'b']) {
+    test(`quota policy ${policy}: picks the right machine when only ${unreadable}'s quota is unreadable`, async t => {
+      const pf = poolFixture({
+        settings: { quotaPolicy: policy, machinePool: 'a,b' },
+        limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+        running: makeRunning({ a: 9, b: 0 }),
+        usage: hostId => hostId === unreadable ? { codex: { status: 'error' } } : readableQuota,
+      });
+      const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
+      const expected = PREFERS_READABLE_QUOTA.has(policy) && unreadable === 'b' ? 'a' : 'b';
+      const now = await harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+      const nowBuild = now.roles.find(r => r.role === 'build');
+      assert.equal(nowBuild.outcome, 'start', `preview ${policy} unreadable=${unreadable}`);
+      assert.equal(nowBuild.hostId, expected, `preview host must match real start (${policy}, unreadable=${unreadable})`);
+      assert.equal(spawns.length, 0, 'settings_now must not spawn');
+      await assignBuild(harness);
+      assert.equal(spawns[0].environment.hostId, expected);
+    });
+  }
+  test(`quota policy ${policy}: names each machine whose provider is signed out`, async t => {
     const pf = poolFixture({
       settings: { quotaPolicy: policy, machinePool: 'a,b' },
-      limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
-      running: makeRunning({ a: 9, b: 0 }),
-      usage: (hostId) => hostId === 'a'
-        ? { codex: { status: 'error' } }
-        : { codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } },
+      providersByHost: { a: [], b: [] },
+      limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
     });
     const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
-    await assignBuild(harness);
-    assert.equal(spawns[0].environment.hostId, 'b', `${policy} must pick idle host b`);
-  }
-});
+    const now = await harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(now.roles.find(r => r.role === 'build').outcome, 'cannot_start');
+    await assert.rejects(assignBuild(harness), err =>
+      /Host A: chosen provider is not ready/.test(err.message) && /Host B: chosen provider is not ready/.test(err.message));
+    assert.equal(spawns.length, 0);
+  });
+}
 
 test('SF-4 PR 2 review: failed thread read refuses second Builder/Designer unless thread is gone', async t => {
   for (const role of ['build', 'design']) {
@@ -15668,8 +15692,8 @@ test('SF-4 PR 2 review: accurate load reasons, listRunning failure, any-work rea
   assert.match(fMixed.agents[0].machine.why, /fewest busy: 1 busy/);
   assert.doesNotMatch(fMixed.agents[0].machine.why, /most free/);
 
-  // For any work with machinePool and no ready provider under off, most_quota, or exhausted, per-machine reasons are preserved.
-  for (const policy of ['off', 'most_quota', 'exhausted']) {
+  // For any work with machinePool and mixed machine/provider failures across every policy, per-machine reasons are preserved.
+  for (const policy of QUOTA_POLICIES) {
     const noProv = poolFixture({
       settings: { quotaPolicy: policy, machinePool: 'a,b' },
       problems: { a: ['wrong_repo'] },
@@ -15686,20 +15710,6 @@ test('SF-4 PR 2 review: accurate load reasons, listRunning failure, any-work rea
       `${policy}: must include per-machine reasons`,
     );
   }
-  // When both machines pass machine_check but neither has a signed-in provider under most_quota.
-  const bothSignedOut = poolFixture({
-    settings: { quotaPolicy: 'most_quota', machinePool: 'a,b' },
-    providersByHost: { a: [], b: [] },
-    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
-  });
-  const rSignedOut = await fixture(t, false, {
-    agents: [],
-    taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
-  }, bothSignedOut.overrides);
-  await assert.rejects(
-    assignBuild(rSignedOut.harness),
-    (err) => /Host A: chosen provider is not ready/.test(err.message) && /Host B: chosen provider is not ready/.test(err.message),
-  );
 
   // Re-saving mac on a task already mac with a PR confirmed on a Mac must not seed a hold.
   let releaseCheck;
@@ -17105,4 +17115,170 @@ test('SF-13 PR 2 + SF-42 item 2: when-green-all in settings_read and tightening 
   assert.equal(mergeChoice(factories.get('INH')), 'when-green');
   assert.equal(mergeChoice(factories.get('STALE')), 'when-green');
   assert.equal(mergeChoice(factories.get('OVR')), 'when-green-all');
+});
+
+test('SF-13 PR 2 round 2: settings_now honors machine load/paused machines and never prints null machine', async t => {
+  // 1) Factory with platform: null must never print "requires a null machine at start".
+  const nullPlat = poolFixture({
+    settings: { quotaPolicy: 'off', machinePool: 'a,b' },
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+  });
+  const npFx = await fixture(t, false, { agents: [], platform: null }, nullPlat.overrides);
+  const npNow = await npFx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  for (const r of npNow.roles) {
+    assert.doesNotMatch(r.reason, /null machine/i, `${r.role} printed null machine: ${r.reason}`);
+  }
+
+  // 2) Machine load and paused machines across off, balanced, and most_quota.
+  for (const policy of ['off', 'balanced', 'most_quota']) {
+    const pausedA = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: 'a,b' },
+      limits: [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 4 }],
+      usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    });
+    const pAFx = await fixture(t, false, { agents: [] }, pausedA.overrides);
+    const pANow = await pAFx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(pANow.roles.find(r => r.role === 'build').outcome, 'start', policy);
+    assert.equal(pANow.roles.find(r => r.role === 'build').hostId, 'b', `${policy}: paused a must pick b`);
+    await assignBuild(pAFx.harness);
+    assert.equal(pAFx.spawns[0].environment.hostId, 'b', `${policy}: real start must match preview`);
+
+    const bothPaused = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: 'a,b' },
+      limits: [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 0 }],
+      usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    });
+    const bpFx = await fixture(t, false, { agents: [] }, bothPaused.overrides);
+    const bpNow = await bpFx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const bpBuild = bpNow.roles.find(r => r.role === 'build');
+    assert.equal(bpBuild.outcome, 'cannot_start', `${policy}: both paused must say cannot_start`);
+    assert.match(bpBuild.reason, /paused: its thread limit is 0/i, policy);
+
+    const fullA = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: 'a,b' },
+      limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 4 }],
+      running: makeRunning({ a: 1, b: 0 }),
+      usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    });
+    const fAFx = await fixture(t, false, { agents: [] }, fullA.overrides);
+    const fANow = await fAFx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(fANow.roles.find(r => r.role === 'build').hostId, 'b', `${policy}: full a must pick b`);
+  }
+});
+
+test('SF-13 PR 2 round 2 (Security-1, R1-1, R1-5, mergePolicy reset): rejects over-long/non-text shadowCustomModel, reports displaced model, omits unimplemented CLI commands, clears mergeLarge on reset', async t => {
+  const { harness } = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'balanced', providerChains: '{}', shadowMode: 'next', shadowPrs: 3 },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'listProjects') return { projects: [] };
+      if (method === 'createProject') return { project: { id: 'tracker_other', prefix: input.prefix, name: input.name, color: 'blue', nextTaskNumber: 1, linkedBbProjectId: input.linkedBbProjectId ?? null, folderId: null, createdAt: '' } };
+      if (method === 'listLabels') return { labels: [{ id: 'blocked_other', name: 'blocked', color: 'red', projectId: input.projectId }] };
+      if (method === 'createLabel') return { label: { id: 'blocked_other', name: input.name, color: input.color, projectId: input.projectId } };
+      return undefined;
+    },
+    providers: {
+      list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+      models: async () => ({
+        modelLoadError: null,
+        models: [
+          { id: 'gpt-5-max', model: 'gpt-5-max', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+          { id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+        ],
+      }),
+    },
+  });
+  // Add a second project OTHER so we verify it stays readable.
+  await harness.behavior.callRpc('factory_create', { bbProjectId: 'proj_other', prefix: 'OTHER', name: 'Other' });
+
+  const overlong = 'x'.repeat(201);
+  for (const scope of [{ kind: 'project', prefix: 'TEST' }, { kind: 'defaults' }]) {
+    for (const badCustom of [overlong, { nested: true }]) {
+      const snap = await harness.behavior.callRpc('settings_read', { scope });
+      const res = await harness.behavior.callRpc('settings_apply', {
+        scope,
+        revision: snap.revision,
+        change: {
+          kind: 'set',
+          key: 'shadow',
+          value: { providerId: 'codex', model: null, reasoningLevel: null, entries: ['codex'], explicitList: true, shadowCustomModel: badCustom },
+        },
+      }, { experimental_caller: { kind: 'client' } });
+      assert.equal(res.kind, 'invalid', `${scope.kind} must reject bad shadowCustomModel`);
+      assert.equal(res.errors[0].code, 'invalid_value');
+    }
+  }
+  // TEST, OTHER, Defaults, and `bb factory list` must all remain readable.
+  assert.ok(await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } }));
+  assert.ok(await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'OTHER' } }));
+  assert.ok(await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } }));
+  const listed = await harness.behavior.runCli(['list']);
+  assert.equal(listed.exitCode, 0, listed.stderr);
+
+  // R1-1: explicitList clearing a pinned model reports it in displacedChoices.
+  const dSnap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const pinRes = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: dSnap.revision,
+    change: {
+      kind: 'set',
+      key: 'build',
+      value: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high', entries: [{ provider: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' }, 'claude-code'], explicitList: true },
+    },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(pinRes.kind, 'ok');
+  const clearRes = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: pinRes.snapshot.revision,
+    change: { kind: 'set', key: 'build', value: { providerId: 'codex', model: null, reasoningLevel: null, entries: ['codex', 'claude-code'], explicitList: true } },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(clearRes.kind, 'ok');
+  assert.ok(clearRes.impact.displacedChoices.some(c => c.includes('codex/gpt-5-max')), `expected displaced model, got ${JSON.stringify(clearRes.impact.displacedChoices)}`);
+
+  // R1-5: refused shadowPrs change must NOT return non-existent `bb factory settings set`.
+  const refSnap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const refused = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: refSnap.revision,
+    change: { kind: 'set', key: 'shadowPrs', value: 1 },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(refused.kind, 'invalid');
+  assert.equal(refused.errors[0].code, 'terminal_only');
+  assert.equal(refused.errors[0].command, undefined, 'must not return unimplemented command');
+  assert.doesNotMatch(refused.errors[0].message, /bb factory settings set/);
+
+  // Security design note 1: resetting a project's mergePolicy clears mergeLarge even when default is when-green.
+  const { createSettingsService, FACTORY_DEFAULTS_KV } = await import('./settings-service.ts');
+  const { AGENT_KEYS } = await import('./roster.ts');
+  const fullRoles = Object.fromEntries(AGENT_KEYS.map(k => [k, { providerId: 'codex', model: null, reasoningLevel: null }]));
+  const kv = new Map([[FACTORY_DEFAULTS_KV, { mergePolicy: 'when-green' }]]);
+  const fMap = new Map([
+    ['P', { prefix: 'P', archivedAt: null, mergePolicy: 'when-green', mergeLarge: true, evidenceContract: true, tracksEnabled: true, designReviewEnabled: true, designFixChecksEnabled: false, holdoutsEnabled: true, riskSummaryEnabled: true, outcomesEnabled: true, visualProofEnabled: true, taskCleanupEnabled: true, projectMode: 'auto', settingsOverrides: { initialized: true, values: { mergePolicy: 'when-green' } } }],
+  ]);
+  const native = {
+    quotaPolicy: 'off', providerChains: '{}', machinePool: '', agentPermissions: 'auto',
+    prReviews: true, deepReviewLines: 500, rafterScans: false, mergeCards: true,
+    superviseAgents: true, nightlyChecks: true, leadCompactAtTokens: 0,
+    shadowMode: 'off', shadowBlocks: false, shadowPrs: 0,
+    migrationHold: '', migrationReview: '', allowFactoryStage: false,
+    rafterApiKey: '', rafterGithubToken: '',
+  };
+  const svc = createSettingsService({
+    pluginId: 'desvio-factory',
+    readNativeRaw: async () => native,
+    writeNative: async (p) => Object.assign(native, p),
+    readRoster: async () => ({ roles: fullRoles, presets: {} }),
+    writeRoster: async (r) => r,
+    readKv: async (k) => kv.get(k),
+    writeKv: async (k, v) => { kv.set(k, v); },
+    deleteKv: async (k) => { kv.delete(k); },
+    listFactories: async () => [...fMap.values()].map(f => ({ ...f })),
+    findFactory: async (p) => ({ ...fMap.get(p) }),
+    mutateFactory: async (p, fn) => { const cur = { ...fMap.get(p) }; fn(cur); fMap.set(p, cur); return cur; },
+    onFactoriesChanged: () => {},
+  });
+  await svc.initializeExistingFactories();
+  const pSnap = await svc.read({ kind: 'project', prefix: 'P' });
+  const resetRes = await svc.apply(pSnap, { kind: 'reset', key: 'mergePolicy' }, { kind: 'page' });
+  assert.equal(resetRes.kind, 'ok');
+  assert.equal(fMap.get('P').mergeLarge, false, 'resetting mergePolicy override must clear mergeLarge');
 });

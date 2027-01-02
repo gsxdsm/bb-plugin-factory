@@ -4,6 +4,7 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event";
 import "@testing-library/jest-dom/vitest";
 import {
+  buildEditorSeedEntries,
   buildSettingsSubPath,
   decomposeQuotaPolicy,
   describeQuotaPolicy,
@@ -809,5 +810,192 @@ describe("SettingsPage UI", () => {
     expect(screen.getByText("bb factory merge-policy SHOP when-green")).toBeInTheDocument();
     await user.click(screen.getByText("Show the command to let the Lead merge every green PR"));
     expect(screen.getByText("bb factory merge-policy SHOP when-green-all")).toBeInTheDocument();
+  });
+
+  it("R1-1/R2-1 & R1-2/R2-2 round-trip matrix: preserves pinned model and saved fallback list across quota policies", () => {
+    const policies = ["off", "most_quota", "exhausted", "balanced", "save_quota", "critical_ops"] as const;
+    const cases = [
+      {
+        name: "no saved list with pinned role model",
+        effective: { providerId: "codex", model: "gpt-5-max", reasoningLevel: "high", entries: null },
+        effectiveChain: (p: string) => (p === "off" ? ["codex"] : ["codex", "claude-code", "acp-cursor"]),
+        expectedFirst: { provider: "codex", model: "gpt-5-max", reasoningLevel: "high" },
+        expectedLen: (p: string) => (p === "off" ? 1 : 3),
+      },
+      {
+        name: "saved bare list with pinned role model",
+        effective: { providerId: "codex", model: "gpt-5-max", reasoningLevel: "high", entries: ["codex", "claude-code"] },
+        effectiveChain: () => ["codex", "claude-code"],
+        expectedFirst: { provider: "codex", model: "gpt-5-max", reasoningLevel: "high" },
+        expectedLen: () => 2,
+      },
+      {
+        name: "saved list with models",
+        effective: { providerId: "claude-code", model: "opus", reasoningLevel: "high", entries: [{ provider: "claude-code", model: "opus", reasoningLevel: "high" }, "codex"] },
+        effectiveChain: (p: string) => (p === "off" ? ["claude-code"] : [{ provider: "claude-code", model: "opus", reasoningLevel: "high" }, "codex"]),
+        expectedFirst: { provider: "claude-code", model: "opus", reasoningLevel: "high" },
+        expectedLen: () => 2,
+      },
+      {
+        name: "model saved on role itself with empty entries",
+        effective: { providerId: "claude-code", model: "sonnet", reasoningLevel: "low", entries: null },
+        effectiveChain: (p: string) => (p === "off" ? ["claude-code"] : ["claude-code", "codex"]),
+        expectedFirst: { provider: "claude-code", model: "sonnet", reasoningLevel: "low" },
+        expectedLen: (p: string) => (p === "off" ? 1 : 2),
+      },
+    ];
+    for (const policy of policies) {
+      for (const c of cases) {
+        const seeded = buildEditorSeedEntries(
+          { effective: c.effective, effectiveChain: c.effectiveChain(policy) },
+          policy,
+        );
+        expect(seeded.entries.length, `${policy} / ${c.name}`).toBe(c.expectedLen(policy));
+        expect(seeded.entries[0], `${policy} / ${c.name}`).toMatchObject(c.expectedFirst);
+        expect(seeded.legacyFirstMismatch).toBe(false);
+      }
+    }
+  });
+
+  it("R1-1/R2-1: removing fallback on a bare-list role keeps its pinned model and reasoning level", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot();
+    const buildRow = snap.rows.find((r) => r.key === "build")!;
+    buildRow.effective = { providerId: "codex", model: "gpt-5-max", reasoningLevel: "high", entries: null };
+    buildRow.effectiveChain = ["codex", "claude-code", "acp-cursor"];
+    buildRow.chainSource = "builtin";
+    snap.catalog.providers = [
+      { id: "codex", name: "Codex", available: true, signedOut: false, status: "ready", modelsStatus: "ok", models: [{ id: "gpt-5-max", model: "gpt-5-max", isDefault: false, defaultReasoningEffort: "high", efforts: ["medium", "high"] }], error: null },
+      { id: "claude-code", name: "Claude Code", available: true, signedOut: false, status: "ready", modelsStatus: "ok", models: [], error: null },
+      { id: "acp-cursor", name: "Cursor", available: true, signedOut: false, status: "ready", modelsStatus: "ok", models: [], error: null },
+    ];
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      return { kind: "ok", snapshot: snap, impact: { affectedProjects: [], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+    });
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="providers" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const buildCard = (await screen.findByText("Builder")).closest(".border-b") as HTMLElement;
+    await user.click(within(buildCard).getByRole("button", { name: "Edit" }));
+    await user.click(await screen.findByRole("button", { name: "Remove Cursor" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(rpcCallMock).toHaveBeenCalledWith("settings_apply", expect.objectContaining({
+        change: {
+          kind: "set",
+          key: "build",
+          value: expect.objectContaining({
+            providerId: "codex",
+            model: "gpt-5-max",
+            reasoningLevel: "high",
+            entries: [{ provider: "codex", model: "gpt-5-max", reasoningLevel: "high" }, "claude-code"],
+            explicitList: true,
+          }),
+        },
+      }));
+    });
+  });
+
+  it("R1-2/R2-2: under quotaPolicy off, changing only the model keeps the saved fallback list and marks it inactive", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot();
+    const quotaRow = snap.rows.find((r) => r.key === "quotaPolicy")!;
+    quotaRow.effective = "off";
+    const leadRow = snap.rows.find((r) => r.key === "lead")!;
+    leadRow.effective = {
+      providerId: "claude-code",
+      model: "opus",
+      reasoningLevel: "high",
+      entries: [{ provider: "claude-code", model: "opus", reasoningLevel: "high" }, "codex"],
+    };
+    leadRow.effectiveChain = ["claude-code"];
+    snap.catalog.providers = [
+      {
+        id: "claude-code", name: "Claude Code", available: true, signedOut: false, status: "ready", modelsStatus: "ok", error: null,
+        models: [
+          { id: "opus", model: "opus", isDefault: true, defaultReasoningEffort: "high", efforts: ["high"] },
+          { id: "sonnet", model: "sonnet", isDefault: false, defaultReasoningEffort: "medium", efforts: ["medium", "high"] },
+        ],
+      },
+      { id: "codex", name: "Codex", available: true, signedOut: false, status: "ready", modelsStatus: "ok", models: [], error: null },
+    ];
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      return { kind: "ok", snapshot: snap, impact: { affectedProjects: [], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+    });
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="providers" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const leadCard = (await screen.findByText("Lead")).closest(".border-b") as HTMLElement;
+    await user.click(within(leadCard).getByRole("button", { name: "Edit" }));
+    expect(await screen.findByText("Inactive while fallback is off")).toBeInTheDocument();
+    const modelSelect = screen.getByLabelText("Model for Claude Code");
+    await user.selectOptions(modelSelect, "sonnet");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(rpcCallMock).toHaveBeenCalledWith("settings_apply", expect.objectContaining({
+        change: {
+          kind: "set",
+          key: "lead",
+          value: expect.objectContaining({
+            providerId: "claude-code",
+            model: "sonnet",
+            entries: [expect.objectContaining({ provider: "claude-code", model: "sonnet" }), "codex"],
+            explicitList: true,
+          }),
+        },
+      }));
+    });
+  });
+
+  it("R2-5, R1 design notes & Security-1: Show the new default updates revision and list, Quota source is min-h-10, Custom model ID has maxLength=200", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ revision: "rev_old" });
+    const latest = makeSnapshot({ revision: "rev_new" });
+    const latestPlan = latest.rows.find((r) => r.key === "plan")!;
+    latestPlan.effective = { providerId: "claude-code", model: null, reasoningLevel: null, entries: null };
+    latestPlan.effectiveChain = ["claude-code", "codex"];
+    let applyCount = 0;
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_apply") {
+        applyCount += 1;
+        if (applyCount === 1) return { kind: "conflict", latest };
+        return { kind: "ok", snapshot: latest, impact: { affectedProjects: [], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+      }
+      return snap;
+    });
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="providers" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const planCard = (await screen.findByText("Planner")).closest(".border-b") as HTMLElement;
+    await user.click(within(planCard).getByRole("button", { name: "Edit" }));
+    await user.click(await screen.findByRole("button", { name: "Move Codex up" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(await screen.findByRole("button", { name: "Show the new default" }));
+    await user.click(screen.getByRole("button", { name: "Move Codex up" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      const calls = rpcCallMock.mock.calls.filter(([n]) => n === "settings_apply");
+      expect(calls[0]![1].revision).toBe("rev_old");
+      expect(calls[1]![1].revision).toBe("rev_new");
+    });
+
+    // Security-1 maxLength & Quota source min-h-10
+    cleanup();
+    const trialSnap = makeSnapshot();
+    const shRow = trialSnap.rows.find((r) => r.key === "shadow")!;
+    shRow.effective = { providerId: "claude-code", model: "opus", reasoningLevel: "high", entries: [{ provider: "claude-code", model: "opus", reasoningLevel: "high" }], shadowCustomModel: "" };
+    rpcCallMock.mockResolvedValue(trialSnap);
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="trial" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const shadowRow = (await screen.findByText("Trial reviewer model")).closest("div.flex") as HTMLElement;
+    await user.click(within(shadowRow).getByRole("button", { name: "Edit" }));
+    const customInput = await screen.findByPlaceholderText(/Overrides the ordinary model/);
+    expect(customInput).toHaveAttribute("maxlength", "200");
+    const quotaSelect = screen.getByLabelText("Quota source for Claude Code");
+    expect(quotaSelect.className).toContain("min-h-10");
   });
 });

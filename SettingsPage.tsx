@@ -31,6 +31,7 @@ import {
   SHADOW_MODE_LABELS,
   TRIAL_ROLES,
   auxiliaryFallbackHint,
+  buildEditorSeedEntries,
   countSectionOverrides,
   decomposeQuotaPolicy,
   describeQuotaPolicy,
@@ -1245,13 +1246,15 @@ function RoleEditDialog({
   const quotaPolicy = (getRow(snapshot, "quotaPolicy")?.effective as QuotaPolicy | undefined) ?? "off";
   const initialValue = row.effective as SettingsPageRoleValue;
   const openedRevisionRef = useRef(snapshot.revision);
-  const initialEntries = useMemo(
-    () => getEffectiveDisplayEntries(row, quotaPolicy),
+  const initialSeed = useMemo(
+    () => buildEditorSeedEntries(row, quotaPolicy),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
   const initialCustomModel = initialValue.shadowCustomModel ?? "";
-  const [entries, setEntries] = useState<NormalizedDisplayEntry[]>(initialEntries);
+  const [entries, setEntries] = useState<NormalizedDisplayEntry[]>(initialSeed.entries);
+  const [legacyFirstMismatch, setLegacyFirstMismatch] = useState(initialSeed.legacyFirstMismatch);
+  const [listModified, setListModified] = useState(false);
   const [customModel, setCustomModel] = useState<string>(initialCustomModel);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -1279,6 +1282,7 @@ function RoleEditDialog({
       return copy;
     });
     setDirty(true);
+    setListModified(true);
     setChallenge(null);
     setError(null);
     // Keep focus on the moved row; never focus a newly disabled button at an end of the list.
@@ -1294,6 +1298,7 @@ function RoleEditDialog({
   const removeEntry = (idx: number) => {
     setEntries((prev) => prev.filter((_, i) => i !== idx));
     setDirty(true);
+    setListModified(true);
     setChallenge(null);
     setError(null);
   };
@@ -1306,6 +1311,7 @@ function RoleEditDialog({
     if (!candidate) return;
     setEntries((prev) => [...prev, { provider: candidate.id, model: null, reasoningLevel: null, quotaSource: null }]);
     setDirty(true);
+    setListModified(true);
     setChallenge(null);
     setError(null);
   };
@@ -1313,12 +1319,16 @@ function RoleEditDialog({
   const updateEntry = (idx: number, patch: Partial<NormalizedDisplayEntry>) => {
     setEntries((prev) => prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
     setDirty(true);
+    if (idx > 0 || "quotaSource" in patch) setListModified(true);
     setChallenge(null);
     setError(null);
   };
 
   const buildRolePayload = (list: NormalizedDisplayEntry[]) => {
     const first = list[0]!;
+    const omitEntries = quotaPolicy === "off"
+      && !listModified
+      && (initialValue.entries === null || legacyFirstMismatch);
     const wireEntries = list.map((e) =>
       e.model !== null && e.model.trim() !== ""
         ? {
@@ -1333,8 +1343,7 @@ function RoleEditDialog({
       providerId: first.provider,
       model: first.model && first.model.trim() !== "" ? first.model.trim() : null,
       reasoningLevel: first.reasoningLevel ?? null,
-      entries: wireEntries,
-      explicitList: true,
+      ...(omitEntries ? {} : { entries: wireEntries, explicitList: true }),
       ...(role === "shadow"
         ? { shadowCustomModel: firstProviderChanged ? null : (customModel.trim() || null) }
         : {}),
@@ -1458,6 +1467,9 @@ function RoleEditDialog({
                               ))}
                             </select>
                           )}
+                          {quotaPolicy === "off" && idx > 0 ? (
+                            <p className="text-[11px] text-muted-foreground">Inactive while fallback is off</p>
+                          ) : null}
 
                           {!isUnknown && models.length > 0 ? (
                             <div className="grid gap-1.5 sm:grid-cols-2">
@@ -1503,7 +1515,7 @@ function RoleEditDialog({
                                 aria-label={`Quota source for ${pName}`}
                                 value={entry.quotaSource ?? ""}
                                 onChange={(e) => updateEntry(idx, { quotaSource: e.target.value || null })}
-                                className="min-h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                                className="min-h-10 rounded-md border border-input bg-background px-2 text-xs text-foreground"
                               >
                                 <option value="">Same as {pName}</option>
                                 {snapshot.catalog.providers.map((p) => (
@@ -1578,6 +1590,7 @@ function RoleEditDialog({
                 <span className="font-medium">Custom model ID (optional)</span>
                 <Input
                   value={customModel}
+                  maxLength={200}
                   onChange={(e) => { setCustomModel(e.target.value); setDirty(true); }}
                   placeholder="Overrides the ordinary model for the trial reviewer only"
                   disabled={saving || firstProviderChanged}
@@ -1611,9 +1624,19 @@ function RoleEditDialog({
                 variant="outline"
                 className="min-h-10"
                 onClick={() => {
-                  const latestRow = getRow(conflictLatest, role)?.effective as SettingsPageRoleValue | undefined;
-                  if (latestRow) setEntries(normalizeRoleEntries(latestRow));
+                  const latestRow = getRow(conflictLatest, role);
+                  const latestQuotaPolicy = (getRow(conflictLatest, "quotaPolicy")?.effective as QuotaPolicy | undefined) ?? quotaPolicy;
+                  if (latestRow) {
+                    const seeded = buildEditorSeedEntries(latestRow, latestQuotaPolicy);
+                    setEntries(seeded.entries);
+                    setLegacyFirstMismatch(seeded.legacyFirstMismatch);
+                    setCustomModel((latestRow.effective as SettingsPageRoleValue).shadowCustomModel ?? "");
+                  }
+                  openedRevisionRef.current = conflictLatest.revision;
+                  setDirty(false);
+                  setListModified(false);
                   setConflictLatest(null);
+                  setChallenge(null);
                   setError(null);
                 }}
               >

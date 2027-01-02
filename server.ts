@@ -23,6 +23,7 @@ import {
 } from "./quota";
 import {
   DEFAULT_PROVIDERS,
+  QUOTA_POLICIES,
   builderReview1Overlap,
   createProviderChainsSettingSchema,
   factorySettingsOverridesSchema,
@@ -2542,7 +2543,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     quotaPolicy: {
       type: "select", label: "Provider chain policy",
-      options: ["off", "most_quota", "exhausted", "balanced", "save_quota", "critical_ops"], default: "off",
+      options: [...QUOTA_POLICIES], default: "off",
       description: "Opt in to cross-provider routing and workspace/history handoffs. See README for chains and quota thresholds.",
     },
     providerChains: {
@@ -4713,6 +4714,7 @@ export default async function plugin(bb: BbPluginApi) {
     listFactories,
     findFactory,
     mutateFactory,
+    validateFactory: (record) => { factorySchema.parse(record); },
     onFactoriesChanged: (prefixes, reason) => {
       for (const prefix of prefixes) {
         const cached = indexedFactories.get(prefix);
@@ -11733,8 +11735,12 @@ ${findings}`;
       });
     }
     const cursorStart = cursors.get(factory.bbProjectId) ?? 0;
+    const poolLoadSnapshot = pool.length > 0 && candidateHostIds.length > 0
+      ? await machineLoad(candidateHostIds)
+      : null;
     const emptySkip = new Set<string>();
     const builderPrimary = eff.roles.build.effectiveChain[0]?.provider ?? null;
+    const needsPlatform = factory.platform !== null && factory.platform !== "any";
 
     const PREVIEW_ROLES: AgentKey[] = [
       "lead", "plan", "explore", "build", "qa", "design", "review1", "review2", "security", "shadow", "designreview", "scenarios", "comparison", "risk",
@@ -11745,14 +11751,15 @@ ${findings}`;
       const isOwnWorktree = (role as string) in ROLES && ROLES[role as RoleId].environment === "own-worktree";
       const roleUsesPool = isOwnWorktree && pool.length > 0;
       const roleIds = roleUsesPool ? candidateHostIds : projectHostIds;
+      const roleLoadSnapshot = roleUsesPool ? poolLoadSnapshot : null;
       const isDirectAux = (role === "designreview" || role === "scenarios" || role === "comparison") && !effRole.routesViaChain;
       const chain = effRole.effectiveChain;
       const taskNotes: string[] = [];
       if (role === "review1" && quotaPolicy !== "off" && builderPrimary !== null && chain.some((entry) => entry.provider === builderPrimary)) {
         taskNotes.push("On a task, Reviewer 1 skips the provider that built it");
       }
-      if (isOwnWorktree && (roleUsesPool || factory.platform !== "any")) {
-        taskNotes.push(factory.platform !== "any" ? `requires a ${factory.platform} machine at start` : "machine checks run at start");
+      if (isOwnWorktree && (roleUsesPool || needsPlatform)) {
+        taskNotes.push(needsPlatform ? `requires a ${factory.platform} machine at start` : "machine checks run at start");
       }
       const appendNotes = (text: string) => {
         if (taskNotes.length === 0) return text;
@@ -11875,14 +11882,34 @@ ${findings}`;
         const offPick = selectOffHostCandidate({
           ids: roleIds,
           readyHostIds,
-          loadSnapshot: null,
+          loadSnapshot: roleLoadSnapshot,
           cursorStart,
           hostNames,
         });
+        if (offPick.allPaused) {
+          return {
+            role,
+            label,
+            outcome: "cannot_start",
+            providerId: null,
+            providerName: null,
+            model: null,
+            reasoningLevel: null,
+            hostId: null,
+            hostName: null,
+            quotaSource: null,
+            reason: offPick.pausedReasons.map((m) => `${m.name}: ${m.reason}`).join("; ") + ".",
+            remedy: "Raise the thread limit on a pool machine or pick another machine.",
+            ageMs: null,
+          };
+        }
         const chosenHost = offPick.selectedHost ?? roleIds[0]!;
         const st = stateByHost.get(chosenHost)?.get(entry.provider);
         const pName = safeProviderLabel(entry.provider, st?.displayName);
         if (offPick.selectedHost === undefined) {
+          const pausedText = offPick.pausedReasons.length > 0
+            ? `; ${offPick.pausedReasons.map((m) => `${m.name}: ${m.reason}`).join("; ")}`
+            : "";
           return {
             role,
             label,
@@ -11894,17 +11921,18 @@ ${findings}`;
             hostId: chosenHost,
             hostName: hostNames.get(chosenHost) ?? chosenHost,
             quotaSource: null,
-            reason: !st
-              ? `${pName} is not available on ${roleIds.map((id) => hostNames.get(id) ?? id).join(", ")}.`
+            reason: (!st
+              ? `${pName} is not available on ${roleIds.map((id) => hostNames.get(id) ?? id).join(", ")}`
               : st.status === "unauthenticated" || st.status === "expired"
-                ? `${pName} is signed out on ${roleIds.map((id) => hostNames.get(id) ?? id).join(", ")}.`
-                : `${pName} is ${st.status} on ${roleIds.map((id) => hostNames.get(id) ?? id).join(", ")}.`,
+                ? `${pName} is signed out on ${roleIds.map((id) => hostNames.get(id) ?? id).join(", ")}`
+                : `${pName} is ${st.status} on ${roleIds.map((id) => hostNames.get(id) ?? id).join(", ")}`) + `${pausedText}.`,
             remedy: st?.status === "unauthenticated" || st?.status === "expired"
               ? `Sign in to ${pName} or pick another provider.`
               : `Install ${pName} or pick another provider.`,
             ageMs: null,
           };
         }
+        const offLoadNote = offPick.loadStats !== null ? `; ${formatLoadReason(offPick.loadStats, offPick.loadMode)}` : "";
         return {
           role,
           label,
@@ -11916,7 +11944,7 @@ ${findings}`;
           hostId: offPick.selectedHost,
           hostName: hostNames.get(offPick.selectedHost) ?? offPick.selectedHost,
           quotaSource: null,
-          reason: appendNotes("First choice (fallback is off)."),
+          reason: appendNotes(`First choice (fallback is off)${offLoadNote}.`),
           remedy: null,
           ageMs: null,
         };
@@ -11943,14 +11971,32 @@ ${findings}`;
       const pick = selectRouteCandidate({
         ids: roleIds,
         eligibleByHost: evaluated.eligibleByHost,
-        loadSnapshot: null,
+        loadSnapshot: roleLoadSnapshot,
         quotaPolicy,
         cursorStart,
         hostNames,
       });
+      if (pick.allPaused) {
+        return {
+          role,
+          label,
+          outcome: "cannot_start",
+          providerId: null,
+          providerName: null,
+          model: null,
+          reasoningLevel: null,
+          hostId: null,
+          hostName: null,
+          quotaSource: null,
+          reason: pick.pausedReasons.map((m) => `${m.name}: ${m.reason}`).join("; ") + ".",
+          remedy: "Raise the thread limit on a pool machine or pick another machine.",
+          ageMs: null,
+        };
+      }
       const winner = pick.selected;
       if (!winner) {
-        const uniqueSkipped = [...new Set(evaluated.skippedNotes)];
+        const pausedNotes = pick.pausedReasons.map((m) => `${m.name}: ${m.reason}`);
+        const uniqueSkipped = [...new Set([...pausedNotes, ...evaluated.skippedNotes])];
         return {
           role,
           label,
@@ -11975,6 +12021,8 @@ ${findings}`;
       const quotaNote = winner.state === "unknown"
         ? (quotaPolicy === "most_quota" ? "unknown quota (comes last)" : "unknown quota (treated as having enough)")
         : (winner.remainingPercent !== null ? `${winner.remainingPercent}% left` : "");
+      const loadNote = pick.selectedLoad !== null ? formatLoadReason(pick.selectedLoad, pick.loadMode) : "";
+      const detailParts = [quotaNote, loadNote].filter(Boolean).join("; ");
       return {
         role,
         label,
@@ -11986,7 +12034,7 @@ ${findings}`;
         hostId: winner.hostId,
         hostName: hostNames.get(winner.hostId) ?? winner.hostId,
         quotaSource: winner.quotaSource !== winner.entry.provider ? winner.quotaSource : null,
-        reason: appendNotes(quotaNote ? `${baseWhy}; ${quotaNote}.` : `${baseWhy}.`),
+        reason: appendNotes(detailParts ? `${baseWhy}; ${detailParts}.` : `${baseWhy}.`),
         remedy: null,
         ageMs: winAge,
       };
@@ -12191,7 +12239,7 @@ ${findings}`;
               if (change.key === "outcomesEnabled") outcomeChecks.delete(p);
             }
           }
-          if (change.kind !== "preset" && change.key === "mergePolicy" && (change.kind === "reset" ? outcome.snapshot.resolved.scalars.mergePolicy === "person" : change.value === "person")) {
+          if (change.kind !== "preset" && change.key === "mergePolicy" && (change.kind === "reset" || change.value === "person")) {
             for (const p of prefixes) {
               await mutateFactory(p, (current) => {
                 current.mergeLarge = false;

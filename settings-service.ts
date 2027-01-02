@@ -112,6 +112,7 @@ export type SettingsServiceDeps<TFactory extends FactorySettingsInput = FactoryS
   listFactories: () => Promise<TFactory[]>;
   findFactory: (prefix: string) => Promise<TFactory>;
   mutateFactory: <R>(prefix: string, change: (factory: TFactory) => R) => Promise<R>;
+  validateFactory?: (factory: TFactory) => void;
   onFactoriesChanged: (prefixes: string[], reason: string) => void;
   onNativeChanged?: (changedKeys: string[]) => void;
   listProviders?: () => Promise<ReadonlyArray<{ id: string; available: boolean }> | null>;
@@ -250,9 +251,18 @@ function deriveRoleUpdate(
       preserveBareShorthand === undefined ? undefined : { preserveBareShorthand },
     );
     if (!applied.ok) return { ok: false, code: "invalid_chain", message: applied.error };
-    const shadowCustomModel = role === "shadow" && "shadowCustomModel" in val && typeof val.shadowCustomModel !== "undefined"
-      ? (val.shadowCustomModel === null ? null : String(val.shadowCustomModel).trim() || null)
-      : applied.shadowCustomModel;
+    let shadowCustomModel = applied.shadowCustomModel;
+    if (role === "shadow" && "shadowCustomModel" in val && typeof val.shadowCustomModel !== "undefined") {
+      if (val.shadowCustomModel !== null && typeof val.shadowCustomModel !== "string") {
+        return { ok: false, code: "invalid_value", message: "Custom model ID must be text or null." };
+      }
+      const trimmed = val.shadowCustomModel === null ? null : val.shadowCustomModel.trim() || null;
+      const checkedCustom = roleValueSchema.shape.shadowCustomModel.safeParse(trimmed);
+      if (!checkedCustom.success) {
+        return { ok: false, code: "invalid_value", message: checkedCustom.error.issues[0]?.message ?? "Custom model ID is invalid (max 200 characters)." };
+      }
+      shadowCustomModel = checkedCustom.data ?? null;
+    }
     return { ok: true, exec: applied.exec, entries: applied.entries, entriesChanged: true, shadowCustomModel, displaced: applied.displaced };
   }
   const parsed = roleValueSchema.safeParse({
@@ -579,7 +589,10 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       const afterF = afterState.projectPrefix === f.prefix && afterState.projectOverrides !== undefined ? { ...f, settingsOverrides: afterState.projectOverrides } : f;
       const after = resolveEffectiveSettings({ native: afterState.native, factoryDefaults: afterState.factoryDefaults, roster: afterState.roster, factory: afterF, legacyPaused: afterState.clearLegacyPause && afterState.projectPrefix === f.prefix ? false : legacyPaused });
       const check = checkAllEffectiveTransitions({ caller, before, after, scope: { kind: "project", prefix: f.prefix } });
-      if (!check.allowed) return { ok: false, error: { field: check.key, code: "terminal_only", message: `${f.prefix}: ${check.reason}`, command: check.command } };
+      if (!check.allowed) {
+        const noCmd = check.command === "" ? " No terminal command exists for this setting yet." : "";
+        return { ok: false, error: { field: check.key, code: "terminal_only", message: `${f.prefix}: ${check.reason}${noCmd}`, ...(check.command ? { command: check.command } : {}) } };
+      }
       for (const r of check.confirmReasons) if (!confirmReasons.includes(r)) confirmReasons.push(r);
     }
     return { ok: true, confirmReasons };
@@ -706,7 +719,10 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       if (scope.kind === "project") return { ok: false, errors: [{ field: key, code: "not_project_overridable", message: "Migration settings apply to the installation, not individual projects." }] };
       if (change.kind !== "set") return { ok: false, errors: [{ field: key, code: "cannot_reset_default", message: "Migration settings cannot be reset." }] };
       const auth = checkTransitionAuthority({ caller, key, prev: state.native[key], next: change.value, scope });
-      if (!auth.allowed) return { ok: false, errors: [{ field: key, code: "terminal_only", message: auth.reason, command: auth.command }] };
+      if (!auth.allowed) {
+        const noCmd = auth.command === "" ? " No terminal command exists for this setting yet." : "";
+        return { ok: false, errors: [{ field: key, code: "terminal_only", message: `${auth.reason}${noCmd}`, ...(auth.command ? { command: auth.command } : {}) }] };
+      }
       const parsed = SETTINGS_REGISTRY[key].codec.safeParse(change.value);
       if (!parsed.success) return { ok: false, errors: [{ field: key, code: "invalid_value", message: parsed.error.issues[0]?.message ?? "Invalid value." }] };
       return { ok: true, impact: { affectedProjects: [], unchangedProjects: activeFactories.map((f) => f.prefix), displacedChoices: [], warnings: [], overlaps: [], trialChange: null }, plan: { nativePatch: { [key]: parsed.data } } };
@@ -723,7 +739,10 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
 
       if (scope.kind === "defaults") {
         const defaultAuth = checkTransitionAuthority({ caller, key, prev: currentSnapshot.resolved.defaults[key], next: nextValue, scope, effectiveShadowMode: currentSnapshot.resolved.scalars.shadowMode });
-        if (!defaultAuth.allowed) return { ok: false, errors: [{ field: key, code: "terminal_only", message: defaultAuth.reason, command: defaultAuth.command }] };
+        if (!defaultAuth.allowed) {
+          const noCmd = defaultAuth.command === "" ? " No terminal command exists for this setting yet." : "";
+          return { ok: false, errors: [{ field: key, code: "terminal_only", message: `${defaultAuth.reason}${noCmd}`, ...(defaultAuth.command ? { command: defaultAuth.command } : {}) }] };
+        }
         if (key === "machinePool") {
           const inheritors = activeFactories.filter((f) => resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true }).sources.machinePool !== "project");
           const poolCheck = await validatePoolForFactories(nextValue as string[], inheritors, true, state);
@@ -1030,6 +1049,10 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
             current.settingsOverrides = patch.nextOverrides;
             const resolved = resolveFromCache(current);
             syncFactoryRecordFields(current, resolved.scalars);
+            if (change.kind === "reset" && change.key === "mergePolicy") {
+              current.mergeLarge = false;
+            }
+            deps.validateFactory?.(current);
             return current;
           });
         } catch (error) {
@@ -1055,7 +1078,10 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
           cachedEffective.set(f.prefix, resolved);
           const needsMergeLargeClear = resolved.scalars.mergePolicy === "person" && f.mergeLarge === true;
           if (plan.factoryDefaultsPatch !== undefined && (FACTORY_OWNED_DEFAULT_KEYS.some((k) => f[k] !== resolved.scalars[k]) || needsMergeLargeClear)) {
-            await deps.mutateFactory(f.prefix, (current) => { syncFactoryRecordFields(current, resolved.scalars); });
+            await deps.mutateFactory(f.prefix, (current) => {
+              syncFactoryRecordFields(current, resolved.scalars);
+              deps.validateFactory?.(current);
+            });
           }
         }
         deps.onFactoriesChanged(latestFactories.map((f) => f.prefix), change.kind === "preset" ? "preset" : change.key);

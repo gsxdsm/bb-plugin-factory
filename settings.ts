@@ -1222,10 +1222,18 @@ export function applyChainWithRoster(
   const explicitClear = options?.preserveBareShorthand === false;
 
   if (first.provider === currentExec.providerId) {
+    const nextModel = first.model !== undefined ? first.model : (explicitClear ? null : currentExec.model);
+    const nextReasoning = first.reasoningLevel !== undefined ? first.reasoningLevel : (explicitClear ? null : currentExec.reasoningLevel);
+    if (explicitClear && currentExec.model !== null && nextModel === null) {
+      displaced.push(`${currentExec.providerId}/${currentExec.model}`);
+    }
+    if (explicitClear && currentExec.reasoningLevel !== null && nextReasoning === null) {
+      displaced.push(`${currentExec.providerId}/${currentExec.reasoningLevel} (reasoning level)`);
+    }
     exec = {
       providerId: first.provider,
-      model: first.model !== undefined ? first.model : (explicitClear ? null : currentExec.model),
-      reasoningLevel: first.reasoningLevel !== undefined ? first.reasoningLevel : (explicitClear ? null : currentExec.reasoningLevel),
+      model: nextModel,
+      reasoningLevel: nextReasoning,
     };
   } else {
     if (currentExec.model !== null) {
@@ -1266,8 +1274,7 @@ export function checkTransitionAuthority(args: {
   effectiveShadowMode?: ShadowMode;
 }): AuthorityResult {
   const { caller, key, prev, next, scope, effectiveShadowMode } = args;
-  const target = scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`;
-  const cliHint = (cmd?: string) => cmd ?? `bb factory settings set ${key} <value> ${target}`;
+  const cliHint = (cmd?: string) => cmd ?? "";
 
   if (caller.kind === "cli-agent") {
     return {
@@ -1303,7 +1310,7 @@ export function checkTransitionAuthority(args: {
       return {
         allowed: false,
         reason: `Loosening agent permissions (${prevMode} -> ${nextMode}) requires your own terminal.`,
-        command: cliHint(`bb factory settings set agentPermissions ${nextMode} ${target}`),
+        command: cliHint(),
       };
     }
     if (caller.kind === "cli-person" && nextMode === "full" && prevMode !== "full") {
