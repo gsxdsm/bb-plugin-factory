@@ -481,3 +481,105 @@ test("legacy quotaOK and headroom stay consistent on expired, zero, exhausted an
   assert.equal(quotaOK("balanced", [w(81, 4 * 3600_000, "custom label")], NOW), false); // floor still enforced
   assert.equal(quotaOK("balanced", [w(100, 0)], NOW), true); // equal reset is expired
 });
+
+test("SF-2 review: live catalog shape keeps fable and opus limits, and catalog-derived family never excludes on missing or conflicting catalog", () => {
+  // Live claude-code catalog shape: short aliases alongside full IDs and non-family rows.
+  const livePairs = [
+    { id: "opus", model: "opus" },
+    { id: "fable", model: "fable" },
+    { id: "sonnet", model: "sonnet" },
+    { id: "haiku", model: "haiku" },
+    { id: "claude-fable-5-2", model: "claude-fable-5-2" },
+    { id: "claude-opus-4-6", model: "claude-opus-4-6" },
+    { id: "claude-sonnet-4-6", model: "claude-sonnet-4-6" },
+    { id: "opusplan", model: "opusplan" },
+    { id: "default", model: "default" },
+  ];
+  const liveRes = (scopeModel, target) => normalizeQuotaBatch({
+    observations: [
+      {
+        hostId: "a",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: okUsage("claude-code", [
+          { label: "Weekly limit", usedPercent: 20, resetsAt: null },
+          { label: scopeModel, kind: "weekly", model: scopeModel, usedPercent: 100, resetsAt: null },
+        ]),
+      },
+    ],
+    candidates: [{ hostId: "a", providerId: "claude-code", model: target }],
+    catalogs: new Map([[catalogKey("a", "claude-code"), catalog(livePairs)]]),
+    nowMs: NOW,
+  }).readings[0].remainingPercent;
+
+  assert.equal(liveRes("fable", "claude-fable-5-2"), 0);
+  assert.equal(liveRes("fable", "claude-sonnet-4-6"), 80);
+  assert.equal(liveRes("opus", "opusplan"), 0);
+  assert.equal(liveRes("opus", "default"), 0);
+
+  // Reviewer 2 #1: host A maps alias-a -> claude-opus-4, host B targets claude-sonnet-4.
+  const sharedObs = [
+    {
+      hostId: "a",
+      startedAtMs: NOW,
+      status: "ok",
+      usage: okUsage("custom", [
+        { label: "Weekly", usedPercent: 20, resetsAt: null },
+        { label: "Scoped", model: "alias-a", usedPercent: 100, resetsAt: null },
+      ], { accountEmail: "shared@example.test" }),
+    },
+    {
+      hostId: "b",
+      startedAtMs: NOW,
+      status: "ok",
+      usage: okUsage("custom", [{ label: "Weekly", usedPercent: 20, resetsAt: null }], { accountEmail: "shared@example.test" }),
+    },
+  ];
+  const missingCandCat = normalizeQuotaBatch({
+    observations: sharedObs,
+    candidates: [{ hostId: "b", providerId: "custom", model: "claude-sonnet-4" }],
+    catalogs: new Map([
+      [catalogKey("a", "custom"), catalog([{ id: "claude-opus-4", model: "alias-a" }])],
+      [catalogKey("b", "custom"), { status: "unavailable" }],
+    ]),
+    nowMs: NOW,
+  });
+  assert.equal(missingCandCat.readings[0].remainingPercent, 0);
+
+  const conflictingCandCat = normalizeQuotaBatch({
+    observations: sharedObs,
+    candidates: [{ hostId: "b", providerId: "custom", model: "claude-sonnet-4" }],
+    catalogs: new Map([
+      [catalogKey("a", "custom"), catalog([{ id: "claude-opus-4", model: "alias-a" }])],
+      [catalogKey("b", "custom"), catalog([{ id: "beta", model: "alias-a" }])],
+    ]),
+    nowMs: NOW,
+  });
+  assert.equal(conflictingCandCat.readings[0].remainingPercent, 0);
+});
+
+test("SF-2 review: fresh identified report with unusable windows joins shared-account exhaustion veto", () => {
+  const res = normalizeQuotaBatch({
+    observations: [
+      {
+        hostId: "a",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: { codex: { status: "ok", accountEmail: "shared@example.test", planLabel: null, windows: null } },
+      },
+      {
+        hostId: "b",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: okUsage("codex", [{ label: "Weekly", usedPercent: 100, resetsAt: null }], { accountEmail: "shared@example.test" }),
+      },
+    ],
+    candidates: [{ hostId: "a", providerId: "codex", model: null }, { hostId: "b", providerId: "codex", model: null }],
+    catalogs: new Map(),
+    nowMs: NOW,
+  });
+  assert.equal(res.pools.length, 1);
+  assert.equal(res.readings[0].state, "known");
+  assert.equal(res.readings[0].remainingPercent, 0);
+  assert.ok(res.readings[0].reasons.includes("shared_exhausted"));
+});

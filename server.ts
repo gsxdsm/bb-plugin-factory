@@ -2532,14 +2532,6 @@ export default async function plugin(bb: BbPluginApi) {
     const agents = await readAgents();
     return `${agents.roles[key].providerId}/${modelOf(agents, key) ?? "default"}`;
   }
-  /**
-   * Spawn options for an agent, always naming the model and level the Agents section shows: an
-   * unset model or level resolves to the provider's catalog default here, because leaving it unset
-   * would let bb fall back to whatever that project used last. A model or level the catalog doesn't
-   * list is still sent as set, with a warning: the person chose it, and provider capabilities lag
-   * behind what a provider accepts (Synthetic lists its reasoning levels only after a probe
-   * refresh, for example). Silently running at the default would undo a deliberate choice.
-   */
   type ValidatedCatalogModel = {
     id: string;
     model: string;
@@ -2640,10 +2632,11 @@ export default async function plugin(bb: BbPluginApi) {
     agents: AgentsConfig,
     providerId: string,
     models: readonly ValidatedCatalogModel[] | null,
-  ): { providerId: string; model?: string; reasoningLevel?: ReasoningLevel } {
+  ): { execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel }; reasoningWarning?: string } {
     const original = agents.roles[key];
     let model = providerId === original.providerId ? modelOf(agents, key) : null;
     let level = providerId === original.providerId ? original.reasoningLevel : null;
+    let reasoningWarning: string | undefined;
     if (models !== null) {
       const entry = model === null ? models.find((m) => m.isDefault) : models.find((m) => m.id === model || m.model === model);
       if (entry !== undefined) {
@@ -2651,15 +2644,24 @@ export default async function plugin(bb: BbPluginApi) {
         if (level === null) level = entry.defaultReasoningEffort;
         else if (!entry.supportedReasoningEfforts.some((e) => e.reasoningEffort === level)) {
           const offered = entry.supportedReasoningEfforts.map((e) => e.reasoningEffort).join(", ") || "none";
-          bb.log.warn(
-            `${providerId}/${entry.id} doesn't advertise reasoning level ${level}; the ${key} agent sends it anyway because the person set it. It advertises: ${offered}.`,
-          );
+          reasoningWarning = `${providerId}/${entry.id} doesn't advertise reasoning level ${level}; the ${key} agent sends it anyway because the person set it. It advertises: ${offered}.`;
         }
       }
     }
-    return { providerId, ...(model === null ? {} : { model }), ...(level === null ? {} : { reasoningLevel: level }) };
+    return {
+      execution: { providerId, ...(model === null ? {} : { model }), ...(level === null ? {} : { reasoningLevel: level }) },
+      ...(reasoningWarning === undefined ? {} : { reasoningWarning }),
+    };
   }
 
+  /**
+   * Spawn options for an agent, always naming the model and level the Agents section shows: an
+   * unset model or level resolves to the provider's catalog default here, because leaving it unset
+   * would let bb fall back to whatever that project used last. A model or level the catalog doesn't
+   * list is still sent as set, with a warning: the person chose it, and provider capabilities lag
+   * behind what a provider accepts (Synthetic lists its reasoning levels only after a probe
+   * refresh, for example). Silently running at the default would undo a deliberate choice.
+   */
   async function executionFor(key: AgentKey, target?: string): Promise<{ providerId: string; model?: string; reasoningLevel?: ReasoningLevel }> {
     const agents = await readAgents();
     const original = agents.roles[key];
@@ -2667,19 +2669,17 @@ export default async function plugin(bb: BbPluginApi) {
     let models: readonly ValidatedCatalogModel[] | null = null;
     try {
       const response = await bb.sdk.providers.models({ providerId });
-      if (
-        isPlainRecord(response) &&
-        (response.modelLoadError === undefined || response.modelLoadError === null) &&
-        Array.isArray(response.models)
-      ) {
-        models = response.models as ValidatedCatalogModel[];
+      if (isPlainRecord(response) && Array.isArray(response.models)) {
+        models = (response.models as unknown[]).filter((item): item is ValidatedCatalogModel => isValidCatalogModelItem(item, true));
       } else {
         bb.log.warn(`could not read ${providerId}'s models for the ${key} agent; leaving the model and level to bb`);
       }
     } catch {
       bb.log.warn(`could not read ${providerId}'s models for the ${key} agent; leaving the model and level to bb`);
     }
-    return resolveExecutionFromModels(key, agents, providerId, models);
+    const { execution, reasoningWarning } = resolveExecutionFromModels(key, agents, providerId, models);
+    if (reasoningWarning !== undefined) bb.log.warn(reasoningWarning);
+    return execution;
   }
 
   function logStart(
@@ -2900,6 +2900,7 @@ export default async function plugin(bb: BbPluginApi) {
       quotaSource: string;
       rank: number;
       execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel };
+      reasoningWarning?: string;
     };
     const pending: PendingCandidate[] = [];
     const batchCandidates: QuotaCandidateInput[] = [];
@@ -2927,26 +2928,32 @@ export default async function plugin(bb: BbPluginApi) {
         }
         const primaryModels = primaryModelsByKey.get(catalogKey(hostId, entry.provider)) ?? null;
         let execution: PendingCandidate["execution"];
+        let reasoningWarning: string | undefined;
         if (entry.model !== undefined) {
           if (primaryModels === null) {
-            bb.log.warn(`skipping ${entry.provider}/${entry.model} for ${role} on ${hostId}: could not verify the machine offers it`);
-            continue;
+            bb.log.warn(`could not verify ${entry.provider}/${entry.model} for ${role} on ${hostId}: catalog unavailable; keeping entry`);
+            execution = {
+              providerId: entry.provider,
+              model: entry.model,
+              ...(entry.reasoningLevel === undefined ? {} : { reasoningLevel: entry.reasoningLevel }),
+            };
+          } else {
+            const modelEntry = primaryModels.find(m => m.id === entry.model || m.model === entry.model);
+            if (modelEntry === undefined) {
+              bb.log.warn(`skipping ${entry.provider}/${entry.model} for ${role} on ${hostId}: model is not offered on this machine`);
+              continue;
+            }
+            const level = entry.reasoningLevel ?? modelEntry.defaultReasoningEffort ?? null;
+            if (entry.reasoningLevel !== undefined && !modelEntry.supportedReasoningEfforts.some(e => e.reasoningEffort === entry.reasoningLevel)) {
+              const offered = modelEntry.supportedReasoningEfforts.map(e => e.reasoningEffort).join(", ") || "none";
+              reasoningWarning = `${entry.provider}/${modelEntry.id} doesn't advertise reasoning level ${entry.reasoningLevel}; the ${role} agent sends it anyway because the list set it. It advertises: ${offered}.`;
+            }
+            execution = { providerId: entry.provider, model: modelEntry.id, ...(level === null ? {} : { reasoningLevel: level }) };
           }
-          const modelEntry = primaryModels.find(m => m.id === entry.model || m.model === entry.model);
-          if (modelEntry === undefined) {
-            bb.log.warn(`skipping ${entry.provider}/${entry.model} for ${role} on ${hostId}: model is not offered on this machine`);
-            continue;
-          }
-          const level = entry.reasoningLevel ?? modelEntry.defaultReasoningEffort ?? null;
-          if (entry.reasoningLevel !== undefined && !modelEntry.supportedReasoningEfforts.some(e => e.reasoningEffort === entry.reasoningLevel)) {
-            const offered = modelEntry.supportedReasoningEfforts.map(e => e.reasoningEffort).join(", ") || "none";
-            bb.log.warn(`${entry.provider}/${modelEntry.id} doesn't advertise reasoning level ${entry.reasoningLevel}; the ${role} agent sends it anyway because the list set it. It advertises: ${offered}.`);
-          }
-          execution = { providerId: entry.provider, model: modelEntry.id, ...(level === null ? {} : { reasoningLevel: level }) };
         } else {
-          execution = resolveExecutionFromModels(role, agentsSnapshot, entry.provider, primaryModels);
+          ({ execution, reasoningWarning } = resolveExecutionFromModels(role, agentsSnapshot, entry.provider, primaryModels));
         }
-        pending.push({ hostId, entry, quotaSource, rank, execution });
+        pending.push({ hostId, entry, quotaSource, rank, execution, ...(reasoningWarning === undefined ? {} : { reasoningWarning }) });
         batchCandidates.push({
           hostId,
           providerId: quotaSource,
@@ -2998,6 +3005,7 @@ export default async function plugin(bb: BbPluginApi) {
     const ordered = rotatedIds.flatMap(hostId => eligibleByHost.get(hostId) ?? []);
     const selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
     if (selected) {
+      if (selected.reasoningWarning !== undefined) bb.log.warn(selected.reasoningWarning);
       if (sharded) cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
       const sourceNote = selected.entry.quotaSource ? ` via ${selected.entry.quotaSource}` : "";
       const unknownCodes = selected.state === "unknown" && selected.reasons.length > 0

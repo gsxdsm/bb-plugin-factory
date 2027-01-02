@@ -9699,6 +9699,98 @@ test('SF-2 criterion 3 & 7: modelLoadError, malformed selectedOnlyModels, antigr
   }
 });
 
+test('SF-2 review: catalog timeout keeps ready named-model entry, off executionFor keeps desvio behavior, and reasoning warning logs only for winner', async t => {
+  // 1. Slow/timed-out catalog keeps a named-model entry with its requested model and reasoning level.
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(Date.parse('2027-01-01T12:00:00.000Z'));
+  let slowStarted = false;
+  const slow = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ build: [{ provider: 'codex', model: 'm1', reasoningLevel: 'high' }] }),
+    },
+    extra: {
+      projects: { get: async () => ({ sources: [{ hostId: 'a', isDefault: true, path: '/r' }] }) },
+      providers: { models: async () => { slowStarted = true; return new Promise(() => {}); } },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'a' }) },
+        hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'codex', status: 'ready' }] }),
+          usageLimits: async () => ({ codex: { status: 'ok', accountEmail: null, planLabel: null, windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: null }] } }),
+        },
+      },
+    },
+  }));
+  const pendingSlow = assignBuild(slow.harness);
+  for (let i = 0; i < 50 && !slowStarted; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(slowStarted, true);
+  t.mock.timers.tick(2000);
+  await pendingSlow;
+  assert.equal(slow.spawns.length, 1);
+  assert.equal(slow.spawns[0].providerId, 'codex');
+  assert.equal(slow.spawns[0].model, 'm1');
+  assert.equal(slow.spawns[0].reasoningLevel, 'high');
+  assert.ok(slow.logs.some(l => /catalog unavailable; keeping entry/.test(l)));
+  t.mock.timers.reset();
+
+  // 2. Off path executionFor keeps desvio behavior (uses populated models even when modelLoadError is set).
+  const offWithErr = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'off', machinePool: '' },
+    providers: {
+      models: async () => ({
+        modelLoadError: { code: 'timeout', detail: 'slow', providerId: 'claude-code' },
+        models: [{ id: 'default-m', model: 'default-m', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }],
+        selectedOnlyModels: [],
+      }),
+    },
+  });
+  await assignBuild(offWithErr.harness);
+  assert.equal(offWithErr.spawns[0].model, 'default-m');
+  assert.equal(offWithErr.spawns[0].reasoningLevel, 'low');
+
+  // 3. Reasoning-level warning prints only for the chosen candidate, not losing ones.
+  const warnTest = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'most_quota',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        build: [
+          { provider: 'codex', model: 'loser-model', reasoningLevel: 'ultra' },
+          { provider: 'claude-code', model: 'winner-model', reasoningLevel: 'high' },
+        ],
+      }),
+    },
+    extra: {
+      projects: { get: async () => ({ sources: [{ hostId: 'a', isDefault: true, path: '/r' }] }) },
+      providers: {
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: providerId === 'codex'
+            ? [{ id: 'loser-model', model: 'loser-model', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+            : [{ id: 'winner-model', model: 'winner-model', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+          selectedOnlyModels: [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'a' }) },
+        hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'codex', status: 'ready' }, { providerId: 'claude-code', status: 'ready' }] }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', accountEmail: null, planLabel: null, windows: [{ label: 'Weekly', usedPercent: 80, resetsAt: null }] },
+            'claude-code': { status: 'ok', accountEmail: null, planLabel: null, windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+          }),
+        },
+      },
+    },
+  }));
+  await assignBuild(warnTest.harness);
+  assert.equal(warnTest.spawns[0].providerId, 'claude-code');
+  assert.equal(warnTest.logs.some(l => /loser-model.*doesn't advertise reasoning level/.test(l)), false);
+});
+
 test('Desvio owns its own plugin ID and can recover its own agents', async t => {
   const manifest = JSON.parse((await import('node:fs')).readFileSync(new URL('./package.json', import.meta.url),'utf8'));
   assert.equal(manifest.name, 'bb-plugin-desvio-factory');

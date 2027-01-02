@@ -87,14 +87,16 @@ Providers can incur charges; this is not a spending limit.
   with the same trimmed, case-folded `accountEmail` on the same provider are
   pooled per assignment, so exhaustion on one host blocks every matching host
   while stale, future, or unauthenticated observations discard their identity.
-  Model-scoped windows (including Claude Opus/Sonnet/Haiku families, legacy
+  Model-scoped windows (including Claude Opus/Sonnet/Haiku/Fable families, legacy
   `Weekly Opus limit`/`Weekly Sonnet limit` labels on `claude-code`, and catalog
   aliases across `models` and `selectedOnlyModels`) exclude a model only when
   provably disjoint; missing, failed, or ambiguous catalogs retain constraints
   conservatively. Usage refreshes have a 5s deadline and 30s local freshness
   window from refresh start; provider catalog lookups run concurrently with a
   2s deadline and require `modelLoadError === null` before using either list
-  (and only `models` supplies execution defaults). Raw account identifiers,
+  (and only `models` supplies execution defaults). A named-model chain entry is
+  skipped only when a valid catalog lacks the model; a slow or failed catalog
+  keeps the ready entry with a fixed warning. Raw account identifiers,
   plan labels, window labels, provider messages, and exceptions are never logged
   or persisted; diagnostics report fixed reason codes and numeric summaries.
   Re-evaluation happens at assignment time. See [docs/PRD.md](docs/PRD.md).

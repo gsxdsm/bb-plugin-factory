@@ -105,14 +105,14 @@ export function catalogKey(hostId: string, providerId: string): string {
   return JSON.stringify([hostId, providerId]);
 }
 
-export type ClaudeFamily = "opus" | "sonnet" | "haiku";
+export type ClaudeFamily = "opus" | "sonnet" | "haiku" | "fable";
 
-const CLAUDE_FAMILIES: readonly ClaudeFamily[] = ["opus", "sonnet", "haiku"];
+const CLAUDE_FAMILIES: readonly ClaudeFamily[] = ["opus", "sonnet", "haiku", "fable"];
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const TZ_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-](\d{2}):(\d{2}))$/i;
 const FIVE_HOUR_RE = /\b5\s*h(?:ours?)?\b/i;
 const WEEKLY_RE = /\b(weekly|week|7\s*d(?:ays?)?)\b/i;
-const FAMILY_VERSION_RE = /^(opus|sonnet|haiku)(?:[\s._-]v?\d+(?:[\s._-]\d+)*)?$/;
+const FAMILY_VERSION_RE = /^(opus|sonnet|haiku|fable)(?:[\s._-]v?\d+(?:[\s._-]\d+)*)?$/;
 
 /** Strictly parse a timezone-qualified ISO 8601 instant, rejecting calendar rollovers. */
 export function parseResetMs(value: unknown): { ok: true; ms: number | null } | { ok: false } {
@@ -168,7 +168,7 @@ export function parseWindowDurationHours(label: unknown): number | null {
 function normalizeAccountEmail(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim().toLowerCase();
-  if (!trimmed || !EMAIL_RE.test(trimmed)) return null;
+  if (!trimmed || trimmed.length > 254 || !EMAIL_RE.test(trimmed)) return null;
   return trimmed;
 }
 
@@ -206,34 +206,23 @@ function legacyClaudeLabelFamily(label: unknown): ClaudeFamily | null {
   return null;
 }
 
-type WindowScopeInfo = {
-  scope: QuotaWindowScope;
-  ambiguous: boolean;
-};
-
-function parseWindowScope(providerId: string, win: Record<string, unknown>): WindowScopeInfo {
+function parseWindowScope(providerId: string, win: Record<string, unknown>): QuotaWindowScope {
   const hasModelProp = Object.prototype.hasOwnProperty.call(win, "model") && win.model !== undefined && win.model !== null;
   const legacyFamily = providerId === "claude-code" ? legacyClaudeLabelFamily(win.label) : null;
   if (hasModelProp) {
-    if (typeof win.model !== "string") {
-      return { scope: { kind: "global" }, ambiguous: true };
-    }
+    if (typeof win.model !== "string") return { kind: "global" };
     const normModel = win.model.trim().toLowerCase();
-    if (!normModel) {
-      return { scope: { kind: "global" }, ambiguous: true };
-    }
+    if (!normModel) return { kind: "global" };
     if (legacyFamily !== null) {
       const modelFamily = extractClaudeFamily(normModel);
       if (modelFamily === "ambiguous" || (modelFamily !== null && modelFamily !== legacyFamily)) {
-        return { scope: { kind: "global" }, ambiguous: true };
+        return { kind: "global" };
       }
     }
-    return { scope: { kind: "model", value: normModel }, ambiguous: false };
+    return { kind: "model", value: normModel };
   }
-  if (legacyFamily !== null) {
-    return { scope: { kind: "model", value: legacyFamily }, ambiguous: false };
-  }
-  return { scope: { kind: "global" }, ambiguous: false };
+  if (legacyFamily !== null) return { kind: "model", value: legacyFamily };
+  return { kind: "global" };
 }
 
 /** Deduplicate only identical normalized (id, model) pairs within a catalog. */
@@ -305,6 +294,10 @@ function scopeAppliesToTarget(
   const normScope = scope.value;
   if (normScope === normTarget) return true;
 
+  const directScopeFam = extractClaudeFamily(normScope);
+  const directTargetFam = extractClaudeFamily(normTarget);
+  if (directScopeFam === "ambiguous" || directTargetFam === "ambiguous") return true;
+
   const repScope = lookupInCatalog(normScope, reportingCatalog);
   const candScope = sameHost ? repScope : lookupInCatalog(normScope, candidateCatalog);
   const repTarget = lookupInCatalog(normTarget, reportingCatalog);
@@ -333,33 +326,26 @@ function scopeAppliesToTarget(
     }
   }
 
-  // If both catalogs agree on a unique normalized ID for scope and target, and they are the same ID, retain.
-  const catalogIdsAgree =
-    repScope !== null &&
-    candScope !== null &&
-    repTarget !== null &&
-    candTarget !== null &&
-    repScope.uniqueId !== null &&
-    candScope.uniqueId !== null &&
-    repTarget.uniqueId !== null &&
-    candTarget.uniqueId !== null &&
-    repScope.uniqueId === candScope.uniqueId &&
-    repTarget.uniqueId === candTarget.uniqueId;
+  const catalogsAgreeOn = (rep: CatalogLookup | null, cand: CatalogLookup | null): boolean =>
+    rep !== null && cand !== null && rep.uniqueId !== null && cand.uniqueId !== null && rep.uniqueId === cand.uniqueId;
 
-  if (catalogIdsAgree && repScope!.uniqueId === repTarget!.uniqueId) {
-    return true;
-  }
-
-  // Unambiguous different Claude families exclude unless conflicting catalog evidence exists.
+  // Unambiguous different Claude families exclude unless catalog-derived evidence is missing, non-unique, or conflicting.
   if (scopeFam.families.size === 1 && targetFam.families.size === 1) {
     const f1 = [...scopeFam.families][0]!;
     const f2 = [...targetFam.families][0]!;
-    if (f1 !== f2) return false;
-    return true;
+    if (f1 === f2) return true;
+    if (directScopeFam === null && !catalogsAgreeOn(repScope, candScope)) return true;
+    if (directTargetFam === null && !catalogsAgreeOn(repTarget, candTarget)) return true;
+    return false;
   }
 
-  // If either side has a Claude family that matches no contradictory evidence only via exact catalog IDs:
-  if (catalogIdsAgree && repScope!.uniqueId !== repTarget!.uniqueId) {
+  // Use the catalog-ID exclusion rule only when the scope has no Claude family.
+  if (
+    scopeFam.families.size === 0 &&
+    catalogsAgreeOn(repScope, candScope) &&
+    catalogsAgreeOn(repTarget, candTarget) &&
+    repScope!.uniqueId !== repTarget!.uniqueId
+  ) {
     return false;
   }
 
@@ -426,7 +412,7 @@ function parseProviderReport(
     };
   }
   if (entry.status !== "ok") {
-    return { ...base, kind: "malformed" };
+    return { ...base, kind: "malformed", accountEmail: normalizeAccountEmail(entry.accountEmail) };
   }
   const accountEmail = normalizeAccountEmail(entry.accountEmail);
   if (!Array.isArray(entry.windows)) {
@@ -441,7 +427,7 @@ function parseProviderReport(
       incompleteWindows.push({ scope: { kind: "global" }, sourceHostId: hostId });
       continue;
     }
-    const { scope } = parseWindowScope(providerId, rawWin);
+    const scope = parseWindowScope(providerId, rawWin);
     const reset = parseResetMs(rawWin.resetsAt);
     if (reset.ok && reset.ms !== null && reset.ms <= nowMs) {
       expiredCount += 1;
@@ -569,14 +555,14 @@ export function normalizeQuotaBatch(input: QuotaBatchInput): QuotaBatchResult {
     return pool;
   };
 
-  // Register every fresh report (including identified errors, excluding credential_excluded) into pools.
+  // Register every fresh report with a valid email (excluding credential_excluded) into pools.
   const poolByHostProvider = new Map<string, InternalPool>();
   for (const hostId of freshHostIds) {
     for (const providerId of allProviders) {
       const hpKey = catalogKey(hostId, providerId);
       const report = reportByHostProvider.get(hpKey)!;
       if (report.kind === "credential_excluded") continue;
-      if (report.accountEmail !== null && (report.kind === "ok" || report.kind === "error")) {
+      if (report.accountEmail !== null) {
         const groupKey = `${providerId}\0email\0${report.accountEmail}`;
         const pool = getOrCreatePool(groupKey, providerId, hostId, true);
         pool.reports.push(report);
