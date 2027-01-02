@@ -2352,6 +2352,7 @@ export function supervisorAction(
 export const MAX_STARTUP_RETRIES = 2;
 export const STARTUP_RETRY_WAIT_MS = 15_000;
 export const STARTUP_RETRY_SECOND_WAIT_MS = 30_000;
+// shortcut: 60 s of quiet is taken to mean no popped message is still unrecorded; a longer dispatch, or a restart during one, can still block or hand off wrongly. Upgrade when bb shows a popped message as in flight.
 export const STARTUP_SETTLE_MS = 60_000;
 const STARTUP_RETRY_CHECK_MS = 15_000;
 const STARTUP_RETRY_MAX_TEXT = 500;
@@ -10454,7 +10455,7 @@ ${findings}`;
   type StartupStanding =
     | { kind: "ready"; factory: Factory; agent: Agent; input: Record<string, unknown>[] | null; stuck: boolean }
     | { kind: "busy" }
-    | { kind: "newer"; factory: Factory; agent: Agent; idle: boolean }
+    | { kind: "newer"; factory: Factory }
     | { kind: "gone"; factory: Factory | null }
     | null;
 
@@ -10476,12 +10477,11 @@ ${findings}`;
     const reqIndex = latestEvents.findIndex((event) => event.type === "client/turn/requested");
     const startedAboveRequest = (reqIndex === -1 ? latestEvents : latestEvents.slice(0, reqIndex)).filter((event) => event.type === "turn/started").length;
     const parsed = idleTurnRequestSchema.safeParse(reqIndex === -1 ? undefined : latestEvents[reqIndex]?.data);
+    if (!parsed.success || parsed.data.requestId !== record.requestId || startedAboveRequest > 1) return { kind: "newer", factory };
+    if (!isRetryableAssignment(factory, agent)) return { kind: "gone", factory };
     const stuck = queue.length > 0 && queue.every((row) => row.state === "failed_exhausted");
     const hasLiveQueue = queue.length > 0 && !stuck;
-    const idle = thread.status === "idle" && !thread.activeBackgroundAgentCount && !hasLiveQueue;
-    if (!parsed.success || parsed.data.requestId !== record.requestId || startedAboveRequest > 1) return { kind: "newer", factory, agent, idle };
-    if (!isRetryableAssignment(factory, agent)) return { kind: "gone", factory };
-    if (!idle || await hasProviderRetryDecision(record.threadId, record.requestId)) {
+    if (thread.status !== "idle" || Boolean(thread.activeBackgroundAgentCount) || hasLiveQueue || await hasProviderRetryDecision(record.threadId, record.requestId)) {
       return { kind: "busy" };
     }
     return { kind: "ready", factory, agent, input: parsed.data.input ?? null, stuck };
@@ -10497,8 +10497,29 @@ ${findings}`;
     if (review?.threadId !== agent.threadId || review.verdict !== "pending") return;
     const key = `review-stall:${agent.threadId}`;
     if ((await bb.storage.kv.get(key)) === pr.headSha) return;
-    await tellLead(factory, `[factory] ${ROLES[agent.role].label} for ${pr.taskKey} stopped without recording a verdict on PR #${pr.number}. The review gate remains closed. Ask thread ${agent.threadId} to finish its review and record its verdict, or replace it if it cannot continue.`);
-    await bb.storage.kv.set(key, pr.headSha);
+    if (await tellLead(factory, `[factory] ${ROLES[agent.role].label} for ${pr.taskKey} stopped without recording a verdict on PR #${pr.number}. The review gate remains closed. Ask thread ${agent.threadId} to finish its review and record its verdict, or replace it if it cannot continue.`)) {
+      await bb.storage.kv.set(key, pr.headSha);
+    }
+  }
+
+  /** The only way to cancel a pending startup-retry record: saves `cancelled` first, then re-checks PR reviewer stall if idle. */
+  async function cancelStartupRetry(
+    record: StartupRetryRecord,
+    extra: Partial<Pick<StartupRetryRecord, "escalatedAt">> = {},
+    checkStall = true,
+  ): Promise<void> {
+    await saveStartupRetry({ ...record, status: "cancelled", sendAt: null, ...extra });
+    if (!checkStall || record.pr === null || record.role === "shadow" || !(PR_REVIEW_ROLES as readonly string[]).includes(record.role)) return;
+    // Saving first ensures a turn that ends later passes checkPrReviewerStall on its own idle event;
+    // re-reading catches one that already ended before or during cancellation.
+    const thread = await bb.sdk.threads.get({ threadId: record.threadId }).catch(() => null);
+    if (thread === null || thread.archivedAt !== null || thread.deletedAt !== null || thread.status !== "idle" || Boolean(thread.activeBackgroundAgentCount)) return;
+    const queue = await bb.sdk.threads.queuedMessages.list({ threadId: record.threadId }).catch(() => null);
+    if (queue === null || queue.some((row) => row.state !== "failed_exhausted")) return;
+    const factory = await findFactory(record.prefix).catch(() => null);
+    if (factory === null || factory.archivedAt !== null || await held(factory.prefix)) return;
+    const agent = factory.agents.find((candidate) => candidate.threadId === record.threadId);
+    if (agent !== undefined) await checkPrReviewerStall(factory, agent);
   }
 
   async function tellLeadAlreadyBlocked(factory: Factory, record: StartupRetryRecord, why: "newer" | "gone"): Promise<void> {
@@ -10509,7 +10530,7 @@ ${findings}`;
       factory,
       `[factory] ${who} had marked ${record.taskKey} Blocked after ${record.errorText}, but ${reason} before the Lead was notified. Check the current work and clear the block with \`bb factory unblock ${record.taskKey}\` if it is no longer needed.`,
     )) {
-      await saveStartupRetry({ ...record, status: "cancelled", sendAt: null, escalatedAt: new Date().toISOString() });
+      await cancelStartupRetry(record, { escalatedAt: new Date().toISOString() }, false);
     }
   }
 
@@ -10548,8 +10569,7 @@ ${findings}`;
             return;
           }
           if (after.kind === "newer" || after.kind === "gone") {
-            await saveStartupRetry({ ...current, status: "cancelled", sendAt: null });
-            if (after.kind === "newer" && after.idle) await checkPrReviewerStall(after.factory, after.agent);
+            await cancelStartupRetry(current);
             return;
           }
           await deliverStartupEscalation(after.factory, after.agent, current);
@@ -10560,8 +10580,7 @@ ${findings}`;
         if (record.blocked && standing.factory !== null && record.taskKey !== null) {
           await tellLeadAlreadyBlocked(standing.factory, record, standing.kind);
         } else {
-          await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
-          if (standing.kind === "newer" && standing.idle) await checkPrReviewerStall(standing.factory, standing.agent);
+          await cancelStartupRetry(record);
         }
       }
       return;
@@ -10578,7 +10597,7 @@ ${findings}`;
       } else if (standing.kind === "newer") {
         await saveStartupRetry({ ...record, sendAt: null });
       } else if (standing.kind === "gone") {
-        await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
+        await cancelStartupRetry(record);
       }
       return;
     }
@@ -10595,7 +10614,7 @@ ${findings}`;
       return;
     }
     if (standing.kind !== "ready" || !standing.input || standing.input.length === 0) {
-      await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
+      await cancelStartupRetry(record);
       return;
     }
     // Persist before dispatch so a restart mid-send never repeats the retry; sendAt schedules landing verification.
@@ -10638,7 +10657,7 @@ ${findings}`;
       const finishSentTurn = async (nextRequestId: string, didWork: boolean): Promise<IdleStartupOutcome> => {
         if (existing === null || existing.status !== "sent") return "normal";
         if (quick === null && existing.note !== null) {
-          await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
+          await cancelStartupRetry(existing);
           return "normal";
         }
         // Only work shows that the retry got through: a bare reply may be another error, in any wording.
@@ -10666,21 +10685,21 @@ ${findings}`;
           const newerRequestAboveDone = (doneIndex === -1 ? events : events.slice(0, doneIndex)).some((event) => event.type === "client/turn/requested");
           const latest = await latestRequestAndStatus(threadId);
           if (latest?.status === "interrupted") {
-            await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
+            await cancelStartupRetry(existing);
           } else if (latest?.status === "completed" && latest.requestId !== null && latest.requestId !== existing.requestId) {
             // If a newer request already sits above turn/completed, keep existing.requestId so stepStartupRetry sees `newer` and cancels instead of blocking on the newer turn.
             // With a newer request on top, read the finished turn on its own. A turn past the event window did work.
             const finished = doneIndex > 0 ? analyzeIdleTurn(events.slice(doneIndex), lastAssistantText) : null;
             const didWork = finished === null || (finished.kind === "completed" && finished.didWork);
             if (existing.status === "sent") return finishSentTurn(newerRequestAboveDone && (quick !== null || !didWork) ? existing.requestId : latest.requestId, didWork);
-            await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
+            await cancelStartupRetry(existing);
           }
         }
         return "normal";
       }
 
       if (analysis.kind === "interrupted") {
-        if (existing?.status === "waiting" || existing?.status === "sent") await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
+        if (existing?.status === "waiting" || existing?.status === "sent") await cancelStartupRetry(existing);
         return "normal";
       }
       if (analysis.kind === "completed") {
@@ -10688,7 +10707,7 @@ ${findings}`;
           return finishSentTurn(analysis.latestRequestId, analysis.didWork);
         }
         if (existing?.status === "waiting" && analysis.latestRequestId !== existing.requestId) {
-          await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
+          await cancelStartupRetry(existing);
         }
         return "normal";
       }
@@ -10706,13 +10725,8 @@ ${findings}`;
       }
 
       const standing = await startupStanding({ prefix: factory.prefix, threadId, requestId });
-      const cancelPending = async () => {
-        if (existing?.status === "waiting" || existing?.status === "sent") {
-          await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
-        }
-      };
       if (standing?.kind === "newer" || standing?.kind === "gone") {
-        await cancelPending();
+        if (existing?.status === "waiting" || existing?.status === "sent") await cancelStartupRetry(existing);
         return standing.kind === "gone" ? "normal" : "retry-pending";
       }
       const baseRecord = {
@@ -10779,7 +10793,7 @@ ${findings}`;
       await withStartupRetryLock(event.threadId, async () => {
         const current = startupRetryCache.get(event.threadId);
         if (current !== undefined && (current.status === "waiting" || current.status === "sent")) {
-          await saveStartupRetry({ ...current, status: "cancelled", sendAt: null });
+          await cancelStartupRetry(current);
         }
       });
     }

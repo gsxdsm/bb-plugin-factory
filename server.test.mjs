@@ -13802,6 +13802,177 @@ test('SF-27 round 5: busy waits instead of dropping, self-started turns count as
     assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
   });
 
+  // 8c-3. Every cancellation path goes through cancelStartupRetry and runs checkPrReviewerStall if the reviewer is idle.
+  for (const reason of [
+    'push-empty',
+    'push-exhausted',
+    'ends-during-pass',
+    'missing-input',
+    'interrupted',
+    'waiting-completed',
+    'sent-with-note',
+    'turn-failed',
+    'post-refused-handoff',
+  ]) await t.test(`8c-3: PR reviewer stall alert still fires after cancel (${reason})`, async () => {
+    const sent = [];
+    const eventsByThread = new Map();
+    let getCount = 0;
+    let headSha = FULL_A;
+    let current = null;
+    const isHandoffRace = reason === 'post-refused-handoff';
+    const baseOpts = {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => {
+          getCount++;
+          if (reason === 'ends-during-pass' && threadId === 'thr_review1') {
+            return makeThreadResponse({ id: threadId, status: getCount <= 1 ? 'active' : 'idle', environmentId: 'env_builder', providerId: 'codex' });
+          }
+          return makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' });
+        },
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    };
+    let raced = false;
+    const fx = await fixture(t, false, {
+      agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+    }, isHandoffRace ? routed({
+      extra: {
+        ...baseOpts,
+        routingSdk: {
+          environments: {
+            get: async () => {
+              if (!raced) {
+                raced = true;
+                eventsByThread.set('thr_review1', idleTurnEvents('req_newer', 'Still thinking.'));
+              }
+              return { hostId: 'b' };
+            },
+          },
+          hosts: { list: async () => ['a', 'b', 'offline'].map(id => ({ id, status: id === 'offline' ? 'disconnected' : 'connected', lifecycle: { phase: 'active' } })) },
+          system: {
+            providerStates: async () => ({ providers: ['codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' })) }),
+            usageLimits: async () => ({}),
+          },
+        },
+      },
+    }) : baseOpts);
+    const { bb, harness } = fx;
+    const seededStatus = ['missing-input', 'waiting-completed'].includes(reason) ? 'waiting'
+      : reason === 'sent-with-note' ? 'sent'
+      : ['push-empty', 'push-exhausted', 'ends-during-pass', 'post-refused-handoff'].includes(reason) ? 'escalated'
+      : 'waiting';
+    await bb.storage.kv.set('startup-retry:thr_review1', {
+      threadId: 'thr_review1', prefix: 'TEST', taskKey: 'TEST-1', role: 'review1', pr: 7,
+      requestId: 'req_prev', attempts: reason === 'push-exhausted' || isHandoffRace ? 2 : 1,
+      errorText: 'connection refused',
+      sendAt: ['missing-input', 'post-refused-handoff'].includes(reason) ? Date.now() - 1 : Date.now() + 60_000,
+      status: seededStatus,
+      blocked: false,
+      escalatedAt: null,
+      note: reason === 'sent-with-note' ? 'resend failed: offline' : null,
+    });
+    current = await harness.lifecycle.reload(plugin);
+
+    if (reason === 'push-empty' || reason === 'push-exhausted') {
+      // Push moves the PR head: reviewer record becomes `gone` in startupStanding, review stays pending.
+      eventsByThread.set('thr_review1', idleTurnEvents('req_prev', reason === 'push-empty' ? 'All done.' : SF25_STARTUP_ERROR));
+      const store = createFactoryStorage(current.bb.storage, v => v);
+      const latest = await store.read('TEST');
+      latest.prs[0].headSha = FULL_B;
+      await store.write(latest);
+      headSha = FULL_B;
+      current = await current.harness.lifecycle.reload(plugin);
+      await runBoardWatchOnce(current.harness);
+    } else if (reason === 'ends-during-pass') {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_newer', 'Finished during pass.'));
+      await runBoardWatchOnce(current.harness);
+    } else if (reason === 'missing-input') {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_prev', 'connection refused', { input: [] }));
+      await runBoardWatchOnce(current.harness);
+    } else if (reason === 'interrupted') {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_prev', null, { status: 'interrupted', includeAgentMessage: false }));
+      await current.harness.behavior.emitThreadEvent('thread.idle', {
+        thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+        lastAssistantText: null,
+      });
+    } else if (reason === 'waiting-completed') {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_next', 'Done without verdict.'));
+      await current.harness.behavior.emitThreadEvent('thread.idle', {
+        thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+        lastAssistantText: 'Done without verdict.',
+      });
+    } else if (reason === 'sent-with-note') {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_next', 'Done without verdict.'));
+      await current.harness.behavior.emitThreadEvent('thread.idle', {
+        thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+        lastAssistantText: 'Done without verdict.',
+      });
+    } else if (reason === 'turn-failed') {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_prev', SF25_STARTUP_ERROR));
+      await current.harness.behavior.emitThreadEvent('turn.failed', makeTurnFailedEvent({
+        threadId: 'thr_review1',
+        requestId: 'req_prev',
+        errorInfo: { category: 'rate-limit', httpStatusCode: 429 },
+      }));
+    } else if (isHandoffRace) {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_prev', SF25_STARTUP_ERROR));
+      await runBoardWatchOnce(current.harness);
+      assert.equal(raced, true);
+    }
+
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_review1')).status, 'cancelled', `${reason}: expected cancelled`);
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1, `${reason}: expected 1 stall alert, got ${leadMsgs.length}`);
+    assert.match(leadMsgs[0], /stopped without recording a verdict on PR #7/);
+    assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), headSha);
+  });
+
+  // 8c-4. checkPrReviewerStall must not save review-stall: when tellLead fails.
+  await t.test('8c-4: failed tellLead does not mark review-stall as sent', async () => {
+    const sent = [];
+    let leadOnline = false;
+    const { bb, harness } = await fixture(t, false, {
+      agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+    }, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_r', 'All done.')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => {
+          if (args.threadId === 'thr_lead' && !leadOnline) throw new Error('Lead offline');
+          sent.push(args);
+          return { delivery: 'sent', ok: true };
+        },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'All done.',
+    });
+    assert.equal(await bb.storage.kv.get('review-stall:thr_review1'), undefined);
+    leadOnline = true;
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'All done.',
+    });
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
+    assert.equal(await bb.storage.kv.get('review-stall:thr_review1'), FULL_A);
+  });
+
   // 8d. A queued message held past the first 60 s restarts sendAt, so popping into the gap causes no handoff, block or report.
   await t.test('8d: message held past first 60s wait resets sendAt and cancels when taken', async () => {
     const sent = [];
