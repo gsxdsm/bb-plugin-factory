@@ -170,6 +170,15 @@ import {
   type RoleId,
   type WorkerRoleId,
 } from "./roles";
+import {
+  FINISHED_AGENTS_LIMIT,
+  LEAD_AGENT_GROUPS,
+  classifyLeadAgentGroup,
+  isBarAgentRole,
+  normalizeTimestampMs,
+  sortAndLimitLeadAgents,
+  type LeadAgentRow,
+} from "./agent-visibility";
 
 // ---------- Tasks plugin wire shapes (the subset this plugin reads) ----------
 
@@ -2230,10 +2239,43 @@ const liveThreadSchema = z.object({
 });
 export type LiveThread = z.infer<typeof liveThreadSchema>;
 
+const factoryLeadSchema = z.object({
+  prefix: z.string(),
+  name: z.string(),
+  threadId: z.string(),
+});
+export type FactoryLead = z.infer<typeof factoryLeadSchema>;
+
+const leadAgentSchema = z.object({
+  threadId: z.string(),
+  role: z.string(),
+  taskKey: z.string().nullable(),
+  machineName: z.string().nullable(),
+  group: z.enum(LEAD_AGENT_GROUPS),
+  since: z.number().nullable(),
+});
+export type LeadAgent = z.infer<typeof leadAgentSchema>;
+
+const leadAgentsResultSchema = z.object({
+  prefix: z.string(),
+  name: z.string(),
+  agents: z.array(leadAgentSchema),
+  olderFinished: z.number().int().nonnegative(),
+});
+export type LeadAgentsResult = z.infer<typeof leadAgentsResultSchema>;
+
 export const rpcContract = defineRpcContract({
   factories_list: {
     input: z.null(),
     output: z.object({ factories: z.array(factorySummarySchema) }),
+  },
+  factory_leads: {
+    input: z.null(),
+    output: z.array(factoryLeadSchema),
+  },
+  lead_agents: {
+    input: z.object({ threadId: z.string() }),
+    output: leadAgentsResultSchema.nullable(),
   },
   projects_list: {
     input: z.null(),
@@ -2500,6 +2542,8 @@ export function factoryOptionLoosens(change: FactoryOptionChange): { what: strin
 
 /** Published whenever a factory's board or roster may have changed. */
 const BOARD_CHANGED = "board-changed";
+/** Published when a previously indexed factory's Lead, archive state, name, or existence changes. */
+const LEADS_CHANGED = "leads-changed";
 const POLL_MS = 4000;
 
 /** Failures owned by BB's provider-retry plugin, including its delayed retries.
@@ -5122,7 +5166,41 @@ export default async function plugin(bb: BbPluginApi) {
       if (timer !== undefined) clearTimeout(timer);
     }
   }
-  async function liveAgentThreads(factory: Factory, agents: Agent[]): Promise<{ threads: LiveThread[]; error: boolean }> {
+  /** Read only the oldest pending interaction timestamp for the Agents bar (never reads or logs prompt text). */
+  async function oldestPendingInteractionAt(factoryPrefix: string, threadId: string): Promise<number | null> {
+    if (typeof bb.sdk.threads.interactions?.list !== "function") return null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const items = await Promise.race([
+        bb.sdk.threads.interactions.list({ threadId }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("timeout")), PENDING_INTERACTION_TIMEOUT_MS);
+        }),
+      ]);
+      let oldest: number | null = null;
+      for (const item of items) {
+        const status = (item as { status?: unknown }).status;
+        if (status !== undefined && status !== "pending") continue;
+        const createdAt = normalizeTimestampMs((item as { createdAt?: unknown }).createdAt);
+        if (createdAt !== null && (oldest === null || createdAt < oldest)) {
+          oldest = createdAt;
+        }
+      }
+      return oldest;
+    } catch (error) {
+      const reason = error instanceof Error && error.message === "timeout" ? "timeout" : (error instanceof Error ? error.name : "error");
+      bb.log.warn(`could not read pending interaction timestamp for ${factoryPrefix} (${reason})`);
+      return null;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+  async function liveAgentThreads(
+    factory: Factory,
+    agents: Agent[],
+    options?: { readPrompts?: boolean },
+  ): Promise<{ threads: LiveThread[]; error: boolean }> {
+    const readPrompts = options?.readPrompts !== false;
     const byId = new Map(agents.map((agent) => [agent.threadId, agent]));
     if (byId.size === 0) return { threads: [], error: false };
     const ids = [...byId.keys()];
@@ -5158,9 +5236,9 @@ export default async function plugin(bb: BbPluginApi) {
           indicator: hasPendingInteraction ? "waiting-for-input" : thread.status === "error" ? "unread-error" : "none",
         };
         found.push(entry);
-        // Never copy pending interaction text for relayFinal agents (QA with holdouts on):
-        // their questions or commands can quote hidden scenarios.
-        if (hasPendingInteraction && canListInteractions && agent.relayFinal !== true) {
+        // Never copy pending interaction text for relayFinal agents (QA with holdouts on)
+        // or when the caller explicitly disables prompt reads (e.g. lead_agents).
+        if (readPrompts && hasPendingInteraction && canListInteractions && agent.relayFinal !== true) {
           pendingToRead.push(entry);
         }
       }
@@ -5339,17 +5417,27 @@ export default async function plugin(bb: BbPluginApi) {
   /** Every factory agent by thread id, for the synchronous instruction callback and the supervisor. */
   const agentsByThread = new Map<string, { factory: Factory; agent: Agent }>();
   function indexFactory(prefix: string, factory: CommittedFactory | null): void {
+    const previous = indexedFactories.get(prefix);
     for (const [threadId, entry] of agentsByThread) {
       if (entry.factory.prefix === prefix) agentsByThread.delete(threadId);
     }
     if (factory === null) {
       indexedFactories.delete(prefix);
       settingsService?.removeFactorySync(prefix);
+      if (previous !== undefined) bb.realtime.publish(LEADS_CHANGED, { prefix });
       return;
     }
     indexedFactories.set(prefix, factory);
     settingsService?.indexFactorySync(factory);
     for (const agent of factory.agents) agentsByThread.set(agent.threadId, { factory, agent });
+    if (
+      previous !== undefined &&
+      (previous.leadThreadId !== factory.leadThreadId ||
+        previous.archivedAt !== factory.archivedAt ||
+        previous.name !== factory.name)
+    ) {
+      bb.realtime.publish(LEADS_CHANGED, { prefix });
+    }
   }
   /** Serializes read-modify-write of one factory record; keep `change` free of slow I/O. */
   const factoryLocks = new Map<string, Promise<unknown>>();
@@ -14198,6 +14286,95 @@ ${findings}`;
         body: `A delete from the Factory page failed: ${asSentence(error instanceof Error ? error.message : String(error))} Some of its agent threads may already be archived.`,
         threadId: null,
       }));
+    },
+    factory_leads: async () => {
+      const factories = await listCommitted();
+      return factories
+        .filter((factory) => factory.archivedAt === null && factory.leadThreadId !== null)
+        .map((factory) => ({
+          prefix: factory.prefix,
+          name: factory.name,
+          threadId: factory.leadThreadId!,
+        }));
+    },
+    lead_agents: async ({ threadId }) => {
+      const factories = await listCommitted();
+      const factory = factories.find((entry) => entry.archivedAt === null && entry.leadThreadId === threadId);
+      if (factory === undefined) return null;
+      let leadThread;
+      try {
+        leadThread = await bb.sdk.threads.get({ threadId });
+      } catch (error) {
+        if (isThreadNotFoundError(error)) return null;
+        bb.log.warn(`could not read Lead thread for ${factory.prefix}: ${redactThreadIds(String(error))}`);
+        throw new Error("Could not read the Lead thread.");
+      }
+      if (leadThread === null || leadThread.archivedAt !== null || leadThread.deletedAt !== null) return null;
+      const candidates = factory.agents.filter((agent) => isBarAgentRole(agent.role, HIDDEN_HELPER_ROLES));
+      const candidateById = new Map(candidates.map((agent) => [agent.threadId, agent]));
+      const live = await liveAgentThreads(factory, candidates, { readPrompts: false });
+      if (live.error) {
+        throw new Error("Could not read agent threads.");
+      }
+      const hasFailedAgent = live.threads.some(
+        (thread) => !thread.hasPendingInteraction && thread.status === "error",
+      );
+      let doneOrCanceled = new Set<string>();
+      if (hasFailedAgent) {
+        try {
+          const tasks = await listTasks(factory);
+          doneOrCanceled = new Set(
+            tasks
+              .filter((task) => task.status === "done" || task.status === "canceled")
+              .map((task) => task.key),
+          );
+        } catch (error) {
+          bb.log.warn(`could not read tasks for lead_agents ${factory.prefix}: ${redactThreadIds(String(error))}`);
+        }
+      }
+      const pendingSinceById = new Map<string, number | null>();
+      const waitingThreads = live.threads.filter((thread) => thread.hasPendingInteraction);
+      if (waitingThreads.length > 0) {
+        const timestamps = await Promise.all(
+          waitingThreads.map((thread) => oldestPendingInteractionAt(factory.prefix, thread.id)),
+        );
+        for (let i = 0; i < waitingThreads.length; i += 1) {
+          pendingSinceById.set(waitingThreads[i]!.id, timestamps[i] ?? null);
+        }
+      }
+      const rows: LeadAgentRow[] = [];
+      for (const thread of live.threads) {
+        const agent = candidateById.get(thread.id);
+        if (agent === undefined) continue;
+        const fallbackSince = failedAtMs({
+          statusChangedAt: thread.statusChangedAt ?? undefined,
+          latestAttentionAt: thread.latestAttentionAt,
+        });
+        const group = classifyLeadAgentGroup({
+          hasPendingInteraction: thread.hasPendingInteraction,
+          status: thread.status,
+          replaced: !thread.hasPendingInteraction && thread.status === "error" && fallbackSince !== null
+            ? wasReplaced(factory, agent.threadId, fallbackSince)
+            : false,
+          taskDoneOrCanceled: agent.taskKey !== null && doneOrCanceled.has(agent.taskKey),
+        });
+        const since = group === "needs_you" ? (pendingSinceById.get(thread.id) ?? fallbackSince) : fallbackSince;
+        rows.push({
+          threadId: agent.threadId,
+          role: agent.role,
+          taskKey: agent.taskKey,
+          machineName: agent.machine?.name ?? null,
+          group,
+          since,
+        });
+      }
+      const { agents, olderFinished } = sortAndLimitLeadAgents(rows, FINISHED_AGENTS_LIMIT);
+      return {
+        prefix: factory.prefix,
+        name: factory.name,
+        agents,
+        olderFinished,
+      };
     },
     factory_board: async ({ prefix }) => {
       const factory = await findFactory(prefix);

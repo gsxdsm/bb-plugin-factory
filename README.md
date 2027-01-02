@@ -927,6 +927,15 @@ and refused from agent threads (including the Lead). Changing `projectMode` with
 and refused from agent threads. Assignments and verdict recording stay available
 while paused.
 
+## Agents bar
+
+Each current factory Lead's thread shows a collapsible **Agents** bar directly under the thread header (when bb provides `experimental_threadHeaderRow`). Non-Lead threads show no row and make no per-thread request.
+
+- Closed, it shows `Agents · N working` (or `Agents · none working`), plus `· N needs you` and `· N failed` when non-zero. Open or closed state is remembered per factory on that device.
+- Open, it lists unarchived non-Lead agents (excluding parentless helpers such as Scenario writers) ordered **Needs you**, **Working**, **Failed**, with role, task key, status, machine and elapsed time. It never shows what an agent is asking. Tap a row to open its thread.
+- Finished agents are folded under **Finished (N)**, newest first, capped at 50 (with a count of older agents on the Factory page).
+- If agents cannot be read, the bar shows **Agents · couldn't load** with a **Retry** button and never shows "none working".
+
 ## Develop
 
 ```sh

@@ -26959,3 +26959,204 @@ test('SF-50 QA recheck: preset, role, permissions, and reset notices name only c
   assert.equal(realReset.kind, 'ok');
   assert.equal(notices.length, beforeRealReset + 1, 'resetting a real project role override must send 1 notice');
 });
+
+test('SF-54 PR 1: factory_leads, leads-changed, lead_agents grouping/sorting/limits/errors, and factory_board compatibility', async t => {
+  const leadSignals = (harness) => harness.realtimeSignals.filter((s) => s.channel === 'leads-changed');
+  let listTasksCalls = 0;
+  let threadListCalls = 0;
+  let threadGetCalls = 0;
+  let listTasksFail = false;
+  let threadListFail = false;
+  let threadGetFail = null;
+
+  const baseNow = Date.parse('2027-01-02T12:00:00.000Z');
+  const finishedAgents = Array.from({ length: 53 }, (_, i) => ({
+    threadId: `thr_fin_${String(i).padStart(2, '0')}`,
+    role: 'build',
+    taskKey: `TEST-F${i}`,
+    providerId: 'codex',
+    createdAt: new Date(baseNow - (60 + i) * 60_000).toISOString(),
+    pr: null,
+  }));
+
+  const threads = {
+    thr_lead: makeThreadResponse({ id: 'thr_lead', originPluginId: 'desvio', visibility: 'visible', archivedAt: null }),
+    thr_lead_2: makeThreadResponse({ id: 'thr_lead_2', originPluginId: 'desvio', visibility: 'visible', archivedAt: null }),
+    thr_scenarios: makeThreadResponse({ id: 'thr_scenarios', originPluginId: 'desvio', status: 'active' }),
+    thr_shadow: makeThreadResponse({ id: 'thr_shadow', originPluginId: 'desvio', status: 'active' }),
+    thr_risk: makeThreadResponse({ id: 'thr_risk', originPluginId: 'desvio', status: 'active' }),
+    thr_wait_old: makeThreadResponse({ id: 'thr_wait_old', originPluginId: 'desvio', status: 'active', hasPendingInteraction: true, latestAttentionAt: baseNow - 5 * 60_000 }),
+    thr_wait_new: makeThreadResponse({ id: 'thr_wait_new', originPluginId: 'desvio', status: 'active', hasPendingInteraction: true, statusChangedAt: baseNow - 2 * 60_000, latestAttentionAt: baseNow - 1 * 60_000 }),
+    thr_work_new: makeThreadResponse({ id: 'thr_work_new', originPluginId: 'desvio', status: 'active', statusChangedAt: baseNow - 60_000 }),
+    thr_work_old: makeThreadResponse({ id: 'thr_work_old', originPluginId: 'desvio', status: 'starting', statusChangedAt: 0, latestAttentionAt: baseNow - 10 * 60_000 }),
+    thr_work_null: makeThreadResponse({ id: 'thr_work_null', originPluginId: 'desvio', status: 'pending', statusChangedAt: 0, latestAttentionAt: 0 }),
+    thr_fail_open: makeThreadResponse({ id: 'thr_fail_open', originPluginId: 'desvio', status: 'error', statusChangedAt: baseNow - 4 * 60_000 }),
+    thr_fail_done: makeThreadResponse({ id: 'thr_fail_done', originPluginId: 'desvio', status: 'error', statusChangedAt: baseNow - 8 * 60_000 }),
+    thr_fail_replaced: makeThreadResponse({ id: 'thr_fail_replaced', originPluginId: 'desvio', status: 'error', statusChangedAt: baseNow - 20 * 60_000 }),
+    thr_archived_agent: makeThreadResponse({ id: 'thr_archived_agent', originPluginId: 'desvio', status: 'active', archivedAt: baseNow - 1000 }),
+    ...Object.fromEntries(finishedAgents.map((a, i) => [
+      a.threadId,
+      makeThreadResponse({
+        id: a.threadId,
+        originPluginId: 'desvio',
+        status: 'idle',
+        statusChangedAt: baseNow - (i + 1) * 60_000,
+      }),
+    ])),
+  };
+
+  const agents = [
+    { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'claude-code', createdAt: new Date(baseNow - 1000_000).toISOString(), pr: null },
+    { threadId: 'thr_scenarios', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: new Date(baseNow).toISOString(), pr: null },
+    { threadId: 'thr_shadow', role: 'shadow', taskKey: 'TEST-1', providerId: 'codex', createdAt: new Date(baseNow).toISOString(), pr: 1 },
+    { threadId: 'thr_risk', role: 'risk', taskKey: 'TEST-1', providerId: 'codex', createdAt: new Date(baseNow).toISOString(), pr: 1 },
+    { threadId: 'thr_wait_old', role: 'qa', taskKey: 'TEST-2', providerId: 'codex', createdAt: new Date(baseNow).toISOString(), pr: null, machine: { id: 'host_1', name: 'MacBook', platform: 'mac', why: 'pool' } },
+    { threadId: 'thr_wait_new', role: 'build', taskKey: 'TEST-3', providerId: 'codex', createdAt: new Date(baseNow).toISOString(), pr: null },
+    { threadId: 'thr_work_new', role: 'build', taskKey: 'TEST-4', providerId: 'codex', createdAt: new Date(baseNow).toISOString(), pr: null, machine: { id: 'host_2', name: 'Mac Studio', platform: 'mac', why: 'default' } },
+    { threadId: 'thr_work_old', role: 'plan', taskKey: 'TEST-5', providerId: 'claude-code', createdAt: new Date(baseNow).toISOString(), pr: null },
+    { threadId: 'thr_work_null', role: 'design', taskKey: 'TEST-6', providerId: 'codex', createdAt: new Date(baseNow).toISOString(), pr: null },
+    { threadId: 'thr_fail_open', role: 'review1', taskKey: 'TEST-7', providerId: 'codex', createdAt: new Date(baseNow).toISOString(), pr: 2 },
+    { threadId: 'thr_fail_done', role: 'build', taskKey: 'TEST-DONE', providerId: 'codex', createdAt: new Date(baseNow).toISOString(), pr: null },
+    { threadId: 'thr_fail_replaced', role: 'qa', taskKey: 'TEST-2', providerId: 'codex', createdAt: new Date(baseNow - 30 * 60_000).toISOString(), pr: null },
+    { threadId: 'thr_archived_agent', role: 'build', taskKey: 'TEST-9', providerId: 'codex', createdAt: new Date(baseNow).toISOString(), pr: null },
+    ...finishedAgents,
+  ];
+
+  const tasks = [
+    { id: 't_open', projectId: 'tracker', key: 'TEST-7', title: 'Open task', description: '', status: 'in_progress', priority: 'medium', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    { id: 't_done', projectId: 'tracker', key: 'TEST-DONE', title: 'Done task', description: '', status: 'done', priority: 'medium', position: 1, labelIds: [], createdAt: '', updatedAt: '' },
+  ];
+
+  const { harness } = await fixture(t, false, { name: 'Test Factory', leadThreadId: 'thr_lead', agents }, {
+    tasksRpc: async ({ method }) => {
+      if (method === 'listTasks') {
+        listTasksCalls += 1;
+        if (listTasksFail) throw new Error('tasks unavailable');
+        return { tasks };
+      }
+      return undefined;
+    },
+    threads: {
+      get: async ({ threadId }) => {
+        threadGetCalls += 1;
+        if (threadGetFail !== null) throw threadGetFail;
+        const found = threads[threadId];
+        if (!found) throw Object.assign(new Error('thread not found'), { code: 'thread_not_found' });
+        return found;
+      },
+      list: async ({ threadIds } = {}) => {
+        threadListCalls += 1;
+        if (threadListFail) throw new Error('list unavailable');
+        const all = Object.values(threads);
+        return Array.isArray(threadIds) ? all.filter((item) => threadIds.includes(item.id)) : all;
+      },
+      interactions: {
+        list: async ({ threadId }) => {
+          if (threadId === 'thr_wait_old') {
+            return [{ id: 'i_1', status: 'pending', createdAt: baseNow - 30 * 60_000, payload: { question: 'SECRET QUESTION TEXT' } }];
+          }
+          if (threadId === 'thr_wait_new') {
+            throw new Error('interactions unavailable');
+          }
+          return [];
+        },
+      },
+    },
+  });
+
+  // Startup with an indexed record emits no leads-changed.
+  assert.equal(leadSignals(harness).length, 0);
+
+  // factory_leads reads stored factories only: zero Tasks calls and zero thread calls.
+  listTasksCalls = 0;
+  threadListCalls = 0;
+  threadGetCalls = 0;
+  const leads = await harness.behavior.callRpc('factory_leads', null);
+  assert.deepEqual(leads, [{ prefix: 'TEST', name: 'Test Factory', threadId: 'thr_lead' }]);
+  assert.equal(listTasksCalls, 0);
+  assert.equal(threadListCalls, 0);
+  assert.equal(threadGetCalls, 0);
+
+  // Non-Lead thread returns null.
+  assert.equal(await harness.behavior.callRpc('lead_agents', { threadId: 'thr_work_new' }), null);
+
+  // lead_agents excludes Leads, parentless roles, and archived agents; groups, sorts, caps finished at 50; never leaks prompt text.
+  const result = await harness.behavior.callRpc('lead_agents', { threadId: 'thr_lead' });
+  assert.ok(result !== null);
+  assert.equal(result.prefix, 'TEST');
+  assert.equal(result.name, 'Test Factory');
+  assert.equal(JSON.stringify(result).includes('SECRET QUESTION TEXT'), false);
+  const nonFinished = result.agents.filter((a) => a.group !== 'finished');
+  assert.deepEqual(
+    nonFinished.map((a) => [a.threadId, a.group, a.machineName]),
+    [
+      ['thr_wait_old', 'needs_you', 'MacBook'],
+      ['thr_wait_new', 'needs_you', null],
+      ['thr_work_new', 'working', 'Mac Studio'],
+      ['thr_work_old', 'working', null],
+      ['thr_work_null', 'working', null],
+      ['thr_fail_open', 'failed', null],
+    ],
+  );
+  assert.equal(nonFinished[0].since, baseNow - 30 * 60_000);
+  assert.equal(nonFinished[1].since, baseNow - 2 * 60_000); // fallback to statusChangedAt when interactions.list failed
+  assert.equal(nonFinished[3].since, baseNow - 10 * 60_000); // 0 treated as missing -> latestAttentionAt
+  assert.equal(nonFinished[4].since, null); // both 0 -> null, sorted last
+
+  const finished = result.agents.filter((a) => a.group === 'finished');
+  assert.equal(finished.length, 50);
+  assert.equal(result.olderFinished, 5); // 53 idle + thr_fail_done + thr_fail_replaced - 50
+  assert.equal(result.agents.some((a) => ['thr_lead', 'thr_scenarios', 'thr_shadow', 'thr_risk', 'thr_archived_agent'].includes(a.threadId)), false);
+
+  // If Tasks read fails while an agent is in error, the failed agent stays under failed.
+  listTasksFail = true;
+  const withTasksErr = await harness.behavior.callRpc('lead_agents', { threadId: 'thr_lead' });
+  assert.equal(withTasksErr.agents.find((a) => a.threadId === 'thr_fail_done').group, 'failed');
+  listTasksFail = false;
+
+  // When no non-waiting agent is in error, lead_agents does NOT call listTasks.
+  threads.thr_fail_open.status = 'idle';
+  threads.thr_fail_done.status = 'idle';
+  threads.thr_fail_replaced.status = 'idle';
+  listTasksCalls = 0;
+  await harness.behavior.callRpc('lead_agents', { threadId: 'thr_lead' });
+  assert.equal(listTasksCalls, 0);
+  threads.thr_fail_open.status = 'error';
+  threads.thr_fail_done.status = 'error';
+  threads.thr_fail_replaced.status = 'error';
+
+  // Archived Lead returns null.
+  threads.thr_lead.archivedAt = baseNow;
+  assert.equal(await harness.behavior.callRpc('lead_agents', { threadId: 'thr_lead' }), null);
+  threads.thr_lead.archivedAt = null;
+
+  // Lead thread read failure and thread list failure throw instead of returning empty list.
+  threadGetFail = new Error('lead read boom');
+  await assert.rejects(harness.behavior.callRpc('lead_agents', { threadId: 'thr_lead' }), /Could not read the Lead thread/);
+  threadGetFail = null;
+
+  threadListFail = true;
+  await assert.rejects(harness.behavior.callRpc('lead_agents', { threadId: 'thr_lead' }), /Could not read agent threads/);
+  threadListFail = false;
+
+  // factory_board answer keeps the exact existing fields.
+  const board = await harness.behavior.callRpc('factory_board', { prefix: 'TEST' });
+  assert.deepEqual(Object.keys(board).sort(), ['agents', 'factory', 'liveThreads', 'liveThreadsError', 'tasks']);
+  assert.deepEqual(
+    Object.keys(board.liveThreads[0]).sort(),
+    ['displayTitle', 'hasPendingInteraction', 'id', 'indicator', 'latestAttentionAt', 'pendingPrompt', 'runtimeStatus', 'status', 'statusChangedAt'],
+  );
+
+  // leads-changed fires on archive, restore, and delete.
+  const before = leadSignals(harness).length;
+  await harness.behavior.callRpc('factory_archive', { prefix: 'TEST' });
+  assert.equal(leadSignals(harness).length, before + 1);
+  // While archived, factory_leads omits it and lead_agents returns null.
+  assert.deepEqual(await harness.behavior.callRpc('factory_leads', null), []);
+  assert.equal(await harness.behavior.callRpc('lead_agents', { threadId: 'thr_lead' }), null);
+
+  await harness.behavior.callRpc('factory_restore', { prefix: 'TEST' });
+  assert.equal(leadSignals(harness).length, before + 2);
+  await harness.behavior.callRpc('factory_delete', { prefix: 'TEST', deleteTasks: false, archiveThreads: false }, { source: 'app' });
+  assert.equal(leadSignals(harness).length, before + 3);
+});

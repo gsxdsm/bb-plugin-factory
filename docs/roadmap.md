@@ -20,6 +20,7 @@ The routing code already supports provider chains, quota checks and machine sele
 | SF-1 prove migration continuity and rehearse rollback, SF-4 shard independent work, SF-5 harden provider failover | None | SF-4 PR 1 (Mac-only rule) merged (PR #8); SF-4 PR 2 (load balancing) in progress; SF-1 and SF-5 open |
 | SF-2 normalize quota readings | None (built on SF-12 and SF-25) | Done (PR #6 merged) |
 | SF-13 make factory settings clear and allow per-project overrides | PR 1 of 4 merged (`dae8342`, live); PR 2 of 4 (Factory settings page) in progress; PRs 3–4 follow | In progress (PR 2 of 4) |
+| SF-54 show a factory's agents: a bar in the Lead's thread and a sidebar switch | PR 1 builds on PR #26 (SF-51); PR 2 follows PR 1 | In progress (PR 1 of 2: Agents bar) |
 | SF-3 rank eligible candidates by quota | SF-2 | Open (Backlog) |
 | SF-10 select Frontier, Everyday or Cheap candidates and integrate Auto Router preferences | None recorded | Open (Backlog) |
 | SF-6 expose project controls, preview and decision history | SF-3, SF-4, SF-5 | Open (Backlog) |
