@@ -180,78 +180,31 @@ for an unregistered successor. The routing log shows provider and host choices.
 
 ### Provider startup and connection errors
 
-When a provider hits a startup or connection error while starting or resuming a
-turn, bb can still mark the turn **completed** with no retry queued (for example
-`failed to construct executor: unknown model key ...: model not found`). On
-`thread.idle`, the factory inspects the latest turn narrowly: it only matches
-single-line standalone startup/connection errors with zero work items in that
-turn (`commandExecution`, `fileChange`, `toolCall`, `fileRead`, `reasoning`,
-etc.), no mid-turn messages, and at most one `agentMessage`. A reply is split
-at `: ` into parts, and each part must be an opener (`Error`, `API Error`,
-`request failed`, `failed to construct executor`, `failed to resume session`,
-`Get "<url>"`, `dial tcp <address>`), a self-standing opener (`failed to list
-models`, `failed to connect to <address>`), a filler (`net/http`, `tls`,
-`connect`, `read`, `write`, `lookup <host>`, `model not found`, a bare status
-number, `please sign/log in`, `please run /login`), or an error phrase from the
-billing, sign-in, permission, policy, or transient lists (plus one key-like
-token after a permanent phrase, never saved). Phrase spellings read `_`/`-`
-between letters as spaces only when testing a phrase, never on an address or
-host name, and keep exact-form-only Node/Undici codes (`EAI_AGAIN`, `UND_ERR_*`)
-as written. If all parts are known and at least one permanent phrase appears,
-the reply is permanent (winning over transient); if all parts are known and a
-transient phrase or self-standing opener appears, it is retryable. A reply
-that starts with an opener and contains no known error phrase anywhere is
-escalated as `unrecognized`: never retried, never marked Blocked, and never
-copying the reply text (notifying the person for the Lead thread, omitting the
-Scenario writer's thread ID, and letting QA's `relayFinal` filter handle QA).
-Any other reply — including multi-line replies, markdown quotes, backticks, or
-prose quoting an error — is treated as normal, and a turn that did any work is
-never repeated. Error text is redacted once when classified: permanent errors
-save only the permanent phrases, and transient errors reduce URLs to scheme and
-host.
+A provider can fail to start a turn while bb still marks the turn **completed**.
+When an agent goes idle, the factory checks whether its last turn did no work
+and its whole reply is one line of at most 500 characters.
 
-For a retryable error, the factory persists a small `startup-retry:<threadId>`
-record in plugin KV (re-reading the original prompt from `client/turn/requested`
-on dispatch) and uses the existing `board-watch` service to resend the same
-message after a short wait (15 s, then 30 s; at most twice). One shared guard
-(`startupStanding`) covers every resend, escalation, and cancellation: it
-checks that the factory, agent, and thread are still active, the latest request
-still matches with at most one `turn/started` above it (so a turn bb started
-itself without a new request also counts as `newer`, checked before assignment
-so a fast Scenario writer keeps its recovery note), the assignment is still
-current, and the thread is idle with no background agents, live queued messages,
-or pending BB Provider Retry decision. A `busy` thread waits and is checked again
-rather than dropping the record; if every queued row is `failed_exhausted`, the
-factory escalates instead of sending (decrementing the unsent attempt count on
-`waiting` records) with a note that a queued message could not be sent. State is
-persisted as `sent` before dispatch so a restart or ambiguous error never sends
-twice; `board-watch` re-checks `sent` records (treating failed reads as unknown
-and retrying next pass) and escalates if the resend never landed. If a resend
-had thrown and a newer turn later completes, the record is cancelled with no
-`Automatic recovery` note. When a retry succeeds (including long turns over 50
-item events), the factory posts one `Automatic recovery` note on the task and
-stays silent to the Lead.
+- **Listed connection errors are retried.** The list is `RETRY_ERROR_RE` in
+  `server.ts`. The reply is split at each `: `, and every part must be a listed
+  error or a known wrapper such as `failed to construct executor`. The same
+  message is sent again after 15 seconds, then after 30 seconds, at most twice.
+- **Any other reply that opens like an error is reported once** to the Lead, or
+  to the person when the Lead itself stopped. This includes billing, sign-in,
+  permission and policy errors. Nothing is resent and the task isn't marked
+  Blocked. A short answer that opens like an error can also be reported.
+- **Everything else is an ordinary result**, including an error quoted inside a
+  sentence and any turn that did work.
 
-If both retries fail, the factory reuses the existing handoff path (same entry
-and quota-source skipping) for roles that allow handoff when quota routing is
-on. Otherwise it marks the task Blocked once (saving `blocked` before retrying
-Lead delivery; excluding Lead, Scenario writer, Risk reviewer, and Shadow
-security) and tells the Lead once with the error and what was tried. If a task
-was already marked Blocked before the Lead could be reached and the agent was
-later replaced or moved on to a newer message, the factory still tells the Lead
-once with `bb factory unblock <KEY>` instead of `bb thread retry`; unblocked
-records are simply cancelled. Billing, sign-in, permission, and policy errors
-are never retried and go straight through the same guard and step to the Lead
-(or a person notification for the Lead thread itself). Coverage includes all
-factory roles: design reviewers suppress quiet alerts while retrying or
-escalated, Scenario writers withhold `writerEndedAt` while retrying, never leak
-their thread ID, never clear `writerStartFailed` or a person's `waived` decision
-on recovery, and skip a duplicate Lead alert if `writerStartFailed.notifiedAt`
-is already set, QA holdout relay holds back error replies (including while a
-resend is in flight or a message is queued) and always scans QA task comments
-for holdout leaks after any idle outcome, PR reviewers suppress duplicate stall
-alerts, and `riskSettled` waits while a Risk reviewer's retry is `waiting` or
-`sent`.
+Before each resend or report the factory checks that the agent is still
+assigned, its thread is idle with nothing queued or pending, and no newer
+message arrived. A restart neither loses nor repeats a retry. A retry that works
+gets one `Automatic recovery` note on the task and no Lead message. If both
+retries fail, the factory uses the provider handoff where the role and quota
+settings allow it. Otherwise it marks the task Blocked and tells the Lead once.
+Scenario writers, Risk reviewers and Shadow reviewers never block the task.
+
+Notes and messages name the listed error and never copy the reply, which could
+hold a key. QA replies that aren't retried still go through the holdout filter.
 
 ## Settings
 

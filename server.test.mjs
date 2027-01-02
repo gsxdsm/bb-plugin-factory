@@ -10253,6 +10253,15 @@ function mockEventsList(getEvents) {
   };
 }
 
+/** Saves a second resend that is about to fail, so the next listed error is out of retries. */
+async function seedLastRetry(bb, harness, { threadId = 'thr_builder', role = 'build', pr = null } = {}) {
+  await bb.storage.kv.set(`startup-retry:${threadId}`, {
+    threadId, prefix: 'TEST', taskKey: 'TEST-1', role, pr, requestId: 'req_last_retry', attempts: 2, errorText: 'connection refused',
+    sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+  });
+  return harness.lifecycle.reload(plugin);
+}
+
 async function runBoardWatchOnce(harness) {
   const service = harness.behavior.runService('board-watch');
   await new Promise(resolve => setTimeout(resolve, 40));
@@ -10260,239 +10269,116 @@ async function runBoardWatchOnce(harness) {
   await service.done;
 }
 
-test('SF-27 classifier splits replies into known parts, handles wrappers, and rejects reports', () => {
-  const permanentLists = {
-    billing: [
-      'insufficient_quota', 'quota_exceeded', 'billing_error', 'billing_limit_reached',
-      'billing_hard_limit_reached', 'billing_not_active', 'billing_disabled', 'payment_required',
-      'credit_balance_too_low', 'insufficient_credits', 'insufficient_funds', 'insufficient_balance', 'out_of_credits',
-    ],
-    auth: [
-      'unauthorized', 'unauthenticated', 'authentication_error', 'authentication_failed',
-      'authentication_required', 'invalid_authentication', 'invalid_api_key', 'api_key_invalid',
-      'api_key_expired', 'api_key_missing', 'invalid_credentials', 'invalid_token',
-      'token_expired', 'token_revoked', 'access_token_expired', 'auth_token_expired',
-      'not_logged_in', 'not_authenticated', 'login_required', 'sign_in_required', 'reauth_required', 'oauth_error',
-    ],
-    permission: [
-      'permission_denied', 'permission_error', 'access_denied', 'insufficient_permissions', 'not_authorized', 'forbidden',
-    ],
-    policy: [
-      'policy_violation', 'content_policy_violation', 'usage_policy_violation', 'safety_policy_violation',
-      'terms_of_service_violation', 'blocked_by_policy', 'request_blocked', 'account_suspended',
-      'account_disabled', 'account_deactivated',
-    ],
-  };
-  const transientCodes = [
-    'connection_error', 'connect_error', 'connection_refused', 'connection_reset', 'connection_closed',
-    'connection_aborted', 'connection_timed_out', 'connection_timeout', 'connect_timeout', 'network_error',
-    'network_unreachable', 'fetch_failed', 'request_timed_out', 'request_timeout', 'timeout_error',
-    'deadline_exceeded', 'service_unavailable', 'bad_gateway', 'gateway_timeout', 'stream_disconnected',
-    'socket_hang_up', 'broken_pipe', 'unexpected_eof', 'tls_handshake_timeout', 'ssl_handshake_failed', 'no_such_host',
-  ];
-  const exactCodes = [
-    'ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
-    'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_SOCKET',
-  ];
-  const url = 'https://user:FAKEPASS@api-gateway.example.invalid:8443/model_list?key=FAKEKEY123';
+test('SF-27 retries only listed connection errors and reports every other error-like reply', () => {
+  const kindOf = reply => classifyCompletedErrorReply(reply)?.kind ?? null;
+  const secretUrl = 'https://user:FAKEPASS@api-gateway.example.invalid:8443/model_list?key=FAKEKEY123';
   const wrappers = [
-    '',
-    'Error: ',
-    'API Error: ',
-    'request failed: ',
-    'failed to construct executor: ',
-    'failed to resume session: ',
-    'failed to list models: ',
-    'failed to connect to api-gateway.example.invalid:8443: ',
-    `failed to connect to ${url}: `,
-    `Get "${url}": `,
-    `Post "${url}": `,
-    'dial tcp api-gateway.example.invalid:443: ',
-    'dial tcp 192.0.2.1:443: connect: ',
-    `failed to list models: Get "${url}": `,
-    `failed to construct executor: Get "${url}": `,
+    '', 'Error: ', 'API Error: ', 'request failed: ', 'failed to construct executor: ', 'failed to resume session: ', 'failed to list models: ',
+    'failed to connect to api-gateway.example.invalid:8443: ', `failed to connect to ${secretUrl}: `, `Get "${secretUrl}": `, `Post "${secretUrl}": `,
+    'dial tcp 192.0.2.1:443: connect: ', `failed to list models: Get "${secretUrl}": net/http: `,
   ];
-  const formsOf = code => [...new Set([code, code.replaceAll('_', ' '), code.replaceAll('_', '-'), code.toUpperCase()])];
-  const reportsOf = x => [
-    `I fixed ${x}.`,
-    `The error was: ${x}`,
-    `${x}: handled in auth.ts`,
-    `${x}: fixed`,
-    `${x} is now handled`,
-    `${x} — I retried and fixed it.`,
-    `\`${x}\``,
-    `"${x}"`,
-    `> ${x}`,
-    `- ${x}`,
-    `${x}\nSecond line.`,
+  const retried = [
+    'connection error', 'connection refused', 'connection reset by peer', 'connection closed', 'connection timed out', 'TLS handshake timeout', 'tls: handshake failure',
+    'i/o timeout', 'context deadline exceeded', 'request timed out', 'no such host', 'network is unreachable', 'unexpected EOF', 'socket hang up', 'fetch failed',
+    'stream disconnected before completion', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'unknown model key FAKEKEY123: model not found',
   ];
-  const mismatches = [];
-  const check = (input, want) => {
-    const got = classifyCompletedErrorReply(input);
-    const ok = want === null ? got === null : want === 'unrecognized' ? got?.kind === 'unrecognized' : want === 'retryable' ? got?.kind === 'retryable' : got?.kind === 'permanent' && got.category === want;
-    if (!ok) mismatches.push(`${JSON.stringify(input)}: got ${JSON.stringify(got)}, want ${want}`);
-    if (got && 'errorText' in got) {
-      for (const secret of ['FAKEPASS', '/model_list', 'FAKEKEY123', 'sk-fake-test-0000', 'FAKEKEY888']) {
-        if (got.errorText.includes(secret)) mismatches.push(`${JSON.stringify(input)}: leaked ${secret} in ${got.errorText}`);
-      }
-    }
+  const reported = [
+    'insufficient_quota', 'billing_error', 'credit balance is too low', 'payment_required', 'unauthorized', '401', '401 Unauthorized', 'invalid_api_key', 'token_expired',
+    'Not logged in · Please run /login', 'permission-denied', 'access_denied', '403 Forbidden', 'content_policy_violation', 'blocked_by_policy', 'account_suspended',
+    'connection_refused', 'tls-handshake-timeout', 'connect ECONNREFUSED 192.0.2.1:443', '502 Bad Gateway', 'overloaded_error',
+    'connection refused: please sign in', 'connection error: please check your plan and billing details', 'fetch failed: 401', 'please run /login: connection refused',
+  ];
+  const wrong = [];
+  const check = (reply, want) => {
+    const got = classifyCompletedErrorReply(reply);
+    if ((got?.kind ?? null) !== want) wrong.push(`${reply}: got ${got?.kind ?? null}, want ${want}`);
+    if (/FAKE|example|model_list/.test(JSON.stringify(got))) wrong.push(`${reply}: saved ${got.errorText}`);
   };
-
-  for (const [category, codes] of Object.entries(permanentLists)) {
-    for (const code of codes) {
-      for (const form of formsOf(code)) {
-        for (const wrapper of wrappers) {
-          const x = `${wrapper}${form}`;
-          check(x, category);
-          for (const report of reportsOf(x)) check(report, null);
-        }
+  for (const wrapper of wrappers) {
+    for (const error of retried) check(wrapper + error, 'retryable');
+    for (const error of reported) if (wrapper !== '' || !error.startsWith('please')) check(wrapper + error, 'report');
+    // A reply that quotes an error is never retried. Quoted inside a sentence, it isn't reported either.
+    for (const error of [...retried, ...reported]) {
+      const x = wrapper + error;
+      for (const reply of [`I fixed ${x}.`, `The error was: ${x}`, `\`${x}\``, `"${x}"`, `> ${x}`, `- ${x}`, `${x}\nSecond line.`]) check(reply, null);
+      for (const reply of [`${x}: fixed`, `${x}: handled in auth.ts`, `${x} is now handled`, `${x} — I retried and fixed it.`]) {
+        if (kindOf(reply) === 'retryable') wrong.push(`${reply}: retried`);
       }
     }
   }
-  for (const code of transientCodes) {
-    for (const form of formsOf(code)) {
-      for (const wrapper of wrappers) {
-        const x = `${wrapper}${form}`;
-        check(x, 'retryable');
-        for (const report of reportsOf(x)) check(report, null);
-      }
-    }
+  for (const wrapper of ['failed to list models', 'failed to connect', 'Error: 401']) {
+    check(wrapper, 'report');
+    for (const tail of ['please sign in', 'please log in', 'please run /login', 'please check your plan and billing details']) check(`${wrapper}: ${tail}`, 'report');
   }
-  for (const code of exactCodes) {
-    for (const wrapper of wrappers) {
-      const x = `${wrapper}${code}`;
-      check(x, 'retryable');
-      for (const report of reportsOf(x)) check(report, null);
-    }
-  }
-
-  // Single cases: original incident, QA strings, unrecognized, and must-not-match.
   check(SF25_STARTUP_ERROR, 'retryable');
-  check('failed to list models: Get "https://api-gateway.example.invalid/v1/models": authentication-error', 'auth');
-  check('failed to list models: Get "https://api-gateway.example.invalid/v1/models": insufficient-quota', 'billing');
-  check('failed to list models: insufficient_quota', 'billing');
-  check('failed to connect to api-gateway.example.invalid:8443: permission-denied', 'permission');
-  check('failed to connect to https://api-gateway.example.invalid:8443/v1/models: policy-violation', 'policy');
-  check('Get "https://api-gateway.example.invalid/v1/models": tls-handshake-timeout', 'retryable');
-  check('failed to list models: Get "https://api-gateway.example.invalid/v1/models": connection-timeout', 'retryable');
-  check('Get "https://api-gateway.example.invalid/v1/models": connection_refused', 'retryable');
-  check('insufficient_quota: billing limit reached', 'billing');
-  check('insufficient_quota: You exceeded your current quota, please check your plan and billing details.', 'billing');
-  check('authentication_error: invalid x-api-key', 'auth');
-  check('401 Unauthorized: please sign in again', 'auth');
-  check('503 service_unavailable', 'retryable');
-  check('invalid_api_key: sk-fake-test-0000', 'auth');
-  check('Error: Invalid API key. Please run /login', 'auth');
-  check('Error: Invalid API key. Please check FAKEKEY888', 'auth');
-  check('Not logged in · Please run /login', 'auth');
-  check('Error: Your credit balance is too low to access the API', 'billing');
-  check('connection_error: connection refused', 'retryable');
-  check('Error: provider threw an unknown wobble', 'unrecognized');
-  check('API Error: 500 internal glitch', 'unrecognized');
-  check('failed to list models: weird state', 'unrecognized');
-  check('Get "https://api.example.invalid/v1/models": unexpected status 418', 'unrecognized');
-  for (const skip of [
-    null, '', '   ', 'model_not_found', 'rate_limit_exceeded', 'overloaded_error', 'resource_exhausted',
-    'not_found_error', 'invalid_request_error', 'unavailable', 'timeout', '502', 'EOF',
-    'permission denied: server.ts:2165', 'Error: permission denied for model x',
-    'API Error: 401 {"error":{"type":"authentication_error"}}',
-    'eai-again', 'und-err-connect-timeout', 'und-err-headers-timeout', 'und-err-socket',
-    'failed to construct executor: unknown model key ' + 'x'.repeat(500) + ': model not found',
-  ]) check(skip, null);
-
-  assert.equal(mismatches.length, 0, `${mismatches.length} mismatches:\n${mismatches.slice(0, 30).join('\n')}`);
+  check('API Error: Connection error.', 'retryable');
+  for (const reply of [null, '', 'Done.', 'Waiting for the review.', 'No errors found.', '412 tests pass.', 'Error handling is done.', 'Permission denied is now handled.', 'Added a missing test.', `Error: ${'x'.repeat(500)}`]) check(reply, null);
+  assert.deepEqual(wrong, []);
 });
 
-test('SF-27 idle classification routes wrapped permanent, transient, unrecognized, and report replies', async t => {
+test('SF-27 thread.idle retries, reports, or settles by the reply and the work done', async t => {
+  const KEY = 'FAKEKEY777';
+  const work = [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_1', command: 'npm test' } } }];
   const cases = [
-    { name: 'permanent behind failed to list models', role: 'build', reply: 'failed to list models: Get "https://api-gateway.example.invalid/v1/models": authentication-error', status: 'escalated', blocked: 1, lead: 1, resends: 0 },
-    { name: 'permanent behind failed to connect to host', role: 'build', reply: 'failed to connect to api-gateway.example.invalid:8443: permission-denied', status: 'escalated', blocked: 1, lead: 1, resends: 0 },
-    { name: 'transient behind failed to list models', role: 'build', reply: 'failed to list models: Get "https://api-gateway.example.invalid/v1/models": connection-timeout', status: 'waiting', blocked: 0, lead: 0, resends: 0 },
-    { name: 'unrecognized Builder', role: 'build', reply: 'Error: unexpected wobble FAKEKEY777', status: 'escalated', unrecognized: true, blocked: 0, lead: 1, resends: 0, hideText: 'FAKEKEY777' },
-    { name: 'unrecognized Scenario writer', role: 'scenarios', reply: 'Error: unexpected wobble FAKEKEY777', status: 'escalated', unrecognized: true, blocked: 0, lead: 1, resends: 0, hideText: 'FAKEKEY777', hideThread: true },
-    { name: 'report quoting error (prose)', role: 'build', reply: 'Error: permission denied for model x', status: undefined, blocked: 0, lead: 0, resends: 0 },
-    { name: 'report quoting error (file line)', role: 'build', reply: 'permission denied: server.ts:2165', status: undefined, blocked: 0, lead: 0, resends: 0 },
+    { name: 'the original incident waits for a retry', reply: SF25_STARTUP_ERROR, status: 'waiting' },
+    { name: 'a failed TLS handshake waits for a retry', reply: `Get "https://api.example.invalid/v1/models?key=${KEY}": tls: handshake failure`, status: 'waiting' },
+    ...['failed to list models: please sign in', 'connection error: please sign in again', 'failed to get models: please check your plan and billing details',
+      '403 Forbidden', 'content policy violation', `invalid api key: ${KEY}`, `Error: unexpected wobble ${KEY}`].map(reply => ({ name: `reported once: ${reply}`, reply, status: 'escalated', lead: 1 })),
+    { name: 'a Scenario writer is reported without its thread ID', role: 'scenarios', reply: `Error: wobble ${KEY}`, status: 'escalated', lead: 1 },
+    { name: 'the Lead is reported to the person', role: 'lead', reply: `Error: 401 Unauthorized ${KEY}`, status: 'escalated', notices: 1 },
+    { name: 'work that ends error-like is an ordinary result', reply: 'Error: 2 tests still fail on main.', items: work },
+    { name: 'a retry that worked is recovered however its reply opens', retry: true, reply: 'Error: 2 tests still fail on main.', items: work, status: 'recovered', notes: 1 },
+    { name: 'a long retry that worked is recovered too', retry: true, reply: 'Error: 2 tests still fail on main.', commands: 30, status: 'recovered', notes: 1 },
+    { name: 'a retry that ends in a sign-in error is reported, not recovered', retry: true, reply: '401 Unauthorized', status: 'escalated', lead: 1 },
+    { name: 'a retry with a mid-turn message and no work is reported too', retry: true, midTurn: true, reply: '401 Unauthorized', status: 'escalated', lead: 1 },
+    { name: 'a quoted error is an ordinary result', reply: 'The error was: connection refused' },
   ];
-  for (const c of cases) await t.test(c.name, async () => {
-    const sent = [];
-    const blocked = [];
-    const threadId = c.role === 'scenarios' ? 'thr_writer_unrec' : 'thr_builder';
-    const init = c.role === 'scenarios'
-      ? { holdoutsEnabled: true, agents: [{ threadId, role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }], holdouts: [{ taskKey: 'TEST-1', writerThreadId: threadId, startedAt: '', writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [] }] }
-      : {};
-    const { bb, harness } = await fixture(t, false, init, {
+  for (const c of cases) await t.test(c.name, async t => {
+    const { role = 'build', lead = 0, notices = 0, notes = 0 } = c;
+    const threadId = `thr_${role === 'build' ? 'builder' : role}`;
+    const seen = { sent: [], blocked: 0, notes: [], notices: [], logs: [] };
+    const agent = { threadId, role, taskKey: role === 'lead' ? null : 'TEST-1', providerId: 'codex', createdAt: '', pr: null };
+    let { bb, harness } = await fixture(t, false, role === 'build' ? {} : {
+      agents: [agent],
+      ...(role === 'scenarios' ? { holdoutsEnabled: true, holdouts: [{ taskKey: 'TEST-1', writerThreadId: threadId, startedAt: '', writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [] }] } : {}),
+    }, {
       tasksRpc: async ({ method, input }) => {
         if (method === 'decision.get') return null;
         if (method === 'listTasks') return { tasks: [] };
-        if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        if (method === 'notifications.send') { seen.notices.push(JSON.stringify(input)); return {}; }
+        if (method === 'createComment') { seen.notes.push(input.body); return { ok: true, comment: { id: 'c_1', kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        if (method === 'updateTask') seen.blocked += 1;
         return undefined;
       },
       threads: {
         get: async ({ threadId: id }) => makeThreadResponse({ id, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_ic0', c.reply)) },
+        events: { list: mockEventsList(() => idleTurnEvents('req_now', c.reply, { extraItems: c.items ?? [], longTurnCommands: c.commands ?? 0, midTurnRequest: c.midTurn ? { requestId: 'req_mid' } : null })) },
         queuedMessages: { list: async () => [] },
-        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        send: async args => { seen.sent.push(args); return { delivery: 'sent', ok: true }; },
       },
     });
-    await harness.behavior.emitThreadEvent('thread.idle', {
-      thread: makeThreadResponse({ id: threadId, status: 'idle', providerId: 'codex' }),
-      lastAssistantText: c.reply,
-    });
-    const rec = await bb.storage.kv.get(`startup-retry:${threadId}`);
-    assert.equal(rec?.status, c.status);
-    if (c.unrecognized) assert.equal(rec?.unrecognized, true);
-    assert.equal(blocked.length, c.blocked);
-    assert.equal(sent.filter(m => m.threadId === threadId).length, c.resends);
-    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead');
-    assert.equal(leadMsgs.length, c.lead);
-    if (c.hideText) {
-      assert.equal(JSON.stringify(rec).includes(c.hideText), false);
-      assert.equal(leadMsgs[0].input[0].text.includes(c.hideText), false);
+    if (c.retry) {
+      await bb.storage.kv.set(`startup-retry:${threadId}`, {
+        threadId, prefix: 'TEST', taskKey: 'TEST-1', role, pr: null, requestId: 'req_before', attempts: 1, errorText: 'connection refused',
+        sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+      });
+      ({ bb, harness } = await harness.lifecycle.reload(plugin));
     }
-    if (c.hideThread) assert.equal(leadMsgs[0].input[0].text.includes(threadId), false);
+    for (const level of ['info', 'warn']) bb.log[level] = message => { seen.logs.push(message); };
+    for (let i = 0; i < 2; i++) {
+      await harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: threadId, status: 'idle', providerId: 'codex' }), lastAssistantText: c.reply });
+    }
+    const record = await bb.storage.kv.get(`startup-retry:${threadId}`);
+    const toLead = seen.sent.filter(message => message.threadId === 'thr_lead');
+    assert.deepEqual(
+      { status: record?.status, resent: seen.sent.length - toLead.length, lead: toLead.length, notices: seen.notices.length, notes: seen.notes.length, blocked: seen.blocked },
+      { status: c.status, resent: 0, lead, notices, notes, blocked: 0 },
+    );
+    const text = JSON.stringify([record, seen]);
+    assert.equal(text.includes(KEY) || text.includes('/v1/models'), false);
+    if (lead > 0) assert.match(toLead[0].input[0].text, /did no work.*not retried/);
+    if (role === 'scenarios') assert.equal(toLead[0].input[0].text.includes(threadId), false);
   });
-});
-
-test('SF-27 retry ending in an unrecognized error posts no recovery note and tells Lead once', async t => {
-  const sent = [];
-  const comments = [];
-  const blocked = [];
-  const eventsByThread = new Map();
-  const { bb, harness } = await fixture(t, false, {}, {
-    tasksRpc: async ({ method, input }) => {
-      if (method === 'decision.get') return null;
-      if (method === 'listTasks') return { tasks: [] };
-      if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
-      if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
-      return undefined;
-    },
-    threads: {
-      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
-      events: { list: mockEventsList(id => eventsByThread.get(id)) },
-      queuedMessages: { list: async () => [] },
-      send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
-    },
-  });
-  await bb.storage.kv.set('startup-retry:thr_builder', {
-    threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
-    requestId: 'req_u_retry0', attempts: 1, errorText: SF25_STARTUP_ERROR,
-    permanentCategory: null, unrecognized: false, sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
-  });
-  const reloaded = await harness.lifecycle.reload(plugin);
-  eventsByThread.set('thr_builder', idleTurnEvents('req_u_retry1', 'Error: unexpected wobble FAKEKEY777'));
-  await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
-    thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
-    lastAssistantText: 'Error: unexpected wobble FAKEKEY777',
-  });
-  const rec = await reloaded.bb.storage.kv.get('startup-retry:thr_builder');
-  assert.equal(rec.status, 'escalated');
-  assert.equal(rec.unrecognized, true);
-  assert.equal(JSON.stringify(rec).includes('FAKEKEY777'), false);
-  assert.equal(comments.some(body => body.includes('Automatic recovery')), false);
-  assert.equal(blocked.length, 0);
-  const leadMsgs = sent.filter(m => m.threadId === 'thr_lead');
-  assert.equal(leadMsgs.length, 1);
-  assert.equal(leadMsgs[0].input[0].text.includes('FAKEKEY777'), false);
 });
 
 test('SF-27 analyzeIdleTurn requires zero work in the latest turn and preserves earlier-turn work safety', () => {
@@ -10811,82 +10697,13 @@ test('SF-27 after two failed retries hands off to another provider when allowed,
     const leadMsgs = sent.filter(m => m.threadId === 'thr_lead');
     assert.equal(leadMsgs.length, 1);
     assert.match(leadMsgs[0].input[0].text, /2 automatic retries failed/);
-    assert.match(leadMsgs[0].input[0].text, /MODEL_PLACEHOLDER_M556/);
+    assert.match(leadMsgs[0].input[0].text, /unknown model key/);
     assert.match(leadMsgs[0].input[0].text, /marked Blocked/);
     assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'escalated');
   }
 });
 
-test('SF-27 permanent billing/auth/permission/policy errors are never retried and go to Lead once', async t => {
-  for (const [errText, expectedCat] of [
-    ['insufficient quota', 'billing'],
-    ['Error: 401 Unauthorized', 'auth'],
-    ['403 Forbidden', 'permission'],
-    ['content policy violation', 'policy'],
-  ]) {
-    const sent = [];
-    const blocked = [];
-    const { bb, harness } = await fixture(t, false, {}, {
-      tasksRpc: async ({ method, input }) => {
-        if (method === 'decision.get') return null;
-        if (method === 'listTasks') return { tasks: [] };
-        if (method === 'updateTask') { blocked.push(input); return { task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
-        return undefined;
-      },
-      threads: {
-        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_perm', errText)) },
-        queuedMessages: { list: async () => [] },
-        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
-      },
-    });
-    const emit = () => harness.behavior.emitThreadEvent('thread.idle', {
-      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: errText,
-    });
-    await emit();
-    await emit();
-    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 0, `${errText} must never retry`);
-    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1, `${errText} must alert Lead once`);
-    assert.match(sent[0].input[0].text, new RegExp(expectedCat));
-    assert.match(sent[0].input[0].text, /not retried/);
-    assert.equal(blocked.length, 1);
-    assert.deepEqual(blocked[0].labelIds, ['blocked']);
-    assert.equal((await bb.storage.kv.get('startup-retry:thr_builder')).status, 'escalated');
-    assert.equal((await bb.storage.kv.get('startup-retry:thr_builder')).permanentCategory, expectedCat);
-  }
-
-  // Lead permanent error notifies person without messaging broken Lead thread.
-  {
-    const sent = [];
-    const notices = [];
-    const { bb, harness } = await fixture(t, false, {
-      agents: [{ threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null }],
-    }, {
-      tasksRpc: async ({ method, input }) => {
-        if (method === 'decision.get') return null;
-        if (method === 'notifications.send') { notices.push(input); return {}; }
-        return undefined;
-      },
-      threads: {
-        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', providerId: 'codex' }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_lead', 'Error: 401 Unauthorized')) },
-        queuedMessages: { list: async () => [] },
-        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
-      },
-    });
-    await harness.behavior.emitThreadEvent('thread.idle', {
-      thread: makeThreadResponse({ id: 'thr_lead', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: 'Error: 401 Unauthorized',
-    });
-    assert.equal(sent.length, 0, 'must not message broken Lead thread');
-    assert.equal((await bb.storage.kv.get('startup-retry:thr_lead')).status, 'escalated');
-    assert.equal((await bb.storage.kv.get('startup-retry:thr_lead')).permanentCategory, 'auth');
-    assert.equal(notices.length, 1);
-  }
-});
-
-test('SF-27 permanent error on superseded, closed-PR, archived, or deleted threads never blocks or escalates', async t => {
+test('SF-27 reported error on superseded, closed-PR, archived, or deleted threads never blocks or escalates', async t => {
   // Superseded builder thread.
   {
     const sent = [];
@@ -10921,8 +10738,8 @@ test('SF-27 permanent error on superseded, closed-PR, archived, or deleted threa
     // Deferred escalation for a superseded thread is cancelled on board-watch without blocking or messaging Lead.
     await bb.storage.kv.set('startup-retry:thr_old_builder', {
       threadId: 'thr_old_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
-      requestId: 'req_stale', attempts: 0, errorText: '401 Unauthorized',
-      permanentCategory: 'auth', sendAt: null, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+      requestId: 'req_stale', attempts: 0, errorText: null,
+      sendAt: null, status: 'escalated', blocked: false, escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
     await runBoardWatchOnce(reloaded.harness);
@@ -10968,7 +10785,7 @@ test('SF-27 permanent error on superseded, closed-PR, archived, or deleted threa
     });
     assert.equal(blocked.length, 0, `${scenario} must not block task`);
     assert.equal(sent.length, 0, `${scenario} must not notify Lead`);
-    assert.equal(await bb.storage.kv.get(`startup-retry:${threadId}`), undefined, `${scenario} must not record permanent failure`);
+    assert.equal(await bb.storage.kv.get(`startup-retry:${threadId}`), undefined, `${scenario} must not record a report`);
   }
 });
 
@@ -11191,7 +11008,7 @@ test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without 
     assert.equal(blocked.length, 0);
     assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
     assert.equal((await bb.storage.kv.get('startup-retry:thr_risk_1')).status, 'escalated');
-    assert.equal((await bb.storage.kv.get('startup-retry:thr_risk_1')).permanentCategory, 'permission');
+    assert.equal((await bb.storage.kv.get('startup-retry:thr_risk_1')).errorText, null);
   }
 
   // QA with relayFinal: error reply is NOT relayed to Lead, real retry reply IS relayed;
@@ -11257,57 +11074,16 @@ test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without 
     assert.equal(comments.length, 1);
     assert.equal(sent.filter(m => m.threadId === 'thr_lead' && /QA verdict: PASS/.test(m.input[0].text)).length, 1);
 
-    // review1 permanent error -> blocks task, tells Lead ONCE with replacement command (no duplicate stall alert).
+    // review1 sign-in error -> not blocked, tells Lead ONCE with replacement command (no duplicate stall alert).
     eventsByThread.set('thr_rev_1', idleTurnEvents('req_rev1', 'Error: 401 Unauthorized'));
     await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_rev_1', status: 'idle', providerId: 'codex' }),
       lastAssistantText: 'Error: 401 Unauthorized',
     });
-    assert.equal(blocked.length, 1);
+    assert.equal(blocked.length, 0);
     const revMsgs = sent.filter(m => m.threadId === 'thr_lead' && /review1|Reviewer 1/.test(m.input[0].text));
     assert.equal(revMsgs.length, 1);
     assert.match(revMsgs[0].input[0].text, /bb factory assign TEST-1 --role review1 --pr 9/);
-  }
-});
-
-test('SF-27 redacts URLs and drops permanent error tails in comments, Lead messages, KV, and logs', async t => {
-  for (const rawError of [
-    'Post "https://api.example.invalid/v1/models?key=FAKEKEY123": net/http: TLS handshake timeout',
-    'invalid api key: sk-fake-test-0000',
-  ]) {
-    const sent = [];
-    const comments = [];
-    const blocked = [];
-    const { bb, harness } = await fixture(t, false, {}, {
-      settings: { quotaPolicy: 'off' },
-      tasksRpc: async ({ method, input }) => {
-        if (method === 'decision.get') return null;
-        if (method === 'listTasks') return { tasks: [] };
-        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
-        if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
-        return undefined;
-      },
-      threads: {
-        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_sec', rawError)) },
-        queuedMessages: { list: async () => [] },
-        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
-      },
-    });
-    const logs = [];
-    const origWarn = bb.log.warn.bind(bb.log);
-    const origInfo = bb.log.info.bind(bb.log);
-    bb.log.warn = msg => { logs.push(msg); origWarn(msg); };
-    bb.log.info = msg => { logs.push(msg); origInfo(msg); };
-    await harness.behavior.emitThreadEvent('thread.idle', {
-      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: rawError,
-    });
-    const rec = await bb.storage.kv.get('startup-retry:thr_builder');
-    const allText = [JSON.stringify(rec), ...comments, ...sent.map(m => m.input[0].text), ...logs].join('\n');
-    for (const secret of ['FAKEKEY123', 'sk-fake-test-0000', '/v1/models']) {
-      assert.equal(allText.includes(secret), false, `leaked ${secret} in: ${allText}`);
-    }
   }
 });
 
@@ -11403,7 +11179,7 @@ test('SF-27 detects recovery on long turns, skips mid-turn work, recovers failed
     await bb.storage.kv.set('startup-retry:thr_builder', {
       threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
       requestId: 'req_u0', attempts: 1, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: Date.now() - 1, status: 'waiting', escalatedAt: null, note: null,
+      sendAt: Date.now() - 1, status: 'waiting', escalatedAt: null, note: null,
     });
     let current = await harness.lifecycle.reload(plugin);
     await runBoardWatchOnce(current.harness);
@@ -11428,7 +11204,7 @@ test('SF-27 detects recovery on long turns, skips mid-turn work, recovers failed
     const comments = [];
     const blocked = [];
     let leadReachable = false;
-    const { bb, harness } = await fixture(t, false, {}, {
+    let { bb, harness } = await fixture(t, false, {}, {
       tasksRpc: async ({ method, input }) => {
         if (method === 'decision.get') return null;
         if (method === 'listTasks') return { tasks: [] };
@@ -11438,7 +11214,7 @@ test('SF-27 detects recovery on long turns, skips mid-turn work, recovers failed
       },
       threads: {
         get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_blk', 'Error: 401 Unauthorized')) },
+        events: { list: mockEventsList(() => idleTurnEvents('req_blk', 'connection refused')) },
         queuedMessages: { list: async () => [] },
         send: async args => {
           if (args.threadId === 'thr_lead' && !leadReachable) throw new Error('Lead unreachable');
@@ -11446,9 +11222,10 @@ test('SF-27 detects recovery on long turns, skips mid-turn work, recovers failed
         },
       },
     });
+    ({ bb, harness } = await seedLastRetry(bb, harness));
     await harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: 'Error: 401 Unauthorized',
+      lastAssistantText: 'connection refused',
     });
     for (let i = 0; i < 5; i++) await runBoardWatchOnce(harness);
     assert.equal(comments.filter(body => body.startsWith('**Blocked:**')).length, 1, 'must post only one Blocked comment while Lead is unreachable');
@@ -11473,7 +11250,7 @@ test('SF-27 detects recovery on long turns, skips mid-turn work, recovers failed
     await bb.storage.kv.set('startup-retry:thr_risk_wait', {
       threadId: 'thr_risk_wait', prefix: 'TEST', taskKey: 'TEST-1', role: 'risk', pr: 1,
       requestId: 'req_rw', attempts: 1, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: Date.now() + 60_000, status: 'waiting', escalatedAt: null, note: null,
+      sendAt: Date.now() + 60_000, status: 'waiting', escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
     await runPasses(reloaded.harness);
@@ -11482,7 +11259,7 @@ test('SF-27 detects recovery on long turns, skips mid-turn work, recovers failed
     await reloaded.bb.storage.kv.set('startup-retry:thr_risk_wait', {
       threadId: 'thr_risk_wait', prefix: 'TEST', taskKey: 'TEST-1', role: 'risk', pr: 1,
       requestId: 'req_rw', attempts: 1, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: null, status: 'sent', escalatedAt: null, note: null,
+      sendAt: null, status: 'sent', escalatedAt: null, note: null,
     });
     const reloadedSent = await reloaded.harness.lifecycle.reload(plugin);
     await runPasses(reloadedSent.harness);
@@ -11491,7 +11268,7 @@ test('SF-27 detects recovery on long turns, skips mid-turn work, recovers failed
     await reloadedSent.bb.storage.kv.set('startup-retry:thr_risk_wait', {
       threadId: 'thr_risk_wait', prefix: 'TEST', taskKey: 'TEST-1', role: 'risk', pr: 1,
       requestId: 'req_rw', attempts: 2, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: null, status: 'escalated', escalatedAt: new Date().toISOString(), note: null,
+      sendAt: null, status: 'escalated', escalatedAt: new Date().toISOString(), note: null,
     });
     const reloadedDone = await reloadedSent.harness.lifecycle.reload(plugin);
     await runPasses(reloadedDone.harness);
@@ -11574,7 +11351,7 @@ test('SF-27 round 3: failed retry is never noted as recovered, quick writer keep
     await bb.storage.kv.set('startup-retry:thr_quick_writer', {
       threadId: 'thr_quick_writer', prefix: 'TEST', taskKey: 'TEST-1', role: 'scenarios', pr: null,
       requestId: 'req_qw0', attempts: 1, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: Date.now() - 1, status: 'sent', blocked: false, escalatedAt: null, note: null,
+      sendAt: Date.now() - 1, status: 'sent', blocked: false, escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
     await runBoardWatchOnce(reloaded.harness);
@@ -11591,7 +11368,7 @@ test('SF-27 round 3: failed retry is never noted as recovered, quick writer keep
   // 3. When setBlocked fails, the Lead message does not falsely claim the task is marked Blocked.
   {
     const sent = [];
-    const { harness } = await fixture(t, false, {}, {
+    let { bb, harness } = await fixture(t, false, {}, {
       tasksRpc: async ({ method }) => {
         if (method === 'decision.get') return null;
         if (method === 'listTasks') return { tasks: [] };
@@ -11600,14 +11377,15 @@ test('SF-27 round 3: failed retry is never noted as recovered, quick writer keep
       },
       threads: {
         get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_nb', 'Error: 401 Unauthorized')) },
+        events: { list: mockEventsList(() => idleTurnEvents('req_nb', 'connection refused')) },
         queuedMessages: { list: async () => [] },
         send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
       },
     });
+    ({ bb, harness } = await seedLastRetry(bb, harness));
     await harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: 'Error: 401 Unauthorized',
+      lastAssistantText: 'connection refused',
     });
     const leadMsg = sent.find(m => m.threadId === 'thr_lead')?.input[0].text ?? '';
     assert.equal(leadMsg.includes('is marked Blocked'), false);
@@ -11647,7 +11425,7 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     await bb.storage.kv.set('startup-retry:thr_builder', {
       threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
       requestId: 'req_rf0', attempts: 1, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: Date.now() - 1, status: 'sent', blocked: false, escalatedAt: null, note: 'resend failed: offline',
+      sendAt: Date.now() - 1, status: 'sent', blocked: false, escalatedAt: null, note: 'resend failed: offline',
     });
     const reloaded = await harness.lifecycle.reload(plugin);
     await runBoardWatchOnce(reloaded.harness);
@@ -11678,7 +11456,7 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     await bb.storage.kv.set('startup-retry:thr_builder', {
       threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
       requestId: 'req_n0', attempts: 1, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
     // Retried turn (req_n1) completed with error after work, while latest request is already req_n2.
@@ -11747,7 +11525,7 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     await current.bb.storage.kv.set('startup-retry:thr_builder', {
       threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
       requestId: 'req_h1', attempts: 2, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
     });
     current = await current.harness.lifecycle.reload(plugin);
     eventsByThread.set('thr_builder', idleTurnEvents('req_h2', SF25_STARTUP_ERROR));
@@ -11769,7 +11547,7 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     const blocked = [];
     const eventsByThread = new Map();
     let leadReachable = false;
-    const { bb, harness } = await fixture(t, false, {}, {
+    let { bb, harness } = await fixture(t, false, {}, {
       tasksRpc: async ({ method, input }) => {
         if (method === 'decision.get') return null;
         if (method === 'listTasks') return { tasks: [] };
@@ -11787,10 +11565,11 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
         },
       },
     });
-    eventsByThread.set('thr_builder', idleTurnEvents('req_ub0', 'Error: 401 Unauthorized'));
+    eventsByThread.set('thr_builder', idleTurnEvents('req_ub0', 'connection refused'));
+    ({ bb, harness } = await seedLastRetry(bb, harness));
     await harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: 'Error: 401 Unauthorized',
+      lastAssistantText: 'connection refused',
     });
     assert.equal(blocked.length, 1);
     assert.equal((await bb.storage.kv.get('startup-retry:thr_builder')).blocked, true);
@@ -11822,8 +11601,8 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     });
     await bb.storage.kv.set('startup-retry:thr_writer_newer', {
       threadId: 'thr_writer_newer', prefix: 'TEST', taskKey: 'TEST-1', role: 'scenarios', pr: null,
-      requestId: 'req_wn0', attempts: 0, errorText: '401 Unauthorized',
-      permanentCategory: 'auth', sendAt: null, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+      requestId: 'req_wn0', attempts: 0, errorText: null,
+      sendAt: null, status: 'escalated', blocked: false, escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
     await runBoardWatchOnce(reloaded.harness);
@@ -11853,7 +11632,7 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     await bb.storage.kv.set('startup-retry:thr_builder', {
       threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
       requestId: 'req_q0', attempts: 1, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
     eventsByThread.set('thr_builder', idleTurnEvents('req_q1', SF25_STARTUP_ERROR));
@@ -11893,7 +11672,7 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
       },
       threads: {
         get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
-        output: async () => ({ output: 'Error: 401 Unauthorized' }),
+        output: async () => ({ output: 'connection refused' }),
         events: { list: mockEventsList(id => eventsByThread.get(id)) },
         queuedMessages: { list: async () => [] },
         send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
@@ -11901,14 +11680,14 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     });
     await bb.storage.kv.set('startup-retry:thr_qa_leak', {
       threadId: 'thr_qa_leak', prefix: 'TEST', taskKey: 'TEST-1', role: 'qa', pr: null,
-      requestId: 'req_ql0', attempts: 1, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+      requestId: 'req_ql0', attempts: 2, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
-    eventsByThread.set('thr_qa_leak', idleTurnEvents('req_ql1', 'Error: 401 Unauthorized'));
+    eventsByThread.set('thr_qa_leak', idleTurnEvents('req_ql1', 'connection refused'));
     await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_qa_leak', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: 'Error: 401 Unauthorized',
+      lastAssistantText: 'connection refused',
     });
     assert.equal(notices.filter(n => /QA quoted a holdout scenario/.test(n.title)).length, 1);
     assert.equal(sent.filter(m => m.threadId === 'thr_lead' && /QA for TEST-1.*finished/.test(m.input[0].text)).length, 0);
@@ -11935,7 +11714,7 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     await bb.storage.kv.set('startup-retry:thr_builder', {
       threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
       requestId: 'req_th0', attempts: 1, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: 'resend failed: connection dropped',
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: 'resend failed: connection dropped',
     });
     const reloaded = await harness.lifecycle.reload(plugin);
     eventsByThread.set('thr_builder', idleTurnEvents('req_th1', 'Completed after manual message.'));
@@ -11966,7 +11745,7 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     await bb.storage.kv.set('startup-retry:thr_qa_dup', {
       threadId: 'thr_qa_dup', prefix: 'TEST', taskKey: 'TEST-1', role: 'qa', pr: null,
       requestId: 'req_qd0', attempts: 1, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: Date.now() + 15_000, status: 'sent', blocked: false, escalatedAt: null, note: null,
+      sendAt: Date.now() + 15_000, status: 'sent', blocked: false, escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
     await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
@@ -12065,7 +11844,7 @@ test('SF-27 round 5: busy waits instead of dropping, self-started turns count as
       await bb.storage.kv.set('startup-retry:thr_builder', {
         threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
         requestId: 'req_ss0', attempts: 1, errorText: SF25_STARTUP_ERROR,
-        permanentCategory: null, sendAt: Date.now() - 1, status: 'waiting', blocked: false, escalatedAt: null, note: null,
+        sendAt: Date.now() - 1, status: 'waiting', blocked: false, escalatedAt: null, note: null,
       });
       currentEvents = events;
       const reloaded = await harness.lifecycle.reload(plugin);
@@ -12179,7 +11958,7 @@ test('SF-27 round 5: busy waits instead of dropping, self-started turns count as
     await bb.storage.kv.set('startup-retry:thr_builder', {
       threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
       requestId: 'req_x1', attempts: 2, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
     eventsByThread.set('thr_builder', idleTurnEvents('req_x2', SF25_STARTUP_ERROR));
@@ -12217,7 +11996,7 @@ test('SF-27 round 5: busy waits instead of dropping, self-started turns count as
     await bb.storage.kv.set('startup-retry:thr_builder', {
       threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
       requestId: 'req_fe0', attempts: 1, errorText: SF25_STARTUP_ERROR,
-      permanentCategory: null, sendAt: Date.now() - 1, status, blocked: false, escalatedAt: null, note: null,
+      sendAt: Date.now() - 1, status, blocked: false, escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
     await runBoardWatchOnce(reloaded.harness);
