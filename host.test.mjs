@@ -10,7 +10,7 @@ registerHooks({ resolve(specifier, context, next) {
   if (specifier.startsWith('./') && !/\.[a-z]+$/.test(specifier)) return next(`${specifier}.ts`, context);
   return next(specifier, context);
 } });
-const { default: hostEntry } = await import('./host.ts');
+const { default: hostEntry, runMachineCheck } = await import('./host.ts');
 
 async function repo(t) {
   const dir = await mkdtemp(join(tmpdir(), 'factory-host-'));
@@ -149,4 +149,123 @@ test('clearing a finished worktree runs the committed teardown hook and deletes 
   assert.equal(await readFile(join(dir, 'build', 'out.o'), 'utf8'), 'x', 'the project checkout is never cleaned');
   const other = await repo(t);
   assert.match((await hostEntry.handlers.clear_worktree_caches({ projectPath: other, worktreePath: worktree }, { signal: new AbortController().signal })).error, /isn't a worktree of/);
+});
+
+test('inspect_repo reports xcodeDirs for git repos, non-git dirs, and null when unchecked', async t => {
+  const { mkdir } = await import('node:fs/promises');
+  const dir = await repo(t);
+  const git = (...args) => execFileSync('git', ['-c', 'user.email=t@example.org', '-c', 'user.name=T', ...args], { cwd: dir, encoding: 'utf8' });
+  await mkdir(join(dir, 'ios', 'App.xcodeproj'), { recursive: true });
+  await writeFile(join(dir, 'ios', 'App.xcodeproj', 'project.pbxproj'), 'pbx');
+  await mkdir(join(dir, 'Root.xcworkspace'), { recursive: true });
+  await writeFile(join(dir, 'Root.xcworkspace', 'contents.xcworkspacedata'), 'ws');
+  await mkdir(join(dir, '.swiftpm', 'xcode', 'package.xcworkspace'), { recursive: true });
+  await writeFile(join(dir, '.swiftpm', 'xcode', 'package.xcworkspace', 'contents.xcworkspacedata'), 'spm');
+  await mkdir(join(dir, 'ios', 'App.xcodeproj', 'project.xcworkspace'), { recursive: true });
+  await writeFile(join(dir, 'ios', 'App.xcodeproj', 'project.xcworkspace', 'contents.xcworkspacedata'), 'nested');
+  git('add', '.');
+  git('commit', '-q', '-m', 'add xcode');
+
+  const inspected = await hostEntry.handlers.inspect_repo({ projectPath: dir }, { signal: new AbortController().signal });
+  assert.deepEqual(inspected.xcodeDirs, ['.', 'ios']);
+
+  // Non-git directory: scans top two levels only, ignoring .swiftpm
+  const plain = await mkdtemp(join(tmpdir(), 'factory-nongit-'));
+  t.after(() => rm(plain, { recursive: true, force: true }));
+  await mkdir(join(plain, 'apps', 'deep', 'Ignored.xcodeproj'), { recursive: true });
+  await mkdir(join(plain, 'ios', 'App.xcodeproj'), { recursive: true });
+  await mkdir(join(plain, '.swiftpm', 'package.xcworkspace'), { recursive: true });
+  const plainInspected = await hostEntry.handlers.inspect_repo({ projectPath: plain }, { signal: new AbortController().signal });
+  assert.deepEqual(plainInspected.xcodeDirs, ['ios']);
+
+  // Missing path returns null (not [])
+  const missing = await hostEntry.handlers.inspect_repo({ projectPath: '/nowhere/for/inspect-test' }, { signal: new AbortController().signal });
+  assert.equal(missing.xcodeDirs, null);
+
+  // Unreadable git repo (corrupted .git causes git ls-files failure) returns null
+  const broken = await mkdtemp(join(tmpdir(), 'factory-broken-git-'));
+  t.after(() => rm(broken, { recursive: true, force: true }));
+  await writeFile(join(broken, '.git'), 'not a valid gitdir');
+  const brokenInspected = await hostEntry.handlers.inspect_repo({ projectPath: broken }, { signal: new AbortController().signal });
+  assert.equal(brokenInspected.xcodeDirs, null);
+});
+
+test('runMachineCheck reports platform and fixed problem codes without leaking raw output', async () => {
+  const mkRun = (map) => async (cmd, args) => {
+    const key = [cmd, ...args].join(' ');
+    for (const [pattern, result] of map) {
+      if (key.includes(pattern)) return result;
+    }
+    return { code: 0, stdout: '' };
+  };
+
+  // Mac passing all checks
+  const ok = await runMachineCheck(
+    { projectPath: '/repo', repo: 'owner/app', xcode: true },
+    {
+      platform: 'darwin',
+      ghPath: 'gh',
+      existsDir: () => true,
+      run: mkRun([
+        ['remote get-url origin', { code: 0, stdout: 'git@github.com:owner/app.git\n' }],
+        ['auth status', { code: 0, stdout: 'Logged in secret token' }],
+        ['xcodebuild -version', { code: 0, stdout: 'Xcode 16' }],
+        ['xcodebuild -checkFirstLaunchStatus', { code: 0, stdout: '' }],
+      ]),
+    },
+  );
+  assert.deepEqual(ok, { platform: 'mac', problems: [] });
+
+  // Mac failing wrong_repo, gh_signed_out, and no_xcode (version ok, first launch fails)
+  const failing = await runMachineCheck(
+    { projectPath: '/repo', repo: 'owner/app', xcode: true },
+    {
+      platform: 'darwin',
+      ghPath: 'gh',
+      existsDir: () => true,
+      run: mkRun([
+        ['remote get-url origin', { code: 0, stdout: 'https://github.com/other/repo.git' }],
+        ['auth status', { code: 1, stdout: 'raw error secret' }],
+        ['xcodebuild -checkFirstLaunchStatus', { code: 69, stdout: 'accept license' }],
+      ]),
+    },
+  );
+  assert.deepEqual(failing, { platform: 'mac', problems: ['wrong_repo', 'gh_signed_out', 'no_xcode'] });
+  assert.equal(Object.keys(failing).sort().join(','), 'platform,problems');
+
+  // Missing checkout skips wrong_repo
+  const noCheckout = await runMachineCheck(
+    { projectPath: '/missing', repo: 'owner/app', xcode: false },
+    { platform: 'darwin', ghPath: 'gh', existsDir: () => false, run: mkRun([]) },
+  );
+  assert.deepEqual(noCheckout, { platform: 'mac', problems: ['no_checkout'] });
+
+  // xcodebuild -version failure reports no_xcode
+  const noXcodeVersion = await runMachineCheck(
+    { projectPath: null, repo: null, xcode: true },
+    { platform: 'darwin', ghPath: 'gh', run: mkRun([['xcodebuild -version', { code: 1, stdout: '' }]]) },
+  );
+  assert.deepEqual(noXcodeVersion, { platform: 'mac', problems: ['no_xcode'] });
+
+  // Linux skips xcodebuild even when xcode is true; other platform maps to "other"
+  let xcodeCalled = false;
+  const linux = await runMachineCheck(
+    { projectPath: null, repo: null, xcode: true },
+    {
+      platform: 'linux',
+      ghPath: 'gh',
+      run: async (cmd) => {
+        if (cmd === 'xcodebuild') xcodeCalled = true;
+        return { code: 0, stdout: '' };
+      },
+    },
+  );
+  assert.deepEqual(linux, { platform: 'linux', problems: [] });
+  assert.equal(xcodeCalled, false);
+
+  const other = await runMachineCheck(
+    { projectPath: null, repo: null, xcode: true },
+    { platform: 'win32', ghPath: 'gh', run: mkRun([]) },
+  );
+  assert.deepEqual(other, { platform: 'other', problems: [] });
 });

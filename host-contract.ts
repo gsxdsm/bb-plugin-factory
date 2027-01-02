@@ -54,6 +54,11 @@ export function isDisposableBranch(branch: string, threadId: string): boolean {
   return DISPOSABLE_BRANCH.test(branch) && /^thr_[a-z0-9]+$/.test(threadId) && branch.endsWith(`-${threadId}`);
 }
 
+export const MACHINE_PLATFORMS = ["mac", "linux", "other"] as const;
+export type MachinePlatform = (typeof MACHINE_PLATFORMS)[number];
+export const MACHINE_CHECK_PROBLEMS = ["no_checkout", "wrong_repo", "gh_signed_out", "no_xcode"] as const;
+export type MachineCheckProblem = (typeof MACHINE_CHECK_PROBLEMS)[number];
+
 export const repoInspectionSchema = z.object({
   exists: z.boolean(),
   isGitRepo: z.boolean(),
@@ -67,6 +72,8 @@ export const repoInspectionSchema = z.object({
     roadmap: z.string().nullable(),
   }),
   existingDocs: z.array(z.string()),
+  /** Parent folders of tracked *.xcodeproj / *.xcworkspace ('.' at root). Null means not checked. */
+  xcodeDirs: z.array(z.string()).nullable().default(null),
 });
 export type RepoInspection = z.infer<typeof repoInspectionSchema>;
 
@@ -114,6 +121,17 @@ export const hostContract = defineRpcContract({
       projectPath: z.string().min(1).max(4096),
     }),
     output: repoInspectionSchema,
+  },
+  machine_check: {
+    input: z.object({
+      projectPath: z.string().min(1).max(4096).nullable(),
+      repo: z.string().min(1).max(200).nullable(),
+      xcode: z.boolean(),
+    }),
+    output: z.object({
+      platform: z.enum(MACHINE_PLATFORMS),
+      problems: z.array(z.enum(MACHINE_CHECK_PROBLEMS)),
+    }),
   },
   scaffold_specs: {
     input: z.object({
