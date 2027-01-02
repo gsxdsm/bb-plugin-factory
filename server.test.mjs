@@ -12269,6 +12269,94 @@ test('SF-27 round 5: busy waits instead of dropping, self-started turns count as
   });
 });
 
+// ----- Verdict commit binding (SF-18) -----
+
+async function verdictFixture(t, {
+  headSha = FULL_A,
+  liveHead = FULL_B,
+  mergePolicy = 'when-green',
+  scans = [],
+  reviews = [],
+  settings = {},
+  isDraft = false,
+  deep = false,
+  shadow = false,
+  qa = null,
+  scanStatus = 'completed',
+  evidenceContract = false,
+  sendFails = null,
+} = {}) {
+  const ghCalls = [];
+  const pr = prRecord({
+    headSha,
+    isDraft,
+    deep,
+    shadow,
+    readyRequested: !isDraft,
+    readySha: isDraft ? null : headSha,
+    scans,
+    reviews,
+    qa,
+  });
+  const agents = [
+    leadAgent,
+    builderAgent,
+    { threadId: 'thr_r1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    { threadId: 'thr_sec', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    { threadId: 'thr_shadow', role: 'shadow', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+  ];
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () =>
+    new Response(
+      JSON.stringify(scanStatus === 'completed'
+        ? { status: 'completed', markdown: 'ok', issues: [] }
+        : { status: 'failed', error: 'scanner timeout' }),
+      { status: 200 },
+    ),
+  );
+  t.after(() => fetchMock.mock.restore());
+  const result = await fixture(t, false, {
+    repo: 'owner/repo',
+    mergePolicy,
+    evidenceContract,
+    qaResults: {},
+    agents,
+    prs: [pr],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_builder', environmentBranchName: 'build' }],
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+      output: async () => ({ output: 'Shadow security review: finding at src/a.ts:1' }),
+      ...(sendFails === null ? {} : { send: async (args) => { if (sendFails(args)) throw new Error('thread gone'); return {}; } }),
+    },
+    hostRpc: async ({ method, input }) => {
+      if (method !== 'gh') return { path: `/tmp/${input.name ?? 'report.json'}` };
+      ghCalls.push(input.args);
+      if (input.args[1] === 'list') {
+        return { code: 0, stderr: '', stdout: ghList([{ headRefOid: liveHead, isDraft }]) };
+      }
+      if (input.args[1] === 'view' && input.args.at(-1) === 'state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup') {
+        return { code: 0, stderr: '', stdout: JSON.stringify(liveView({ headRefOid: liveHead, statusCheckRollup: greenChecks })) };
+      }
+      if (input.args[1] === 'view' && input.args.at(-1) === 'title,files,commits,headRefOid,statusCheckRollup,mergeable,mergeStateStatus') {
+        return { code: 0, stderr: '', stdout: JSON.stringify({ title: 'Fix', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', headRefOid: liveHead, commits: [{ oid: FULL_A }, { oid: liveHead }], files: [{ path: 'src/a.ts', additions: 1, deletions: 1 }], statusCheckRollup: greenChecks }) };
+      }
+      if (input.args[1] === 'checks') {
+        return { code: 1, stdout: '', stderr: "no required checks reported on the 'build' branch" };
+      }
+      if (input.args[1] === 'view') {
+        return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'src/a.ts' }], changedFiles: 1 }) };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  await result.harness.behavior.setSettings({ prReviews: true, rafterApiKey: 'k', ...settings });
+  const cards = () => result.harness.behavior.pendingInteractions.filter(entry => entry.rendererId === 'merge-review');
+  const merges = () => ghCalls.filter(args => args[1] === 'merge');
+  const verdict = (role, sha, decision = 'approve', threadId = role === 'review1' ? 'thr_r1' : role === 'security' ? 'thr_sec' : 'thr_shadow') =>
+    result.harness.behavior.runCli(['verdict', 'TEST-1', '--role', role, '--verdict', decision, '--pr', '7', ...(sha === null ? [] : ['--sha', sha])], { threadId });
+  return { ...result, ghCalls, cards, merges, verdict };
+}
+
 test('SF16-1a: a scan of commit A finishing after push B records its request for A, and Security approval stays on A', async t => {
   const { bb, harness, verdict, messages } = await verdictFixture(t, {
     scans: [{ phase: 'ready', sha: FULL_A, scanId: 'scan_a', status: 'running', startedAt: '2026-11-01T00:00:00Z', error: null }],
