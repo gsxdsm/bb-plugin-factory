@@ -1567,3 +1567,81 @@ test('QA-2b: providerChainsSettingSchema rejects broken JSON, unknown roles, emp
     assert.ok(Array.isArray(res.issues) && res.issues.length > 0, `expected rejection for machinePool ${JSON.stringify(bad)}`);
   }
 });
+
+test('SF-13 PR 2: coupled write rollback restores both roster and providerChains on readback mismatch', async () => {
+  const { createSettingsService } = await import('./settings-service.ts');
+  let native = { quotaPolicy: 'balanced', providerChains: JSON.stringify({ build: ['claude-code'], review1: ['codex'] }), prReviews: true };
+  let roster = { roles: Object.fromEntries(AGENT_KEYS.map(k => [k, { providerId: k === 'review1' ? 'codex' : 'claude-code', model: null, reasoningLevel: null }])), shadowCustomModel: null };
+  let failReadbackOnce = false;
+  const factory = makeFactory('SHOP', { settingsOverrides: { initialized: true } });
+
+  const service = createSettingsService({
+    pluginId: 'desvio-factory',
+    readNativeRaw: async () => {
+      if (failReadbackOnce) {
+        failReadbackOnce = false;
+        throw new Error('simulated readback error');
+      }
+      return { ...native };
+    },
+    writeNative: async (patch) => {
+      const firstWrite = patch.providerChains === JSON.stringify({ build: ['acp-antigravity'], review1: ['codex'] });
+      native = { ...native, ...patch };
+      if (firstWrite) failReadbackOnce = true;
+      return { ...native };
+    },
+    readRoster: async () => structuredClone(roster),
+    writeRoster: async (next) => { roster = structuredClone(next); return structuredClone(roster); },
+    readKv: async () => undefined,
+    writeKv: async () => {},
+    deleteKv: async () => {},
+    listFactories: async () => [factory],
+    findFactory: async () => factory,
+    mutateFactory: async (_p, fn) => { fn(factory); return factory; },
+    onFactoriesChanged: () => {},
+  });
+  await service.initializeExistingFactories();
+  const snap = await service.read({ kind: 'defaults' });
+  await assert.rejects(
+    service.apply(snap, {
+      kind: 'set',
+      key: 'build',
+      value: { providerId: 'acp-antigravity', model: null, reasoningLevel: null, entries: ['acp-antigravity'] },
+    }, { kind: 'page' }),
+    /providerChains write failed.*roster and providerChains was restored/,
+  );
+  assert.equal(roster.roles.build.providerId, 'claude-code');
+  assert.equal(native.providerChains, JSON.stringify({ build: ['claude-code'], review1: ['codex'] }));
+});
+
+test('SF-13 PR 2: pause restores legacy KV flag and cache when mutateFactory fails', async () => {
+  const { createSettingsService, PR_WATCH_PAUSED_PREFIX } = await import('./settings-service.ts');
+  const kv = new Map();
+  let native = { quotaPolicy: 'off', providerChains: '{}', prReviews: true };
+  let roster = { roles: Object.fromEntries(AGENT_KEYS.map(k => [k, { providerId: 'claude-code', model: null, reasoningLevel: null }])), shadowCustomModel: null };
+  const factory = makeFactory('SHOP', { settingsOverrides: { initialized: true } });
+
+  const service = createSettingsService({
+    pluginId: 'desvio-factory',
+    readNativeRaw: async () => ({ ...native }),
+    writeNative: async (patch) => { native = { ...native, ...patch }; return { ...native }; },
+    readRoster: async () => structuredClone(roster),
+    writeRoster: async (next) => { roster = structuredClone(next); return structuredClone(roster); },
+    readKv: async (k) => kv.get(k),
+    writeKv: async (k, v) => { kv.set(k, v); },
+    deleteKv: async (k) => { kv.delete(k); },
+    listFactories: async () => [factory],
+    findFactory: async () => factory,
+    mutateFactory: async () => { throw new Error('disk full'); },
+    onFactoriesChanged: () => {},
+  });
+  await service.initializeExistingFactories();
+  const snap = await service.read({ kind: 'project', prefix: 'SHOP' });
+  await assert.rejects(
+    service.apply(snap, { kind: 'set', key: 'prReviews', value: false }, { kind: 'page' }),
+    /disk full/,
+  );
+  assert.equal(kv.has(`${PR_WATCH_PAUSED_PREFIX}SHOP`), false, 'legacy pause flag must be restored on failure');
+  const eff = await service.effectiveFor(factory);
+  assert.equal(eff.scalars.prReviews, true, 'effective prReviews must remain true after failed pause');
+});
