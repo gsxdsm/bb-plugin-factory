@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { Committed } from "./factory-storage";
 import { AGENT_KEYS, AGENT_LABELS, computePreset, sameExec, type AgentKey, type Exec, type PresetSeat, type RosterCatalog, type RosterPreset } from "./roster";
 import { defaultChain, type ChainEntry } from "./routing";
 import { execFromRoleRow, openRoleDraft, packRoleDraft, roleRowFromExec, wireToChainEntries, type DraftRow, type RoleRowValue } from "./role-ownership";
@@ -112,8 +113,8 @@ export type SettingsServiceDeps<TFactory extends FactorySettingsInput = FactoryS
   readKv: <T = unknown>(key: string) => Promise<T | undefined>;
   writeKv: (key: string, value: unknown) => Promise<void>;
   deleteKv: (key: string) => Promise<void>;
-  listFactories: () => Promise<TFactory[]>;
-  findFactory: (prefix: string) => Promise<TFactory>;
+  listFactories: () => Promise<Committed<TFactory>[]>;
+  findFactory: (prefix: string) => Promise<Committed<TFactory>>;
   mutateFactory: <R>(prefix: string, change: (factory: TFactory) => R) => Promise<R>;
   validateFactory?: (factory: TFactory) => void;
   onFactoriesChanged: (prefixes: string[], reason: string) => void;
@@ -422,12 +423,12 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       legacyPaused: legacyPaused ?? cachedLegacyPaused.get(factory.prefix) === true,
     });
   }
-  function refreshCacheSync(factories: readonly TFactory[]): void {
+  function refreshCacheSync(factories: readonly Committed<TFactory>[]): void {
     if (cachedNative === null || cachedRoster === null) return;
     for (const f of factories) cachedEffective.set(f.prefix, resolveFromCache(f));
   }
   /** Write the shared cache ONLY after a committed read or write of this factory. */
-  function indexFactorySync(factory: TFactory, legacyPaused?: boolean): ResolvedSettings | null {
+  function indexFactorySync(factory: Committed<TFactory>, legacyPaused?: boolean): ResolvedSettings | null {
     if (legacyPaused !== undefined) cachedLegacyPaused.set(factory.prefix, legacyPaused);
     if (cachedNative === null || cachedRoster === null) return null;
     const resolved = resolveFromCache(factory, legacyPaused);
@@ -478,7 +479,7 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     });
   }
 
-  function handleNativeSettingsChange(nextRaw: Record<string, unknown>, prevRaw: Record<string, unknown>, factories: readonly TFactory[]): void {
+  function handleNativeSettingsChange(nextRaw: Record<string, unknown>, prevRaw: Record<string, unknown>, factories: readonly Committed<TFactory>[]): void {
     const next = toNativeSnapshot(nextRaw);
     const prev = toNativeSnapshot(prevRaw);
     cachedNative = next;
@@ -1132,9 +1133,8 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         const prevPauseKv = patch.pauseKv !== undefined ? await deps.readKv<boolean>(pauseKey) : undefined;
         if (patch.pauseKv === "set") { await deps.writeKv(pauseKey, true); cachedLegacyPaused.set(patch.prefix, true); }
         else if (patch.pauseKv === "delete") { await deps.deleteKv(pauseKey); cachedLegacyPaused.set(patch.prefix, false); }
-        let updated: TFactory;
         try {
-          updated = await deps.mutateFactory(patch.prefix, (current) => {
+          await deps.mutateFactory(patch.prefix, (current) => {
             current.settingsOverrides = patch.nextOverrides;
             const resolved = resolveFromCache(current);
             syncFactoryRecordFields(current, resolved.scalars);
@@ -1142,7 +1142,6 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
               current.mergeLarge = false;
             }
             deps.validateFactory?.(current);
-            return current;
           });
         } catch (error) {
           if (patch.pauseKv !== undefined) {
@@ -1157,7 +1156,7 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
           }
           throw error;
         }
-        indexFactorySync(updated);
+        indexFactorySync(await deps.findFactory(patch.prefix));
       }
 
       const latestFactories = await deps.listFactories();
