@@ -26180,3 +26180,82 @@ for (const row of HOLD_ROWS) {
 test('every merge hold has a way-out row or is cleared on GitHub', () => {
   assert.deepEqual([...new Set([...HOLD_ROWS.map(row => row.hold), ...CLEARED_ON_GITHUB])].sort(), [...MERGE_HOLDS].sort());
 });
+
+test('SF-52: task_create forwards description and priority and always creates in backlog', async t => {
+  const created = [];
+  const { harness } = await fixture(t, false, {}, {
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'createTask') {
+        created.push(input);
+        return {
+          ok: true,
+          task: {
+            id: 'task_sf52',
+            key: 'TEST-9',
+            projectId: input.projectId,
+            title: input.title,
+            description: input.description ?? '',
+            status: input.status,
+            priority: input.priority ?? 'none',
+            position: 0,
+            labelIds: [],
+            createdAt: '2027-01-02T00:00:00.000Z',
+            updatedAt: '2027-01-02T00:00:00.000Z',
+          },
+        };
+      }
+      return undefined;
+    },
+  });
+
+  const full = await harness.behavior.callRpc('task_create', {
+    prefix: 'TEST',
+    title: '  New dialog task  ',
+    description: 'Line 1\nLine 2',
+    priority: 'high',
+  });
+  assert.equal(full.column, 'backlog');
+  assert.equal(full.priority, 'high');
+  assert.deepEqual(created[0], {
+    projectId: 'tracker',
+    title: 'New dialog task',
+    description: 'Line 1\nLine 2',
+    priority: 'high',
+    status: 'backlog',
+  });
+
+  const minimal = await harness.behavior.callRpc('task_create', {
+    prefix: 'TEST',
+    title: 'Quick task',
+  });
+  assert.equal(minimal.column, 'backlog');
+  assert.equal(minimal.priority, 'none');
+  assert.deepEqual(created[1], {
+    projectId: 'tracker',
+    title: 'Quick task',
+    status: 'backlog',
+  });
+
+  const exact500 = await harness.behavior.callRpc('task_create', {
+    prefix: 'TEST',
+    title: 't'.repeat(500),
+  });
+  assert.equal(exact500.column, 'backlog');
+  assert.equal(created[2].title.length, 500);
+
+  await assert.rejects(() => harness.behavior.callRpc('task_create', {
+    prefix: 'TEST',
+    title: 'Bypass attempt',
+    status: 'done',
+  }));
+  await assert.rejects(() => harness.behavior.callRpc('task_create', {
+    prefix: 'TEST',
+    title: 'Wrong project',
+    projectId: 'other',
+  }));
+  await assert.rejects(() => harness.behavior.callRpc('task_create', {
+    prefix: 'TEST',
+    title: 'x'.repeat(501),
+  }));
+  assert.equal(created.length, 3, 'rejected calls must not reach createTask');
+});

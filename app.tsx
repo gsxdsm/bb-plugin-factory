@@ -39,6 +39,7 @@ import type { RepoInspection } from "./host-contract";
 import { DESIGN_LENS_LABELS, ROLES, TRACKS, WORKER_ROLE_IDS, type AssignableRoleId, type ProjectMode, type Track } from "./roles";
 import { TOKEN_OUTCOME_LABELS, shareBarWidth, sharePercent } from "./token-profile";
 import { holdoutCounts, holdoutPassRate } from "./holdout-text";
+import { NewTaskDialog, QuickAdd } from "./NewTaskDialog";
 import { SettingsPage } from "./SettingsPage";
 import { buildSettingsSubPath, parseFactorySubPath } from "./settings-page-helpers";
 import { Button } from "@/components/ui/button";
@@ -952,6 +953,7 @@ function FactoryView({ prefix }: { prefix: string }) {
   const live = useLiveAgents(board?.agents ?? EMPTY_AGENTS, board?.liveThreads ?? EMPTY_LIVE_THREADS);
   const navigate = useBbNavigate();
   const [openTaskId, setOpenTaskId] = useState<string | null>(null);
+  const [showNewTask, setShowNewTask] = useState(false);
   const [showAlignment, setShowAlignment] = useState(false);
   const [showRuns, setShowRuns] = useState(false);
   const [showHealth, setShowHealth] = useState(false);
@@ -986,6 +988,10 @@ function FactoryView({ prefix }: { prefix: string }) {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Metrics tasks={board.tasks} live={live} />
           <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" onClick={() => setShowNewTask(true)}>
+              <Icon name="Plus" className="size-3.5" />
+              New task
+            </Button>
             <Button size="sm" variant="secondary" onClick={() => setShowHealth(true)}>
               Health
             </Button>
@@ -1025,6 +1031,13 @@ function FactoryView({ prefix }: { prefix: string }) {
         live={live.filter((entry) => openTask !== null && entry.agent.taskKey === openTask.key)}
         onMove={move}
         onClose={() => setOpenTaskId(null)}
+      />
+      <NewTaskDialog
+        open={showNewTask}
+        prefix={prefix}
+        projectName={board.factory.name}
+        onCreated={refreshAll}
+        onClose={() => setShowNewTask(false)}
       />
       <RunsDialog open={showRuns} prefix={prefix} onClose={() => setShowRuns(false)} />
       <HealthDialog open={showHealth} prefix={prefix} onClose={() => setShowHealth(false)} />
@@ -1153,7 +1166,7 @@ function NightlyNotice({ prefix }: { prefix: string }) {
     <div className="flex items-start justify-between gap-3 rounded-md border border-border bg-muted/20 p-3 text-xs">
       <div className="min-w-0 space-y-1">
         <div className="font-medium">Nightly check · {new Date(report.at).toLocaleString()}</div>
-        {lines.map((line) => <div key={line} className="text-muted-foreground">{line}</div>)}
+        {lines.map((line) => <div key={line} className="break-words text-muted-foreground">{line}</div>)}
       </div>
       <Button
         size="sm"
@@ -2009,7 +2022,7 @@ function AlignmentDialog({
               {doctor.boardHealth.readyPlansAwaitingBuilder.length === 0 ? (
                 <span className="text-muted-foreground">None</span>
               ) : (
-                <span>
+                <span className="break-words">
                   {doctor.boardHealth.readyPlansAwaitingBuilder
                     .map((t) => `${t.taskKey} (${t.title})`)
                     .join(", ")}
@@ -2207,7 +2220,7 @@ const TaskCard = memo(function TaskCard({
           <span className={cn("ml-auto capitalize", PRIORITY_STYLE[task.priority])}>{task.priority}</span>
         )}
       </div>
-      <div className="line-clamp-3 text-sm leading-snug">{task.title}</div>
+      <div className="line-clamp-3 break-words text-sm leading-snug">{task.title}</div>
       <TrackChips task={task} />
       {task.pr === null ? null : <PrChips pr={task.pr} />}
       {agents.length === 0 ? null : (
@@ -2230,36 +2243,6 @@ const TaskCard = memo(function TaskCard({
     </button>
   );
 });
-
-function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: () => void }) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [title, setTitle] = useState("");
-  const [pending, setPending] = useState(false);
-  const add = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const next = title.trim();
-    if (next === "" || pending) return;
-    setPending(true);
-    try {
-      await rpc.call("task_create", { prefix, title: next });
-      setTitle("");
-      onCreated();
-    } finally {
-      setPending(false);
-    }
-  };
-  return (
-    <form onSubmit={add}>
-      <Input
-        value={title}
-        onChange={(event) => setTitle(event.target.value)}
-        placeholder="+ Add a task"
-        aria-label="New task title"
-        className="h-8 text-xs"
-      />
-    </form>
-  );
-}
 
 // ---------- Task detail ----------
 
@@ -2335,9 +2318,9 @@ function TaskDialog({
         {task === null ? null : (
           <>
             <DialogHeader>
-              <DialogTitle className="flex items-baseline gap-2">
-                <span className="font-mono text-sm text-muted-foreground">{task.key}</span>
-                {task.title}
+              <DialogTitle className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="shrink-0 font-mono text-sm text-muted-foreground">{task.key}</span>
+                <span className="min-w-0 break-words">{task.title}</span>
               </DialogTitle>
               <DialogDescription>
                 {COLUMNS.find((column) => column.id === task.column)?.label}
