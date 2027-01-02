@@ -3261,6 +3261,51 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
+   * Resolve the execution a role's first choice produces using the exact same rule as real starts
+   * (`resolveExecutionFromModels`), without catalog lookups or side effects. Used by every
+   * "Factory agents changed" notice and the CLI confirmation line so they cannot drift from starts.
+   */
+  function resolveFirstEntryExecution(
+    role: AgentKey,
+    effRole: {
+      exec: { providerId: string; model: string | null; reasoningLevel: ReasoningLevel | null };
+      shadowCustomModel: string | null;
+      effectiveChain?: ReadonlyArray<ChainEntry>;
+    },
+    quotaPolicy: string,
+  ): { providerId: string; model: string | null; reasoningLevel: ReasoningLevel | null; customModel: string | null } {
+    const firstEntry = quotaPolicy !== "off" && effRole.effectiveChain && effRole.effectiveChain.length > 0
+      ? effRole.effectiveChain[0]!
+      : undefined;
+    if (firstEntry && firstEntry.model !== undefined) {
+      return {
+        providerId: firstEntry.provider,
+        model: firstEntry.model,
+        reasoningLevel: firstEntry.reasoningLevel ?? null,
+        customModel: null,
+      };
+    }
+    const providerId = firstEntry ? firstEntry.provider : effRole.exec.providerId;
+    const { execution } = resolveExecutionFromModels(role, effRole, providerId, null);
+    const usesShadowCustom = role === "shadow" && effRole.shadowCustomModel !== null && providerId === effRole.exec.providerId;
+    return {
+      providerId: execution.providerId,
+      model: usesShadowCustom ? effRole.exec.model : (execution.model ?? null),
+      reasoningLevel: execution.reasoningLevel ?? null,
+      customModel: usesShadowCustom ? effRole.shadowCustomModel : null,
+    };
+  }
+
+  function describeFirstEntryExecution(
+    role: AgentKey,
+    effRole: Parameters<typeof resolveFirstEntryExecution>[1],
+    quotaPolicy: string,
+  ): string {
+    const resolved = resolveFirstEntryExecution(role, effRole, quotaPolicy);
+    return `${showExec(resolved)}${resolved.customModel ? ` (custom model ${resolved.customModel})` : ""}`;
+  }
+
+  /**
    * Spawn options for an agent, always naming the model and level the Agents section shows: an
    * unset model or level resolves to the provider's catalog default here, because leaving it unset
    * would let bb fall back to whatever that project used last. A model or level the catalog doesn't
@@ -14026,23 +14071,33 @@ ${findings}`;
           const updatedRole = updatedRow?.effective as
             | { providerId: string; model: string | null; reasoningLevel: string | null; shadowCustomModel?: string | null }
             | undefined;
-          const quotaPolicy = result.snapshot.rows.find((row) => row.key === "quotaPolicy")?.effective;
-          const firstEntry = quotaPolicy !== "off" && updatedRow?.effectiveChain && updatedRow.effectiveChain.length > 0
-            ? updatedRow.effectiveChain[0]
+          const quotaPolicy = String(result.snapshot.rows.find((row) => row.key === "quotaPolicy")?.effective ?? "off");
+          const effectiveChain: ChainEntry[] | undefined = updatedRow?.effectiveChain
+            ? updatedRow.effectiveChain.map((e) => (
+              typeof e === "string"
+                ? { provider: e }
+                : {
+                  provider: e.provider,
+                  ...(e.model !== undefined ? { model: e.model } : {}),
+                  ...(e.reasoningLevel !== undefined ? { reasoningLevel: e.reasoningLevel as ReasoningLevel } : {}),
+                  ...(e.quotaSource !== undefined ? { quotaSource: e.quotaSource } : {}),
+                }
+            ))
             : undefined;
-          const effectiveExec = firstEntry
-            ? (typeof firstEntry === "string"
-              ? { providerId: firstEntry, model: null, reasoningLevel: null }
-              : { providerId: firstEntry.provider, model: firstEntry.model ?? null, reasoningLevel: firstEntry.reasoningLevel ?? null })
-            : updatedRole;
-          const showCustom = Boolean(
-            role === "shadow"
-            && updatedRole?.shadowCustomModel
-            && effectiveExec?.providerId === updatedRole.providerId
-            && (!firstEntry || typeof firstEntry === "string"),
-          );
-          const desc = effectiveExec
-            ? `${showExec(effectiveExec)}${showCustom ? ` (custom model ${updatedRole!.shadowCustomModel})` : ""}`
+          const desc = updatedRole
+            ? describeFirstEntryExecution(
+              role,
+              {
+                exec: {
+                  providerId: updatedRole.providerId,
+                  model: updatedRole.model,
+                  reasoningLevel: updatedRole.reasoningLevel as ReasoningLevel | null,
+                },
+                shadowCustomModel: role === "shadow" ? (updatedRole.shadowCustomModel ?? null) : null,
+                ...(effectiveChain !== undefined ? { effectiveChain } : {}),
+              },
+              quotaPolicy,
+            )
             : "updated";
           return {
             title: "Factory agents changed",
@@ -14198,20 +14253,25 @@ ${findings}`;
     },
     agent_set: async (input, ctx) => {
       // Only the settings page may change which model an agent runs on; other plugins may not.
-      const challenge = await pageAction(ctx, "Only the plugin settings page can change agents.", async () => {
+      const saved = await pageAction(ctx, "Only the plugin settings page can change agents.", async () => {
         const change: SettingsChange = input.kind === "exec"
           ? { kind: "set", key: input.key, value: input.exec }
           : { kind: "set", key: "shadow", value: { shadowCustomModel: input.model } };
-        return (await runSettingChange({ kind: "defaults" }, change, { kind: "page" }, input.confirm)).challenge;
-      }, (pending) => pending !== undefined ? null : {
+        const outcome = await runSettingChange({ kind: "defaults" }, change, { kind: "page" }, input.confirm);
+        if (outcome.challenge) return { challenge: outcome.challenge, desc: null as string | null };
+        const role = input.kind === "exec" ? input.key : "shadow";
+        const defaults = await settingsService.effectiveDefaults();
+        const desc = describeFirstEntryExecution(role, defaults.roles[role], defaults.scalars.quotaPolicy);
+        return { challenge: undefined, desc };
+      }, ({ challenge: pending, desc }) => pending !== undefined ? null : {
         title: "Factory agents changed",
         body: input.kind === "exec"
-          ? `${roleName(input.key)} now runs on ${showExec(input.exec)}, set on the settings page.`
+          ? `${roleName(input.key)} now runs on ${desc ?? showExec(input.exec)}, set on the settings page.`
           : `The shadow reviewer's custom model is now ${input.model ?? "none"}, set on the settings page.`,
         threadId: null,
       });
       const view = await agentsView();
-      return challenge ? { ...view, confirmRequired: challenge } : view;
+      return saved.challenge ? { ...view, confirmRequired: saved.challenge } : view;
     },
   });
 
@@ -14466,7 +14526,8 @@ ${findings}`;
               ? { ...exec, shadowCustomModel: custom.trim() === "none" || custom.trim() === "" ? null : custom.trim() }
               : exec;
             await applySettingChange({ kind: "defaults" }, { kind: "set", key, value }, callerForCli(ctx), input.options.confirm);
-            return { exitCode: 0, stdout: `${AGENT_LABELS[key]} now runs on ${await agentLabel(key)}, reasoning ${exec.reasoningLevel ?? "default"}.` };
+            const defaults = await settingsService.effectiveDefaults();
+            return { exitCode: 0, stdout: `${AGENT_LABELS[key]} now runs on ${describeFirstEntryExecution(key, defaults.roles[key], defaults.scalars.quotaPolicy)}.` };
           },
         }),
         archive: cliCommand({

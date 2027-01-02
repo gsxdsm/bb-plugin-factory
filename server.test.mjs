@@ -22177,6 +22177,266 @@ test('SF-13 PR 2 round 8: permission-mode parity across direct aux seats, unchan
   }
 });
 
+test('SF-13 PR 2 round 10: Factory agents changed notice matches real start across plain/own/other/explicit/no-list/removed-fallback/shadow-custom (off and on)', async t => {
+  const caller = { experimental_caller: { kind: 'client' } };
+  const modelsCatalog = {
+    codex: [
+      { id: 'm1', model: 'm1', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+      { id: 'm2', model: 'm2', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+    ],
+    'claude-code': [
+      { id: 'opus', model: 'opus', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+      { id: 'sonnet', model: 'sonnet', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+    ],
+  };
+
+  const mkNoticeFx = async ({ quotaPolicy, providerChains = {}, rolesPatch = {}, shadowCustomModel = null }) => {
+    const notices = [];
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy, agentPermissions: 'auto', machinePool: '', providerChains: JSON.stringify(providerChains) },
+      hostRpc: async ({ method }) => {
+        if (method === 'inspect_repo') {
+          return { exists: true, isGitRepo: true, commitCount: 1, sourceDirs: [], detectedMode: 'brownfield', files: { agentsMd: null, constitution: null, specs: null, roadmap: null }, existingDocs: [], xcodeDirs: [] };
+        }
+        if (method === 'machine_check') return { platform: 'linux', problems: [] };
+        return undefined;
+      },
+      providers: {
+        list: async () => [
+          { id: 'codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+          { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: modelsCatalog[providerId] ?? [],
+          selectedOnlyModels: [],
+        }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            ],
+          }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+            'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+          }),
+        },
+      },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const baseRoles = {
+      lead: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      plan: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      explore: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      build: { providerId: 'codex', model: 'm1', reasoningLevel: 'low' },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review1: { providerId: 'acp-antigravity', model: null, reasoningLevel: null },
+      review2: { providerId: 'codex', model: null, reasoningLevel: null },
+      security: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      shadow: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+      designreview: { providerId: 'codex', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      comparison: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      risk: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      ...rolesPatch,
+    };
+    await fx.bb.storage.kv.set('agents', { roles: baseRoles, shadowCustomModel });
+    return { fx, notices };
+  };
+
+  const cases = [
+    {
+      name: 'plain entry for role own provider',
+      role: 'build',
+      providerChains: { build: ['codex'] },
+      value: { providerId: 'codex', model: 'm2', reasoningLevel: 'high', entries: null },
+      expectByPolicy: {
+        off: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+        balanced: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+      },
+    },
+    {
+      name: 'plain entry for role own provider (explicit bare list)',
+      role: 'build',
+      providerChains: { build: ['codex'] },
+      rolesPatch: { build: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+      value: { providerId: 'codex', model: 'm2', reasoningLevel: 'high', entries: ['codex'] },
+      expectByPolicy: {
+        off: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+        balanced: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+      },
+    },
+    {
+      name: 'plain entry for another provider',
+      role: 'build',
+      providerChains: { build: ['claude-code'] },
+      value: { providerId: 'claude-code', model: null, reasoningLevel: null, entries: ['claude-code'] },
+      expectByPolicy: {
+        // Legacy shorthand preserves current role exec (codex/m1/low) when fallback is off; balanced runs list entry (claude-code).
+        off: { text: 'codex · m1 · low', spawn: { providerId: 'codex', model: 'm1', reasoningLevel: 'low' } },
+        balanced: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' } },
+      },
+    },
+    {
+      name: 'plain entry for another provider via draftRows (role disagrees with list)',
+      role: 'build',
+      providerChains: { build: ['claude-code', 'codex'] },
+      rolesPatch: { build: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+      value: {
+        providerId: 'codex',
+        model: 'm2',
+        reasoningLevel: 'high',
+        entries: ['claude-code', 'codex'],
+        explicitList: true,
+        draftRows: [
+          { provider: 'claude-code', model: null, reasoningLevel: null, quotaSource: null, custom: null, preferObject: false, originIndex: 0 },
+          { provider: 'codex', model: 'm2', reasoningLevel: 'high', quotaSource: null, custom: null, preferObject: false, originIndex: 1 },
+        ],
+        draftActive: null,
+      },
+      expectByPolicy: {
+        off: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' } },
+        balanced: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' } },
+      },
+    },
+    {
+      name: 'entry with its own model and level',
+      role: 'build',
+      providerChains: { build: ['codex'] },
+      value: { providerId: 'codex', model: 'm1', reasoningLevel: 'low', entries: [{ provider: 'claude-code', model: 'sonnet', reasoningLevel: 'high' }] },
+      expectByPolicy: {
+        off: { text: 'claude-code · sonnet · high', spawn: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'high' } },
+        balanced: { text: 'claude-code · sonnet · high', spawn: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'high' } },
+      },
+    },
+    {
+      name: 'role with no list (designreview)',
+      role: 'designreview',
+      providerChains: {},
+      value: { providerId: 'codex', model: 'm2', reasoningLevel: 'high', entries: null },
+      expectByPolicy: {
+        off: { text: 'codex · m2 · high', spawn: null },
+        balanced: { text: 'codex · m2 · high', spawn: null },
+      },
+    },
+    {
+      name: 'last fallback removed',
+      role: 'build',
+      providerChains: { build: ['codex', 'claude-code'] },
+      rolesPatch: { build: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+      value: { providerId: 'codex', model: 'm2', reasoningLevel: 'high', entries: ['codex'] },
+      expectByPolicy: {
+        off: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+        balanced: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+      },
+    },
+    {
+      name: 'shadow security with custom model (plain own)',
+      role: 'shadow',
+      providerChains: { shadow: ['claude-code'] },
+      shadowCustomModel: 'custom-sec-v1',
+      value: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', entries: ['claude-code'], shadowCustomModel: 'custom-sec-v1' },
+      expectByPolicy: {
+        off: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null },
+        balanced: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null },
+      },
+    },
+    {
+      name: 'shadow security with custom model (plain other)',
+      role: 'shadow',
+      providerChains: { shadow: ['codex'] },
+      shadowCustomModel: 'custom-sec-v1',
+      value: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', entries: ['codex'], shadowCustomModel: 'custom-sec-v1' },
+      expectByPolicy: {
+        off: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null },
+        balanced: { text: 'codex · default model · default reasoning', spawn: null },
+      },
+    },
+    {
+      name: 'shadow security with custom model (explicit object)',
+      role: 'shadow',
+      providerChains: { shadow: ['claude-code'] },
+      shadowCustomModel: 'custom-sec-v1',
+      value: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', entries: [{ provider: 'claude-code', model: 'sonnet', reasoningLevel: 'low' }], shadowCustomModel: 'custom-sec-v1' },
+      expectByPolicy: {
+        off: { text: 'claude-code · sonnet · low (custom model custom-sec-v1)', spawn: null },
+        balanced: { text: 'claude-code · sonnet · low', spawn: null },
+      },
+    },
+  ];
+
+  for (const quotaPolicy of ['off', 'balanced']) {
+    for (const c of cases) {
+      const { fx, notices } = await mkNoticeFx({ quotaPolicy, providerChains: c.providerChains, rolesPatch: c.rolesPatch, shadowCustomModel: c.shadowCustomModel ?? null });
+      const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+      let applied = await fx.harness.behavior.callRpc('settings_apply', {
+        scope: { kind: 'defaults' },
+        revision: snap.revision,
+        change: { kind: 'set', key: c.role, value: c.value },
+      }, caller);
+      if (applied.kind === 'preview' && applied.challenge) {
+        applied = await fx.harness.behavior.callRpc('settings_apply', {
+          scope: { kind: 'defaults' },
+          revision: snap.revision,
+          change: { kind: 'set', key: c.role, value: c.value },
+          confirm: applied.challenge.token,
+        }, caller);
+      }
+      assert.equal(applied.kind, 'ok', `${c.name} (${quotaPolicy}): ${JSON.stringify(applied)}`);
+      const notice = notices.find((n) => n.title === 'Factory agents changed');
+      assert.ok(notice, `${c.name} (${quotaPolicy}): missing notice`);
+      const exp = c.expectByPolicy[quotaPolicy];
+      assert.ok(
+        notice.body.includes(`now runs on ${exp.text}, set on the Factory settings page.`),
+        `${c.name} (${quotaPolicy}): expected "${exp.text}" in "${notice.body}"`,
+      );
+      if (exp.spawn) {
+        await assignBuild(fx.harness);
+        assert.equal(fx.spawns[0].providerId, exp.spawn.providerId, `${c.name} (${quotaPolicy}) spawn provider`);
+        assert.equal(fx.spawns[0].model, exp.spawn.model, `${c.name} (${quotaPolicy}) spawn model`);
+        assert.equal(fx.spawns[0].reasoningLevel, exp.spawn.reasoningLevel, `${c.name} (${quotaPolicy}) spawn level`);
+      }
+      // Also check preview parity for non-spawned roles (designreview / shadow).
+      if (!exp.spawn) {
+        const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+        const preview = now.roles.find((r) => r.role === c.role);
+        assert.ok(preview, `${c.name} (${quotaPolicy}) missing preview`);
+        assert.equal(preview.providerId, exp.text.split(' · ')[0], `${c.name} (${quotaPolicy}) preview provider`);
+        if (c.role === 'shadow' && exp.text.includes('custom model custom-sec-v1')) {
+          assert.equal(preview.model, 'custom-sec-v1', `${c.name} (${quotaPolicy}) preview shadow custom model`);
+        }
+      }
+    }
+  }
+
+  // Also verify agent_set (Agents panel) and `bb factory agents set` CLI use the exact same resolved description.
+  {
+    const { fx, notices } = await mkNoticeFx({
+      quotaPolicy: 'balanced',
+      providerChains: { build: [{ provider: 'claude-code', model: 'sonnet', reasoningLevel: 'high' }] },
+    });
+    await fx.harness.behavior.callRpc('agent_set', {
+      kind: 'exec',
+      key: 'build',
+      exec: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' },
+    });
+    assert.match(notices.at(-1).body, /^Builder now runs on claude-code · sonnet · high, set on the settings page\./);
+    const cli = await fx.harness.behavior.runCli(['agents', 'set', 'build', '--provider', 'codex', '--model', 'm2', '--reasoning', 'high']);
+    assert.equal(cli.exitCode, 0, cli.stderr);
+    assert.equal(cli.stdout.trim(), 'Builder now runs on claude-code · sonnet · high.');
+  }
+});
+
 test('SF-13 PR 2 round 3 (R1-3): settings_now placement parity matrix across pool/platform/fresh/policy/load', async t => {
   // Exact R1-3 failing case: platform linux, no pool, both hosts paused -> both off and balanced say cannot_start
   for (const policy of ['off', 'balanced']) {
