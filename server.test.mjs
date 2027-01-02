@@ -59,6 +59,7 @@ async function fixture(t, fallback = false, initial = {}, overrides = {}) {
       threads: {
         get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }),
         list: async () => [],
+        listRunning: async () => [],
         spawn: async args => {
           spawns.push(args);
           if (fallback && args.environment.type === 'host') throw new Error('No worktree');
@@ -68,11 +69,12 @@ async function fixture(t, fallback = false, initial = {}, overrides = {}) {
         retry: async () => { failureEffects.push('retry'); return {}; },
         ...overrides.threads,
       },
-      plugins: { callRpc: async ({ method, input }) => {
+      plugins: { callRpc: async ({ pluginId, method, input }) => {
         if (overrides.tasksRpc) {
-          const custom = await overrides.tasksRpc({ method, input });
+          const custom = await overrides.tasksRpc({ pluginId, method, input });
           if (custom !== undefined) return custom;
         }
+        if (pluginId === 'concurrency-limit' && method === 'getConfiguration') return { hosts: [] };
         if (method === 'listComments') return { comments };
         if (method === 'getTaskByKey') return { task };
         if (method === 'createComment') return { comment: { id: 'comment', kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
@@ -9842,10 +9844,20 @@ function routed(options = {}) {
       }
       return defaultHostRpc(args);
     },
-    tasksRpc: extra.tasksRpc
-      ? async (args) => extra.tasksRpc(args)
-      : undefined,
-    threads: extra.threads ? { ...extra.threads } : undefined,
+    tasksRpc: async (args) => {
+      if (extra.tasksRpc) {
+        const custom = await extra.tasksRpc(args);
+        if (custom !== undefined) return custom;
+      }
+      if (args.pluginId === 'concurrency-limit' && args.method === 'getConfiguration') {
+        return options.limits ? options.limits() : { hosts: [] };
+      }
+      return undefined;
+    },
+    threads: {
+      listRunning: async () => options.running ? options.running() : [],
+      ...(extra.threads ?? {}),
+    },
   };
 }
 const assignBuild = h=>h.behavior.callRpc('task_assign',{taskKey:'TEST-1',role:'build',instructions:null});
@@ -13690,7 +13702,21 @@ function mixedFixture(options = {}) {
         }
         return { code: 0, stdout: '[]', stderr: '' };
       },
-      ...(options.extra ?? {}),
+      tasksRpc: async (args) => {
+        if (options.extra?.tasksRpc) {
+          const custom = await options.extra.tasksRpc(args);
+          if (custom !== undefined) return custom;
+        }
+        if (args.pluginId === 'concurrency-limit' && args.method === 'getConfiguration') {
+          return options.limits ? options.limits() : { hosts: [] };
+        }
+        return undefined;
+      },
+      threads: {
+        listRunning: async () => options.running ? options.running() : [],
+        ...(options.extra?.threads ?? {}),
+      },
+      ...(options.extra ? Object.fromEntries(Object.entries(options.extra).filter(([k]) => k !== 'tasksRpc' && k !== 'threads')) : {}),
     },
   };
 }
@@ -14700,6 +14726,997 @@ test('SF-4 PR 1 review: reopened Linux PR stays held and refuses merge even afte
   const mergeRes = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
   assert.notEqual(mergeRes.exitCode, 0, 'Lead merge must be refused');
   assert.match(mergeRes.stderr, /needs a Mac and isn't confirmed to be built on one/);
+});
+
+// ----- SF-4 PR 2: Load balancing -----
+
+function poolFixture(options = {}) {
+  const hosts = options.hosts ?? [
+    { id: 'a', name: 'Host A', status: 'connected', lifecycle: { phase: 'active' } },
+    { id: 'b', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+  ];
+  const sources = options.sources ?? hosts.map((h, i) => ({ hostId: h.id, isDefault: i === 0, path: `/repo/${h.id}` }));
+  const checkedHosts = [];
+  const inspectedHosts = [];
+  let limitCalls = 0;
+  let runningCalls = 0;
+  const overrides = {
+    settings: { quotaPolicy: 'most_quota', machinePool: 'a,b', ...options.settings },
+    projects: {
+      get: async () => ({
+        name: 'Pool',
+        gitRemoteUrl: 'https://github.com/owner/pool.git',
+        sources,
+      }),
+    },
+    routingSdk: {
+      environments: { get: async () => ({ hostId: 'a' }) },
+      hosts: { list: async () => hosts },
+      system: {
+        providerStates: async ({ hostId }) => ({
+          providers: (options.providersByHost?.[hostId] ?? ['codex', 'claude-code']).map(providerId => ({ providerId, status: 'ready' })),
+        }),
+        usageLimits: async ({ hostId }) => options.usage ? options.usage(hostId) : {},
+      },
+    },
+    hostRpc: async (req) => {
+      if (req.method === 'inspect_repo') {
+        inspectedHosts.push(req.hostId);
+        if (options.inspectErrorHosts?.includes(req.hostId)) throw new Error('Host is not connected');
+        return emptyInspect(options.xcodeDirs ?? []);
+      }
+      if (req.method === 'machine_check') {
+        checkedHosts.push(req.hostId);
+        if (options.unansweredHosts?.includes(req.hostId)) throw new Error('timeout');
+        return {
+          platform: options.platforms?.[req.hostId] ?? 'linux',
+          problems: options.problems?.[req.hostId] ?? [],
+        };
+      }
+      return undefined;
+    },
+    tasksRpc: async ({ pluginId, method, input }) => {
+      if (pluginId === 'concurrency-limit' && method === 'getConfiguration') {
+        limitCalls++;
+        if (options.limitsError) throw new Error(options.limitsError);
+        const list = typeof options.limits === 'function' ? options.limits() : (options.limits ?? []);
+        return { hosts: list };
+      }
+      if (method === 'getTaskByKey' && options.tasksByKey) {
+        const found = options.tasksByKey[input.taskKey];
+        if (found) return { task: found };
+      }
+      return undefined;
+    },
+    threads: {
+      listRunning: async () => {
+        runningCalls++;
+        return typeof options.running === 'function' ? options.running() : (options.running ?? []);
+      },
+      ...(options.threads ?? {}),
+    },
+  };
+  return {
+    checkedHosts,
+    inspectedHosts,
+    get limitCalls() { return limitCalls; },
+    get runningCalls() { return runningCalls; },
+    overrides,
+  };
+}
+
+function makeRunning(counts) {
+  const list = [];
+  let idx = 0;
+  for (const [hostId, count] of Object.entries(counts)) {
+    for (let i = 0; i < count; i++) list.push({ id: `other_${hostId}_${++idx}`, hostId });
+  }
+  return list;
+}
+
+test('SF-4 PR 2 (9): picks largest free share, flips on other-project load, honors 10-point quota window and free-slot tie-break', async t => {
+  // Limits 10 and 28 with 5 and 7 running -> b wins (21/28 = 75% > 5/10 = 50%).
+  let running = makeRunning({ a: 5, b: 7 });
+  const pf = poolFixture({
+    limits: [
+      { id: 'a', effectiveLimit: 10 },
+      { id: 'b', effectiveLimit: 28 },
+    ],
+    running: () => running,
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: null }] } }),
+  });
+  const { bb, harness, spawns, logs } = await fixture(t, false, { agents: [] }, pf.overrides);
+  await assignBuild(harness);
+  assert.equal(spawns[0].environment.hostId, 'b');
+  const f1 = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.match(f1.agents[0].machine.why, /most free: 21 of 28 slots/);
+  assert.ok(logs.some(line => line.includes('most free: 21 of 28 slots')));
+
+  // Add threads from another project on b until its free share drops below a's (13/28 < 5/10).
+  running = makeRunning({ a: 5, b: 15 });
+  await assignBuild(harness);
+  assert.equal(spawns[1].environment.hostId, 'a');
+  const f2 = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.match(f2.agents[1].machine.why, /most free: 5 of 10 slots/);
+
+  // Within 10 quota points (80% vs 75%): free share wins.
+  const within = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+    running: makeRunning({ a: 8, b: 2 }),
+    usage: (hostId) => ({
+      codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: hostId === 'a' ? 20 : 25, resetsAt: null }] },
+    }),
+  });
+  const wRun = await fixture(t, false, { agents: [] }, within.overrides);
+  await assignBuild(wRun.harness);
+  assert.equal(wRun.spawns[0].environment.hostId, 'b', '75% with 8/10 free beats 80% with 2/10 free');
+
+  // Outside 10 quota points (95% vs 50%): higher quota wins.
+  const outside = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+    running: makeRunning({ a: 9, b: 0 }),
+    usage: (hostId) => ({
+      codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: hostId === 'a' ? 5 : 50, resetsAt: null }] },
+    }),
+  });
+  const oRun = await fixture(t, false, { agents: [] }, outside.overrides);
+  await assignBuild(oRun.harness);
+  assert.equal(oRun.spawns[0].environment.hostId, 'a', '95% beats 50% even with fewer free slots');
+
+  // Equal free share (1/2 vs 5/10): most free slots wins.
+  const tie = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 2 }, { id: 'b', effectiveLimit: 10 }],
+    running: makeRunning({ a: 1, b: 5 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: null }] } }),
+  });
+  const tRun = await fixture(t, false, { agents: [] }, tie.overrides);
+  await assignBuild(tRun.harness);
+  assert.equal(tRun.spawns[0].environment.hostId, 'b', '5 free slots beats 1 free slot at equal 50% share');
+});
+
+test('SF-4 PR 2 (9b): runs machine_check for every machinePool machine even for any work', async t => {
+  const pf = poolFixture({
+    problems: { a: ['wrong_repo'] },
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const { harness, spawns } = await fixture(t, false, {
+    agents: [],
+    taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
+  }, pf.overrides);
+  await assignBuild(harness);
+  assert.deepEqual([...new Set(pf.checkedHosts)].sort(), ['a', 'b']);
+  assert.equal(spawns[0].environment.hostId, 'b');
+});
+
+test('SF-4 PR 2 (10): six concurrent assignments across unequal limit-1 and limit-5 machines split 1 and 5', async t => {
+  const tasksByKey = {};
+  for (let i = 1; i <= 6; i++) {
+    const key = `TEST-${i}`;
+    tasksByKey[key] = { id: `task_${i}`, key, projectId: 'tracker', title: `Task ${i}`, description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' };
+  }
+  const pf = poolFixture({
+    tasksByKey,
+    limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 5 }],
+    running: [],
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
+  await Promise.all([1, 2, 3, 4, 5, 6].map(i =>
+    harness.behavior.callRpc('task_assign', { taskKey: `TEST-${i}`, role: 'build', instructions: null }),
+  ));
+  assert.equal(spawns.length, 6);
+  const counts = { a: 0, b: 0 };
+  for (const s of spawns) counts[s.environment.hostId]++;
+  assert.deepEqual(counts, { a: 1, b: 5 });
+});
+
+test('SF-4 PR 2 (11): full, limit-0 paused, unreadable/missing limits, quotaPolicy off, and blank machinePool default', async t => {
+  // One full (with higher quota), one with free slot -> picks the one with free slot.
+  const oneFull = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+    running: makeRunning({ a: 4, b: 3 }),
+    usage: (hostId) => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: hostId === 'a' ? 5 : 50, resetsAt: null }] } }),
+  });
+  const rOneFull = await fixture(t, false, { agents: [] }, oneFull.overrides);
+  await assignBuild(rOneFull.harness);
+  assert.equal(rOneFull.spawns[0].environment.hostId, 'b');
+
+  // All full -> keeps them and picks the least overloaded.
+  const allFull = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+    running: makeRunning({ a: 5, b: 4 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rAllFull = await fixture(t, false, { agents: [] }, allFull.overrides);
+  await assignBuild(rAllFull.harness);
+  assert.equal(rAllFull.spawns[0].environment.hostId, 'b');
+
+  // One at limit 0 with the rest full -> limit 0 machine is never chosen.
+  const zeroAndFull = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 2 }],
+    running: makeRunning({ a: 0, b: 2 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rZeroFull = await fixture(t, false, { agents: [] }, zeroAndFull.overrides);
+  await assignBuild(rZeroFull.harness);
+  assert.equal(rZeroFull.spawns[0].environment.hostId, 'b');
+
+  // All at limit 0 -> no_machine with paused reason.
+  const allZero = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 0 }],
+    running: [],
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rAllZero = await fixture(t, false, { agents: [] }, allZero.overrides);
+  await assert.rejects(
+    assignBuild(rAllZero.harness),
+    (err) => /No eligible machine/.test(err.message) && /paused: its thread limit is 0/.test(err.message),
+  );
+  assert.equal(rAllZero.spawns.length, 0);
+
+  // Unreadable limits -> warns once per choice and compares by fewest running + reserved.
+  const unreadable = poolFixture({
+    limitsError: 'plugin unavailable',
+    running: makeRunning({ a: 5, b: 1 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rUnreadable = await fixture(t, false, { agents: [] }, unreadable.overrides);
+  await assignBuild(rUnreadable.harness);
+  assert.equal(rUnreadable.spawns[0].environment.hostId, 'b');
+  assert.equal(rUnreadable.logs.filter(l => l.includes('could not read machine thread limits')).length, 1);
+
+  // One machine missing from limits -> warns once and compares by fewest running + reserved.
+  const missingOne = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 4 }],
+    running: makeRunning({ a: 4, b: 1 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rMissing = await fixture(t, false, { agents: [] }, missingOne.overrides);
+  await assignBuild(rMissing.harness);
+  assert.equal(rMissing.spawns[0].environment.hostId, 'b');
+  assert.equal(rMissing.logs.filter(l => l.includes('thread limit is unknown for b')).length, 1);
+
+  // quotaPolicy off with machinePool still load-balances and drops limit 0.
+  const offPool = poolFixture({
+    settings: { quotaPolicy: 'off', machinePool: 'a,b' },
+    limits: [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 4 }],
+    running: makeRunning({ b: 1 }),
+  });
+  const rOffPool = await fixture(t, false, { agents: [] }, offPool.overrides);
+  await assignBuild(rOffPool.harness);
+  assert.equal(rOffPool.spawns[0].environment.hostId, 'b');
+
+  // Blank machinePool with any task stays on default machine even when b is emptier, without reading load.
+  const blankPool = poolFixture({
+    settings: { quotaPolicy: 'most_quota', machinePool: '' },
+    limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+    running: makeRunning({ a: 9, b: 0 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rBlank = await fixture(t, false, { agents: [] }, blankPool.overrides);
+  await assignBuild(rBlank.harness);
+  assert.equal(rBlank.spawns[0].environment.hostId, 'a');
+  assert.equal(blankPool.limitCalls, 0);
+  assert.equal(blankPool.runningCalls, 0);
+});
+
+test('SF-4 PR 2 (12): concurrent Builder assignments spawn one thread; running Builder/Designer refused; failed start releases reservation; single count across listRunning', async t => {
+  // Concurrent Builder assignments for the same task -> one spawned, second refused with agent_running.
+  const threadStatuses = new Map();
+  let spawnCounter = 0;
+  const pf = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+    running: [],
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    threads: {
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadStatuses.get(threadId) ?? 'idle' }),
+      spawn: async (args) => {
+        const id = `thr_spawned_${++spawnCounter}`;
+        threadStatuses.set(id, 'active');
+        sharedSpawns.push(args);
+        await new Promise(resolve => setTimeout(resolve, 25));
+        return makeThreadResponse({ id, status: 'active' });
+      },
+    },
+  });
+  const sharedSpawns = [];
+  const { harness } = await fixture(t, false, { agents: [] }, pf.overrides);
+  const results = await Promise.allSettled([assignBuild(harness), assignBuild(harness)]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(results.filter(r => r.status === 'rejected').length, 1);
+  assert.match(results.find(r => r.status === 'rejected').reason.message, /already running/);
+  assert.equal(sharedSpawns.length, 1);
+
+  // Builder and Designer refused in active/starting/pending/stopping.
+  for (const role of ['build', 'design']) {
+    for (const status of ['active', 'starting', 'pending', 'stopping']) {
+      const r = await fixture(t, false, {
+        agents: [{ threadId: 'thr_live', role, taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      }, {
+        threads: { get: async () => makeThreadResponse({ id: 'thr_live', status }) },
+      });
+      const res = await r.harness.behavior.runCli(['assign', 'TEST-1', '--role', role]);
+      assert.notEqual(res.exitCode, 0, `${role} ${status}`);
+      assert.match(res.stderr, /already running/);
+      assert.equal(r.spawns.length, 0);
+    }
+  }
+
+  // Failed start never tries another machine and releases its reservation.
+  let failNext = true;
+  const tasksByKey = {
+    'TEST-1': { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'One', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-2': { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: 'Two', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+  };
+  const failSpawns = [];
+  const fFail = poolFixture({
+    tasksByKey,
+    limits: [{ id: 'a', effectiveLimit: 2 }, { id: 'b', effectiveLimit: 2 }],
+    running: makeRunning({ b: 1 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    threads: {
+      spawn: async (args) => {
+        failSpawns.push(args);
+        if (failNext) {
+          failNext = false;
+          throw new Error('worktree failed');
+        }
+        return makeThreadResponse({ id: `thr_ok_${failSpawns.length}` });
+      },
+    },
+  });
+  const rFail = await fixture(t, false, { agents: [] }, fFail.overrides);
+  await assert.rejects(assignBuild(rFail.harness), /worktree failed/);
+  assert.equal(failSpawns.length, 1, 'must not try another machine');
+  assert.equal(failSpawns[0].environment.hostId, 'a');
+  // Reservation on a was released, so a is still 2/2 free (beats b at 1/2 free).
+  await rFail.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(failSpawns[1].environment.hostId, 'a', 'released reservation frees slot on a');
+
+  // Started thread is counted once, before and after it appears in listRunning().
+  const tasks3 = {
+    'TEST-1': { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'One', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-2': { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: 'Two', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-3': { id: 'task_3', key: 'TEST-3', projectId: 'tracker', title: 'Three', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+  };
+  let liveRunning = [];
+  const fCount = poolFixture({
+    tasksByKey: tasks3,
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+    running: () => liveRunning,
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rCount = await fixture(t, false, { agents: [] }, fCount.overrides);
+  await rCount.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  assert.equal(rCount.spawns[0].environment.hostId, 'a');
+  // Before thr_spawned_1 appears in listRunning(): counted once as reserved (a: 3/4, b: 4/4).
+  await rCount.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(rCount.spawns[1].environment.hostId, 'b');
+  // Now thr_spawned_1 appears in listRunning(): reservation dropped, still counted once (a: 3/4, b: 3/4).
+  liveRunning = [{ id: 'thr_spawned_1', hostId: 'a' }];
+  await rCount.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-3', role: 'build', instructions: null });
+  const fAfter = await createFactoryStorage(rCount.bb.storage, v => v).read('TEST');
+  const thirdWhy = fAfter.agents.find(a => a.taskKey === 'TEST-3').machine.why;
+  assert.match(thirdWhy, /most free: 3 of 4 slots/, 'thread must be counted once, not twice');
+});
+
+test('SF-4 PR 2 regression: merge is refused while task or project switch to mac waits on a slow machine', async t => {
+  for (const mode of ['task', 'project']) {
+    let releaseCheck;
+    let checkStartedResolve;
+    const checkStarted = new Promise(resolve => { checkStartedResolve = resolve; });
+    const checkGate = new Promise(resolve => { releaseCheck = resolve; });
+    let mergeCalled = false;
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'linux1' },
+      settings: { prReviews: true, mergePolicy: 'when-green' },
+      hostRpc: async (req) => {
+        if (req.method === 'machine_check') {
+          checkStartedResolve();
+          await checkGate;
+          return { platform: 'linux', problems: [] };
+        }
+        if (req.method === 'gh') {
+          if (req.input.args[1] === 'view') {
+            return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'OPEN', isDraft: false, headRefOid: FULL_A, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }] }) };
+          }
+          if (req.input.args[1] === 'merge') {
+            mergeCalled = true;
+            throw new Error('merge must not be called while platform switch is checking');
+          }
+          return { code: 0, stderr: '', stdout: '' };
+        }
+        return undefined;
+      },
+      extra: {
+        threads: {
+          list: async () => [makeThreadResponse({ id: 'thr_b', environmentId: 'env_builder', environmentBranchName: 'feat' })],
+        },
+      },
+    });
+    const { bb, harness } = await fixture(t, false, {
+      repo: 'owner/mixed',
+      evidenceContract: false,
+      mergePolicy: 'when-green',
+      qaResults: { 'TEST-1': { verdict: 'pass', threadId: 'thr_qa', sha: FULL_A, at: '' } },
+      agents: [{ threadId: 'thr_b', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'linux1', name: 'Linux Box', platform: null, why: 'default' } }],
+      prs: [{
+        number: 7, url: 'https://github.com/owner/mixed/pull/7', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+        isDraft: false, state: 'open', deep: false, readyRequested: true, readySha: FULL_A, openedAt: '',
+        wrongMachine: null,
+        qa: { verdict: 'pass', threadId: 'thr_qa', sha: FULL_A, at: '' },
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+        ],
+        scans: [],
+      }],
+    }, mixed.overrides);
+
+    const switchTarget = mode === 'task' ? 'TEST-1' : 'TEST';
+    const switchPromise = harness.behavior.runCli(['platform', switchTarget, 'mac']);
+    await checkStarted;
+
+    // Platform is already saved as mac while machine_check is still paused.
+    const shown = await harness.behavior.runCli(['platform', switchTarget]);
+    assert.equal(shown.exitCode, 0, shown.stderr);
+    assert.match(shown.stdout, /mac/i);
+
+    const mergeRes = await harness.behavior.runCli(['merge', 'TEST-1']);
+    assert.notEqual(mergeRes.exitCode, 0, `${mode}: merge must be refused while check waits`);
+    assert.match(mergeRes.stderr, /needs a Mac and isn't confirmed to be built on one/);
+    assert.equal(mergeCalled, false);
+
+    releaseCheck();
+    const switchRes = await switchPromise;
+    assert.equal(switchRes.exitCode, 0, switchRes.stderr);
+
+    const f = await createFactoryStorage(bb.storage, v => v).read('TEST');
+    assert.equal(f.prs[0].wrongMachine?.confirmed, true, `${mode}: confirmed after slow Linux check`);
+    assert.equal(f.prs[0].qa, null, `${mode}: QA cleared once confirmed wrong`);
+  }
+});
+
+test('SF-4 PR 2 regression: offline default machine with machinePool set inspects healthy allowed machine', async t => {
+  // Default host a is offline, b is healthy and in machinePool -> inspect b, start on b.
+  const pf = poolFixture({
+    hosts: [
+      { id: 'a', name: 'Host A', status: 'disconnected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+    ],
+    limits: [{ id: 'b', effectiveLimit: 4 }],
+    running: [],
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
+  await assignBuild(harness);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].environment.hostId, 'b');
+  assert.deepEqual(pf.inspectedHosts, ['b'], 'must not inspect offline default host a');
+
+  // Default host a is NOT in machinePool -> never inspected even if connected.
+  const excludedDefault = poolFixture({
+    settings: { machinePool: 'b' },
+    hosts: [
+      { id: 'a', name: 'Host A', status: 'connected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+    ],
+    limits: [{ id: 'b', effectiveLimit: 4 }],
+    running: [],
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rEx = await fixture(t, false, { agents: [] }, excludedDefault.overrides);
+  await assignBuild(rEx.harness);
+  assert.equal(rEx.spawns[0].environment.hostId, 'b');
+  assert.deepEqual(excludedDefault.inspectedHosts, ['b']);
+
+  // All pool machines offline -> fails closed with platform_unknown naming each machine.
+  const allOffline = poolFixture({
+    hosts: [
+      { id: 'a', name: 'Host A', status: 'disconnected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Host B', status: 'disconnected', lifecycle: { phase: 'active' } },
+    ],
+  });
+  const rOff = await fixture(t, false, { agents: [] }, allOffline.overrides);
+  await assert.rejects(
+    assignBuild(rOff.harness),
+    (err) => /Could not inspect TEST/.test(err.message) && /Host A: disconnected/.test(err.message) && /Host B: disconnected/.test(err.message),
+  );
+  assert.equal(rOff.spawns.length, 0);
+});
+
+test('SF-4 PR 2 review: readXcodeDirs checks repo via machine_check before trusting checkout (including .swift PR and gh_signed_out)', async t => {
+  // Wrong checkout listed first (a: wrong_repo, []); real checkout second (b: valid, ['ios']).
+  const wrongFirst = poolFixture({
+    problems: { a: ['wrong_repo'] },
+    hostRpcOverride: async (req) => req.method === 'inspect_repo' ? emptyInspect(req.hostId === 'a' ? [] : ['ios']) : undefined,
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  // Patch hostRpc to return per-host xcodeDirs
+  const origHostRpc = wrongFirst.overrides.hostRpc;
+  wrongFirst.overrides.hostRpc = async (req) => {
+    if (req.method === 'inspect_repo') {
+      wrongFirst.inspectedHosts.push(req.hostId);
+      return emptyInspect(req.hostId === 'a' ? [] : ['ios']);
+    }
+    return origHostRpc(req);
+  };
+  const rWrong = await fixture(t, false, { agents: [] }, wrongFirst.overrides);
+  await assert.rejects(
+    assignBuild(rWrong.harness),
+    (err) => /needs a platform before Builder can start \(Xcode project in: ios\)/.test(err.message),
+  );
+  assert.equal(rWrong.spawns.length, 0);
+  assert.deepEqual(wrongFirst.inspectedHosts, ['b'], 'wrong_repo host a must never be trusted or inspected');
+
+  // gh_signed_out alone does not block readXcodeDirs from trusting a valid checkout.
+  const ghOut = poolFixture({
+    problems: { a: ['gh_signed_out'] },
+    xcodeDirs: ['ios'],
+  });
+  const rGhOut = await fixture(t, false, { agents: [] }, ghOut.overrides);
+  await assert.rejects(
+    assignBuild(rGhOut.harness),
+    (err) => /needs a platform before Builder can start \(Xcode project in: ios\)/.test(err.message),
+  );
+  assert.deepEqual(ghOut.inspectedHosts, ['a']);
+
+  // All pool machines fail machine_check (wrong_repo / no_checkout) -> platform_unknown with reasons.
+  const allBad = poolFixture({
+    problems: { a: ['wrong_repo'], b: ['no_checkout'] },
+  });
+  const rAllBad = await fixture(t, false, { agents: [] }, allBad.overrides);
+  await assert.rejects(
+    assignBuild(rAllBad.harness),
+    (err) => /Could not inspect TEST/.test(err.message) && /remote does not match/.test(err.message) && /no checkout at the registered path/.test(err.message),
+  );
+  assert.equal(rAllBad.spawns.length, 0);
+
+  // Watcher: PR changing only a .swift file with wrong checkout listed first is still set to mac and held.
+  const watcherChecked = [];
+  const mixed = mixedFixture({
+    settings: { machinePool: 'a,b', prReviews: true },
+    hosts: [
+      { id: 'a', name: 'Wrong A', status: 'connected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Real B', status: 'connected', lifecycle: { phase: 'active' } },
+      { id: 'linux1', name: 'Default', status: 'connected', lifecycle: { phase: 'active' } },
+    ],
+    sources: [
+      { hostId: 'a', isDefault: false, path: '/wrong' },
+      { hostId: 'b', isDefault: false, path: '/real' },
+      { hostId: 'linux1', isDefault: true, path: '/default' },
+    ],
+    envHost: { env_b: 'b' },
+    hostRpc: async (req) => {
+      if (req.method === 'machine_check') {
+        watcherChecked.push(req.hostId);
+        return { platform: 'linux', problems: req.hostId === 'a' ? ['wrong_repo'] : [] };
+      }
+      if (req.method === 'inspect_repo') {
+        return emptyInspect(req.hostId === 'a' ? [] : ['ios']);
+      }
+      if (req.method === 'gh') {
+        if (req.input.args[1] === 'list') {
+          return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 9, url: 'https://github.com/owner/mixed/pull/9', title: 'Swift only', headRefName: 'feat', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 0, isCrossRepository: false }]) };
+        }
+        if (req.input.args[1] === 'diff') {
+          return { code: 0, stderr: '', stdout: 'Sources/App.swift\n' };
+        }
+        if (req.input.args[1] === 'view') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'OPEN', isDraft: false, headRefOid: FULL_A, statusCheckRollup: [], files: [{ path: 'Sources/App.swift' }] }) };
+        }
+        return { code: 0, stderr: '', stdout: '' };
+      }
+      return undefined;
+    },
+    extra: {
+      threads: { list: async () => [makeThreadResponse({ id: 'thr_b', environmentId: 'env_b', environmentBranchName: 'feat' })] },
+    },
+  });
+  const rSwift = await fixture(t, false, {
+    repo: 'owner/mixed',
+    agents: [{ threadId: 'thr_b', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'b', name: 'Real B', platform: 'linux', why: 'default' } }],
+  }, mixed.overrides);
+  await runPasses(rSwift.harness, 1);
+  const fSwift = await createFactoryStorage(rSwift.bb.storage, v => v).read('TEST');
+  assert.equal(fSwift.taskPlatforms['TEST-1']?.platform, 'mac', '.swift-only PR must set task to mac');
+  assert.equal(fSwift.prs[0].wrongMachine?.confirmed, true, 'PR built on Linux must be held');
+  assert.ok(watcherChecked.includes('a') && watcherChecked.includes('b'));
+});
+
+test('SF-4 PR 2 review: reservation survives concurrent newer snapshot, off waits before load, and null hostId keeps reservation', async t => {
+  const mkTasks = () => ({
+    'TEST-1': { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'One', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-2': { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: 'Two', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-3': { id: 'task_3', key: 'TEST-3', projectId: 'tracker', title: 'Three', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+  });
+
+  // Case A: most_quota slow limits call — TEST-3 sees TEST-2 running, must NOT delete TEST-2's reservation before TEST-1 resumes.
+  let releaseFirstLimits;
+  let firstLimitsEnteredResolve;
+  const firstLimitsEntered = new Promise(resolve => { firstLimitsEnteredResolve = resolve; });
+  const firstLimitsGate = new Promise(resolve => { releaseFirstLimits = resolve; });
+  let limitsCallCount = 0;
+  let running = makeRunning({ b: 4 });
+  const spawnsA = [];
+  const fA = poolFixture({
+    tasksByKey: mkTasks(),
+    limits: () => [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 10 }],
+    running: () => running,
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    threads: {
+      spawn: async (args) => {
+        spawnsA.push(args);
+        const id = `thr_a_${spawnsA.length}`;
+        if (spawnsA.length === 1) running = [...running, { id, hostId: args.environment.hostId }];
+        return makeThreadResponse({ id });
+      },
+    },
+  });
+  const origTasksRpcA = fA.overrides.tasksRpc;
+  fA.overrides.tasksRpc = async (args) => {
+    if (args.pluginId === 'concurrency-limit' && args.method === 'getConfiguration') {
+      limitsCallCount++;
+      if (limitsCallCount === 1) {
+        firstLimitsEnteredResolve();
+        await firstLimitsGate;
+      }
+      return { hosts: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 10 }] };
+    }
+    return origTasksRpcA(args);
+  };
+  const rA = await fixture(t, false, { agents: [] }, fA.overrides);
+  const p1 = rA.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  await firstLimitsEntered;
+  // TEST-2 takes a's only slot and starts running.
+  await rA.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(spawnsA[0].environment.hostId, 'a');
+  // TEST-3 sees TEST-2 in listRunning() and picks b.
+  await rA.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-3', role: 'build', instructions: null });
+  assert.equal(spawnsA[1].environment.hostId, 'b');
+  // TEST-1 resumes with its old empty snapshot; must still see TEST-2's reservation on a and pick b!
+  releaseFirstLimits();
+  await p1;
+  assert.equal(spawnsA[2].environment.hostId, 'b', 'TEST-1 must not steal full machine a');
+
+  // Case B: quotaPolicy off slow executionFor (providers.models) — load is read AFTER executionFor.
+  let releaseModels;
+  let modelsEnteredResolve;
+  const modelsEntered = new Promise(resolve => { modelsEnteredResolve = resolve; });
+  const modelsGate = new Promise(resolve => { releaseModels = resolve; });
+  let modelCalls = 0;
+  let runningOff = makeRunning({ b: 4 });
+  const spawnsOff = [];
+  const fOff = poolFixture({
+    settings: { quotaPolicy: 'off', machinePool: 'a,b' },
+    tasksByKey: mkTasks(),
+    limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 10 }],
+    running: () => runningOff,
+    threads: {
+      spawn: async (args) => {
+        spawnsOff.push(args);
+        const id = `thr_off_${spawnsOff.length}`;
+        if (spawnsOff.length === 1) runningOff = [...runningOff, { id, hostId: args.environment.hostId }];
+        return makeThreadResponse({ id });
+      },
+    },
+  });
+  fOff.overrides.providers = {
+    models: async () => {
+      modelCalls++;
+      if (modelCalls === 1) {
+        modelsEnteredResolve();
+        await modelsGate;
+      }
+      return { modelLoadError: null, models: [], selectedOnlyModels: [] };
+    },
+  };
+  const rOff = await fixture(t, false, { agents: [] }, fOff.overrides);
+  const pOff1 = rOff.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  await modelsEntered;
+  await rOff.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(spawnsOff[0].environment.hostId, 'a');
+  await rOff.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-3', role: 'build', instructions: null });
+  assert.equal(spawnsOff[1].environment.hostId, 'b');
+  releaseModels();
+  await pOff1;
+  assert.equal(spawnsOff[2].environment.hostId, 'b', 'off branch must read load after executionFor');
+
+  // Case C: running thread with hostId: null keeps its reservation active on host a.
+  let runningNullHost = [];
+  const fNull = poolFixture({
+    tasksByKey: mkTasks(),
+    limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 1 }],
+    running: () => runningNullHost,
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rNull = await fixture(t, false, { agents: [] }, fNull.overrides);
+  await rNull.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  assert.equal(rNull.spawns[0].environment.hostId, 'a');
+  runningNullHost = [{ id: 'thr_spawned_1', hostId: null }];
+  await rNull.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(rNull.spawns[1].environment.hostId, 'b', 'reservation must remain active while thread hostId is null');
+});
+
+test('SF-4 PR 2 review: all active quota policies balance by free slots when one machine quota is unreadable', async t => {
+  for (const policy of ['most_quota', 'exhausted', 'balanced', 'save_quota', 'critical_ops']) {
+    const pf = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: 'a,b' },
+      limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+      running: makeRunning({ a: 9, b: 0 }),
+      usage: (hostId) => hostId === 'a'
+        ? { codex: { status: 'error' } }
+        : { codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } },
+    });
+    const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
+    await assignBuild(harness);
+    assert.equal(spawns[0].environment.hostId, 'b', `${policy} must pick idle host b`);
+  }
+});
+
+test('SF-4 PR 2 review: failed thread read refuses second Builder/Designer unless thread is gone', async t => {
+  for (const role of ['build', 'design']) {
+    const rTimeout = await fixture(t, false, {
+      agents: [{ threadId: 'thr_live', role, taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+    }, {
+      threads: { get: async () => { throw new Error('request timed out'); } },
+    });
+    const res = await rTimeout.harness.behavior.runCli(['assign', 'TEST-1', '--role', role]);
+    assert.notEqual(res.exitCode, 0, `${role}: timeout must refuse`);
+    assert.match(res.stderr, /Could not check whether the latest/);
+    assert.equal(rTimeout.spawns.length, 0);
+  }
+
+  const rGone = await fixture(t, false, {
+    agents: [{ threadId: 'thr_gone', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+  }, {
+    threads: { get: async () => { const err = new Error('HTTP 404: Thread not found'); err.code = 'thread_not_found'; throw err; } },
+  });
+  const ok = await rGone.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.equal(ok.exitCode, 0, ok.stderr);
+  assert.equal(rGone.spawns.length, 1);
+
+  // Unrelated error text containing "not found" must still refuse.
+  const rHostNotFound = await fixture(t, false, {
+    agents: [{ threadId: 'thr_live', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+  }, {
+    threads: { get: async () => { throw new Error('host not found'); } },
+  });
+  const refusedHost = await rHostNotFound.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.notEqual(refusedHost.exitCode, 0);
+  assert.match(refusedHost.stderr, /Could not check whether the latest/);
+  assert.equal(rHostNotFound.spawns.length, 0);
+});
+
+test('SF-4 PR 2 review: accurate load reasons, listRunning failure, any-work reasons, and re-saving mac on confirmed PR', async t => {
+  // listRunning() failure treats load as unknown (never "most free").
+  const listFail = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    threads: { listRunning: async () => { throw new Error('rpc down'); } },
+  });
+  const rListFail = await fixture(t, false, { agents: [] }, listFail.overrides);
+  await assignBuild(rListFail.harness);
+  const fListFail = await createFactoryStorage(rListFail.bb.storage, v => v).read('TEST');
+  assert.match(fListFail.agents[0].machine.why, /running threads unavailable/);
+  assert.doesNotMatch(fListFail.agents[0].machine.why, /most free/);
+
+  // All exactly full -> says "all full", not "most free: 0 of 4 slots".
+  const exactFull = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+    running: makeRunning({ a: 4, b: 4 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rExact = await fixture(t, false, { agents: [] }, exactFull.overrides);
+  await assignBuild(rExact.harness);
+  const fExact = await createFactoryStorage(rExact.bb.storage, v => v).read('TEST');
+  assert.match(fExact.agents[0].machine.why, /all full: 4 of 4 slots/);
+
+  // Tied machine has unknown limit -> says "fewest busy", not "most free".
+  const mixedLimit = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 10 }],
+    running: makeRunning({ a: 1, b: 3 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rMixed = await fixture(t, false, { agents: [] }, mixedLimit.overrides);
+  await assignBuild(rMixed.harness);
+  const fMixed = await createFactoryStorage(rMixed.bb.storage, v => v).read('TEST');
+  assert.match(fMixed.agents[0].machine.why, /fewest busy: 1 busy/);
+  assert.doesNotMatch(fMixed.agents[0].machine.why, /most free/);
+
+  // For any work with machinePool and no ready provider under off, most_quota, or exhausted, per-machine reasons are preserved.
+  for (const policy of ['off', 'most_quota', 'exhausted']) {
+    const noProv = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: 'a,b' },
+      problems: { a: ['wrong_repo'] },
+      providersByHost: { b: [] },
+      limits: [{ id: 'b', effectiveLimit: 4 }],
+    });
+    const rNoProv = await fixture(t, false, {
+      agents: [],
+      taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    }, noProv.overrides);
+    await assert.rejects(
+      assignBuild(rNoProv.harness),
+      (err) => /remote does not match/.test(err.message) && /chosen provider is not ready/.test(err.message),
+      `${policy}: must include per-machine reasons`,
+    );
+  }
+  // When both machines pass machine_check but neither has a signed-in provider under most_quota.
+  const bothSignedOut = poolFixture({
+    settings: { quotaPolicy: 'most_quota', machinePool: 'a,b' },
+    providersByHost: { a: [], b: [] },
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+  });
+  const rSignedOut = await fixture(t, false, {
+    agents: [],
+    taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
+  }, bothSignedOut.overrides);
+  await assert.rejects(
+    assignBuild(rSignedOut.harness),
+    (err) => /Host A: chosen provider is not ready/.test(err.message) && /Host B: chosen provider is not ready/.test(err.message),
+  );
+
+  // Re-saving mac on a task already mac with a PR confirmed on a Mac must not seed a hold.
+  let releaseCheck;
+  let checkStartedResolve;
+  const checkStarted = new Promise(resolve => { checkStartedResolve = resolve; });
+  const checkGate = new Promise(resolve => { releaseCheck = resolve; });
+  const mixedMac = mixedFixture({
+    envHost: { env_mac: 'mac1' },
+    hostRpc: async (req) => {
+      if (req.method === 'machine_check') {
+        checkStartedResolve();
+        await checkGate;
+        return { platform: 'mac', problems: [] };
+      }
+      return undefined;
+    },
+    extra: {
+      threads: { list: async () => [makeThreadResponse({ id: 'thr_mac', environmentId: 'env_mac', environmentBranchName: 'feat' })] },
+    },
+  });
+  const rResave = await fixture(t, false, {
+    taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'lead', at: '2027-01-01T00:00:00Z' } },
+    agents: [{ threadId: 'thr_mac', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'mac1', name: 'Mac Box', platform: null, why: 'matched mac' } }],
+    prs: [{
+      number: 7, url: 'https://github.com/owner/mixed/pull/7', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+      isDraft: false, state: 'open', deep: false, readyRequested: true, readySha: FULL_A, openedAt: '',
+      wrongMachine: null, reviews: [], scans: [],
+    }],
+  }, mixedMac.overrides);
+  const resavePromise = rResave.harness.behavior.runCli(['platform', 'TEST-1', 'mac']);
+  await checkStarted;
+  const during = await createFactoryStorage(rResave.bb.storage, v => v).read('TEST');
+  assert.equal(during.prs[0].wrongMachine, null, 're-saving mac must not put a hold on an already-mac task PR');
+  releaseCheck();
+  await resavePromise;
+});
+
+test('SF-4 PR 2 + SF-13: project machinePool override governs Xcode check, routing, and load balancing', async t => {
+  // Server default machinePool is blank, project overrides machinePool to ['b', 'c'] and excludes default 'a'.
+  const pf = poolFixture({
+    settings: { quotaPolicy: 'most_quota', machinePool: '' },
+    hosts: [
+      { id: 'a', name: 'Host A', status: 'disconnected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+      { id: 'c', name: 'Host C', status: 'connected', lifecycle: { phase: 'active' } },
+    ],
+    limits: [{ id: 'b', effectiveLimit: 10 }, { id: 'c', effectiveLimit: 10 }],
+    running: makeRunning({ b: 8, c: 1 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const { bb, harness, spawns } = await fixture(t, false, {
+    agents: [],
+    settingsOverrides: { initialized: true, values: { machinePool: ['b', 'c'], holdoutsEnabled: false } },
+  }, pf.overrides);
+  await assignBuild(harness);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].environment.hostId, 'c', 'project override must balance between b and c and pick emptier c');
+  assert.deepEqual(pf.inspectedHosts, ['b'], 'readXcodeDirs must inspect project override pool (b), never excluded default a');
+  const stored = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.match(stored.agents[0].machine.why, /most free: 9 of 10 slots/);
+
+  // Server default machinePool is 'a', project overrides machinePool to ['b'] and quotaPolicy to 'off'.
+  const pfOff = poolFixture({
+    settings: { quotaPolicy: 'most_quota', machinePool: 'a' },
+    hosts: [
+      { id: 'a', name: 'Host A', status: 'connected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+    ],
+    limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 4 }],
+    running: makeRunning({ b: 1 }),
+    usage: () => { throw new Error('usageLimits must not be called when project overrides quotaPolicy to off'); },
+  });
+  const rOff = await fixture(t, false, {
+    agents: [],
+    settingsOverrides: { initialized: true, values: { machinePool: ['b'], quotaPolicy: 'off', holdoutsEnabled: false } },
+  }, pfOff.overrides);
+  await assignBuild(rOff.harness);
+  assert.equal(rOff.spawns[0].environment.hostId, 'b', 'project override must restrict placement to b');
+  assert.deepEqual(pfOff.inspectedHosts, ['b'], 'readXcodeDirs must inspect project override b, not server default a');
+  const storedOff = await createFactoryStorage(rOff.bb.storage, v => v).read('TEST');
+  assert.match(storedOff.agents[0].machine.why, /quotaPolicy=off; sharded; most free: 3 of 4 slots/);
+});
+
+test('SF-4 PR 2 QA defect: ended thread releases its reservation within 2 minutes while pending keeps counting', async t => {
+  const mkTasks = () => ({
+    'TEST-1': { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'One', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-2': { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: 'Two', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-3': { id: 'task_3', key: 'TEST-3', projectId: 'tracker', title: 'Three', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+  });
+
+  // Cover all terminal events: idle, failed, archived, deleted, and turn.failed.
+  for (const kind of ['thread.idle', 'thread.failed', 'thread.archived', 'thread.deleted', 'turn.failed']) {
+    let running = makeRunning({ b: 1 });
+    const pf = poolFixture({
+      tasksByKey: mkTasks(),
+      limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 3 }],
+      running: () => running,
+      usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    });
+    const { bb, harness, spawns } = await fixture(t, false, {
+      agents: [],
+      settingsOverrides: { initialized: true, values: { holdoutsEnabled: false } },
+    }, pf.overrides);
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+    assert.equal(spawns[0].environment.hostId, 'a', `${kind}: task 1 takes A (1/1 free vs B 2/3 free)`);
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+    assert.equal(spawns[1].environment.hostId, 'b', `${kind}: task 2 takes B (A reserved)`);
+    running = [...running, { id: 'thr_spawned_2', hostId: 'b' }];
+
+    // Emit terminal event for task 1's Builder within the 2-minute window.
+    if (kind === 'turn.failed') {
+      await harness.behavior.emitThreadEvent('turn.failed', { ...failure('connection-failed'), threadId: 'thr_spawned_1' });
+    } else if (kind === 'thread.idle') {
+      await harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_spawned_1' }), lastAssistantText: 'Done' });
+    } else {
+      await harness.behavior.emitThreadEvent(kind, { thread: makeThreadResponse({ id: 'thr_spawned_1' }) });
+    }
+
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-3', role: 'build', instructions: null });
+    assert.equal(spawns[2].environment.hostId, 'a', `${kind}: task 3 must reuse freed A instead of busy B`);
+    const stored = await createFactoryStorage(bb.storage, v => v).read('TEST');
+    assert.match(stored.agents.find(a => a.taskKey === 'TEST-3').machine.why, /most free: 1 of 1 slots/, `${kind}: reason`);
+  }
+
+  // Limits 1 and 1: task 1 ends -> task 3 takes empty A instead of stalling on full B.
+  let running11 = [];
+  const pf11 = poolFixture({
+    tasksByKey: mkTasks(),
+    limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 1 }],
+    running: () => running11,
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const r11 = await fixture(t, false, {
+    agents: [],
+    settingsOverrides: { initialized: true, values: { holdoutsEnabled: false } },
+  }, pf11.overrides);
+  await r11.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  await r11.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  running11 = [{ id: 'thr_spawned_2', hostId: 'b' }];
+  await r11.harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_spawned_1' }), lastAssistantText: null });
+  await r11.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-3', role: 'build', instructions: null });
+  assert.equal(r11.spawns[2].environment.hostId, 'a');
+  const s11 = await createFactoryStorage(r11.bb.storage, v => v).read('TEST');
+  assert.match(s11.agents.find(a => a.taskKey === 'TEST-3').machine.why, /most free: 1 of 1 slots/);
+
+  // Pending thread (not in listRunning(), no terminal event) keeps counting its reservation.
+  const pfPending = poolFixture({
+    tasksByKey: mkTasks(),
+    limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 3 }],
+    running: () => makeRunning({ b: 1 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rPend = await fixture(t, false, {
+    agents: [],
+    settingsOverrides: { initialized: true, values: { holdoutsEnabled: false } },
+  }, pfPending.overrides);
+  await rPend.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  assert.equal(rPend.spawns[0].environment.hostId, 'a');
+  // TEST-1 is still pending (not in listRunning() and no terminal event fired).
+  await rPend.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(rPend.spawns[1].environment.hostId, 'b', 'pending thread on A must keep holding its slot');
 });
 
 // ----- SF-35: when-green-all (automatic merging of large PRs) -----
