@@ -1,6 +1,6 @@
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import "@testing-library/jest-dom/vitest";
 import {
@@ -2031,5 +2031,270 @@ describe("SettingsPage UI", () => {
     expect(await screen.findByText(/Grok doesn't report quota here/i)).toBeInTheDocument();
     expect(screen.getByText(/Signed out on Workshop/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  });
+
+  it("SF-56 R2: shows newer settings_now over older hostQuota, recomputes age over time, marks Not current while checking, and never sticks Checking…", async () => {
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    const t0 = Date.parse("2027-01-02T12:00:00Z");
+    let nowObservedAt = t0;
+    let nowRemaining = 80;
+    let resolveHostB!: (v: unknown) => void;
+    let resolveLoadNowB!: (v: unknown) => void;
+    let settingsNowCalls = 0;
+
+    rpcCallMock.mockImplementation(async (name: string, payload?: { hostId?: string; startReads?: boolean }) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_quota" && payload?.hostId === "h1") {
+        return {
+          hostId: "h1",
+          hostName: "Workshop",
+          observedAtMs: t0,
+          checking: false,
+          providers: [
+            {
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              status: "ok",
+              freshness: "fresh",
+              observedAtMs: t0,
+              ageMs: 1_000,
+              remainingPercent: 80,
+              windows: [{ label: "Weekly limit", usedPercent: 20, remainingPercent: 80, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+              reasons: ["ok"],
+              sharedWithHosts: [],
+              note: null,
+              canRetry: false,
+            },
+          ],
+          error: null,
+        };
+      }
+      if (name === "settings_quota" && payload?.hostId === "h2") {
+        return new Promise((resolve) => { resolveHostB = resolve; });
+      }
+      if (name === "settings_now") {
+        settingsNowCalls += 1;
+        if (payload?.hostId === "h2" && payload?.startReads !== false) {
+          return new Promise((resolve) => { resolveLoadNowB = resolve; });
+        }
+        return {
+          ...makeNowData(),
+          hostId: payload?.hostId ?? "h1",
+          observedAtMs: nowObservedAt,
+          checkingHostIds: payload?.startReads === false ? [] : (settingsNowCalls === 1 ? ["h1", "h2"] : []),
+          providers: [
+            {
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              status: "ok",
+              freshness: "fresh",
+              observedAtMs: nowObservedAt,
+              ageMs: 1_000,
+              remainingPercent: nowRemaining,
+              windows: [{ label: "Weekly limit", usedPercent: 100 - nowRemaining, remainingPercent: nowRemaining, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+              reasons: ["ok"],
+              sharedWithHosts: [],
+              note: null,
+              canRetry: false,
+            },
+          ],
+        };
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+
+    const { rerender } = render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText("80% left")).toBeInTheDocument();
+
+    // Reviewer 2 #4 / Reviewer 1 #3: switch section and return when server has a newer 5% reading -> MUST show 5%, never stale 80%.
+    rerender(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    nowObservedAt = t0 + 60_000;
+    nowRemaining = 5;
+    rerender(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText("5% left")).toBeInTheDocument();
+    expect(screen.queryByText("80% left")).toBeNull();
+
+    // Reviewer 2 #5 / Reviewer 1 #4: switch to h2 while h2's quota check is pending; h2 finishes while loadNow is in flight.
+    // "Checking…" MUST clear once all requests finish!
+    await userEvent.selectOptions(screen.getByLabelText("Quota machine"), "h2");
+    resolveHostB({
+      hostId: "h2",
+      hostName: "Build box",
+      observedAtMs: t0 + 61_000,
+      checking: false,
+      providers: [
+        {
+          providerId: "claude-code",
+          providerName: "Claude Code",
+          status: "ok",
+          freshness: "fresh",
+          observedAtMs: t0 + 61_000,
+          ageMs: 1_000,
+          remainingPercent: 45,
+          windows: [{ label: "Weekly limit", usedPercent: 55, remainingPercent: 45, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+          reasons: ["ok"],
+          sharedWithHosts: [],
+          note: null,
+          canRetry: false,
+        },
+      ],
+      error: null,
+    });
+    await waitFor(() => expect(screen.getByText("45% left")).toBeInTheDocument());
+    resolveLoadNowB({
+      ...makeNowData(),
+      hostId: "h2",
+      observedAtMs: t0 + 61_000,
+      checkingHostIds: [],
+      providers: [
+        {
+          providerId: "claude-code",
+          providerName: "Claude Code",
+          status: "ok",
+          freshness: "fresh",
+          observedAtMs: t0 + 61_000,
+          ageMs: 1_000,
+          remainingPercent: 45,
+          windows: [{ label: "Weekly limit", usedPercent: 55, remainingPercent: 45, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+          reasons: ["ok"],
+          sharedWithHosts: [],
+          note: null,
+          canRetry: false,
+        },
+      ],
+    });
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: "Check again" });
+      expect(btn).not.toBeDisabled();
+    });
+  });
+
+  it("SF-56 R2: unknown row says what happened and states the rule once (no duplication)", async () => {
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_now") {
+        return {
+          ...makeNowData(),
+          checkingHostIds: [],
+          providers: [
+            {
+              providerId: "acp-opencode",
+              providerName: "OpenCode",
+              status: "unknown",
+              freshness: "fresh",
+              observedAtMs: Date.parse("2027-01-01T12:00:00Z"),
+              ageMs: 1_000,
+              remainingPercent: null,
+              windows: [],
+              reasons: ["missing_provider"],
+              sharedWithHosts: [],
+              note: "OpenCode doesn't report its quota right now.",
+              canRetry: false,
+            },
+          ],
+        };
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const line = await screen.findByText(/OpenCode doesn't report its quota right now/i);
+    const matches = (line.textContent ?? "").match(/Treated as having enough/g) ?? [];
+    expect(matches).toHaveLength(1);
+  });
+
+  it("SF-56 R2: marks kept reading Not current with updated age after time passes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const base = Date.parse("2027-01-02T12:00:00Z");
+      vi.setSystemTime(base);
+      const snap = makeSnapshot({ scope: { kind: "defaults" } });
+      rpcCallMock.mockImplementation(async (name: string) => {
+        if (name === "settings_read") return snap;
+        if (name === "settings_quota") {
+          return {
+            hostId: "h1",
+            hostName: "Workshop",
+            observedAtMs: base,
+            checking: false,
+            providers: [
+              {
+                providerId: "claude-code",
+                providerName: "Claude Code",
+                status: "ok",
+                freshness: "fresh",
+                observedAtMs: base,
+                ageMs: 1_000,
+                remainingPercent: 80,
+                windows: [{ label: "Weekly limit", usedPercent: 20, remainingPercent: 80, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+                reasons: ["ok"],
+                sharedWithHosts: [],
+                note: null,
+                canRetry: false,
+              },
+            ],
+            error: null,
+          };
+        }
+        throw new Error(`unexpected ${name}`);
+      });
+      render(
+        <SettingsPage
+          scope={{ kind: "defaults" }}
+          section="quota"
+          onSelectScope={vi.fn()}
+          onSelectSection={vi.fn()}
+          onBackToBoard={vi.fn()}
+          onNewFactory={vi.fn()}
+        />,
+      );
+      expect(await screen.findByText("Checked just now")).toBeInTheDocument();
+      expect(screen.queryByText("Not current")).toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(45_000);
+      });
+      // The 10s clock tick fires at 40s, updating age past the 30s fresh boundary.
+      expect(await screen.findByText(/Checked 4\ds ago/)).toBeInTheDocument();
+      expect(screen.getByText("Not current")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

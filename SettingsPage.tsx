@@ -325,12 +325,14 @@ export function SettingsPage({
     impact: SettingsImpactDto;
   } | null>(null);
   const [nowData, setNowData] = useState<SettingsNowDto | null>(null);
+  const [nowReceivedAtMs, setNowReceivedAtMs] = useState<number>(() => Date.now());
   const [nowLoading, setNowLoading] = useState(false);
   const [nowHostId, setNowHostId] = useState<string | undefined>(undefined);
   const [nowError, setNowError] = useState<string | null>(null);
-  const [hostQuotaById, setHostQuotaById] = useState<Record<string, SettingsHostQuotaDto>>({});
+  const [hostQuotaById, setHostQuotaById] = useState<Record<string, { data: SettingsHostQuotaDto; receivedAtMs: number }>>({});
   const [checkingHosts, setCheckingHosts] = useState<Record<string, boolean>>({});
   const [hostQuotaErrors, setHostQuotaErrors] = useState<Record<string, string | null>>({});
+  const [quotaClockMs, setQuotaClockMs] = useState<number>(() => Date.now());
 
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
   const challengeRef = useRef<HTMLDivElement | null>(null);
@@ -341,6 +343,8 @@ export function SettingsPage({
   const prevBusyRef = useRef<string | null>(null);
   const readReqRef = useRef(0);
   const nowReqRef = useRef(0);
+  const snapshotReqRef = useRef(0);
+  const fullLoadGenRef = useRef(0);
   const saveReqRef = useRef(0);
   const quotaInFlightRef = useRef<Set<string>>(new Set());
   const hostQuotaSeqRef = useRef<Record<string, number>>({});
@@ -377,7 +381,8 @@ export function SettingsPage({
   }, [rpc]);
 
   const refreshNowSnapshotOnly = useCallback(async (prefix: string, hostId?: string) => {
-    const reqId = ++nowReqRef.current;
+    const reqId = ++snapshotReqRef.current;
+    const genAtStart = fullLoadGenRef.current;
     try {
       const res = await rpc.call("settings_now", {
         prefix,
@@ -385,11 +390,15 @@ export function SettingsPage({
         waitMs: 0,
         startReads: false,
       });
-      if (nowReqRef.current !== reqId) return;
+      // Never cancel or overwrite a newer full loadNow request.
+      if (snapshotReqRef.current !== reqId || fullLoadGenRef.current !== genAtStart) return;
+      const receivedAtMs = Date.now();
       setNowData(res);
+      setNowReceivedAtMs(receivedAtMs);
+      setQuotaClockMs(receivedAtMs);
       setNowError(res.error);
     } catch (cause) {
-      if (nowReqRef.current !== reqId) return;
+      if (snapshotReqRef.current !== reqId || fullLoadGenRef.current !== genAtStart) return;
       setNowError(formatError(cause));
     }
   }, [rpc]);
@@ -407,12 +416,15 @@ export function SettingsPage({
     try {
       const res = await rpc.call("settings_quota", {
         hostId,
+        ...(options?.projectPrefix ? { prefix: options.projectPrefix } : {}),
         ...(options?.refresh ? { refresh: true } : {}),
         waitMs: 15_000,
       });
       if (hostQuotaSeqRef.current[hostId] !== seq) return;
       if (!res || !Array.isArray(res.providers)) return;
-      setHostQuotaById((prev) => ({ ...prev, [hostId]: res }));
+      const receivedAtMs = Date.now();
+      setHostQuotaById((prev) => ({ ...prev, [hostId]: { data: res, receivedAtMs } }));
+      setQuotaClockMs(receivedAtMs);
       setHostQuotaErrors((prev) => ({ ...prev, [hostId]: res.error }));
       if (options?.projectPrefix && activeSectionRef.current === "quota" && scopeKeyRef.current === `project:${options.projectPrefix}`) {
         void refreshNowSnapshotOnly(options.projectPrefix, nowHostIdRef.current);
@@ -430,6 +442,7 @@ export function SettingsPage({
 
   const loadNow = useCallback(async (prefix: string, hostId?: string, options?: { refresh?: boolean }) => {
     const reqId = ++nowReqRef.current;
+    fullLoadGenRef.current += 1;
     setNowLoading(true);
     setNowError(null);
     try {
@@ -440,7 +453,10 @@ export function SettingsPage({
         startReads: options?.refresh !== false,
       });
       if (nowReqRef.current !== reqId) return;
+      const receivedAtMs = Date.now();
       setNowData(res);
+      setNowReceivedAtMs(receivedAtMs);
+      setQuotaClockMs(receivedAtMs);
       setNowError(res.error);
       const pending = res.checkingHostIds ?? [];
       for (const hid of pending) {
@@ -453,6 +469,13 @@ export function SettingsPage({
       if (nowReqRef.current === reqId) setNowLoading(false);
     }
   }, [rpc, loadHostQuota]);
+
+  useEffect(() => {
+    if (activeSection !== "quota") return;
+    setQuotaClockMs(Date.now());
+    const timer = setInterval(() => setQuotaClockMs(Date.now()), 10_000);
+    return () => clearInterval(timer);
+  }, [activeSection]);
 
   useEffect(() => {
     setActionError(null);
@@ -857,11 +880,13 @@ export function SettingsPage({
             activeFactories={activeFactories}
             busy={busyKey !== null}
             nowData={nowData}
+            nowReceivedAtMs={nowReceivedAtMs}
             nowLoading={nowLoading}
             nowError={nowError}
-            hostQuota={resolvedHostId ? (hostQuotaById[resolvedHostId] ?? null) : null}
+            hostQuotaEntry={resolvedHostId ? (hostQuotaById[resolvedHostId] ?? null) : null}
             hostChecking={resolvedHostId ? Boolean(checkingHosts[resolvedHostId]) : false}
             hostQuotaError={resolvedHostId ? (hostQuotaErrors[resolvedHostId] ?? null) : null}
+            quotaClockMs={quotaClockMs}
             selectedHostId={resolvedHostId}
             onSelectHost={(hid) => setNowHostId(hid)}
             onRefreshNow={() => {
@@ -2303,11 +2328,13 @@ function QuotaSection({
   activeFactories,
   busy,
   nowData,
+  nowReceivedAtMs,
   nowLoading,
   nowError,
-  hostQuota,
+  hostQuotaEntry,
   hostChecking,
   hostQuotaError,
+  quotaClockMs,
   selectedHostId,
   onSelectHost,
   onRefreshNow,
@@ -2321,11 +2348,13 @@ function QuotaSection({
   activeFactories: SettingsSnapshotDto["factories"];
   busy: boolean;
   nowData: SettingsNowDto | null;
+  nowReceivedAtMs: number;
   nowLoading: boolean;
   nowError: string | null;
-  hostQuota: SettingsHostQuotaDto | null;
+  hostQuotaEntry: { data: SettingsHostQuotaDto; receivedAtMs: number } | null;
   hostChecking: boolean;
   hostQuotaError: string | null;
+  quotaClockMs: number;
   selectedHostId: string | undefined;
   onSelectHost: (hostId: string) => void;
   onRefreshNow: () => void;
@@ -2351,13 +2380,19 @@ function QuotaSection({
   const quotaHosts = nowData && nowData.hosts.length > 0
     ? nowData.hosts
     : snapshot.machines.map((m) => ({ id: m.id, name: m.name, status: m.status }));
-  const nowProvidersForHost = nowData && nowData.hostId === selectedHostId ? nowData.providers : null;
-  const displayProviders = hostQuota && hostQuota.hostId === selectedHostId
-    ? hostQuota.providers
-    : (nowProvidersForHost ?? []);
-  const displayObservedAtMs = hostQuota && hostQuota.hostId === selectedHostId
-    ? hostQuota.observedAtMs
-    : (nowData?.observedAtMs ?? Date.now());
+  const hostQuota = hostQuotaEntry && hostQuotaEntry.data.hostId === selectedHostId ? hostQuotaEntry : null;
+  const nowMatchesHost = nowData !== null && nowData.hostId === selectedHostId;
+  // Show whichever answer is newer (by server observedAtMs) so returning to Quota never displays an older reading.
+  const useNowData = nowMatchesHost && (!hostQuota || nowData.observedAtMs > hostQuota.data.observedAtMs);
+  const displayProviders = useNowData
+    ? nowData.providers
+    : (hostQuota ? hostQuota.data.providers : []);
+  const displayObservedAtMs = useNowData
+    ? nowData.observedAtMs
+    : (hostQuota ? hostQuota.data.observedAtMs : quotaClockMs);
+  const displayReceivedAtMs = useNowData
+    ? nowReceivedAtMs
+    : (hostQuota ? hostQuota.receivedAtMs : quotaClockMs);
   const isChecking = hostChecking
     || (scope.kind === "project" && nowLoading)
     || (selectedHostId !== undefined && nowData?.checkingHostIds?.includes(selectedHostId) === true);
@@ -2501,10 +2536,26 @@ function QuotaSection({
         ) : displayProviders.length > 0 ? (
           <div className="divide-y divide-border rounded-lg border border-border bg-card">
             {displayProviders.map((p) => {
-              const age = formatQuotaAge(p.ageMs);
+              const serverAgeAtReceipt = p.ageMs ?? (p.observedAtMs !== null ? Math.max(0, displayObservedAtMs - p.observedAtMs) : null);
+              const liveAgeMs = serverAgeAtReceipt !== null
+                ? serverAgeAtReceipt + Math.max(0, quotaClockMs - displayReceivedAtMs)
+                : null;
+              const age = formatQuotaAge(liveAgeMs);
               const belowSpare = spareLinePercent !== null && p.remainingPercent !== null && p.remainingPercent < spareLinePercent;
-              const notCurrent = p.reused === true;
-              const rowCanRetry = !p.checking && (p.canRetry === true || (p.canRetry === undefined && (p.status === "error" || p.status === "timeout")));
+              const ruleText = `${unknownQuotaRuleText(currentPolicy)}.`;
+              const formatWithRule = (note: string) => {
+                const trimmed = note.trim();
+                if (!trimmed) return ruleText;
+                return trimmed.includes(unknownQuotaRuleText(currentPolicy)) ? trimmed : `${trimmed} ${ruleText}`;
+              };
+              const notCurrent = p.status === "ok" && (
+                p.reused === true
+                || p.checking === true
+                || isChecking
+                || (p.liveReason !== null && p.liveReason !== undefined)
+                || age.stale
+              );
+              const rowCanRetry = !p.checking && !isChecking && (p.canRetry === true || (p.canRetry === undefined && (p.status === "error" || p.status === "timeout")));
               return (
                 <div key={p.providerId} className="space-y-2 p-4">
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
@@ -2522,12 +2573,12 @@ function QuotaSection({
                         <p className="text-xs text-muted-foreground">{p.note ?? "Unavailable."}</p>
                       ) : p.status === "unsupported" ? (
                         <p className="text-xs text-muted-foreground">
-                          {p.note ?? `${p.providerName} doesn\u2019t report quota here.`} {unknownQuotaRuleText(currentPolicy)}.
+                          {formatWithRule(p.note ?? `${p.providerName} doesn\u2019t report quota here.`)}
                         </p>
                       ) : p.status === "timeout" ? (
                         <div className="space-y-1 text-xs">
                           <p className="text-amber-700 dark:text-amber-400">
-                            {p.note ?? `Checking ${p.providerName}\u2019s quota was too slow.`} {unknownQuotaRuleText(currentPolicy)}.
+                            {formatWithRule(p.note ?? `Checking ${p.providerName}\u2019s quota was too slow.`)}
                           </p>
                           {rowCanRetry ? (
                             <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" onClick={onRefreshNow}>
@@ -2538,7 +2589,7 @@ function QuotaSection({
                       ) : p.status === "error" ? (
                         <div className="space-y-1 text-xs">
                           <p className="text-amber-700 dark:text-amber-400">
-                            {p.note ?? `Couldn\u2019t check ${p.providerName}\u2019s quota.`} {unknownQuotaRuleText(currentPolicy)}.
+                            {formatWithRule(p.note ?? `Couldn\u2019t check ${p.providerName}\u2019s quota.`)}
                           </p>
                           {rowCanRetry ? (
                             <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" onClick={onRefreshNow}>
@@ -2551,20 +2602,13 @@ function QuotaSection({
                           <p className="text-muted-foreground">
                             {p.checking ? (
                               "Checking quota…"
-                            ) : p.expiredExhausted ? (
-                              p.note ?? "Last reading showed 0% left and its reset time has passed; waiting for a fresh reading."
                             ) : (
                               <>
                                 <strong className="text-foreground">Unknown</strong>{" "}
-                                {p.note ?? `${p.providerName} doesn\u2019t report its quota right now.`} {unknownQuotaRuleText(currentPolicy)}.
+                                {formatWithRule(p.note ?? `${p.providerName} doesn\u2019t report its quota right now.`)}
                               </>
                             )}
                           </p>
-                          {rowCanRetry && p.expiredExhausted ? (
-                            <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" onClick={onRefreshNow}>
-                              Check again
-                            </Button>
-                          ) : null}
                         </div>
                       ) : (
                         <div className="space-y-2">

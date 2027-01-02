@@ -233,8 +233,6 @@ export const settingsNowProviderSchema = z.object({
   reused: z.boolean().optional(),
   canRetry: z.boolean().optional(),
   liveReason: z.string().nullable().optional(),
-  refused: z.boolean().optional(),
-  expiredExhausted: z.boolean().optional(),
 });
 export type SettingsNowProviderDto = z.infer<typeof settingsNowProviderSchema>;
 

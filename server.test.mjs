@@ -26297,14 +26297,14 @@ test('SF-56: slow 6s and 14s readings complete for settings_quota while real sta
   }
   assert.equal(calls, 2, 'refresh and concurrent start share one read');
 
-  // At 5s, the start reuses the 2m-old good reading and includes its age in the log!
+  // At 5s, the start stops waiting and treats quota as unknown (no older reading reuse in this PR; SF-58).
   t.mock.timers.tick(5_000);
   await waitForMicrotasks(() => start2Done);
   assert.equal(start2Done, true, 'second start must settle at 5s');
   assert.equal(q14Done, false, '14s settings_quota must still be waiting at 5s');
   const start2Res = await start2Promise;
   assert.equal(start2Res.exitCode, 0, start2Res.stderr);
-  assert.match(logs.join('\n'), /75% remaining.*reading 2m old \(recent fallback: usage_timeout\)/);
+  assert.doesNotMatch(logs.join('\n'), /reading 2m old/);
 
   // At 14s, settings_quota completes with the new 14s reading!
   t.mock.timers.tick(9_000);
@@ -26403,15 +26403,15 @@ test('SF-56: never-answering read aborts at 15s, fast machine is never held up, 
   assert.match(slowQ.providers[0].note, /too slow/i);
 });
 
-test('SF-56: quota refusal vetoes older cached reading identically in settings_now and route()', async t => {
+test('SF-56: settings_quota refuses unknown hostId, keeps lastGood past 10m, and Who would start now explains slow unknown', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2027-01-02T12:00:00.000Z') });
   let shouldTimeout = false;
-  let timeoutCalls = 0;
-  const { harness, logs, spawns } = await fixture(t, false, {}, {
+  let usageCalls = 0;
+  const { harness } = await fixture(t, false, {}, {
     hostRpc: sf56HostRpc,
     settings: {
-      quotaPolicy: 'most_quota',
-      providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }),
+      quotaPolicy: 'balanced',
+      providerChains: JSON.stringify({ build: ['codex'] }),
     },
     projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
     routingSdk: {
@@ -26420,17 +26420,16 @@ test('SF-56: quota refusal vetoes older cached reading identically in settings_n
         providerStates: async () => ({
           providers: [
             { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
-            { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'acp-opencode', displayName: 'OpenCode', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
           ],
         }),
         usageLimits: ({ signal }) => {
+          usageCalls += 1;
           if (!shouldTimeout) {
             return Promise.resolve({
-              codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
-              'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 50, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+              codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 42, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
             });
           }
-          timeoutCalls += 1;
           return new Promise((_resolve, reject) => {
             signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
           });
@@ -26439,50 +26438,30 @@ test('SF-56: quota refusal vetoes older cached reading identically in settings_n
     },
   });
 
-  // Prime cache with codex 90% left, claude-code 50% left.
+  // Unknown hostId must be rejected without calling usageLimits.
+  await assert.rejects(
+    harness.behavior.callRpc('settings_quota', { hostId: 'ghost_host' }),
+    /Unknown machine "ghost_host"/,
+  );
+  assert.equal(usageCalls, 0);
+
+  // Prime cache with codex 58% left; acp-opencode is missing from usage -> note explains what happened without rule text.
   const firstNow = await harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
-  assert.equal(firstNow.roles.find(r => r.role === 'build').providerId, 'codex');
+  const opencode = firstNow.providers.find(p => p.providerId === 'acp-opencode');
+  assert.equal(opencode.status, 'unknown');
+  assert.equal(opencode.note, "OpenCode doesn't report its quota right now.");
+  assert.doesNotMatch(opencode.note, /Treated as having enough|Comes last/);
 
-  // Advance 60s, record a quota refusal on codex via turn.failed, and make fresh reads hang.
-  t.mock.timers.tick(60_000);
-  const startA = await harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'], { threadId: 'thr_lead' });
-  assert.equal(startA.exitCode, 0, startA.stderr);
-  const buildThread = `thr_spawned_${spawns.length}`;
+  // Advance 12m (past 10m), make live reads hang: settings_quota keeps 58% left as lastGood (not current),
+  // and settings_now Who would start now explicitly says a real start wouldn't wait for the slow reading.
+  t.mock.timers.tick(12 * 60_000);
   shouldTimeout = true;
-  await harness.behavior.emitThreadEvent('turn.failed', {
-    ...makeTurnFailedEvent({ errorInfo: { category: 'rate-limit', httpStatusCode: 429 }, attemptNumber: 1 }),
-    threadId: buildThread,
-    requestId: 'req_1',
-    rateLimits: {
-      kind: 'subscription-window',
-      status: 'blocked',
-      providerId: 'codex',
-      overageReason: null,
-      overageStatus: null,
-      reachedReason: null,
-      windows: [{ label: '5h', providerKey: null, resetsAtMs: Date.now() + 180_000, status: 'blocked' }],
-    },
-  });
-
-  // Advance 60s past startA so its cached reading is stale (> 30s) and fresh reads hang.
-  t.mock.timers.tick(60_000);
-
-  // Both settings_now and route() must NOT reuse codex's older 90%-left reading; both pick claude-code (50% left, 1m old)!
-  const nowAfter = await harness.behavior.callRpc('settings_now', { prefix: 'TEST', waitMs: 0 });
-  const codexDto = nowAfter.providers.find(p => p.providerId === 'codex');
-  assert.equal(codexDto.refused, true);
-  assert.equal(codexDto.remainingPercent, null);
-  assert.equal(nowAfter.roles.find(r => r.role === 'build').providerId, 'claude-code');
-
-  const startBPromise = harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'], { threadId: 'thr_lead' });
-  await waitForMicrotasks(() => timeoutCalls >= 1);
-  for (let i = 0; i < 4; i++) {
-    await flushMicrotasks(20);
-    await new Promise(r => setImmediate(r));
-  }
-  t.mock.timers.tick(5_000);
-  await flushMicrotasks(40);
-  const startB = await startBPromise;
-  assert.equal(startB.exitCode, 0, startB.stderr);
-  assert.match(logs.join('\n'), /claude-code.*50% remaining.*reading 1m old/);
+  const slowNow = await harness.behavior.callRpc('settings_now', { prefix: 'TEST', waitMs: 0 });
+  const codexSlow = slowNow.providers.find(p => p.providerId === 'codex');
+  assert.equal(codexSlow.remainingPercent, 58);
+  assert.equal(codexSlow.reused, true);
+  assert.equal(codexSlow.freshness, 'stale');
+  assert.match(codexSlow.note, /12m ago.*not current/i);
+  const buildRole = slowNow.roles.find(r => r.role === 'build');
+  assert.match(buildRole.reason, /still checking.*waits up to 5 s/i);
 });
