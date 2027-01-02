@@ -131,6 +131,19 @@ function isOriginBareRef(r: DraftRow, base: DraftBase): boolean {
   return r.provider === base.role.provider && sameOrdinary(r, orig);
 }
 
+function cleanDraftRow(r: RoleRowValue & { preferObject?: boolean; originIndex?: number }): DraftRow {
+  const out: DraftRow = {
+    provider: r.provider,
+    model: r.model,
+    reasoningLevel: r.reasoningLevel,
+    quotaSource: r.quotaSource,
+    custom: r.custom,
+  };
+  if (r.preferObject !== undefined) out.preferObject = r.preferObject;
+  if (r.originIndex !== undefined) out.originIndex = r.originIndex;
+  return out;
+}
+
 /** Expand bare entries once against the saved role; retain opening row identity and keep `custom` once on the draft. */
 export function openRoleDraft(input: {
   role: RoleRowValue;
@@ -202,7 +215,7 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
   const before: DraftRow = i === -1
     ? rawBefore
     : (projectedRow?.followsRole
-      ? {
+      ? cleanDraftRow({
         provider: projectedRow.provider,
         model: projectedRow.model,
         reasoningLevel: projectedRow.reasoningLevel,
@@ -210,20 +223,20 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
         custom: rawBefore.custom,
         preferObject: divergedFromRaw ? true : rows[i]!.preferObject,
         originIndex: divergedFromRaw ? undefined : rows[i]!.originIndex,
-      }
+      })
       : rows[i]!);
   const after: DraftRow = kind === "provider"
-    ? {
+    ? cleanDraftRow({
       ...row(value),
       preferObject: (before as DraftRow).preferObject,
       originIndex: (before as DraftRow).originIndex,
-    }
+    })
     : kind === "default"
-      ? {
+      ? cleanDraftRow({
         ...row(before.provider, null, null, before.quotaSource, before.custom),
         preferObject: (before as DraftRow).preferObject,
         originIndex: (before as DraftRow).originIndex,
-      }
+      })
       : { ...before, [kind]: value };
   if (i === -1) return { ...d, active: execution(after) };
   rows[i] = after;
@@ -441,7 +454,7 @@ export function buildDraftApplyPayload(
       reasoningLevel: role.reasoningLevel,
       entries,
       explicitList: true,
-      draftRows: d.rows.map((r) => ({ ...r })),
+      draftRows: d.rows.map((r) => cleanDraftRow(r)),
       draftActive: d.active ? { ...d.active } : null,
       ...(options?.role === "shadow" ? { draftCustom: d.custom, shadowCustomModel: role.custom } : {}),
     },

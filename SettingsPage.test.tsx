@@ -16,8 +16,38 @@ import {
 } from "./settings-page-helpers";
 import type { SettingsNowDto, SettingsPresetPreviewDto, SettingsSnapshotDto } from "./settings-rpc";
 
+function assertJsonValue(value: unknown, path = "$input"): void {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error(`rpc input at ${path} is not a JSON value`);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      assertJsonValue(value[i], `${path}[${i}]`);
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error(`rpc input at ${path} is not a JSON value`);
+    }
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      assertJsonValue((value as Record<string, unknown>)[key], `${path}.${key}`);
+    }
+    return;
+  }
+  throw new Error(`rpc input at ${path} is not a JSON value`);
+}
+
 const rpcCallMock = vi.fn();
-const rpcClient = { call: rpcCallMock };
+const rpcClient = {
+  call: (name: string, payload?: unknown) => {
+    if (payload !== undefined) assertJsonValue(payload, "$input");
+    return rpcCallMock(name, payload);
+  },
+};
 const realtimeListeners = new Map<string, Array<(payload?: unknown) => void>>();
 
 vi.mock("@get-bb/plugin-sdk/app", () => ({
@@ -1703,5 +1733,84 @@ describe("SettingsPage UI", () => {
     expect(applies[0]!.change.value.model).toBe("sonnet");
     expect(applies[0]!.change.value.shadowCustomModel).toBe("custom-sec-v1");
     expect(applies[0]!.change.value.entries).toEqual(["codex", { provider: "claude-code", model: "sonnet", reasoningLevel: "low" }]);
+  });
+
+  it("QA R11: add+pick provider and remove-only+add+pick omit undefined keys (pass strict RPC JSON check) on defaults and project, and unexpected RPC errors show once plainly", async () => {
+    const user = userEvent.setup();
+
+    for (const scope of [{ kind: "defaults" as const }, { kind: "project" as const, prefix: "SHOP" }]) {
+      // 1. Add a row and pick a different provider
+      cleanup();
+      const s = makeSnapshot({ scope });
+      const applies: Array<{ change: { value: { draftRows: Array<Record<string, unknown>>; entries: unknown } } }> = [];
+      rpcCallMock.mockImplementation(async (name: string, payload: { change: { value: { draftRows: Array<Record<string, unknown>>; entries: unknown } } }) => {
+        if (name === "settings_read") return s;
+        if (name === "settings_apply") {
+          applies.push(payload);
+          return { kind: "ok", snapshot: s, impact: { affectedProjects: [], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+        }
+        return s;
+      });
+      render(
+        <SettingsPage scope={scope} section="providers" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+      );
+      const qaCard = (await screen.findByText("QA")).closest(".border-b") as HTMLElement;
+      await user.click(within(qaCard).getByRole("button", { name: "Edit" }));
+      await user.click(await screen.findByRole("button", { name: "+ Add provider" }));
+      const row2 = screen.getByLabelText("Provider 2 for QA");
+      await user.selectOptions(row2, "acp-antigravity");
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(applies).toHaveLength(1));
+      expect("originIndex" in applies[0]!.change.value.draftRows[1]!).toBe(false);
+      expect(applies[0]!.change.value.entries).toEqual(["codex", "acp-antigravity"]);
+
+      // 2. Remove the only row, add one, and pick a provider
+      cleanup();
+      applies.length = 0;
+      const s2 = makeSnapshot({ scope });
+      s2.rows.find((r) => r.key === "shadow")!.effective = { providerId: "ghost-ai", model: null, reasoningLevel: null, entries: ["ghost-ai"] };
+      s2.rows.find((r) => r.key === "shadow")!.effectiveChain = ["ghost-ai"];
+      rpcCallMock.mockImplementation(async (name: string, payload: { change: { value: { draftRows: Array<Record<string, unknown>>; entries: unknown } } }) => {
+        if (name === "settings_read") return s2;
+        if (name === "settings_apply") {
+          applies.push(payload);
+          return { kind: "ok", snapshot: s2, impact: { affectedProjects: [], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+        }
+        return s2;
+      });
+      render(
+        <SettingsPage scope={scope} section="trial" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+      );
+      const shadowRow = (await screen.findByText("Trial reviewer model")).closest("div.flex") as HTMLElement;
+      await user.click(within(shadowRow).getByRole("button", { name: "Edit" }));
+      await user.click(await screen.findByRole("button", { name: "Remove ghost-ai" }));
+      await user.click(screen.getByRole("button", { name: "+ Add provider" }));
+      const row1 = screen.getByLabelText("Provider 1 for Shadow security");
+      await user.selectOptions(row1, "acp-antigravity");
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(applies).toHaveLength(1));
+      expect("originIndex" in applies[0]!.change.value.draftRows[0]!).toBe(false);
+      expect(applies[0]!.change.value.entries).toEqual(["acp-antigravity"]);
+    }
+
+    // 3. Unexpected RPC JSON error shows ONE plain message inside the dialog, NOT duplicated on the page
+    cleanup();
+    const s3 = makeSnapshot({ scope: { kind: "defaults" } });
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return s3;
+      if (name === "settings_apply") throw new Error("rpc input at $input.change.value.draftRows[1].originIndex is not a JSON value");
+      return s3;
+    });
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="providers" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const qaCard3 = (await screen.findByText("QA")).closest(".border-b") as HTMLElement;
+    await user.click(within(qaCard3).getByRole("button", { name: "Edit" }));
+    await user.click(await screen.findByRole("button", { name: "+ Add provider" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent(/The change wasn’t saved because of a problem sending it to the server/i);
+    expect(alerts[0]).not.toHaveTextContent(/originIndex|\$input|rpc input/i);
   });
 });

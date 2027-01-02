@@ -109,6 +109,9 @@ function formatError(cause: unknown): string {
   if (/rpc "[^"]+" failed \(HTTP 5\d\d\)/i.test(raw)) {
     return "The server hit an error while saving. Your draft is still here; try again in a moment.";
   }
+  if (/rpc input at .* is not a JSON value/i.test(raw) || /^rpc\s/i.test(raw)) {
+    return "The change wasn\u2019t saved because of a problem sending it to the server. Your draft is still here; try again or cancel.";
+  }
   return raw;
 }
 
@@ -483,25 +486,31 @@ export function SettingsPage({
         return { ok: false, kind: "preview", impact: outcome.impact, challenge: outcome.challenge };
       }
       if (outcome.kind === "invalid") {
-        if (!options?.ownedByDialog) setPendingChallenge(null);
-        const msg = outcome.errors.map((e) => (e.command ? `${e.message} Run: ${e.command}` : e.message)).join(" ");
-        setActionError(msg);
-        focusError();
+        if (!options?.ownedByDialog) {
+          setPendingChallenge(null);
+          const msg = outcome.errors.map((e) => (e.command ? `${e.message} Run: ${e.command}` : e.message)).join(" ");
+          setActionError(msg);
+          focusError();
+        }
         return { ok: false, kind: "invalid", errors: outcome.errors };
       }
       // Conflict: retain draft in callers and show fresh snapshot.
       setSnapshot(outcome.latest);
-      if (!options?.ownedByDialog) setPendingChallenge(null);
-      setActionError("Settings changed elsewhere while you were editing. Your draft was kept; check the updated values and save again.");
-      focusError();
+      if (!options?.ownedByDialog) {
+        setPendingChallenge(null);
+        setActionError("Settings changed elsewhere while you were editing. Your draft was kept; check the updated values and save again.");
+        focusError();
+      }
       return { ok: false, kind: "conflict", latest: outcome.latest };
     } catch (cause) {
       if (saveReqRef.current !== reqId || scopeKeyRef.current !== targetScopeKey) {
         return { ok: false, kind: "error", message: "Superseded by a newer change." };
       }
       const message = formatError(cause);
-      setActionError(message);
-      focusError();
+      if (!options?.ownedByDialog) {
+        setActionError(message);
+        focusError();
+      }
       return { ok: false, kind: "error", message };
     } finally {
       if (saveReqRef.current === reqId) setBusyKey(null);
