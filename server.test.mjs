@@ -22834,6 +22834,106 @@ test("SF-30 Sec-note1: rafterStart returns and logs fixed/redacted info instead 
   assert.ok(r2.logs.some(line => /could not reach Rafter.*Error/.test(line)), 'log includes error name only');
 });
 
+test("SF-30 QA: replacement Security reviewer brief includes standing shadow block, findings, and dismiss command (can't start suite)", async t => {
+  const comments = [{ id: 'c_shadow', kind: 'agent', authorName: 'Shadow', threadId: 'thr_shadow', body: 'Shadow finding: check auth header', createdAt: '2027-01-01T00:02:00.000Z' }];
+  const sent = [];
+  const spawns = [];
+  const merges = [];
+  const vfx = await fixture(t, false, {
+    repo: 'owner/repo',
+    mergePolicy: 'when-green',
+    evidenceContract: false,
+    prs: [fullDeepPr({
+      deep: false,
+      shadow: true,
+      baseBranch: 'desvio',
+      reviews: [
+        approved('review1', FULL_A),
+        { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        { role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:01:00.000Z' },
+      ],
+    })],
+    agents: [
+      leadAgent,
+      builderAgent,
+      { threadId: 'thr_r1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+      { threadId: 'thr_sec', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+      { threadId: 'thr_shadow', role: 'shadow', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    ],
+  }, {
+    settings: { prReviews: true, shadowMode: 'sensitive', shadowBlocks: true },
+    threads: {
+      list: async () => [{ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' }],
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder', status: 'idle', archivedAt: threadId === 'thr_sec' ? Date.now() : null }),
+      spawn: async args => { spawns.push(args); return makeThreadResponse({ id: `thr_rep_${spawns.length}` }); },
+      send: async args => {
+        if (args.threadId === 'thr_sec') throw new Error('archived');
+        sent.push(args);
+        return {};
+      },
+      output: async () => ({ output: 'Shadow finding: check auth header' }),
+    },
+    tasksRpc: async ({ method }) => {
+      if (method === 'listComments') return { comments };
+      return undefined;
+    },
+    hostRpc: async ({ input }) => {
+      if (input.args[1] === 'merge') { merges.push(input.args); return { code: 0, stderr: '', stdout: '' }; }
+      if (input.args[1] === 'list') return { code: 0, stderr: '', stdout: ghList([{ number: 7, headRefOid: FULL_A, isDraft: false, baseRefName: 'desvio' }]) };
+      if (input.args[1] === 'checks') return { code: 1, stderr: "no required checks reported on the 'desvio' branch", stdout: '' };
+      if (input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify(sf35View({ baseRefName: 'desvio', files: [{ path: 'src/a.ts' }], changedFiles: 1 })) };
+      return { code: 0, stderr: '', stdout: '' };
+    },
+  });
+
+  // Shadow records blocking verdict; incumbent Security is archived so Lead is told to replace it.
+  const blockRes = await vfx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'shadow', '--verdict', 'changes', '--pr', '7', '--sha', FULL_A], { threadId: 'thr_shadow' });
+  assert.equal(blockRes.exitCode, 0, blockRes.stderr);
+  const leadMsg = sent.find(m => m.threadId === 'thr_lead' && /couldn't be reached to check them/.test(m.input[0].text));
+  assert.ok(leadMsg, 'Lead told Security was unreachable');
+
+  // Follow ONLY the commands sent by the factory: first replace Security from the Lead's message.
+  const assignMatch = leadMsg.input[0].text.match(/bb factory (assign TEST-1 --role security --pr 7)/);
+  assert.ok(assignMatch, 'Lead message includes replace command');
+  const assignRes = await vfx.harness.behavior.runCli(assignMatch[1].split(' '));
+  assert.equal(assignRes.exitCode, 0, assignRes.stderr);
+
+  // Replacement brief must contain the shadow block request, its findings, and the dismiss command.
+  const brief = spawns[0].prompt;
+  assert.match(brief, /shadow Security reviewer \(another model\) requested changes on PR #7/);
+  assert.match(brief, /Shadow finding: check auth header/);
+  const dismissMatch = brief.match(/bb factory (dismiss TEST-1 --reason) "<[^>]+>"/);
+  assert.ok(dismissMatch, 'replacement brief includes dismiss command');
+  const verdictMatch = brief.match(/bb factory (verdict TEST-1 --role security --verdict) (?:approve\|changes|changes)[^`]*?--sha ([0-9a-f]{40})/);
+  assert.ok(verdictMatch, 'replacement brief includes verdict command');
+
+  // Run the dismiss and approve commands as the replacement Security thread, then merge as Lead.
+  const dismissRes = await vfx.harness.behavior.runCli([...dismissMatch[1].split(' '), 'verified false positive'], { threadId: 'thr_rep_1' });
+  assert.equal(dismissRes.exitCode, 0, dismissRes.stderr);
+  const approveRes = await vfx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'approve', '--sha', verdictMatch[2]], { threadId: 'thr_rep_1' });
+  assert.equal(approveRes.exitCode, 0, approveRes.stderr);
+  const mergeRes = await vfx.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.equal(mergeRes.exitCode, 0, mergeRes.stderr);
+  assert.equal(merges.length, 1, 'PR merges once replacement checked and dismissed the block');
+
+  // Negative check 1: no standing block (already dismissed) with shadowBlocks on.
+  const dismissedAssign = await vfx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'security', '--pr', '7']);
+  assert.equal(dismissedAssign.exitCode, 0, dismissedAssign.stderr);
+  assert.doesNotMatch(spawns[1].prompt, /bb factory dismiss/);
+  assert.doesNotMatch(spawns[1].prompt, /Shadow finding: check auth header/);
+
+  // Negative check 2: with shadowBlocks off, even a shadow changes verdict does not add the request.
+  await vfx.harness.behavior.setSettings({ shadowBlocks: false });
+  const storage = createFactoryStorage(vfx.bb.storage, value => value);
+  const f = await storage.read('TEST');
+  f.prs[0].reviews.push({ role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'changes', covered: [], at: '2027-01-01T00:05:00.000Z' });
+  await storage.write(f);
+  const offAssign = await vfx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'security', '--pr', '7']);
+  assert.equal(offAssign.exitCode, 0, offAssign.stderr);
+  assert.doesNotMatch(spawns[2].prompt, /bb factory dismiss/);
+  assert.doesNotMatch(spawns[2].prompt, /Shadow finding: check auth header/);
+});
+
 // ----- Every merge hold has a way out -----
 // Whatever holds a merge, the agents the factory started and the Lead can clear it by doing only what the
 // factory told them. Each row covers `evidenceContract` on and off, small PRs under `when-green`, and small
