@@ -565,6 +565,38 @@ describe("SettingsPage UI", () => {
     expect(screen.queryByText(/will clear its custom model/)).not.toBeInTheDocument();
   });
 
+  it("F1: marks not_installed and unsupported_version providers with remedies in role lists and editor", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    snap.catalog.providers = [
+      { id: "codex", name: "Codex", available: true, signedOut: false, status: "not_installed", modelsStatus: "ok", models: [], error: null },
+      { id: "claude-code", name: "Claude Code", available: true, signedOut: false, status: "unsupported_version", modelsStatus: "ok", models: [], error: null },
+    ];
+    const buildRow = snap.rows.find((r) => r.key === "build")!;
+    buildRow.effective = { providerId: "codex", model: null, reasoningLevel: null, entries: ["codex", "claude-code"] };
+    buildRow.effectiveChain = ["codex", "claude-code"];
+    rpcCallMock.mockResolvedValue(snap);
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const card = (await screen.findByText("Builder")).closest(".border-b") as HTMLElement;
+    expect(within(card).getByText(/not installed on/i)).toBeInTheDocument();
+    expect(within(card).getByText(/outdated on/i)).toBeInTheDocument();
+    expect(within(card).queryByText(/its default model/i)).not.toBeInTheDocument();
+    expect(within(card).getByText(/Install Codex or pick another provider\./)).toBeInTheDocument();
+    expect(within(card).getByText(/Update Claude Code or pick another provider\./)).toBeInTheDocument();
+    await user.click(within(card).getByRole("button", { name: "Edit" }));
+    expect((await screen.findAllByRole("option", { name: /Codex \(not installed\)/ })).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByRole("option", { name: /Claude Code \(outdated\)/ }).length).toBeGreaterThanOrEqual(1);
+  });
+
   it("renders list-then-detail navigation on a 390px phone viewport", async () => {
     setCompactViewport(true);
     const onSelectSection = vi.fn();

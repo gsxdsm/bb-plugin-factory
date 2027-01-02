@@ -17121,6 +17121,7 @@ test('SF-13 PR 2 R1-2/R2-7: settings_now matches route() and auxiliaryExecution(
   // 2) quotaPolicy=off checks all pool machines, not just the first.
   const offPool = await fixture(t, false, {}, {
     settings: { quotaPolicy: 'off', machinePool: 'h1,h2', providerChains: JSON.stringify({ build: ['codex'] }) },
+    hostRpc: async ({ method }) => (method === 'machine_check' ? { platform: 'linux', problems: [] } : undefined),
     projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }, { hostId: 'h2', path: '/r' }] }) },
     routingSdk: {
       hosts: {
@@ -17931,6 +17932,131 @@ test('SF-13 PR 2 round 5: model-only edit keeps entries null & preserves direct 
     }, caller);
     assert.equal(appliedRm.kind, 'ok', JSON.stringify(appliedRm));
     assert.deepEqual(appliedRm.impact.displacedChoices, ['claude-code/opus reasoning=high']);
+  }
+});
+
+test('SF-13 QA F1 & F2: shared provider readiness and machine_check eligibility match real starts', async t => {
+  // F1: providers.list reports available:true while providerStates says not_installed / unsupported_version.
+  {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy: 'balanced', providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }), machinePool: '' },
+      hostRpc: async ({ method }) => {
+        if (method === 'inspect_repo') {
+          return { exists: true, isGitRepo: true, commitCount: 1, sourceDirs: [], detectedMode: 'brownfield', files: { agentsMd: null, constitution: null, specs: null, roadmap: null }, existingDocs: [], xcodeDirs: [] };
+        }
+        if (method === 'machine_check') return { platform: 'linux', problems: [] };
+        return undefined;
+      },
+      providers: {
+        list: async () => [
+          { id: 'codex', available: true },
+          { id: 'claude-code', available: true },
+        ],
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'codex', displayName: 'Codex', status: 'not_installed', canInstall: true, canUpdate: false, installedVersion: null, loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              { providerId: 'claude-code', displayName: 'Claude Code', status: 'unsupported_version', canInstall: false, canUpdate: true, installedVersion: '0.1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: '1.0' },
+            ],
+          }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', windows: [] },
+            'claude-code': { status: 'ok', windows: [] },
+          }),
+        },
+      },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+    assert.equal(snap.catalog.providers.find(p => p.id === 'codex').status, 'not_installed');
+    assert.equal(snap.catalog.providers.find(p => p.id === 'claude-code').status, 'unsupported_version');
+    assert.ok(snap.warnings.some(w => /Codex is not installed/i.test(w)));
+    assert.ok(snap.warnings.some(w => /Claude Code is outdated/i.test(w)));
+
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const qCodex = now.providers.find(p => p.providerId === 'codex');
+    const qClaude = now.providers.find(p => p.providerId === 'claude-code');
+    assert.equal(qCodex.status, 'unavailable');
+    assert.match(qCodex.note, /Not installed/i);
+    assert.equal(qClaude.status, 'unavailable');
+    assert.match(qClaude.note, /Outdated version/i);
+    assert.equal(now.roles.find(r => r.role === 'build').outcome, 'cannot_start');
+    await assert.rejects(assignBuild(fx.harness), /No eligible/i);
+    assert.equal(fx.spawns.length, 0);
+  }
+
+  // F2: platform & machine_check eligibility match real starts identically.
+  const mkTwoHost = async ({ platforms, problems = {} }) => {
+    const pf = poolFixture({
+      settings: { quotaPolicy: 'balanced', machinePool: '', providerChains: JSON.stringify({ build: ['codex'] }) },
+      platforms,
+      problems,
+      usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    });
+    return fixture(t, false, { agents: [], platform: 'mac' }, {
+      ...pf.overrides,
+      projects: {
+        get: async () => ({
+          gitRemoteUrl: 'https://github.com/org/repo.git',
+          sources: [
+            { hostId: 'b', isDefault: true, path: '/r' },
+            { hostId: 'a', path: '/r' },
+          ],
+        }),
+      },
+      routingSdk: {
+        ...pf.overrides.routingSdk,
+        hosts: {
+          list: async () => [
+            { id: 'b', name: 'Spare laptop', status: 'connected', lifecycle: { phase: 'active' } },
+            { id: 'a', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } },
+          ],
+        },
+      },
+    });
+  };
+
+  // Case 1: neither machine is a Mac -> preview and real start return the exact same error.
+  {
+    const fx = await mkTwoHost({ platforms: { a: 'linux', b: 'linux' } });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find(r => r.role === 'build');
+    assert.equal(build.outcome, 'cannot_start');
+    assert.equal(build.reason, 'No eligible mac machine for Builder (Spare laptop: runs linux, needs mac; Build box: runs linux, needs mac).');
+    await assert.rejects(assignBuild(fx.harness), (err) => {
+      assert.equal(err.message, build.reason);
+      return true;
+    });
+    assert.equal(fx.spawns.length, 0);
+  }
+
+  // Case 2: only Build box ('a') is a Mac, even though Spare laptop ('b') is listed first.
+  {
+    const fx = await mkTwoHost({ platforms: { a: 'mac', b: 'linux' } });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find(r => r.role === 'build');
+    assert.equal(build.outcome, 'start');
+    assert.equal(build.hostId, 'a');
+    assert.equal(build.hostName, 'Build box');
+    await assignBuild(fx.harness);
+    assert.equal(fx.spawns[0].environment.hostId, 'a');
+  }
+
+  // Case 3: machine_check problems (gh_auth / no_checkout) block preview identically to real start.
+  {
+    const fx = await mkTwoHost({ platforms: { a: 'mac', b: 'mac' }, problems: { a: ['gh_auth'], b: ['no_checkout'] } });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find(r => r.role === 'build');
+    assert.equal(build.outcome, 'cannot_start');
+    await assert.rejects(assignBuild(fx.harness), (err) => {
+      assert.equal(err.message, build.reason);
+      return true;
+    });
+    assert.equal(fx.spawns.length, 0);
   }
 });
 

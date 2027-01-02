@@ -216,6 +216,58 @@ export const PROJECT_MODE_LABELS: Record<string, string> = {
   brownfield: "Existing code (Brownfield)",
 };
 
+export type ProviderReadinessIssue = {
+  kind: "signed_out" | "not_installed" | "unsupported_version" | "unavailable";
+  shortLabel: string;
+  quotaNote: string;
+  warningDetail: string;
+  remedy: (providerName: string) => string;
+};
+
+/** Single shared rule for whether a provider can start on a host across role lists, Quota, warnings, and Who would start now. */
+export function describeProviderReadiness(
+  prov: { available?: boolean; signedOut?: boolean; status?: string },
+  hostName?: string | null,
+): ProviderReadinessIssue | null {
+  const status = prov.status ?? (prov.signedOut ? "unauthenticated" : prov.available === false ? "unavailable" : "ready");
+  if (status === "ready" && prov.available !== false && prov.signedOut !== true) return null;
+  const where = hostName ? ` on ${hostName}` : "";
+  if (status === "unauthenticated" || status === "expired" || prov.signedOut === true) {
+    return {
+      kind: "signed_out",
+      shortLabel: `signed out${where}`,
+      quotaNote: `Signed out${where}.`,
+      warningDetail: `is signed out${where}. It will be skipped until you sign in.`,
+      remedy: (name) => `Sign in to ${name} or pick another provider.`,
+    };
+  }
+  if (status === "not_installed") {
+    return {
+      kind: "not_installed",
+      shortLabel: `not installed${where}`,
+      quotaNote: `Not installed${where || " on this machine"}.`,
+      warningDetail: `is not installed${where}. Install it or pick another provider.`,
+      remedy: (name) => `Install ${name} or pick another provider.`,
+    };
+  }
+  if (status === "unsupported_version") {
+    return {
+      kind: "unsupported_version",
+      shortLabel: `outdated${where}`,
+      quotaNote: `Outdated version${where}.`,
+      warningDetail: `is outdated${where}. Update it or pick another provider.`,
+      remedy: (name) => `Update ${name} or pick another provider.`,
+    };
+  }
+  return {
+    kind: "unavailable",
+    shortLabel: status === "unavailable" ? `unavailable${where}` : `${status}${where}`,
+    quotaNote: status === "unavailable" ? `Unavailable${where}.` : `Unavailable (${status})${where}.`,
+    warningDetail: `is currently unavailable${where}.`,
+    remedy: (name) => `Install or update ${name}, or pick another provider.`,
+  };
+}
+
 export function providerDisplayName(providerId: string, providers: ReadonlyArray<Pick<SettingsCatalogProvider, "id" | "name">>): string {
   const found = providers.find((p) => p.id === providerId);
   if (found && found.name.trim() !== "") return found.name;

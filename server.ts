@@ -66,6 +66,7 @@ import {
   type SettingsScopeInput,
   type SettingsSnapshotDto,
 } from "./settings-rpc";
+import { describeProviderReadiness } from "./settings-page-helpers";
 import {
   PluginCliError,
   cliCommand,
@@ -3482,6 +3483,104 @@ export default async function plugin(bb: BbPluginApi) {
     return { pool, sharded, requiredPlatform, multiHost: sharded || requiredPlatform !== null };
   }
 
+  async function evaluateMachineEligibility(args: {
+    factory: Factory;
+    pool: readonly string[];
+    sharded: boolean;
+    requiredPlatform: MachinePlatform | null;
+    hosts: ReadonlyArray<{ id: string; name?: string | null; status: string; lifecycle: { phase: string } }>;
+    projectSources: ReadonlyArray<{ hostId: string; isDefault?: boolean; path?: string }>;
+    gitRemoteUrl: string | null;
+    warnUnknown?: boolean;
+  }): Promise<{
+    ids: string[];
+    unknownMachines: string[];
+    machineReasons: Array<{ hostId: string; name: string; reason: string }>;
+    checkedPlatforms: Map<string, MachinePlatform>;
+  }> {
+    const { factory, pool, sharded, requiredPlatform, hosts, projectSources, gitRemoteUrl, warnUnknown = true } = args;
+    const hostNames = new Map(hosts.map((entry) => [entry.id, entry.name ?? entry.id]));
+    const nameOf = (hostId: string) => hostNames.get(hostId) ?? hostId;
+    const unknownMachines: string[] = [];
+    const checkedPlatforms = new Map<string, MachinePlatform>();
+    const machineReasons: Array<{ hostId: string; name: string; reason: string }> = [];
+
+    if (sharded) {
+      for (const id of pool) {
+        if (!hosts.some((h) => h.id === id) && !unknownMachines.includes(id)) {
+          unknownMachines.push(id);
+          machineReasons.push({ hostId: id, name: nameOf(id), reason: "unknown machine" });
+        }
+      }
+      if (warnUnknown && unknownMachines.length > 0) {
+        bb.log.warn(`Unknown machine(s) in machinePool for ${factory.prefix}: ${unknownMachines.join(", ")}; fresh worktrees will not use them.`);
+      }
+    }
+    const repo = parseGithubRepoFromRemote(gitRemoteUrl);
+    const candidatePool = sharded ? pool : [...new Set(projectSources.map((s) => s.hostId))];
+    if (sharded) {
+      const poolSet = new Set(pool);
+      for (const source of projectSources) {
+        if (!poolSet.has(source.hostId)) {
+          machineReasons.push({ hostId: source.hostId, name: nameOf(source.hostId), reason: "not in the machine list" });
+        }
+      }
+    }
+    const checked = await Promise.all(candidatePool.map(async (hostId) => {
+      if (unknownMachines.includes(hostId)) return null;
+      const source = projectSources.find((s) => s.hostId === hostId);
+      const projectPath = typeof source?.path === "string" && source.path.trim() !== "" ? source.path.trim() : null;
+      if (projectPath === null) {
+        machineReasons.push({ hostId, name: nameOf(hostId), reason: "no checkout of this project is registered" });
+        return null;
+      }
+      const hostEntry = hosts.find((h) => h.id === hostId);
+      if (!hostEntry || hostEntry.status !== "connected" || hostEntry.lifecycle.phase !== "active") {
+        machineReasons.push({ hostId, name: nameOf(hostId), reason: "disconnected" });
+        return null;
+      }
+      let result: { platform: MachinePlatform; problems: MachineCheckProblem[] };
+      try {
+        result = await host.call("machine_check", { projectPath, repo, xcode: requiredPlatform === "mac" }, { hostId, timeoutMs: 30_000 });
+      } catch {
+        machineReasons.push({ hostId, name: nameOf(hostId), reason: "machine did not answer" });
+        return null;
+      }
+      if (requiredPlatform !== null && result.platform !== requiredPlatform) {
+        machineReasons.push({ hostId, name: nameOf(hostId), reason: `runs ${result.platform}, needs ${requiredPlatform}` });
+        return null;
+      }
+      if (result.problems.length > 0) {
+        machineReasons.push({ hostId, name: nameOf(hostId), reason: result.problems.map(describeMachineProblem).join(", ") });
+        return null;
+      }
+      checkedPlatforms.set(hostId, result.platform);
+      return hostId;
+    }));
+    return {
+      ids: [...new Set(checked.filter((id): id is string => id !== null))],
+      unknownMachines,
+      machineReasons,
+      checkedPlatforms,
+    };
+  }
+
+  function formatNoMachineMessage(args: {
+    role: AgentKey;
+    requiredPlatform: MachinePlatform | null;
+    machineReasons: ReadonlyArray<{ hostId: string; name: string; reason: string }>;
+    unknownProviders?: ReadonlySet<string>;
+  }): string {
+    const details = args.machineReasons.length === 0
+      ? "no machines configured"
+      : args.machineReasons.map((m) => `${m.name}: ${m.reason}`).join("; ");
+    const label = args.requiredPlatform === null ? "" : `${args.requiredPlatform} `;
+    const providerNote = args.unknownProviders && args.unknownProviders.size > 0
+      ? ` (unknown provider(s): ${[...args.unknownProviders].join(", ")})`
+      : "";
+    return `No eligible ${label}machine for ${roleName(args.role)} (${details})${providerNote}.`;
+  }
+
   async function loadPlacementSnapshot(
     multiHost: boolean,
     ids: string[],
@@ -3530,60 +3629,20 @@ export default async function plugin(bb: BbPluginApi) {
     if (multiHost) {
       const [project, hosts] = await Promise.all([bb.sdk.projects.get({ projectId: factory.bbProjectId }), bb.sdk.hosts.list()]);
       for (const entry of hosts) hostNames.set(entry.id, entry.name ?? entry.id);
-      if (sharded) {
-        for (const id of pool) {
-          if (!hosts.some(h => h.id === id) && !unknownMachines.includes(id)) {
-            unknownMachines.push(id);
-            machineReasons.push({ hostId: id, name: nameOf(id), reason: "unknown machine" });
-          }
-        }
-        if (unknownMachines.length > 0) {
-          bb.log.warn(`Unknown machine(s) in machinePool for ${factory.prefix}: ${unknownMachines.join(", ")}; fresh worktrees will not use them.`);
-        }
-      }
-      const repo = parseGithubRepoFromRemote(project.gitRemoteUrl ?? null);
-      const sources = project.sources ?? [];
-      const candidatePool = sharded ? pool : [...new Set(sources.map(s => s.hostId))];
-      if (sharded) {
-        const poolSet = new Set(pool);
-        for (const source of sources) {
-          if (!poolSet.has(source.hostId)) {
-            machineReasons.push({ hostId: source.hostId, name: nameOf(source.hostId), reason: "not in the machine list" });
-          }
-        }
-      }
-      const checked = await Promise.all(candidatePool.map(async hostId => {
-        if (unknownMachines.includes(hostId)) return null;
-        const source = sources.find(s => s.hostId === hostId);
-        const projectPath = typeof source?.path === "string" && source.path.trim() !== "" ? source.path.trim() : null;
-        if (projectPath === null) {
-          machineReasons.push({ hostId, name: nameOf(hostId), reason: "no checkout of this project is registered" });
-          return null;
-        }
-        const hostEntry = hosts.find(h => h.id === hostId);
-        if (!hostEntry || hostEntry.status !== "connected" || hostEntry.lifecycle.phase !== "active") {
-          machineReasons.push({ hostId, name: nameOf(hostId), reason: "disconnected" });
-          return null;
-        }
-        let result: { platform: MachinePlatform; problems: MachineCheckProblem[] };
-        try {
-          result = await host.call("machine_check", { projectPath, repo, xcode: requiredPlatform === "mac" }, { hostId, timeoutMs: 30_000 });
-        } catch {
-          machineReasons.push({ hostId, name: nameOf(hostId), reason: "machine did not answer" });
-          return null;
-        }
-        if (requiredPlatform !== null && result.platform !== requiredPlatform) {
-          machineReasons.push({ hostId, name: nameOf(hostId), reason: `runs ${result.platform}, needs ${requiredPlatform}` });
-          return null;
-        }
-        if (result.problems.length > 0) {
-          machineReasons.push({ hostId, name: nameOf(hostId), reason: result.problems.map(describeMachineProblem).join(", ") });
-          return null;
-        }
-        checkedPlatforms.set(hostId, result.platform);
-        return hostId;
-      }));
-      ids = checked.filter((id): id is string => id !== null);
+      const eligibility = await evaluateMachineEligibility({
+        factory,
+        pool,
+        sharded,
+        requiredPlatform,
+        hosts,
+        projectSources: project.sources ?? [],
+        gitRemoteUrl: project.gitRemoteUrl ?? null,
+        warnUnknown: true,
+      });
+      unknownMachines.push(...eligibility.unknownMachines);
+      machineReasons.push(...eligibility.machineReasons);
+      for (const [hid, plat] of eligibility.checkedPlatforms) checkedPlatforms.set(hid, plat);
+      ids = eligibility.ids;
     } else ids = [pinnedHost ?? (await projectHost(factory)).hostId];
     ids = [...new Set(ids)];
     const unknownProviders = new Set<string>();
@@ -3595,15 +3654,8 @@ export default async function plugin(bb: BbPluginApi) {
     };
 
     const throwNoMachine = (): never => {
-      const details = machineReasons.length === 0
-        ? "no machines configured"
-        : machineReasons.map((m) => `${m.name}: ${m.reason}`).join("; ");
-      const label = requiredPlatform === null ? "" : `${requiredPlatform} `;
-      const providerNote = unknownProviders.size > 0
-        ? ` (unknown provider(s): ${[...unknownProviders].join(", ")})`
-        : "";
       throw new PluginCliError(
-        `No eligible ${label}machine for ${roleName(role)} (${details})${providerNote}.`,
+        formatNoMachineMessage({ role, requiredPlatform, machineReasons, unknownProviders }),
         { code: "no_machine" },
       );
     };
@@ -11711,6 +11763,7 @@ ${findings}`;
 
     let hosts: Array<{ id: string; name: string; status: string; lifecycle: { phase: string } }> = [];
     let projectSources: Array<{ hostId: string; isDefault?: boolean; path?: string }> = [];
+    let projectGitRemoteUrl: string | null = null;
     try {
       const [hList, proj] = await Promise.all([
         bb.sdk.hosts.list(),
@@ -11718,6 +11771,7 @@ ${findings}`;
       ]);
       hosts = hList;
       projectSources = proj.sources ?? [];
+      projectGitRemoteUrl = proj.gitRemoteUrl ?? null;
     } catch {
       return {
         prefix: factory.prefix,
@@ -11739,15 +11793,24 @@ ${findings}`;
       machinePool: pool,
       platform: factory.platform,
     });
-    const isConnectedCheckout = (id: string) =>
-      projectSources.some((s) => s.hostId === id)
-      && hosts.some((h) => h.id === id && h.status === "connected" && h.lifecycle.phase === "active");
-    const eligibleOwnWorktreeIds = ownWorktreeScope.sharded
-      ? ownWorktreeScope.pool.filter(isConnectedCheckout)
-      : (ownWorktreeScope.multiHost
-        ? projectSources.map((s) => s.hostId).filter(isConnectedCheckout)
-        : (defaultHostId ? [defaultHostId] : []));
-    const candidateHostIds = [...new Set(eligibleOwnWorktreeIds)];
+    const machineEligibility = ownWorktreeScope.multiHost
+      ? await evaluateMachineEligibility({
+        factory,
+        pool: ownWorktreeScope.pool,
+        sharded: ownWorktreeScope.sharded,
+        requiredPlatform: ownWorktreeScope.requiredPlatform,
+        hosts,
+        projectSources,
+        gitRemoteUrl: projectGitRemoteUrl,
+        warnUnknown: false,
+      })
+      : {
+        ids: defaultHostId ? [defaultHostId] : [],
+        unknownMachines: [],
+        machineReasons: [],
+        checkedPlatforms: new Map<string, MachinePlatform>(),
+      };
+    const candidateHostIds = [...new Set(machineEligibility.ids)];
     const projectHostIds = defaultHostId ? [defaultHostId] : [];
     const displayHosts = hosts
       .filter((h) => projectSources.some((s) => s.hostId === h.id) || pool.includes(h.id))
@@ -11857,34 +11920,20 @@ ${findings}`;
       const sharedWithHosts = reading?.pool.shared
         ? reading.pool.hostIds.filter((hid) => hid !== selectedHostId).map((hid) => hostNames.get(hid) ?? hid)
         : [];
-      if (st?.status === "unauthenticated" || st?.status === "expired") {
+      const stIssue = st ? describeProviderReadiness({ status: st.status }, selectedHostId ? hostNames.get(selectedHostId) ?? selectedHostId : null) : null;
+      if (stIssue) {
         return {
           providerId: pid,
           providerName: name,
-          status: "signed_out",
-          freshness: "fresh",
-          observedAtMs: reading?.observedAtMs ?? null,
-          ageMs,
+          status: stIssue.kind === "signed_out" ? "signed_out" : "unavailable",
+          freshness: stIssue.kind === "signed_out" ? "fresh" : "unavailable",
+          observedAtMs: stIssue.kind === "signed_out" ? (reading?.observedAtMs ?? null) : null,
+          ageMs: stIssue.kind === "signed_out" ? ageMs : null,
           remainingPercent: null,
           windows: [],
-          reasons: [st.status],
+          reasons: [st!.status],
           sharedWithHosts: [],
-          note: selectedHostId ? `Signed out on ${hostNames.get(selectedHostId) ?? selectedHostId}.` : "Signed out.",
-        };
-      }
-      if (st?.status === "not_installed") {
-        return {
-          providerId: pid,
-          providerName: name,
-          status: "unavailable",
-          freshness: "unavailable",
-          observedAtMs: null,
-          ageMs: null,
-          remainingPercent: null,
-          windows: [],
-          reasons: ["not_installed"],
-          sharedWithHosts: [],
-          note: "Not installed on this machine.",
+          note: stIssue.quotaNote,
         };
       }
       if (!reading || reading.freshness !== "fresh") {
@@ -11966,9 +12015,6 @@ ${findings}`;
       if (role === "review1" && quotaPolicy !== "off" && builderPrimary !== null && chain.some((entry) => entry.provider === builderPrimary)) {
         taskNotes.push("On a task, Reviewer 1 skips the provider that built it");
       }
-      if (roleScope.multiHost) {
-        taskNotes.push(roleScope.requiredPlatform !== null ? `requires a ${roleScope.requiredPlatform} machine at start` : "machine checks run at start");
-      }
       const appendNotes = (text: string) => {
         if (taskNotes.length === 0) return text;
         const clean = text.endsWith(".") ? text.slice(0, -1) : text;
@@ -11987,10 +12033,12 @@ ${findings}`;
           hostId: null,
           hostName: null,
           quotaSource: null,
-          reason: roleScope.sharded
-            ? "No connected machine in the pool has this project's checkout."
+          reason: roleScope.multiHost
+            ? formatNoMachineMessage({ role, requiredPlatform: roleScope.requiredPlatform, machineReasons: machineEligibility.machineReasons })
             : "No project checkout host found.",
-          remedy: "Check Machines and permissions or connect a machine.",
+          remedy: roleScope.requiredPlatform !== null
+            ? `Register a connected ${roleScope.requiredPlatform} machine with a valid checkout and GitHub sign-in, or change the machine pool or required platform.`
+            : "Check Machines and permissions or connect a machine.",
           ageMs: null,
         };
       }
@@ -12001,7 +12049,8 @@ ${findings}`;
         const st = stateByHost.get(hid)?.get(entry.provider);
         const pName = safeProviderLabel(entry.provider, st?.displayName);
         const fallbackRole: AgentKey | null = role === "designreview" ? "plan" : role === "scenarios" ? "qa" : null;
-        if (st && st.status !== "ready" && fallbackRole !== null) {
+        const entryIssue = st ? describeProviderReadiness({ status: st.status }) : null;
+        if (entryIssue && fallbackRole !== null) {
           const fbExec = eff.roles[fallbackRole].exec;
           const fbSt = stateByHost.get(hid)?.get(fbExec.providerId);
           const fbName = safeProviderLabel(fbExec.providerId, fbSt?.displayName);
@@ -12018,7 +12067,7 @@ ${findings}`;
               hostId: hid,
               hostName: hostNames.get(hid) ?? hid,
               quotaSource: null,
-              reason: `${pName} is ${st.status === "unauthenticated" || st.status === "expired" ? "signed out" : st.status}; falls back to ${fbLabel}'s seat.`,
+              reason: `${pName} is ${entryIssue.shortLabel}; falls back to ${fbLabel}'s seat.`,
               remedy: null,
               ageMs: null,
             };
@@ -12035,11 +12084,12 @@ ${findings}`;
             hostName: hostNames.get(hid) ?? hid,
             quotaSource: null,
             reason: `${pName} and ${fbLabel} fallback (${fbName}) are not ready on ${hostNames.get(hid) ?? hid}.`,
-            remedy: `Sign in to ${pName} or ${fbName}, or pick another provider.`,
+            remedy: `${entryIssue.remedy(pName)} Or fix ${fbName}.`,
             ageMs: null,
           };
         }
-        if (st && st.status !== "ready") {
+        if (entryIssue) {
+          const hostLabel = hostNames.get(hid) ?? hid;
           return {
             role,
             label,
@@ -12049,14 +12099,10 @@ ${findings}`;
             model: effRole.exec.model,
             reasoningLevel: effRole.exec.reasoningLevel,
             hostId: hid,
-            hostName: hostNames.get(hid) ?? hid,
+            hostName: hostLabel,
             quotaSource: null,
-            reason: st.status === "unauthenticated" || st.status === "expired"
-              ? `${pName} is signed out on ${hostNames.get(hid) ?? hid}.`
-              : `${pName} is ${st.status} on ${hostNames.get(hid) ?? hid}.`,
-            remedy: st.status === "unauthenticated" || st.status === "expired"
-              ? `Sign in to ${pName} or pick another provider.`
-              : `Install ${pName} or pick another provider.`,
+            reason: `${pName} is ${entryIssue.shortLabel} on ${hostLabel}.`,
+            remedy: entryIssue.remedy(pName),
             ageMs: null,
           };
         }
@@ -12121,6 +12167,8 @@ ${findings}`;
           const pausedText = offPick.pausedReasons.length > 0
             ? `; ${offPick.pausedReasons.map((m) => `${m.name}: ${m.reason}`).join("; ")}`
             : "";
+          const offIssue = describeProviderReadiness(st ? { status: st.status } : { status: "not_installed" });
+          const hostJoined = roleIds.map((id) => hostNames.get(id) ?? id).join(", ");
           return {
             role,
             label,
@@ -12132,14 +12180,8 @@ ${findings}`;
             hostId: chosenHost,
             hostName: hostNames.get(chosenHost) ?? chosenHost,
             quotaSource: null,
-            reason: (!st
-              ? `${pName} is not available on ${roleIds.map((id) => hostNames.get(id) ?? id).join(", ")}`
-              : st.status === "unauthenticated" || st.status === "expired"
-                ? `${pName} is signed out on ${roleIds.map((id) => hostNames.get(id) ?? id).join(", ")}`
-                : `${pName} is ${st.status} on ${roleIds.map((id) => hostNames.get(id) ?? id).join(", ")}`) + `${pausedText}.`,
-            remedy: st?.status === "unauthenticated" || st?.status === "expired"
-              ? `Sign in to ${pName} or pick another provider.`
-              : `Install ${pName} or pick another provider.`,
+            reason: `${pName} is ${offIssue?.shortLabel ?? "not ready"} on ${hostJoined}${pausedText}.`,
+            remedy: offIssue?.remedy(pName) ?? `Install or update ${pName}, or pick another provider.`,
             ageMs: null,
           };
         }

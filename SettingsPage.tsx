@@ -35,6 +35,7 @@ import {
   buildRoleDraftFromRow,
   countSectionOverrides,
   decomposeQuotaPolicy,
+  describeProviderReadiness,
   describeQuotaPolicy,
   draftChoice,
   editRoleDraft,
@@ -1016,7 +1017,17 @@ function ProvidersSection({
     });
     const otherRole = role === "build" ? "Reviewer 1" : "Builder";
     const hostName = snapshot.machines.find((m) => m.id === snapshot.hostId)?.name ?? snapshot.hostId ?? "this machine";
-    const hasSignedOutEntry = entries.some((e) => snapshot.catalog.providers.find((p) => p.id === e.provider)?.signedOut === true);
+    const unusableNotes = entries
+      .map((e) => {
+        const prov = snapshot.catalog.providers.find((p) => p.id === e.provider);
+        if (!prov) return null;
+        const issue = describeProviderReadiness(prov, hostName);
+        if (!issue) return null;
+        const name = providerDisplayName(e.provider, snapshot.catalog.providers);
+        return { kind: issue.kind, text: `${name}: ${issue.remedy(name)}` };
+      })
+      .filter((x): x is { kind: "signed_out" | "not_installed" | "unsupported_version" | "unavailable"; text: string } => x !== null);
+    const hasSignedOutOnly = unusableNotes.length > 0 && unusableNotes.every((n) => n.kind === "signed_out");
 
     return (
       <div key={role} className="border-b border-border p-4 last:border-b-0">
@@ -1028,8 +1039,7 @@ function ProvidersSection({
                 const pName = providerDisplayName(entry.provider, snapshot.catalog.providers);
                 const prov = snapshot.catalog.providers.find((p) => p.id === entry.provider);
                 const isUnknown = !catalogDown && snapshot.catalog.providers.length > 0 && !prov;
-                const isSignedOut = prov?.signedOut === true;
-                const isUnavailable = prov !== undefined && !prov.available && !prov.signedOut;
+                const readinessIssue = prov ? describeProviderReadiness(prov, hostName) : null;
                 const modelText = entry.model
                   ? `${entry.model}${entry.reasoningLevel ? `, ${entry.reasoningLevel}` : ""}`
                   : idx === 0 && value.providerId === entry.provider && value.model
@@ -1043,7 +1053,7 @@ function ProvidersSection({
                         "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs",
                         isUnknown
                           ? "border-destructive/60 bg-destructive/5 text-destructive"
-                          : isSignedOut || isUnavailable
+                          : readinessIssue
                             ? "border-dashed border-amber-500/70 bg-amber-500/5"
                             : "border-border bg-muted/30",
                       )}
@@ -1054,10 +1064,8 @@ function ProvidersSection({
                       <span className="font-medium">{pName}</span>
                       {isUnknown ? (
                         <span className="text-destructive">unknown</span>
-                      ) : isSignedOut ? (
-                        <span className="text-amber-700 dark:text-amber-400">signed out on {hostName}</span>
-                      ) : isUnavailable ? (
-                        <span className="text-amber-700 dark:text-amber-400">unavailable</span>
+                      ) : readinessIssue ? (
+                        <span className="text-amber-700 dark:text-amber-400">{readinessIssue.shortLabel}</span>
                       ) : (
                         <span className="text-muted-foreground">{modelText}</span>
                       )}
@@ -1077,9 +1085,11 @@ function ProvidersSection({
               <p className="text-xs text-muted-foreground">Built-in fallback list (not customized yet).</p>
             ) : null}
 
-            {hasSignedOutEntry ? (
+            {unusableNotes.length > 0 ? (
               <p className="text-xs text-muted-foreground">
-                Signed-out providers are skipped until you sign in on {hostName} (Settings &rarr; Providers).
+                {hasSignedOutOnly
+                  ? `Signed-out providers are skipped until you sign in on ${hostName} (Settings \u2192 Providers).`
+                  : unusableNotes.map((n) => n.text).filter((v, i, arr) => arr.indexOf(v) === i).join(" ")}
               </p>
             ) : null}
 
@@ -1499,11 +1509,14 @@ function RoleEditDialog({
                       onChange={(e) => applyDraftEdit((prev) => editRoleDraft(prev, ["provider", -1, e.target.value]))}
                       className="min-h-10 w-full rounded-md border border-input bg-background px-2.5 text-sm font-medium"
                     >
-                      {snapshot.catalog.providers.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}{p.signedOut ? " (signed out)" : !p.available ? " (unavailable)" : ""}
-                        </option>
-                      ))}
+                      {snapshot.catalog.providers.map((p) => {
+                        const issue = describeProviderReadiness(p);
+                        return (
+                          <option key={p.id} value={p.id}>
+                            {p.name}{issue ? ` (${issue.shortLabel})` : ""}
+                          </option>
+                        );
+                      })}
                     </select>
                   )}
                   {renderModelAndReasoning(active, -1, pName, prov?.models ?? [], prov?.modelsStatus, isUnknown, " (active)")}
@@ -1542,11 +1555,14 @@ function RoleEditDialog({
                               onChange={(e) => applyDraftEdit((prev) => editRoleDraft(prev, ["provider", idx, e.target.value]))}
                               className="min-h-10 w-full rounded-md border border-input bg-background px-2.5 text-sm font-medium"
                             >
-                              {snapshot.catalog.providers.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {p.name}{p.signedOut ? " (signed out)" : !p.available ? " (unavailable)" : ""}
-                                </option>
-                              ))}
+                              {snapshot.catalog.providers.map((p) => {
+                                const issue = describeProviderReadiness(p);
+                                return (
+                                  <option key={p.id} value={p.id}>
+                                    {p.name}{issue ? ` (${issue.shortLabel})` : ""}
+                                  </option>
+                                );
+                              })}
                             </select>
                           )}
                           {isInactive ? (

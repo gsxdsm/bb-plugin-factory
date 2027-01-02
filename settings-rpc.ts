@@ -259,13 +259,15 @@ export const settingsNowSchema = z.object({
 });
 export type SettingsNowDto = z.infer<typeof settingsNowSchema>;
 
+import { describeProviderReadiness } from "./settings-page-helpers";
+
 /** Compute scope-specific warnings for unknown machines, unknown/unavailable providers, and overlap. */
 export function buildScopeWarnings(args: {
   scope: SettingsScopeInput;
   resolved: ResolvedSettings;
   overlap: OverlapResult;
   catalogStatus: "ok" | "unavailable";
-  providers: ReadonlyArray<{ id: string; name: string; available: boolean; signedOut: boolean }>;
+  providers: ReadonlyArray<{ id: string; name: string; available: boolean; signedOut: boolean; status?: string }>;
   machines: ReadonlyArray<{ id: string; name: string; connected: boolean; hasCheckout: boolean }>;
   baseWarnings: readonly string[];
 }): string[] {
@@ -299,10 +301,9 @@ export function buildScopeWarnings(args: {
         const prov = providerMap.get(entry.provider);
         if (!prov) {
           push(`${AGENT_LABELS[role]}: unknown provider "${entry.provider}". Remove or replace it.`);
-        } else if (prov.signedOut) {
-          push(`${AGENT_LABELS[role]}: ${prov.name} is signed out. It will be skipped until you sign in.`);
-        } else if (!prov.available) {
-          push(`${AGENT_LABELS[role]}: ${prov.name} is currently unavailable.`);
+        } else {
+          const issue = describeProviderReadiness(prov);
+          if (issue) push(`${AGENT_LABELS[role]}: ${prov.name} ${issue.warningDetail}`);
         }
       }
     }
