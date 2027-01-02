@@ -5134,24 +5134,21 @@ export default async function plugin(bb: BbPluginApi) {
     return thread.queuedWork === "waiting";
   }
   type HelperLeadState = { live: boolean; startedAtMs: number | null };
-  function isReplacedAgent(factory: Factory, threadId: string): boolean {
-    const agentIndex = factory.agents.findIndex((candidate) => candidate.threadId === threadId);
-    if (agentIndex < 0) return false;
-    const agent = factory.agents[agentIndex]!;
-    const agentCreatedAtMs = Date.parse(agent.createdAt);
-    return factory.agents.some((candidate, index) => {
-      if (candidate.threadId === threadId) return false;
-      if (candidate.role !== agent.role || candidate.taskKey !== agent.taskKey || candidate.pr !== agent.pr) return false;
-      const candidateCreatedAtMs = Date.parse(candidate.createdAt);
-      if (Number.isFinite(agentCreatedAtMs) && Number.isFinite(candidateCreatedAtMs) && candidateCreatedAtMs !== agentCreatedAtMs) {
-        return candidateCreatedAtMs > agentCreatedAtMs;
-      }
-      return index > agentIndex;
-    });
+  /** When a thread in `error` got there. bb moves updatedAt on every write, and latestAttentionAt misses a turn that fails while stopping. */
+  function failedAtMs(thread: { statusChangedAt?: number; latestAttentionAt?: number }): number | null {
+    return [thread.statusChangedAt, thread.latestAttentionAt].find((at) => typeof at === "number" && at > 0) ?? null;
+  }
+  /** Explorers and design reviewers run side by side on one task, so a newer one doesn't replace an older one. */
+  const PARALLEL_ROLES: ReadonlySet<string> = new Set(["explore", "designreview"]);
+  /** A replacement is an agent started for the same role, task and PR after this one failed. */
+  function wasReplaced(factory: Factory, threadId: string, failedAt: number): boolean {
+    const agent = factory.agents.find((candidate) => candidate.threadId === threadId);
+    return agent !== undefined && !PARALLEL_ROLES.has(agent.role) && factory.agents.some((other) =>
+      other.threadId !== threadId && other.role === agent.role && other.taskKey === agent.taskKey && other.pr === agent.pr && Date.parse(other.createdAt) > failedAt);
   }
   async function reconcileHelperThread(
     factory: Factory,
-    thread: { id: string; status: string; visibility: string; pinnedAt: number | null; parentThreadId: string | null; updatedAt?: number; hasPendingInteraction: boolean; queuedWork?: string },
+    thread: { id: string; status: string; visibility: string; pinnedAt: number | null; parentThreadId: string | null; statusChangedAt?: number; latestAttentionAt?: number; hasPendingInteraction: boolean; queuedWork?: string },
     role: string,
     taskKey: string | null,
     options?: { isAgent?: boolean; leadState?: () => Promise<HelperLeadState | null> },
@@ -5193,25 +5190,18 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return;
     }
-    // Error: with a live Lead, keep a failed agent hidden when its parent is that Lead (bb reports to it),
-    // when a newer agent replaced it (same role, task and PR), or when it failed before the current Lead started.
-    // Unreplaced post-Lead failures with another/cleared parent, no-Lead failures, and parentless helpers follow SF-36.
+    // Error: an agent stays hidden if its live Lead was told, it was replaced, or it failed before the current Lead started.
+    // Saved state is kept, so a later Lead change can't announce the same failure twice. Everything else follows SF-36.
     if (thread.status === "error") {
       if (isAgent) {
-        const leadStatus = options?.leadState === undefined ? null : await options.leadState();
-        if (leadStatus === null && options?.leadState !== undefined) return;
-        if (leadStatus?.live === true) {
-          const parentIsCurrentLead = factory.leadThreadId !== null && thread.parentThreadId === factory.leadThreadId;
-          const replaced = isReplacedAgent(factory, thread.id);
-          const failedBeforeCurrentLead = leadStatus.startedAtMs !== null
-            && typeof thread.updatedAt === "number"
-            && Number.isFinite(thread.updatedAt)
-            && thread.updatedAt < leadStatus.startedAtMs;
-          if (parentIsCurrentLead || replaced || failedBeforeCurrentLead) {
-            if (state.notified !== null || state.surfaced) await saveHelperState(thread.id, { notified: null, surfaced: false });
-            await hideIfNeeded();
-            return;
-          }
+        const lead = options?.leadState === undefined ? null : await options.leadState();
+        if (lead === null) return;
+        const failedAt = failedAtMs(thread);
+        const leadWasTold = lead.live && thread.parentThreadId === factory.leadThreadId;
+        const beforeLead = lead.live && failedAt !== null && lead.startedAtMs !== null && failedAt < lead.startedAtMs;
+        if (leadWasTold || beforeLead || (failedAt !== null && wasReplaced(factory, thread.id, failedAt))) {
+          await hideIfNeeded();
+          return;
         }
       }
       const retrying = await hasQueuedRetry(thread);
