@@ -1,4 +1,4 @@
-import { activate, stageLegacy, stagedFactory, stagedReport } from "./migration";
+import { activate, clearStagedFactory, hasActiveFactories, hasStagingState, stageLegacy, stagedFactory, stagedReport } from "./migration";
 // bb-plugin-factory: a software factory of bb agent threads.
 //
 // A factory ties one bb project to one Tasks tracker project. Its Lead thread
@@ -8,7 +8,7 @@ import { activate, stageLegacy, stagedFactory, stagedReport } from "./migration"
 //
 // Tasks are owned by the built-in Tasks plugin; this plugin reads and moves
 // them through its RPC. Factory history lives in the plugin database; KV holds locators.
-import { chainFor, headroom, quotaOK } from "./routing";
+import { chainEntryId, defaultChain, headroom, parseProviderChains, quotaOK, type ChainEntry } from "./routing";
 import {
   PluginCliError,
   cliCommand,
@@ -159,7 +159,11 @@ const agentSchema = z.object({
   pr: z.number().nullable().default(null),
   /** QA started with holdouts on: its final message reaches the Lead through the factory, which holds back one that quotes a scenario. */
   relayFinal: z.boolean().optional(),
+  model: z.string().optional(),
+  quotaSource: z.string().optional(),
   triedProviders: z.array(z.string()).optional(),
+  triedEntries: z.array(z.string()).optional(),
+  triedQuotaSources: z.array(z.string()).optional(),
 });
 export type Agent = z.infer<typeof agentSchema>;
 
@@ -855,6 +859,9 @@ export function holdoutWriterLost(set: Pick<HoldoutSet, "startedAt" | "writerEnd
 export function holdoutGate(set: HoldoutSet | undefined, taskKey: string, sha: string, writerRunning: boolean | null): string | null {
   if (set === undefined) return null;
   if (set.version === 0) {
+    if (set.writerStartFailed !== null && set.waived === null) {
+      return `${taskKey}'s Scenario writer could not start (${set.writerStartFailed.reason}), so QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`;
+    }
     if (writerRunning === false) return null;
     return writerRunning === null
       ? `Couldn't tell whether ${taskKey}'s Scenario writer has finished. Try again in a minute.`
@@ -1411,6 +1418,17 @@ const holdoutSetSchema = z.object({
   savedBy: z.enum(["writer", "person", "page"]).nullable().default(null),
   savedAt: z.string().nullable().default(null),
   results: z.array(holdoutResultSchema).default([]),
+  /** Set when starting the Scenario writer failed; blocks QA pass until a writer runs or the person waives it. */
+  writerStartFailed: z.object({
+    reason: z.string(),
+    at: z.string(),
+    notifiedAt: z.string().nullable().default(null),
+  }).nullable().default(null),
+  /** Set when the person explicitly waives a failed Scenario writer start. */
+  waived: z.object({
+    reason: z.string(),
+    at: z.string(),
+  }).nullable().default(null),
 });
 export type HoldoutSet = z.infer<typeof holdoutSetSchema>;
 
@@ -2228,7 +2246,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     providerChains: {
       type: "string", label: "Provider chains by role (JSON)", default: "{}",
-      description: 'Override ordered provider IDs, for example {"build":["codex","claude-code"],"plan":["claude-code"]}.',
+      description: 'Override ordered provider IDs or {provider, model, reasoningLevel?, quotaSource?} objects by role. See README for an example.',
     },
     machinePool: {
       type: "string", label: "Fresh worktree machine IDs", default: "",
@@ -2329,29 +2347,42 @@ export default async function plugin(bb: BbPluginApi) {
   });
   const imported = (await bb.storage.kv.get("desvio-live-v1")) === true;
   const held = async (prefix:string) => (await settings.get()).migrationHold?.trim().toUpperCase() === prefix;
-  if (bb.pluginId === "desvio-factory" && !imported) {
+  const startupDb = bb.storage.database();
+  const stagingMode = !imported && (
+    hasStagingState(startupDb) ||
+    ((await settings.get()).allowFactoryStage === true && !hasActiveFactories(startupDb))
+  );
+  if (bb.pluginId === "desvio-factory" && stagingMode) {
     // This deployment only stages data. Return before registering ANY live
     // services, RPCs, agent callbacks or scheduler. No activation flag.
+    const warnMigration = (detail: string) => bb.log.warn(detail);
+    const safeActivateError = /^(Staged source changed\. Stop and stage again on a clean target|Cutover state uncertain\. Stop and verify target before recovery|Source must be installed and disabled|Both sources must be disabled|unexpected source layout|missing roster|already live|no legacy snapshot|relationship mismatch|(?:already populated|schema mismatch|row count mismatch): factory_[a-z_]+|UNIQUE constraint failed: [a-z_., ]+)$/;
     bb.cli.register(defineCli({
       name:"desvio-stage",summary:"Verify disabled Factory snapshots without activating any factory",
       commands:{
-        rehearse:cliCommand({summary:"Verify the merge in a rolled-back transaction",async run(){
+        rehearse:cliCommand({summary:"Verify the merge in a rolled-back transaction",async run(_input, ctx){
+          if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
           if(!(await settings.get()).allowFactoryStage)throw new PluginCliError("Migration gate closed",{code:"stage_off"});
           const store=createFactoryStorage(bb.storage, value=>factorySchema.parse(value));
-          await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv,true);
+          try {
+            await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv,true,warnMigration);
+          } catch(e) {
+            const msg=e instanceof Error?e.message:"";
+            throw new PluginCliError(safeActivateError.test(msg)?msg:"Rehearsal failed before activation",{code:"rehearse_failed"});
+          }
           if(store.prefixes().length)throw Error("Rollback verification failed");
           return {exitCode:0,stdout:"Trial merge passed; no active records retained."};
         }}),
-        cutover:cliCommand({summary:"Combine disabled SF with the verified snapshot, then reload to start",async run(){
+        cutover:cliCommand({summary:"Combine disabled SF with the verified snapshot, then reload to start",async run(_input, ctx){
+          if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
           const config = await settings.get();
-          if(!config.allowFactoryStage || config.migrationHold!=="LAB")throw new PluginCliError("Migration gate closed",{code:"stage_off"});
+          if(!config.allowFactoryStage || config.migrationHold?.trim().toUpperCase()!=="LAB")throw new PluginCliError("Migration gate closed",{code:"stage_off"});
           createFactoryStorage(bb.storage, value=>factorySchema.parse(value));
           try {
-            await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv);
+            await activate(bb.storage.database(),bb.server.experimental_dataDir,bb.storage.kv,false,warnMigration);
           } catch(e) {
             const msg=e instanceof Error?e.message:"";
-            const safe=/^(Both sources must be disabled|unexpected source layout|missing roster|already live|no legacy snapshot|relationship mismatch|(?:already populated|schema mismatch|row count mismatch): factory_[a-z_]+|UNIQUE constraint failed: [a-z_., ]+)$/;
-            throw new PluginCliError(safe.test(msg)?msg:"Import failed before activation",{code:"import_failed"});
+            throw new PluginCliError(safeActivateError.test(msg)?msg:"Import failed before activation",{code:"import_failed"});
           }
           return {exitCode:0,stdout:"Sources copied. Reload to activate."};
         }}),
@@ -2386,10 +2417,11 @@ export default async function plugin(bb: BbPluginApi) {
         }),
         "stage-legacy":cliCommand({
           summary:"Snapshot a disabled Factory into isolated storage (opt-in only)",
-          async run(){
+          async run(_input, ctx){
+            if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
             if(!(await settings.get()).allowFactoryStage)throw new PluginCliError("Staging is not enabled",{code:"stage_off"});
             try{
-              return {exitCode:0,stdout:JSON.stringify(await stageLegacy(bb.storage.database(),bb.server.experimental_dataDir,settings))};
+              return {exitCode:0,stdout:JSON.stringify(await stageLegacy(bb.storage.database(),bb.server.experimental_dataDir,settings,warnMigration))};
             }catch(e){
               const error=e as Error & {code?:string};
               const known=["Source must be installed and disabled","Target setting conflict","Setting verification failed","Snapshot already exists","No legacy factories","Copy mismatch"];
@@ -2521,33 +2553,146 @@ export default async function plugin(bb: BbPluginApi) {
     return { providerId, ...(model === null ? {} : { model }), ...(level === null ? {} : { reasoningLevel: level }) };
   }
 
+  function logStart(
+    prefix: string,
+    role: AgentKey,
+    execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel },
+    reason: string,
+    hostId?: string,
+  ): void {
+    const model = execution.model ?? "default";
+    const level = execution.reasoningLevel ? ` reasoning=${execution.reasoningLevel}` : "";
+    const where = hostId ? ` on ${hostId}` : "";
+    bb.log.info(`Factory ${prefix} ${role} → ${execution.providerId}/${model}${level}${where} (${reason})`);
+  }
+
+  function builderProvidersFor(factory: Pick<Factory, "agents">, taskKey: string): string[] {
+    return [...new Set(
+      factory.agents
+        .filter((agent) => agent.role === "build" && agent.taskKey === taskKey)
+        .map((agent) => agent.providerId),
+    )];
+  }
+
+  type RouteSkip = {
+    entries?: string[];
+    quotaSources?: string[];
+    /** Legacy provider-level skips from records written before triedEntries existed. */
+    providers?: string[];
+  };
+  type RouteOptions = {
+    excludeProviders?: string[];
+    excludeReason?: string;
+    skip?: RouteSkip;
+    deferLog?: boolean;
+  };
   const cursors = new Map<string, number>();
-  async function route(factory: Factory, role: AgentKey, fresh = false, pinnedHost?: string, tried: string[] = []) {
+  async function route(
+    factory: Factory,
+    role: AgentKey,
+    fresh = false,
+    pinnedHost?: string,
+    options?: RouteOptions,
+  ) {
     const config = await settings.get();
     const pool = fresh ? [...new Set(config.machinePool.split(",").map(id => id.trim()).filter(Boolean))] : [];
     const sharded = pool.length > 0;
-    if (!sharded && config.quotaPolicy === "off") return { execution: await executionFor(role), hostId: undefined };
+    if (!sharded && config.quotaPolicy === "off") {
+      const execution = await executionFor(role);
+      const log = () => logStart(factory.prefix, role, execution, "quotaPolicy=off");
+      if (!options?.deferLog) log();
+      return { execution, hostId: undefined, quotaSource: undefined as string | undefined, log };
+    }
     const roster = (await readAgents()).roles[role].providerId;
-    const chain = config.quotaPolicy === "off" ? [roster] : chainFor(role, config.providerChains, roster);
-    if (tried.length && !chain.includes(tried.at(-1)!)) throw new Error("Failed provider is no longer in the chain");
+    let rawChain: ChainEntry[];
+    if (config.quotaPolicy === "off") {
+      rawChain = [{ provider: roster }];
+    } else {
+      const parsed = parseProviderChains(config.providerChains);
+      for (const warning of parsed.warnings) bb.log.warn(warning);
+      rawChain = parsed.chains[role] ?? defaultChain(role, roster);
+    }
+    const excluded = config.quotaPolicy === "off" ? new Set<string>() : new Set(options?.excludeProviders ?? []);
+    const chain = excluded.size === 0 ? rawChain : rawChain.filter(entry => !excluded.has(entry.provider));
+    if (excluded.size > 0 && chain.length === 0) {
+      const why = options?.excludeReason ? ` (${options.excludeReason})` : "";
+      throw new Error(`${roleName(role)} cannot start on ${[...excluded].join(", ")}${why}; its provider list leaves no other choice.`);
+    }
+    const skipEntries = new Set(options?.skip?.entries ?? []);
+    const skipQuotaSources = new Set(options?.skip?.quotaSources ?? []);
+    const skipProviders = new Set(options?.skip?.providers ?? []);
     let ids: string[];
     if (sharded) {
       const [project, hosts] = await Promise.all([bb.sdk.projects.get({ projectId: factory.bbProjectId }), bb.sdk.hosts.list()]);
       ids = pool.filter(id => project.sources.some(s => s.hostId === id) &&
         hosts.some(h => h.id === id && h.status === "connected" && h.lifecycle.phase === "active"));
     } else ids = [pinnedHost ?? (await projectHost(factory)).hostId];
+    type Candidate = {
+      hostId: string;
+      entry: ChainEntry;
+      quotaSource: string;
+      rank: number;
+      score: number;
+      resolvedModel?: { providerId: string; model: string; reasoningLevel?: ReasoningLevel };
+    };
     const candidates = await Promise.all(ids.map(async hostId => {
       try {
         const { providers } = await bb.sdk.system.providerStates({ hostId });
         const usage = config.quotaPolicy === "off" ? undefined : await bb.sdk.system.usageLimits({ hostId }).catch(() => undefined);
-        return chain.flatMap((provider, rank) => {
-          if (tried.includes(provider) || !providers.some(p => p.providerId === provider && p.status === "ready")) return [];
-          const info = usage?.[provider];
-          if (info && info.status !== "ok" && info.status !== "error") return [];
+        const modelCache = new Map<string, Awaited<ReturnType<typeof bb.sdk.providers.models>>["models"] | null>();
+        const modelsOnHost = async (providerId: string) => {
+          if (!modelCache.has(providerId)) {
+            try {
+              const { models } = await bb.sdk.providers.models({ providerId, hostId });
+              modelCache.set(providerId, models);
+            } catch (error) {
+              bb.log.warn(`could not read ${providerId}'s models on ${hostId} for ${role}: ${String(error)}`);
+              modelCache.set(providerId, null);
+            }
+          }
+          return modelCache.get(providerId) ?? null;
+        };
+        const eligible: Candidate[] = [];
+        for (const [rank, entry] of chain.entries()) {
+          const entryId = chainEntryId(entry.provider, entry.model);
+          const quotaSource = entry.quotaSource ?? entry.provider;
+          if (
+            skipEntries.has(entryId) ||
+            skipQuotaSources.has(quotaSource) ||
+            skipProviders.has(entry.provider) ||
+            !providers.some(p => p.providerId === entry.provider && p.status === "ready")
+          ) continue;
+          const ownInfo = usage?.[entry.provider];
+          if (ownInfo && ownInfo.status !== "ok" && ownInfo.status !== "error") continue;
+          const info = usage?.[quotaSource];
+          if (quotaSource !== entry.provider && (!info || info.status !== "ok")) {
+            const status = info ? `status "${info.status}"` : "missing";
+            bb.log.warn(`quota source "${quotaSource}" for ${entry.provider}${entry.model ? `/${entry.model}` : ""} (${role} on ${hostId}) is ${status}; treating as no reading`);
+          }
           const windows = info?.status === "ok" ? info.windows : [];
-          if (!quotaOK(config.quotaPolicy, windows)) return [];
-          return [{ hostId, provider, rank, score: config.quotaPolicy === "most_quota" ? headroom(windows) : -1 }];
-        });
+          if (!quotaOK(config.quotaPolicy, windows)) continue;
+          let resolvedModel: Candidate["resolvedModel"];
+          if (entry.model !== undefined) {
+            const models = await modelsOnHost(entry.provider);
+            if (models === null) {
+              bb.log.warn(`skipping ${entry.provider}/${entry.model} for ${role} on ${hostId}: could not verify the machine offers it`);
+              continue;
+            }
+            const modelEntry = models.find(m => m.id === entry.model || m.model === entry.model);
+            if (modelEntry === undefined) {
+              bb.log.warn(`skipping ${entry.provider}/${entry.model} for ${role} on ${hostId}: model is not offered on this machine`);
+              continue;
+            }
+            const level = entry.reasoningLevel ?? modelEntry.defaultReasoningEffort ?? null;
+            if (entry.reasoningLevel !== undefined && !modelEntry.supportedReasoningEfforts.some(e => e.reasoningEffort === entry.reasoningLevel)) {
+              const offered = modelEntry.supportedReasoningEfforts.map(e => e.reasoningEffort).join(", ") || "none";
+              bb.log.warn(`${entry.provider}/${modelEntry.id} doesn't advertise reasoning level ${entry.reasoningLevel}; the ${role} agent sends it anyway because the list set it. It advertises: ${offered}.`);
+            }
+            resolvedModel = { providerId: entry.provider, model: modelEntry.id, ...(level === null ? {} : { reasoningLevel: level }) };
+          }
+          eligible.push({ hostId, entry, quotaSource, rank, score: config.quotaPolicy === "most_quota" ? headroom(windows) : -1, resolvedModel });
+        }
+        return eligible;
       } catch {
         bb.log.warn("Factory could not check providers on " + hostId);
         return [];
@@ -2559,11 +2704,46 @@ export default async function plugin(bb: BbPluginApi) {
     const selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
     if (selected) {
       if (sharded) cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
-      const detail = selected.score < 0 ? "" : " (" + selected.score + "% remaining)";
-      bb.log.info("Factory " + factory.prefix + " " + role + " → " + selected.provider + " on " + selected.hostId + detail);
-      return { execution: await executionFor(role, selected.provider), hostId: sharded ? selected.hostId : undefined };
+      const execution = selected.resolvedModel ?? await executionFor(role, selected.entry.provider);
+      const sourceNote = selected.entry.quotaSource ? ` via ${selected.quotaSource}` : "";
+      const reason = config.quotaPolicy === "off"
+        ? "quotaPolicy=off; sharded"
+        : selected.score < 0
+          ? `${config.quotaPolicy}${selected.quotaSource !== selected.entry.provider ? ` (quota: ${selected.quotaSource})` : ""}`
+          : `${config.quotaPolicy}: ${selected.score}% remaining${sourceNote}`;
+      const log = () => logStart(factory.prefix, role, execution, reason, selected.hostId);
+      if (!options?.deferLog) log();
+      return { execution, hostId: sharded ? selected.hostId : undefined, quotaSource: selected.entry.quotaSource, log };
     }
-    throw new Error("No eligible machine/provider for " + role + "; check the pool, logins and quota policy.");
+    const excludedNote = excluded.size > 0
+      ? ` (excluded ${[...excluded].join(", ")}${options?.excludeReason ? `: ${options.excludeReason}` : ""})`
+      : "";
+    throw new Error(`No eligible machine/provider for ${role}${excludedNote}; check the pool, logins, models and quota policy.`);
+  }
+
+  async function auxiliaryExecution(
+    factory: Factory,
+    role: "designreview" | "scenarios" | "comparison",
+    fallbackRole?: AgentKey,
+  ): Promise<{ execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel }; fellBack: boolean; quotaSource?: string }> {
+    const config = await settings.get();
+    const parsed = config.quotaPolicy === "off" ? null : parseProviderChains(config.providerChains);
+    if (parsed?.chains[role] !== undefined) {
+      const routed = await route(factory, role);
+      return { execution: routed.execution, fellBack: false, quotaSource: routed.quotaSource };
+    }
+    if (parsed) for (const warning of parsed.warnings) bb.log.warn(warning);
+    let execution = await executionFor(role);
+    let fellBack = false;
+    if (fallbackRole !== undefined) {
+      const providers = await listProviders();
+      if (providers !== null && !providers.some((provider) => provider.id === execution.providerId && provider.available)) {
+        execution = await executionFor(fallbackRole);
+        fellBack = true;
+      }
+    }
+    logStart(factory.prefix, role, execution, fellBack ? "fallback from unavailable seat" : `default seat (${config.quotaPolicy === "off" ? "quotaPolicy=off" : "no list"})`);
+    return { execution, fellBack };
   }
   /** Check a CLI or page change against the provider list and its models. */
   async function validateExec(key: AgentKey, exec: AgentExec): Promise<void> {
@@ -2983,7 +3163,7 @@ export default async function plugin(bb: BbPluginApi) {
     projectMode?: ProjectMode;
     initSpecs?: boolean;
   }): Promise<Factory> {
-    if (stagedFactory(bb.storage.database(),args.prefix) || (await factoryStorage.read(args.prefix)) !== undefined) {
+    if ((!imported && stagedFactory(bb.storage.database(), args.prefix)) || (await factoryStorage.read(args.prefix)) !== undefined) {
       throw new PluginCliError(`Factory ${args.prefix} already exists.`, { code: "factory_exists" });
     }
     await bb.sdk.projects.get({ projectId: args.bbProjectId });
@@ -3111,6 +3291,7 @@ export default async function plugin(bb: BbPluginApi) {
     const previous = factoryLocks.get(factory.prefix) ?? Promise.resolve();
     await previous;
     await factoryStorage.remove(factory.prefix);
+    clearStagedFactory(bb.storage.database(), factory.prefix);
     await bb.storage.kv.delete(`lead-compaction:${factory.prefix}`).catch(() => undefined);
     indexFactory(factory.prefix, null);
     factoryLocks.delete(factory.prefix);
@@ -3563,7 +3744,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       : null;
 
-    const { execution } = await route(currentFactory, "lead");
+    const { execution, quotaSource } = await route(currentFactory, "lead");
     const { providerId } = execution;
     const thread = await bb.sdk.threads.spawn({
       projectId: currentFactory.bbProjectId,
@@ -3582,6 +3763,8 @@ export default async function plugin(bb: BbPluginApi) {
         role: "lead",
         taskKey: null,
         providerId,
+        ...(execution.model === undefined ? {} : { model: execution.model }),
+        ...(quotaSource === undefined ? {} : { quotaSource }),
         createdAt: new Date().toISOString(),
         pr: null,
       });
@@ -3829,15 +4012,12 @@ export default async function plugin(bb: BbPluginApi) {
     }));
     // A seat on a provider this machine doesn't have would leave every plan waiting. Fall back to the
     // Planner's, and say so: it loses the second provider, not the review.
-    let execution = await executionFor("designreview");
+    let execution!: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel };
+    let quotaSource: string | undefined;
     let fellBack = false;
-    const providers = await listProviders();
-    if (providers !== null && !providers.some((provider) => provider.id === execution.providerId && provider.available)) {
-      execution = await executionFor("plan");
-      fellBack = true;
-    }
     const started: { lens: DesignLens; threadId: string }[] = [];
     try {
+      ({ execution, fellBack, quotaSource } = await auxiliaryExecution(factory, "designreview", "plan"));
       for (const lens of lenses) {
         const thread = await bb.sdk.threads.spawn({
           projectId: factory.bbProjectId,
@@ -3865,7 +4045,16 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const now = new Date().toISOString();
     await mutateFactory(prefix, (current) => {
-      for (const entry of started) current.agents.push({ threadId: entry.threadId, role: "designreview", taskKey, providerId: execution.providerId, createdAt: now, pr: null });
+      for (const entry of started) current.agents.push({
+        threadId: entry.threadId,
+        role: "designreview",
+        taskKey,
+        providerId: execution.providerId,
+        ...(execution.model === undefined ? {} : { model: execution.model }),
+        ...(quotaSource === undefined ? {} : { quotaSource }),
+        createdAt: now,
+        pr: null,
+      });
       const plan = current.plans.find((entry) => entry.taskKey === taskKey);
       if (plan !== undefined) plan.roundNotStarted = null;
       current.designRounds.push({
@@ -3914,6 +4103,8 @@ export default async function plugin(bb: BbPluginApi) {
    * throws: without scenarios, QA passes as it did before holdouts, and the task's comment and status say so.
    */
   async function startHoldoutWriter(prefix: string, taskKey: string): Promise<void> {
+    let hasScenariosList = false;
+    let writerStarted = false;
     try {
       await withTaskLock(`holdouts:${taskKey}`, async () => {
         const factory = await findFactory(prefix);
@@ -3928,14 +4119,10 @@ export default async function plugin(bb: BbPluginApi) {
           question: question.text,
           answer: question.answer.choice === "keep" ? `As assumed: ${question.assumed ?? "the plan's assumption"}` : question.answer.text ?? "A different answer, with no text recorded",
         }]);
+        const config = await settings.get();
+        hasScenariosList = config.quotaPolicy !== "off" && parseProviderChains(config.providerChains).chains.scenarios !== undefined;
         // A seat on a provider this machine doesn't have falls back to QA's, as design review falls back to the Planner's.
-        let execution = await executionFor("scenarios");
-        let fellBack = false;
-        const providers = await listProviders();
-        if (providers !== null && !providers.some((provider) => provider.id === execution.providerId && provider.available)) {
-          execution = await executionFor("qa");
-          fellBack = true;
-        }
+        const { execution, fellBack, quotaSource } = await auxiliaryExecution(factory, "scenarios", "qa");
         const thread = await bb.sdk.threads.spawn({
           projectId: factory.bbProjectId,
           ...execution,
@@ -3954,16 +4141,28 @@ export default async function plugin(bb: BbPluginApi) {
           // Scenarios saved while the writer spawned (the person, on the page) make it unneeded.
           saved = (current.holdouts.find((entry) => entry.taskKey === taskKey)?.version ?? 0) > 0;
           if (saved) return;
-          current.agents.push({ threadId: thread.id, role: "scenarios", taskKey, providerId: execution.providerId, createdAt: now, pr: null });
+          current.agents.push({
+            threadId: thread.id,
+            role: "scenarios",
+            taskKey,
+            providerId: execution.providerId,
+            ...(execution.model === undefined ? {} : { model: execution.model }),
+            ...(quotaSource === undefined ? {} : { quotaSource }),
+            createdAt: now,
+            pr: null,
+          });
           const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
           if (set === undefined) {
-            current.holdouts.push({ taskKey, writerThreadId: thread.id, startedAt: now, writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [] });
+            current.holdouts.push({ taskKey, writerThreadId: thread.id, startedAt: now, writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, waived: null });
           } else {
             set.writerThreadId = thread.id;
             set.startedAt = now;
             set.writerEndedAt = null;
+            set.writerStartFailed = null;
+            set.waived = null;
           }
         });
+        writerStarted = true;
         if (saved) {
           await bb.sdk.threads.stop({ threadId: thread.id }).catch(() => undefined);
           return;
@@ -3973,7 +4172,38 @@ export default async function plugin(bb: BbPluginApi) {
         bb.realtime.publish(BOARD_CHANGED, { prefix });
       });
     } catch (error) {
-      bb.log.warn(`could not start a Scenario writer for ${taskKey}: ${String(error)}`);
+      const reason = String(error).slice(0, 300);
+      if (writerStarted) {
+        bb.log.warn(`Scenario writer started for ${taskKey}, but announcing it failed: ${reason}`);
+        return;
+      }
+      bb.log.warn(`could not start a Scenario writer for ${taskKey}: ${reason}`);
+      if (!hasScenariosList) return;
+      try {
+        const factory = await findFactory(prefix);
+        const existing = factory.holdouts.find((entry) => entry.taskKey === taskKey);
+        if (!factory.holdoutsEnabled || factory.archivedAt !== null || (existing?.version ?? 0) > 0) return;
+        const alreadyTold = existing?.writerStartFailed?.notifiedAt != null;
+        const now = new Date().toISOString();
+        await mutateFactory(prefix, (current) => {
+          const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
+          if (set !== undefined && set.version > 0) return;
+          const record = { reason, at: now, notifiedAt: alreadyTold ? set!.writerStartFailed!.notifiedAt : now };
+          if (set === undefined) {
+            current.holdouts.push({ taskKey, writerThreadId: null, startedAt: now, writerEndedAt: now, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: record, waived: null });
+          } else {
+            set.writerStartFailed = record;
+          }
+        });
+        if (!alreadyTold) {
+          const task = await getTaskByKey(taskKey);
+          await comment(task.id, `**Holdout scenarios:** a Scenario writer couldn't start (${reason}). QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`);
+          await tellLead(factory, `[factory] ${taskKey}'s Scenario writer couldn't start: ${reason}. QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`);
+        }
+        bb.realtime.publish(BOARD_CHANGED, { prefix });
+      } catch (recordError) {
+        bb.log.warn(`could not record Scenario writer start failure for ${taskKey}: ${String(recordError)}`);
+      }
     }
   }
 
@@ -3996,7 +4226,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (set.version > 0) throw new PluginCliError(`${task.key}'s holdout scenarios are already saved. Only the person can change them now.`, { code: "scenarios_saved" });
       }
       if (set === undefined) {
-        set = { taskKey: task.key, writerThreadId: null, startedAt: now, writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [] };
+        set = { taskKey: task.key, writerThreadId: null, startedAt: now, writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, waived: null };
         current.holdouts.push(set);
       }
       ranBefore = set.version > 0 && set.results.some((entry) => entry.version === set!.version);
@@ -4636,7 +4866,14 @@ export default async function plugin(bb: BbPluginApi) {
     const pinnedHost = affinity && (await settings.get()).quotaPolicy !== "off"
       ? (await bb.sdk.environments.get({ environmentId: affinity.environmentId })).hostId : undefined;
     if (pinnedHost === null) throw new Error("Cannot verify worktree machine.");
-    const { execution, hostId: shard } = await route(factory, args.role, role.environment === "own-worktree" && !affinity, pinnedHost);
+    const builderProviders = args.role === "review1" ? builderProvidersFor(factory, task.key) : [];
+    const { execution, hostId: shard, quotaSource } = await route(
+      factory,
+      args.role,
+      role.environment === "own-worktree" && !affinity,
+      pinnedHost,
+      builderProviders.length === 0 ? undefined : { excludeProviders: builderProviders, excludeReason: `built ${task.key}` },
+    );
     const { providerId } = execution;
     const pr = args.pr ?? null;
     // The shadow and the Risk reviewer report to nobody: the shadow's findings must not reach the Lead or
@@ -4738,6 +4975,8 @@ export default async function plugin(bb: BbPluginApi) {
         role: args.role,
         taskKey: task.key,
         providerId,
+        ...(execution.model === undefined ? {} : { model: execution.model }),
+        ...(quotaSource === undefined ? {} : { quotaSource }),
         createdAt: new Date().toISOString(),
         pr: pr?.number ?? null,
         relayFinal: args.role === "qa" && factory.holdoutsEnabled,
@@ -5178,7 +5417,7 @@ End with a clear recommendation and its reason: keep the incumbent, switch the S
 Don't post on the PRs, don't message other agents, and don't change code.
 
 ${sections.join("\n\n---\n\n")}`;
-    const execution = await executionFor("comparison");
+    const { execution } = await auxiliaryExecution(factory, "comparison");
     const thread = await bb.sdk.threads.spawn({
       projectId: factory.bbProjectId,
       ...execution,
@@ -7160,6 +7399,7 @@ ${sections.join("\n\n---\n\n")}`;
     const blockers = mergeBlockers(pr, view, shadowBlocks, shadowMode, await requiredChecks(hostId, repo, pr.number));
     // The watcher hasn't caught up, so what's stored for this PR is from before it closed.
     if (pr.state === "closed" && view.state === "OPEN") blockers.push("it was reopened and the factory hasn't caught up yet, so try again in a couple of minutes");
+    if (view.headRefOid !== pr.headSha) blockers.push("the factory hasn't processed the latest push yet, so try again in a couple of minutes");
     const qa = qaHold(factory, { ...pr, headSha: view.headRefOid });
     const reviewHint = blockers.length > 0 ? "For an approval on an older head, wait: once all required verdicts are approvals, the factory asks that reviewer to check the delta. A verdict recorded without that request stays on the older commit." : null;
     if (qa !== null) blockers.push(qa);
@@ -7729,8 +7969,29 @@ ${findings}`;
     if (old.status !== "error" || old.archivedAt !== null || old.deletedAt !== null || old.activeBackgroundAgentCount ||
         old.providerId !== agent.providerId || !old.environmentId) return;
     const { hostId } = await bb.sdk.environments.get({ environmentId: old.environmentId });
-    const tried = [...(agent.triedProviders ?? []), agent.providerId];
-    const { execution } = await route(factory, agent.role, false, hostId, tried);
+    const failedEntry = chainEntryId(agent.providerId, agent.model);
+    const failedSource = agent.quotaSource ?? agent.providerId;
+    const hasEntryTracking = agent.triedEntries !== undefined || agent.triedQuotaSources !== undefined;
+    const legacyTriedProviders = hasEntryTracking ? [] : (agent.triedProviders ?? []);
+    const triedEntries = [...new Set([...(agent.triedEntries ?? []), failedEntry])];
+    const triedQuotaSources = [...new Set([...(agent.triedQuotaSources ?? []), ...legacyTriedProviders, failedSource])];
+    const triedProviders = [...new Set([
+      ...(agent.triedProviders ?? []),
+      ...(failedSource === agent.providerId ? [agent.providerId] : []),
+    ])];
+    const builderProviders = agent.role === "review1" && agent.taskKey !== null ? builderProvidersFor(factory, agent.taskKey) : [];
+    const routed = await route(
+      factory,
+      agent.role,
+      false,
+      hostId,
+      {
+        skip: { entries: triedEntries, quotaSources: triedQuotaSources, providers: legacyTriedProviders },
+        deferLog: true,
+        ...(builderProviders.length === 0 ? {} : { excludeProviders: builderProviders, excludeReason: `built ${agent.taskKey}` }),
+      },
+    );
+    const { execution, quotaSource } = routed;
     const permissionMode = await permissionModeFor(execution.providerId);
     const decision = await retryDecision(event);
     if (!decision) return;
@@ -7771,13 +8032,24 @@ ${findings}`;
     });
     await mutateFactory(factory.prefix, f => {
       if (!currentAssignment(f, agent)) throw new Error("Assignment changed during handoff: " + successor.id);
-      f.agents.push({ ...agent, threadId: successor.id, providerId: execution.providerId, triedProviders: tried, createdAt: new Date().toISOString() });
+      f.agents.push({
+        ...agent,
+        threadId: successor.id,
+        providerId: execution.providerId,
+        ...(execution.model === undefined ? { model: undefined } : { model: execution.model }),
+        ...(quotaSource === undefined ? { quotaSource: undefined } : { quotaSource }),
+        triedProviders,
+        triedEntries,
+        triedQuotaSources,
+        createdAt: new Date().toISOString(),
+      });
       if (lead) f.leadThreadId = successor.id;
       for (const plan of f.plans) if (plan.threadId === threadId) plan.threadId = successor.id;
       for (const pr of f.prs) for (const review of pr.reviews) {
         if (review.threadId === threadId && review.verdict === "pending") review.threadId = successor.id;
       }
     });
+    routed.log();
     bb.log.info("Factory quota handoff " + threadId + " → " + successor.id);
     if (!lead) await tellLead(current, "[factory] " + agent.taskKey + " " + agent.role + " resumed on " + execution.providerId + " in " + successor.id + ". Do not retry " + threadId + ".");
   }
@@ -8501,11 +8773,12 @@ ${findings}`;
       commands: {
         "stage-legacy": cliCommand({
           summary: "Stage the disabled upstream Factory in isolation (requires opt-in)",
-          async run() {
+          async run(_input, ctx) {
+            if (ctx.threadId != null) throw new PluginCliError("Only the person can run migration commands, from outside an agent thread.", { code: "migration_person_only" });
             if (bb.pluginId !== "desvio" || !(await settings.get()).allowFactoryStage)
               throw new PluginCliError("One-time staging is not enabled.", {code:"stage_off"});
             try {
-              const counts=await stageLegacy(bb.storage.database(),bb.server.experimental_dataDir,settings);
+              const counts=await stageLegacy(bb.storage.database(),bb.server.experimental_dataDir,settings,(detail)=>bb.log.warn(detail));
               return {exitCode:0,stdout:JSON.stringify({active:false,counts})};
             } catch (error) {
               const name = error instanceof Error ? error.name : "Error";
@@ -8815,8 +9088,14 @@ ${findings}`;
             const task = await getTaskByKey(input.positionals.task);
             const factory = await factoryForTaskKey(task.key);
             const thread = await bb.sdk.threads.get({ threadId: input.options.thread });
-            const meta = z.object({ factory: z.string(), role: z.enum(WORKER_ROLE_IDS), taskKey: z.string(), pr: z.number().optional() }).parse(await bb.sdk.threads.getPluginMetadata({ threadId: thread.id }));
-            if (thread.projectId !== factory.bbProjectId || thread.originPluginId !== bb.pluginId || meta.factory !== factory.prefix || meta.taskKey !== task.key) {
+            const allowedOrigin = thread.originPluginId === bb.pluginId || (imported && thread.originPluginId === (factory.prefix === "SF" ? "desvio" : "factory"));
+            if (thread.projectId !== factory.bbProjectId || !allowedOrigin || thread.originPluginId === null) {
+              throw new PluginCliError("Thread does not belong to this Factory task.", { code: "wrong_factory_thread" });
+            }
+            const meta = z.object({ factory: z.string(), role: z.enum(WORKER_ROLE_IDS), taskKey: z.string(), pr: z.number().optional() }).parse(
+              await bb.sdk.threads.getPluginMetadata({ threadId: thread.id, pluginId: thread.originPluginId }),
+            );
+            if (meta.factory !== factory.prefix || meta.taskKey !== task.key) {
               throw new PluginCliError("Thread does not belong to this Factory task.", { code: "wrong_factory_thread" });
             }
             await mutateFactory(factory.prefix, current => {
@@ -9282,6 +9561,32 @@ ${findings}`;
             return { exitCode: 0, stdout: requested === "on"
               ? `${factory.prefix}: holdout scenarios on. A Scenario writer starts with each Builder or QA assigned from now on, and a QA pass waits until QA has run them. Agents already running keep their first brief; their standing rules change on their next turn.`
               : `${factory.prefix}: holdout scenarios off. No new writers start, and QA's verdict no longer waits on scenarios. Scenarios already saved are kept.` };
+          },
+        }),
+        "holdouts-waive": cliCommand({
+          summary: "Waive a failed Scenario writer start so QA can pass (person only)",
+          positionals: [{ name: "task", description: "Task key, such as APP-12", required: true }],
+          options: { reason: { type: "string", required: true, description: "Why holdout scenarios are waived" } },
+          async run(input, ctx) {
+            if (ctx.threadId != null) {
+              throw new PluginCliError("Only the person can waive a missing Scenario writer, from outside an agent thread.", { code: "holdouts_person_only" });
+            }
+            const task = await getTaskByKey(input.positionals.task);
+            const factory = await factoryForTaskKey(task.key);
+            assertActive(factory);
+            const reason = input.options.reason.trim();
+            if (!reason) throw new PluginCliError("--reason cannot be empty.", { code: "holdouts_waive_reason" });
+            const now = new Date().toISOString();
+            await mutateFactory(factory.prefix, (current) => {
+              const set = current.holdouts.find((entry) => entry.taskKey === task.key);
+              if (set === undefined || set.writerStartFailed === null) {
+                throw new PluginCliError(`${task.key} has no failed Scenario writer start to waive.`, { code: "holdouts_not_failed" });
+              }
+              set.waived = { reason, at: now };
+            });
+            await comment(task.id, `**Holdout scenarios:** waived after the Scenario writer couldn't start — ${reason}.`);
+            bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
+            return { exitCode: 0, stdout: `Waived the failed Scenario writer start for ${task.key}.` };
           },
         }),
         scenarios: cliCommand({
@@ -9784,6 +10089,7 @@ ${findings}`;
           async run(input) {
             const task = await getTaskByKey(input.positionals.task);
             const factory = await factoryForTaskKey(task.key);
+            if (await held(factory.prefix)) throw new PluginCliError("Migration hold: Rafter scans are paused.", { code: "migration_hold" });
             const pr = latestPr(factory, task.key);
             if (pr === null || pr.state !== "open") {
               throw new PluginCliError(`${task.key} has no open pull request the factory is tracking.`, { code: "no_pr" });
@@ -9835,7 +10141,7 @@ ${findings}`;
             if (input.positionals.factory !== undefined) {
               const prefix=input.positionals.factory.trim().toUpperCase();
               const active=await factoryStorage.read(prefix);
-              const snapshot=active ? undefined : stagedFactory(bb.storage.database(),prefix);
+              const snapshot=active || imported ? undefined : stagedFactory(bb.storage.database(),prefix);
               if (snapshot) {
                 staged=true;
                 const validated=factorySchema.safeParse(snapshot);

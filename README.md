@@ -11,15 +11,65 @@ for the `bb factory` commands agents use.
 
 ## Install
 
-The `desvio` branch uses plugin ID `desvio` and the existing `bb factory`
+The `desvio` branch uses plugin ID `desvio-factory` and the existing `bb factory`
 command. Disable (do not uninstall) the upstream `factory` before activating
 Desvio. Only one should run at a time. The two IDs have separate plugin storage;
 reusing a Tasks tracker alone does not migrate private records or credentials.
 For rollback disable Desvio first, then enable upstream. Use a reviewed commit
 from the desvio branch for deployment; merging upstream does not deploy it.
 
-Then open **Factory** in the left navigation rail, choose **New factory**, pick
-a project and a task prefix, and start the Lead.
+A clean install starts the normal Factory CLI and page immediately: open
+**Factory** in the left navigation rail, choose **New factory**, pick a project
+and a task prefix, and start the Lead. To migrate disabled legacy storage on an
+empty install instead, opt in with **Allow one-time staging from disabled
+Factory** (`allowFactoryStage`); while that option is enabled on an empty
+database, or while staged or uncommitted migration state exists without the
+import marker, startup stays isolated to the `bb desvio-stage` CLI with no
+workers, watchers, or live RPCs until cutover finishes.
+
+### Migration recovery and deliberate limits
+
+Interrupted multi-plugin cutovers are **not** resumed automatically — even if
+source rows look unchanged. If `bb desvio-stage cutover` fails after committing
+SQLite state, or returns an ambiguous error while writing KV or the
+`desvio-live-v1` marker:
+
+- Keep the target isolated and preserve both source installations and the failed
+  target. Do not flip the marker by hand, delete staging/state tables, uninstall
+  sources, rewind the whole server, or run competing watchers.
+- Verify the persisted `desvio-live-v1` marker, database integrity, and backups
+  with the operator first. If `desvio-live-v1` is already durably `true`, the
+  install is live — stop the migration procedure.
+- If the target is unmarked after a commit (or if an earlier build may have
+  partially copied KV before SQL commit), do not reuse that target. Restore a
+  verified empty **target-only** pre-stage backup covering plugin database, KV,
+  and settings/credentials, or provision a separate clean isolated target
+  through an approved recovery process while keeping current source data intact.
+  Then re-stage from the authoritative sources, rehearse, and compare before a
+  separately authorized cutover. If no safe restore or source of truth exists,
+  stop and escalate.
+- This applies only to the one-time `desvio-stage` multi-plugin migration; the
+  ordinary single-plugin KV upgrade recovery described in [Storage and recovery](#storage-and-recovery)
+  below is unchanged.
+
+Deliberate limits of the one-time migration:
+
+- Run cutover only in a maintenance window with no writers to either source or
+  the isolated target throughout the invocation. Independent SQLite databases
+  and KV cannot provide a single cross-store atomic snapshot, and the final
+  both-disabled check cannot detect a transient enable/write/disable during a
+  single run; concurrent live migration is not supported.
+- Rehearsal and cutover re-read `factory` in an isolated child process and
+  require full multiset equality against `desvio_stage` across the reader's
+  persisted projections (all ten factory tables plus `plugin_kv`, non-secret
+  `plugin_settings`, and `plugin_schedules`). Secret files remain governed by
+  existing staging checks and must stay frozen from staging onward; no new
+  credential comparisons or exports are performed.
+- Earlier unmarked targets where an older build may have partially written KV
+  before SQL commit cannot be identified reliably from SQLite alone; require a
+  known-clean starting target for those builds, or raise in-place recovery
+  separately before attempting it (no exception is needed for an already-marked
+  live install).
 
 ## Quota routing and sharding (fork)
 
@@ -39,14 +89,52 @@ Providers can incur charges; this is not a spending limit.
   5% left respectively and cap usage pace at 1.2×, 1.05× or 1.5× for explicitly
   labeled 5-hour and weekly windows. The elapsed fraction has a 10% minimum.
   If all candidates are ruled out, assignment stops instead of bypassing the pool.
-- **Provider chains by role** takes JSON, e.g.
-  `{"build":["codex","claude-code"],"review1":["claude-code"]}`.
+- **Provider chains by role** takes JSON mapping role names to ordered lists of
+  1–8 entries. Each entry is either a provider ID string (as before) or an
+  object with `provider`, `model`, optional `reasoningLevel`, and optional
+  `quotaSource` (the provider ID whose quota reading applies, such as
+  `acp-opencode` for OpenCode Go models run through `pi`). The same provider may
+  appear more than once with different models:
+
+  ```json
+  {
+    "designreview": [
+      {
+        "provider": "pi",
+        "model": "omniroute/opencode-go/glm-5.3",
+        "reasoningLevel": "medium",
+        "quotaSource": "acp-opencode"
+      },
+      {
+        "provider": "pi",
+        "model": "omniroute/opencode-go/deepseek-v4.1-flash",
+        "quotaSource": "acp-opencode"
+      },
+      "claude-code"
+    ]
+  }
+  ```
+
   Defaults are Claude Code → Codex → acp-cursor for lead, plan, review1 and
   review2; Codex → Claude Code → acp-cursor for build and qa. Other regular
-  assignments use the roster unless overridden. Use disjoint lists if different
-  providers are required for implementation and review. A provider change uses
-  the destination's default model and reasoning. Auxiliary design review,
-  scenario writing and comparison have separate dispatch paths, not chains.
+  assignments use the roster unless overridden. Design reviewers
+  (`designreview`), the Scenario writer (`scenarios`) and the trial comparison
+  (`comparison`) use their role's list when set; with no list, they keep their
+  existing default behavior. A string entry that changes providers uses the
+  destination's default model and reasoning; an object entry runs the named
+  model and reasoning level (or skips that entry with a warning if the machine
+  does not offer that model, never replacing it with the provider's default).
+  When routing is active, Reviewer 1 never starts on any provider that built
+  the PR and fails clearly if its list leaves no other choice. An invalid list
+  is logged as a warning and falls back to defaults for that role without
+  stopping other roles. A `providerChains` entry overrides the model and
+  reasoning level set in **Agents**, including for Security. Note that `pi` and
+  `acp-opencode` may not accept the default `auto` permission mode; choose a
+  permission mode each configured provider supports. If a `scenarios` list has
+  no eligible entry when holdouts are on, the failed start is recorded so QA
+  can't pass until a writer runs or the person runs
+  `bb factory holdouts-waive <TASK> --reason "<why>"`. Every start logs the
+  role, provider, model and reason.
 - **Fresh worktree machine IDs** takes comma-separated BB host IDs. Only
   connected, active hosts with a source for this project are eligible. Configure
   the checkouts first. Blank keeps the default machine. Each new Builder,
@@ -58,8 +146,11 @@ Providers can incur charges; this is not a spending limit.
 
 Keep BB Provider Retry enabled with its `decision.get` RPC. A structured blocked
 subscription window can move a Lead, Builder, Planner, QA, Designer, Security
-or Reviewer 1/2 to a fresh thread on the same environment. Each provider is
-tried at most once per chain. The replacement reads the previous thread and
+or Reviewer 1/2 to a fresh thread on the same environment. Each failed
+`(provider, model)` entry and its spent quota source are skipped so another
+entry on the same provider with a different quota source can still run; older
+records with `triedProviders` remain honored (and Reviewer 1 still excludes
+every provider that built the PR). The replacement reads the previous thread and
 checks actual progress; this is not a transfer of provider session state.
 Existing child threads keep their original parent. Generic 429s, credit limits
 and authentication failures alone do not trigger handoff.
@@ -73,7 +164,7 @@ for an unregistered successor. The routing log shows provider and host choices.
 
 ## Settings
 
-Settings → Plugins → Factory, or `bb plugin config desvio`:
+Settings → Plugins → Factory, or `bb plugin config desvio-factory`:
 
 - **Agents**: one line per agent (Lead, Planner, Explorer, Builder, QA, Designer,
   Reviewer 1, Reviewer 2, Security, Design reviewer, Scenario writer, Shadow security,
@@ -330,7 +421,10 @@ Holdouts are on for new factories. Existing factories turn them on with
 is from your own terminal only. The Scenario writer seat in Agents defaults to QA's
 provider, Codex; if its provider isn't available, the writer runs on QA's and the task
 says so. If a writer fails, the task isn't blocked: the Lead hears, and QA can still
-pass without scenarios.
+pass without scenarios — except when quota routing is on and a `scenarios` list
+is set in **Provider chains by role**, in which case the failed start is
+recorded so QA can't pass until a writer runs or the person runs
+`bb factory holdouts-waive <TASK> --reason "<why>"`.
 
 How they're kept from agents:
 

@@ -91,8 +91,15 @@ async function fixture(t, fallback = false, initial = {}, overrides = {}) {
   };
   if (Buffer.byteLength(JSON.stringify(factory)) > 262144) await createFactoryStorage(bb.storage, value => value).write(factory);
   else await bb.storage.kv.set('factory:TEST', factory);
+  const logs = [];
+  if (bb.log) {
+    const origInfo = bb.log.info?.bind(bb.log);
+    const origWarn = bb.log.warn?.bind(bb.log);
+    bb.log.info = (...a) => { logs.push(`INFO: ${a.join(' ')}`); origInfo?.(...a); };
+    bb.log.warn = (...a) => { logs.push(`WARN: ${a.join(' ')}`); origWarn?.(...a); };
+  }
   await plugin(bb);
-  return { bb, harness, spawns, failureEffects, comments, messages };
+  return { bb, harness, spawns, failureEffects, comments, messages, logs };
 }
 
 test('failure handler leaves later BB retries alone without blocking the task', async t => {
@@ -4927,8 +4934,10 @@ async function designFixture(t, initial = {}, overrides = {}) {
     tasksRpc: async ({ method, input }) => { if (method === 'createComment') posted.push(input.body); return overrides.tasksRpc?.({ method, input }); },
     environments: overrides.environments,
     hostRpc: overrides.hostRpc,
-    projectPath: overrides.projectPath,
     providers: overrides.providers,
+    settings: overrides.settings,
+    routingSdk: overrides.routingSdk,
+    projectPath: overrides.projectPath,
   });
   const read = async () => createFactoryStorage(result.bb.storage, value => value).read('TEST');
   const say = (threadId, text) => sent.filter(message => message.threadId === threadId).map(message => message.input[0].text).filter(body => text === undefined || text.test(body));
@@ -8527,6 +8536,682 @@ test('routing never lets supervisor retry a quota handoff without an error class
   assert.deepEqual(failureEffects,[]);
 });
 
+test('SF-25 criterion 1: provider chains accept string and object entries, including repeated providers', async () => {
+  const { parseProviderChains, chainFor } = await import('./routing.ts');
+  const json = JSON.stringify({
+    build: [
+      { provider: 'pi', model: 'omniroute/opencode-go/glm-5.3', reasoningLevel: 'high', quotaSource: 'acp-opencode' },
+      { provider: 'pi', model: 'omniroute/opencode-go/deepseek-v4.1-flash' },
+      'codex',
+      'codex',
+    ],
+  });
+  const parsed = parseProviderChains(json);
+  assert.deepEqual(parsed.warnings, []);
+  assert.deepEqual(chainFor('build', json, 'claude-code'), [
+    { provider: 'pi', model: 'omniroute/opencode-go/glm-5.3', reasoningLevel: 'high', quotaSource: 'acp-opencode' },
+    { provider: 'pi', model: 'omniroute/opencode-go/deepseek-v4.1-flash' },
+    { provider: 'codex' },
+  ]);
+  assert.deepEqual(chainFor('qa', '["invalid"]', 'codex'), [
+    { provider: 'codex' },
+    { provider: 'claude-code' },
+    { provider: 'acp-cursor' },
+  ]);
+});
+
+test('SF-25 criterion 2: design reviewers, scenario writer and trial comparison use their role list, or behave as today with no list', async t => {
+  const modelCatalog = {
+    'acp-opencode': [{ id: 'opencode-go/glm-5.3', model: 'opencode-go/glm-5.3', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }],
+  };
+  const providers = ['codex', 'claude-code', 'acp-opencode'].map(providerId => ({ providerId, status: 'ready' }));
+  const routedOpts = {
+    settings: {
+      quotaPolicy: 'most_quota',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        designreview: [{ provider: 'acp-opencode', model: 'opencode-go/glm-5.3', reasoningLevel: 'low' }],
+        scenarios: [{ provider: 'acp-opencode', model: 'opencode-go/glm-5.3', reasoningLevel: 'medium' }],
+        comparison: [{ provider: 'acp-opencode', model: 'opencode-go/glm-5.3', reasoningLevel: 'high' }],
+      }),
+    },
+    providers: {
+      list: async () => providers.map(p => ({ id: p.providerId, available: true })),
+      models: async ({ providerId }) => ({ models: modelCatalog[providerId] ?? [] }),
+    },
+    routingSdk: {
+      environments: { get: async () => ({ hostId: 'host_test' }) },
+      hosts: { list: async () => [{ id: 'host_test', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({ providers }),
+        usageLimits: async () => ({ 'acp-opencode': { status: 'ok', windows: [{ label: '5 hour', usedPercent: 10, resetsAt: null }] } }),
+      },
+    },
+  };
+  // Design reviewer uses its list.
+  const dr = await designFixture(t, {}, routedOpts);
+  assert.equal((await dr.markReady()).exitCode, 0);
+  assert.equal(dr.spawns.length, 3);
+  for (const s of dr.spawns) {
+    assert.equal(s.providerId, 'acp-opencode');
+    assert.equal(s.model, 'opencode-go/glm-5.3');
+    assert.equal(s.reasoningLevel, 'low');
+  }
+
+  // Design reviewer with no list keeps today's fallback to Planner's provider when unavailable.
+  const drDefault = await designFixture(t, {}, {
+    settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: '{}' },
+    providers: { list: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: false }] },
+    routingSdk: routedOpts.routingSdk,
+  });
+  assert.equal((await drDefault.markReady()).exitCode, 0);
+  assert.equal(drDefault.spawns[0].providerId, 'claude-code');
+  assert.match(drDefault.posted.join('\n'), /run on the Planner's \(claude-code\)/);
+
+  // Scenario writer uses its list.
+  const sc = await fixture(t, false, { holdoutsEnabled: true, agents: [leadAgent, plannerAgent], holdouts: [] }, routedOpts);
+  await sc.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  const writerSpawn = sc.spawns.find(s => s.pluginMetadata?.role === 'scenarios');
+  assert.ok(writerSpawn, 'scenario writer should have started');
+  assert.equal(writerSpawn.providerId, 'acp-opencode');
+  assert.equal(writerSpawn.model, 'opencode-go/glm-5.3');
+  assert.equal(writerSpawn.reasoningLevel, 'medium');
+
+  // Trial comparison uses its list.
+  const tr = await fixture(t, false, {}, {
+    ...routedOpts,
+    threads: {
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder' }),
+      list: async () => [],
+      output: async () => 'APPROVE',
+    },
+  });
+  const trialStorage = createFactoryStorage(tr.bb.storage, value => value);
+  await trialStorage.writeTrial({
+    runs: [{ prefix: 'TEST', pr: 1, url: 'https://github.com/owner/repo/pull/1', taskKey: 'TEST-1', securityThreadId: 'thr_sec', shadowThreadId: 'thr_sh', shadowModel: 'm', startedAt: '' }],
+    comparisonThreadId: null,
+    comparedRuns: 0,
+  });
+  const compared = await tr.harness.behavior.runCli(['shadow', 'compare', '--now']);
+  assert.equal(compared.exitCode, 0, JSON.stringify(compared));
+  assert.equal(tr.spawns.length, 1);
+  assert.equal(tr.spawns[0].providerId, 'acp-opencode');
+  assert.equal(tr.spawns[0].model, 'opencode-go/glm-5.3');
+  assert.equal(tr.spawns[0].reasoningLevel, 'high');
+});
+
+test('SF-25 criterion 5: reviewer 1 never starts on the builder provider and refuses when no other choice remains', async t => {
+  // Builder in default fixture is on codex.
+  const both = await fixture(t, false, { prs: [trackedPr] }, routed({
+    settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: JSON.stringify({ review1: ['codex', 'claude-code'] }) },
+    usage: () => ({
+      codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 5, resetsAt: null }] },
+      'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 60, resetsAt: null }] },
+    }),
+  }));
+  const ok = await both.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'review1', '--pr', '1']);
+  assert.equal(ok.exitCode, 0, JSON.stringify(ok));
+  assert.equal(both.spawns[0].providerId, 'claude-code');
+
+  const onlyBuilder = await fixture(t, false, { prs: [trackedPr] }, routed({
+    settings: { quotaPolicy: 'exhausted', machinePool: '', providerChains: JSON.stringify({ review1: ['codex'] }) },
+  }));
+  const refused = await onlyBuilder.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'review1', '--pr', '1']);
+  assert.notEqual(refused.exitCode, 0);
+  assert.match(refused.stderr + refused.stdout, /codex.*no other choice|cannot start on codex/i);
+  assert.equal(onlyBuilder.spawns.length, 0);
+});
+
+test('SF-25 criterion 6: handoff succeeds even when the failed provider was removed from the role list', async t => {
+  const sendAt = Date.now() + 3600000;
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const providers = ['codex', 'claude-code', 'pi'].map(providerId => ({ providerId, status: 'ready' }));
+  const { harness, spawns } = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ build: [{ provider: 'pi', model: 'omniroute/opencode-go/glm-5.3', reasoningLevel: 'high', quotaSource: 'acp-opencode' }] }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi' ? [{ id: 'omniroute/opencode-go/glm-5.3', model: 'omniroute/opencode-go/glm-5.3', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] : [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({}) },
+      },
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' }),
+        events: { list: async () => [{ data: { requestId: 'req' } }] },
+        queuedMessages: { list: async () => queue, delete: async () => { queue.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_builder', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'codex', windows: [] } });
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].providerId, 'pi');
+  assert.equal(spawns[0].model, 'omniroute/opencode-go/glm-5.3');
+  assert.equal(spawns[0].reasoningLevel, 'high');
+});
+
+test('SF-25 criterion 3: most_quota compares entries by tightest active window of quotaSource including 5-hour', async t => {
+  const now = Date.now();
+  const win = (label, usedPercent, hours) => ({ label, usedPercent, resetsAt: new Date(now + hours * 3600000).toISOString() });
+  const providers = ['pi', 'codex', 'acp-opencode'].map(providerId => ({ providerId, status: 'ready' }));
+  const { harness, spawns } = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'most_quota',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        build: [
+          { provider: 'pi', model: 'omniroute/opencode-go/glm-5.3', quotaSource: 'acp-opencode' },
+          { provider: 'pi', model: 'omniroute/untracked-model' },
+          'codex',
+        ],
+      }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi' ? [
+            { id: 'omniroute/opencode-go/glm-5.3', model: 'omniroute/opencode-go/glm-5.3', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+            { id: 'omniroute/untracked-model', model: 'omniroute/untracked-model', isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+          ] : [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'host_test' }) },
+        hosts: { list: async () => [{ id: 'host_test', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers }),
+          usageLimits: async () => ({
+            // 5-hour window is tightest (85% used => 15% left)
+            'acp-opencode': { status: 'ok', windows: [win('5 hour', 85, 2), win('Weekly', 20, 72)] },
+            codex: { status: 'ok', windows: [win('Weekly', 50, 72)] },
+          }),
+        },
+      },
+    },
+  }));
+  await assignBuild(harness);
+  // codex has 50% left > acp-opencode's 15% left (5h) > pi without quotaSource (-1).
+  assert.equal(spawns[0].providerId, 'codex');
+
+  // When acp-opencode's 5-hour window has more headroom than codex, pi+glm-5.3 wins via quotaSource.
+  const fx2 = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'most_quota',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        build: [
+          { provider: 'pi', model: 'omniroute/untracked-model' },
+          { provider: 'pi', model: 'omniroute/opencode-go/glm-5.3', quotaSource: 'acp-opencode' },
+          'codex',
+        ],
+      }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi' ? [
+            { id: 'omniroute/opencode-go/glm-5.3', model: 'omniroute/opencode-go/glm-5.3', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+            { id: 'omniroute/untracked-model', model: 'omniroute/untracked-model', isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+          ] : [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'host_test' }) },
+        hosts: { list: async () => [{ id: 'host_test', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers }),
+          usageLimits: async () => ({
+            'acp-opencode': { status: 'ok', windows: [win('5 hour', 10, 2), win('Weekly', 20, 72)] },
+            codex: { status: 'ok', windows: [win('Weekly', 50, 72)] },
+          }),
+        },
+      },
+    },
+  }));
+  await assignBuild(fx2.harness);
+  assert.equal(fx2.spawns[0].providerId, 'pi');
+  assert.equal(fx2.spawns[0].model, 'omniroute/opencode-go/glm-5.3');
+  assert.equal(fx2.spawns[0].reasoningLevel, 'medium');
+});
+
+test('SF-25 criterion 4: unoffered model is skipped with a warning and never replaced by default', async t => {
+  const providers = ['pi', 'codex'].map(providerId => ({ providerId, status: 'ready' }));
+  const seenHosts = [];
+  const { harness, spawns } = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        build: [
+          { provider: 'pi', model: 'omniroute/missing-model' },
+          { provider: 'pi', model: 'omniroute/offered-model', reasoningLevel: 'high' },
+        ],
+      }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId, hostId }) => {
+          seenHosts.push({ providerId, hostId });
+          return {
+            models: providerId === 'pi' ? [
+              { id: 'default-model', model: 'default-model', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+              { id: 'omniroute/offered-model', model: 'omniroute/offered-model', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+            ] : [],
+          };
+        },
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'a' }) },
+        hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({}) },
+      },
+    },
+  }));
+  await assignBuild(harness);
+  assert.deepEqual(seenHosts, [{ providerId: 'pi', hostId: 'a' }]);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].providerId, 'pi');
+  assert.equal(spawns[0].model, 'omniroute/offered-model');
+  assert.equal(spawns[0].reasoningLevel, 'high');
+
+  // If the only entry names an unoffered model, refuse instead of using the default.
+  const onlyMissing = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ build: [{ provider: 'pi', model: 'omniroute/missing-model' }] }),
+    },
+    extra: {
+      providers: {
+        models: async () => ({
+          models: [{ id: 'default-model', model: 'default-model', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'host_test' }) },
+        hosts: { list: async () => [{ id: 'host_test', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({}) },
+      },
+    },
+  }));
+  await assert.rejects(assignBuild(onlyMissing.harness), /No eligible/);
+  assert.equal(onlyMissing.spawns.length, 0);
+});
+
+test('SF-25 criterion 5 handoff: reviewer 1 never hands off onto the builder provider', async t => {
+  const sendAt = Date.now() + 3600000;
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const { harness, spawns } = await fixture(t, false, {
+    agents: [
+      leadAgent,
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_r1', role: 'review1', taskKey: 'TEST-1', providerId: 'claude-code', createdAt: '', pr: 1 },
+    ],
+    prs: [{ ...trackedPr, reviews: [{ role: 'review1', threadId: 'thr_r1', sha: 'abc', verdict: 'pending', at: '' }], headSha: 'abc' }],
+  }, routed({
+    settings: { quotaPolicy: 'exhausted', machinePool: '', providerChains: JSON.stringify({ review1: ['codex'] }) },
+    extra: {
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async ({ threadId }) => threadId === 'thr_builder'
+          ? makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' })
+          : makeThreadResponse({ id: 'thr_r1', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'claude-code' }),
+        events: { list: async () => [{ data: { requestId: 'req' } }] },
+        queuedMessages: { list: async () => queue, delete: async () => { queue.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_r1', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'claude-code', windows: [] } });
+  assert.equal(spawns.length, 0);
+});
+
+test('SF-25 criterion 7: bad provider lists are reported clearly and never stop other roles', async () => {
+  const { parseProviderChains, chainFor } = await import('./routing.ts');
+  for (const [label, json] of [
+    ['malformed JSON', '{not json'],
+    ['non-object JSON', '["codex"]'],
+    ['unknown role', JSON.stringify({ nonexistent: ['codex'], qa: ['claude-code'] })],
+    ['empty list', JSON.stringify({ build: [], qa: ['claude-code'] })],
+    ['object missing model', JSON.stringify({ build: [{ provider: 'pi' }], qa: ['claude-code'] })],
+    ['unknown object field', JSON.stringify({ build: [{ provider: 'pi', model: 'm', extra: 1 }], qa: ['claude-code'] })],
+  ]) {
+    const parsed = parseProviderChains(json);
+    assert.ok(parsed.warnings.length > 0, `${label} should warn`);
+    if (json.includes('"qa"')) {
+      assert.deepEqual(chainFor('qa', json, 'codex'), [{ provider: 'claude-code' }], `${label} should keep valid qa list`);
+    }
+  }
+});
+
+test('SF-25 criterion 8: quotaPolicy off keeps default behavior including review1 and logs starts', async t => {
+  const { harness, spawns, logs } = await fixture(t, false, { prs: [trackedPr] }, routed({
+    settings: { quotaPolicy: 'off', machinePool: '', providerChains: '{bad json' },
+  }));
+  const assigned = await harness.behavior.runCli(['assign', 'TEST-1', '--role', 'review1', '--pr', '1']);
+  assert.equal(assigned.exitCode, 0, JSON.stringify(assigned));
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].providerId, 'codex');
+  assert.ok(logs.some(line => /review1/.test(line) && /codex/.test(line) && /quotaPolicy=off/.test(line)), `expected start log in: ${logs.join('\n')}`);
+});
+
+test('SF-25 round 2 finding 1: handoff reaches another entry on the same provider and skips spent quotaSource while honoring legacy triedProviders', async t => {
+  const sendAt = Date.now() + 3600000;
+  const makeModel = id => ({ id, model: id, isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] });
+  const ok = usedPercent => ({ status: 'ok', windows: [{ label: 'Weekly', usedPercent, resetsAt: null }] });
+  const providers = ['pi', 'codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' }));
+  const chain = [
+    { provider: 'pi', model: 'go/glm', quotaSource: 'acp-opencode' },
+    { provider: 'pi', model: 'go/deepseek', quotaSource: 'acp-opencode' },
+    { provider: 'pi', model: 'other/x', quotaSource: 'codex' },
+  ];
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const r = await fixture(t, false, {
+    agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'pi', model: 'go/glm', quotaSource: 'acp-opencode', createdAt: '', pr: null }],
+  }, routed({
+    settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: JSON.stringify({ build: chain }) },
+    extra: {
+      providers: { models: async ({ providerId }) => ({ models: providerId === 'pi' ? [makeModel('go/glm'), makeModel('go/deepseek'), makeModel('other/x')] : [] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({ codex: ok(10) }) },
+      },
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'pi' }),
+        events: { list: async () => [{ data: { requestId: 'req' } }] },
+        queuedMessages: { list: async () => queue, delete: async () => { queue.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await r.harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_builder', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'pi', windows: [] } });
+  assert.deepEqual(r.spawns.map(s => [s.providerId, s.model]), [['pi', 'other/x']]);
+
+  // Legacy agent record with triedProviders=['pi'] still skips pi even on another quota source.
+  const queue2 = [{ id: 'retry2', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req2' } }];
+  const legacy = await fixture(t, false, {
+    agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', triedProviders: ['pi'], createdAt: '', pr: null }],
+  }, routed({
+    settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: JSON.stringify({ build: [chain[2], 'claude-code'] }) },
+    extra: {
+      providers: { models: async ({ providerId }) => ({ models: providerId === 'pi' ? [makeModel('other/x')] : [] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({ codex: ok(10) }) },
+      },
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req2', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' }),
+        events: { list: async () => [{ data: { requestId: 'req2' } }] },
+        queuedMessages: { list: async () => queue2, delete: async () => { queue2.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await legacy.harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_builder', requestId: 'req2', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'codex', windows: [] } });
+  assert.deepEqual(legacy.spawns.map(s => s.providerId), ['claude-code']);
+});
+
+test('SF-25 round 2 finding 2: reviewer 1 excludes every builder provider on the task in both assign and handoff', async t => {
+  const b = (threadId, providerId) => ({ threadId, role: 'build', taskKey: 'TEST-1', providerId, createdAt: '', pr: null });
+  const makeModel = id => ({ id, model: id, isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] });
+  const ok = usedPercent => ({ status: 'ok', windows: [{ label: 'Weekly', usedPercent, resetsAt: null }] });
+  const providers = ['codex', 'claude-code', 'pi'].map(providerId => ({ providerId, status: 'ready' }));
+
+  const assigned = await fixture(t, false, {
+    agents: [leadAgent, b('thr_b1', 'codex'), { ...b('thr_b2', 'claude-code'), triedProviders: ['codex'] }],
+    prs: [trackedPr],
+  }, routed({
+    settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: JSON.stringify({ review1: ['claude-code', 'codex', { provider: 'pi', model: 'm1' }] }) },
+    extra: {
+      providers: { models: async ({ providerId }) => ({ models: providerId === 'pi' ? [makeModel('m1')] : [] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({ codex: ok(10) }) },
+      },
+      threads: { get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder', environmentHostId: 'b' }) },
+    },
+  }));
+  const res = await assigned.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'review1', '--pr', '1']);
+  assert.equal(res.exitCode, 0, JSON.stringify(res));
+  assert.equal(assigned.spawns[0].providerId, 'pi');
+
+  // Handoff refuses when only earlier builder providers remain.
+  const sendAt = Date.now() + 3600000;
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const ho = await fixture(t, false, {
+    agents: [
+      leadAgent,
+      b('thr_b1', 'codex'),
+      b('thr_b2', 'claude-code'),
+      { threadId: 'thr_r1', role: 'review1', taskKey: 'TEST-1', providerId: 'pi', createdAt: '', pr: 1 },
+    ],
+    prs: [{ ...trackedPr, reviews: [{ role: 'review1', threadId: 'thr_r1', sha: 'abc123', verdict: 'pending', at: '' }] }],
+  }, routed({
+    settings: { quotaPolicy: 'exhausted', machinePool: '', providerChains: JSON.stringify({ review1: ['codex', 'claude-code'] }) },
+    extra: {
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async ({ threadId }) => threadId === 'thr_r1'
+          ? makeThreadResponse({ id: 'thr_r1', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'pi' })
+          : makeThreadResponse({ id: threadId, environmentId: 'env_builder', environmentHostId: 'b' }),
+        events: { list: async () => [{ data: { requestId: 'req' } }] },
+        queuedMessages: { list: async () => queue, delete: async () => { queue.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await ho.harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_r1', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'pi', windows: [] } });
+  assert.equal(ho.spawns.length, 0);
+});
+
+test('SF-25 round 2 finding 3: unreadable separate quotaSource ranks last with a warning instead of dropping ready provider', async t => {
+  const makeModel = id => ({ id, model: id, isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] });
+  const providers = ['pi', 'codex', 'acp-opencode'].map(providerId => ({ providerId, status: 'ready' }));
+  for (const status of ['unauthenticated', 'not_installed', 'expired', 'error', 'missing']) {
+    const r = await fixture(t, false, {}, routed({
+      settings: {
+        quotaPolicy: 'most_quota',
+        machinePool: '',
+        providerChains: JSON.stringify({ build: [{ provider: 'pi', model: 'go/glm', quotaSource: 'acp-opencode' }] }),
+      },
+      extra: {
+        providers: { models: async ({ providerId }) => ({ models: providerId === 'pi' ? [makeModel('go/glm')] : [] }) },
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'b' }) },
+          hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+          system: {
+            providerStates: async () => ({ providers }),
+            usageLimits: async () => status === 'missing' ? {} : ({ 'acp-opencode': { status } }),
+          },
+        },
+      },
+    }));
+    await assignBuild(r.harness);
+    assert.equal(r.spawns.length, 1, `status=${status} should not drop ready pi`);
+    assert.equal(r.spawns[0].model, 'go/glm');
+    assert.ok(r.logs.some(line => /WARN:/.test(line) && /acp-opencode/.test(line)), `status=${status} should warn: ${r.logs.join('\n')}`);
+  }
+});
+
+test('SF-25 round 2 finding 4: failed scenario writer start blocks QA pass once, notifies task and Lead once, and allows person waive', async t => {
+  const comments = [];
+  const leadMessages = [];
+  const providers = ['codex', 'claude-code', 'pi'].map(providerId => ({ providerId, status: 'ready' }));
+  const r = await fixture(t, false, {
+    holdoutsEnabled: true,
+    agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+    holdouts: [],
+    prs: [{ ...trackedPr, headSha: 'abc1234' }],
+  }, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ scenarios: [{ provider: 'pi', model: 'does-not-exist' }], qa: ['claude-code'] }),
+    },
+    extra: {
+      providers: { models: async () => ({ models: [] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({}) },
+      },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'createComment') {
+          comments.push(input.body);
+          return { comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
+        }
+        return undefined;
+      },
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentHostId: 'b' }),
+        send: async args => { leadMessages.push(args); return {}; },
+      },
+    },
+  }));
+  // Assign QA twice; writer fails twice, but comment and Lead message happen once.
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  const qaThread = r.spawns.filter(s => s.pluginMetadata?.role === 'qa').at(-1);
+  assert.ok(qaThread);
+  assert.equal(comments.filter(c => /Scenario writer couldn't start/.test(c)).length, 1);
+  assert.equal(leadMessages.length, 1);
+  assert.match(leadMessages[0].input[0].text, /Scenario writer couldn't start/);
+
+  // QA pass is refused while failed start is unwaived.
+  const qaId = `thr_spawned_${r.spawns.indexOf(qaThread) + 1}`;
+  const blocked = await r.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', 'abc1234'], { threadId: qaId });
+  assert.notEqual(blocked.exitCode, 0);
+  assert.match(blocked.stderr, /holdouts-waive|Scenario writer could not start/);
+
+  // An agent thread cannot waive.
+  const agentWaive = await r.harness.behavior.runCli(['holdouts-waive', 'TEST-1', '--reason', 'trying'], { threadId: 'thr_lead' });
+  assert.notEqual(agentWaive.exitCode, 0);
+
+  // The person waives it, then QA pass succeeds.
+  const waived = await r.harness.behavior.runCli(['holdouts-waive', 'TEST-1', '--reason', 'quota outage']);
+  assert.equal(waived.exitCode, 0, JSON.stringify(waived));
+  const passed = await r.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', 'abc1234'], { threadId: qaId });
+  assert.equal(passed.exitCode, 0, JSON.stringify(passed));
+});
+
+test('SF-25 round 2 notes: canonical modelEntry.id, missing-model field error, and valid role starts alongside bad role list', async t => {
+  const { parseProviderChains } = await import('./routing.ts');
+  const parsed = parseProviderChains(JSON.stringify({ build: [{ provider: 'pi' }] }));
+  assert.match(parsed.warnings[0], /model/);
+
+  const providers = ['codex', 'claude-code', 'pi'].map(providerId => ({ providerId, status: 'ready' }));
+  const r = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        build: [],
+        qa: [{ provider: 'pi', model: 'alias-name' }],
+      }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi' ? [{ id: 'canonical-id', model: 'alias-name', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] : [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({}) },
+      },
+    },
+  }));
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  assert.equal(r.spawns[0].providerId, 'pi');
+  assert.equal(r.spawns[0].model, 'canonical-id');
+  assert.equal(r.spawns[0].reasoningLevel, 'high');
+});
+
+test('SF-25 round 3: failed writer start only blocks QA with routing on and a scenarios list, and never when only the comment fails', async t => {
+  const provs = ['codex', 'claude-code', 'pi'].map(providerId => ({ providerId, status: 'ready' }));
+  for (const [name, settings] of [
+    ['quotaPolicy off', { quotaPolicy: 'off', machinePool: '', providerChains: '{}' }],
+    ['routing on, no scenarios list', { quotaPolicy: 'most_quota', machinePool: '', providerChains: '{}' }],
+  ]) {
+    const spawned = [];
+    const r = await fixture(t, false, {
+      holdoutsEnabled: true,
+      holdouts: [],
+      agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      prs: [{ ...trackedPr, headSha: 'abc1234' }],
+    }, routed({
+      settings,
+      extra: {
+        providers: { list: async () => provs.map(p => ({ id: p.providerId, available: true })), models: async () => ({ models: [] }) },
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'b' }) },
+          hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+          system: { providerStates: async () => ({ providers: provs }), usageLimits: async () => ({}) },
+        },
+        threads: {
+          get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentHostId: 'b' }),
+          spawn: async a => {
+            if (a.pluginMetadata?.role === 'scenarios') throw new Error('host briefly offline');
+            spawned.push(a);
+            return makeThreadResponse({ id: 'thr_q' + spawned.length });
+          },
+        },
+      },
+    }));
+    await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+    const res = await r.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', 'abc1234'], { threadId: 'thr_q' + spawned.length });
+    assert.equal(res.exitCode, 0, `${name}: ${res.stderr}`);
+  }
+
+  // Writer starts with a scenarios list, but posting its task comment fails: must not record writerStartFailed.
+  const commentFail = await fixture(t, false, {
+    holdoutsEnabled: true,
+    holdouts: [],
+    agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+    prs: [{ ...trackedPr, headSha: 'abc1234' }],
+  }, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ scenarios: [{ provider: 'pi', model: 'm1' }], qa: ['claude-code'] }),
+    },
+    extra: {
+      providers: {
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi' ? [{ id: 'm1', model: 'm1', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }] : [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers: provs }), usageLimits: async () => ({}) },
+      },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'createComment' && /Scenario writer is writing/.test(input.body)) throw new Error('comment API down');
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadId === 'thr_spawned_2' ? 'active' : 'idle', environmentId: 'env_builder', environmentHostId: 'b' }),
+      },
+    },
+  }));
+  await commentFail.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  const stored = await createFactoryStorage(commentFail.bb.storage, value => value).read('TEST');
+  const set = stored.holdouts.find(entry => entry.taskKey === 'TEST-1');
+  assert.ok(set, 'holdout set should exist');
+  assert.equal(set.writerStartFailed, null);
+});
+
 test('Desvio owns its own plugin ID and can recover its own agents', async t => {
   const manifest = JSON.parse((await import('node:fs')).readFileSync(new URL('./package.json', import.meta.url),'utf8'));
   assert.equal(manifest.name, 'bb-plugin-desvio-factory');
@@ -8566,12 +9251,27 @@ test('staged factories remain read-only and absent from active worker paths', as
 });
 
 test('isolated Desvio staging build registers only its non-dispatch CLI',async t=>{
-  const {bb,harness}=createFakePluginHost({pluginId:"desvio-factory"});
-  t.after(()=>harness.lifecycle.dispose());
-  await plugin(bb);
-  assert.equal((await harness.behavior.runCli(["report"])).stdout,"{}");
-  assert.equal((await harness.behavior.runCli(["stage-legacy"])).exitCode,1);
-  assert.equal(await bb.storage.kv.get("agents-migrated"),undefined);
+  // Opt-in staging on an empty install isolates startup to desvio-stage.
+  const optIn=createFakePluginHost({pluginId:"desvio-factory",settings:{allowFactoryStage:true}});
+  t.after(()=>optIn.harness.lifecycle.dispose());
+  await plugin(optIn.bb);
+  assert.equal((await optIn.harness.behavior.runCli(["report"])).stdout,"{}");
+  assert.equal((await optIn.harness.behavior.runCli(["list"])).exitCode,1);
+  assert.equal(await optIn.bb.storage.kv.get("agents-migrated"),undefined);
+  // Person-only guard refuses agent threads even when staging is enabled.
+  for(const cmd of ["rehearse","cutover","stage-legacy"]){
+    const denied=await optIn.harness.behavior.runCli([cmd],{threadId:"thr_agent"});
+    assert.notEqual(denied.exitCode,0);
+    assert.match(denied.stderr,/Only the person/);
+  }
+  // Existing staged data keeps startup isolated even if allowFactoryStage is off.
+  const staged=createFakePluginHost({pluginId:"desvio-factory"});
+  t.after(()=>staged.harness.lifecycle.dispose());
+  staged.bb.storage.database().exec("CREATE TABLE desvio_stage(kind TEXT NOT NULL, ordinal INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,ordinal))");
+  await plugin(staged.bb);
+  assert.equal((await staged.harness.behavior.runCli(["report"])).stdout,"{}");
+  assert.equal((await staged.harness.behavior.runCli(["stage-legacy"])).exitCode,1);
+  assert.equal(await staged.bb.storage.kv.get("agents-migrated"),undefined);
 });
 
 test('historical pending review under a final verdict cannot trigger a quota handoff',async t=>{
@@ -8599,4 +9299,345 @@ test('migration hold allows only existing requested changes reviewers on one exa
   assert.equal(messages.length,2);
   assert.equal((await stored()).reviews.filter(r=>r.sha===SHA_B).length,2);
   assert.notEqual((await harness.behavior.runCli(['merge','TEST-1'])).exitCode,0);
+});
+
+test('clean desvio-factory install registers factory CLI and RPCs without migration marker', async t => {
+  const { bb, harness } = createFakePluginHost({ pluginId: 'desvio-factory' });
+  t.after(() => harness.lifecycle.dispose());
+  await bb.storage.kv.set('agents-migrated', true);
+  await plugin(bb);
+  const list = await harness.behavior.runCli(['list']);
+  assert.equal(list.exitCode, 0, list.stderr);
+  assert.match(list.stdout, /No factories/);
+  const rpc = await harness.behavior.callRpc('factories_list', null);
+  assert.deepEqual(rpc, { factories: [] });
+});
+
+test('deleting an imported factory clears staged records and allows recreating the prefix', async t => {
+  const { bb, harness } = createFakePluginHost({
+    pluginId: 'desvio-factory',
+    sdk: {
+      projects: { get: async () => ({ name: 'Old', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: null }] }) },
+      providers: { models: async () => ({ models: [] }) },
+      threads: { list: async () => [], get: async () => makeThreadResponse({ id: 'thr_old' }) },
+      plugins: {
+        callRpc: async ({ method }) => {
+          if (method === 'listProjects') return { projects: [] };
+          if (method === 'listLabels') return { labels: [] };
+          if (method === 'createProject') return { project: { id: 'tracker_new' } };
+          if (method === 'createLabel') return { label: { id: 'blocked_new' } };
+          if (method === 'listTasks') return { tasks: [] };
+          return {};
+        },
+      },
+    },
+  });
+  t.after(() => harness.lifecycle.dispose());
+  await bb.storage.kv.set('agents-migrated', true);
+  await bb.storage.kv.set('desvio-live-v1', true);
+  const db = bb.storage.database();
+  db.exec('CREATE TABLE desvio_stage(kind TEXT NOT NULL, ordinal INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,ordinal))');
+  const f = { prefix: 'OLD', name: 'Old', bbProjectId: 'proj_test', trackerProjectId: 'tracker', blockedLabelId: 'blocked', leadThreadId: 'thr_old', createdAt: '', archivedAt: null, agents: [], prs: [], plans: [], repo: null };
+  db.prepare('INSERT INTO desvio_stage VALUES(?,?,?)').run('factory_metadata', 0, JSON.stringify({ prefix: 'OLD', payload: JSON.stringify(f) }));
+  db.prepare('INSERT INTO desvio_stage VALUES(?,?,?)').run('factory_holdouts', 0, JSON.stringify({ prefix: 'OLD', position: 0, task_key: 'OLD-1', payload: JSON.stringify({ taskKey: 'OLD-1', scenarios: ['secret-scenario'] }) }));
+  await createFactoryStorage(bb.storage, v => v).write(f);
+  await plugin(bb);
+  await harness.behavior.callRpc('factory_delete', { prefix: 'OLD', deleteTasks: false, archiveThreads: false });
+  assert.equal(db.prepare("SELECT count(*) AS n FROM desvio_stage WHERE json_extract(data,'$.prefix')='OLD'").get().n, 0);
+  const status = await harness.behavior.runCli(['status', 'OLD']);
+  assert.notEqual(status.exitCode, 0);
+  const created = await harness.behavior.runCli(['create', '--prefix', 'OLD', '--project', 'proj_test', '--name', 'Again']);
+  assert.equal(created.exitCode, 0, created.stderr);
+});
+
+test('bb factory rafter scan refuses under migration hold instead of reporting success', async t => {
+  const { bb, harness } = await fixture(t, false, {
+    repo: 'owner/repo',
+    prs: [{ number: 7, url: 'https://example.org/7', taskKey: 'TEST-1', branch: 'build', headSha: SHA_A, isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '', reviews: [], scans: [] }],
+  }, {
+    settings: { migrationHold: 'TEST', rafterApiKey: 'dummy-key', rafterScans: true },
+  });
+  const res = await harness.behavior.runCli(['rafter', 'scan', 'TEST-1']);
+  assert.notEqual(res.exitCode, 0);
+  assert.match(res.stderr, /Migration hold/);
+  const stored = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.equal(stored.prs[0].scans.length, 0);
+});
+
+test('docs and skill reference desvio-factory instead of desvio for plugin config', async () => {
+  const fs = await import('node:fs');
+  const readme = fs.readFileSync(new URL('./README.md', import.meta.url), 'utf8');
+  const skill = fs.readFileSync(new URL('./skills/software-factory/SKILL.md', import.meta.url), 'utf8');
+  assert.match(readme, /plugin ID `desvio-factory`/);
+  assert.doesNotMatch(readme, /plugin ID `desvio`/);
+  assert.match(readme, /bb plugin config desvio-factory/);
+  assert.doesNotMatch(readme, /bb plugin config desvio(?![\w-])/);
+  assert.match(skill, /bb plugin config desvio-factory/);
+  assert.doesNotMatch(skill, /bb plugin config desvio(?![\w-])/);
+});
+
+test('mergePr refuses approvals recorded under migration hold until the watcher classifies the new head', async t => {
+  const FULL_A = 'a'.repeat(40);
+  const FULL_B = 'b'.repeat(40);
+  const ghCalls = [];
+  const result = await fixture(t, false, {
+    repo: 'owner/repo',
+    mergePolicy: 'when-green',
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+      { threadId: 'thr_security', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    ],
+    prs: [{
+      number: 7, url: 'https://example.org/7', taskKey: 'TEST-1', branch: 'build',
+      headSha: FULL_A, isDraft: false, state: 'open', deep: false, readyRequested: true,
+      openedAt: '2026-11-01T00:00:00.000Z', scans: [],
+      reviews: [
+        { role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'changes', covered: [], at: '' },
+        { role: 'security', threadId: 'thr_security', sha: FULL_A, verdict: 'changes', covered: [], at: '' },
+      ],
+    }],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_builder', environmentBranchName: 'build' }],
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId }),
+    },
+    hostRpc: async ({ method, input }) => {
+      if (method !== 'gh') throw new Error(`Unexpected host call: ${method}`);
+      ghCalls.push(input.args);
+      if (input.args[1] === 'list') {
+        return { code: 0, stdout: JSON.stringify([{ number: 7, url: 'https://example.org/7', title: 'Fix', headRefName: 'build', headRefOid: FULL_B, isDraft: false, additions: 5, deletions: 1, isCrossRepository: false }]), stderr: '' };
+      }
+      if (input.args[1] === 'view' && input.args.includes('headRefOid,state,isCrossRepository')) {
+        return { code: 0, stdout: JSON.stringify({ state: 'OPEN', isCrossRepository: false, headRefOid: FULL_B }), stderr: '' };
+      }
+      if (input.args[1] === 'view' && input.args.includes('files,changedFiles')) {
+        return { code: 0, stdout: JSON.stringify({ files: [{ path: 'src/auth/session.ts' }], changedFiles: 1 }), stderr: '' };
+      }
+      if (input.args[1] === 'view') {
+        return { code: 0, stdout: JSON.stringify({ state: 'OPEN', isDraft: false, headRefOid: FULL_B, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: greenChecks }), stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  const pass = async () => {
+    const service = result.harness.behavior.runService('pr-watch');
+    await new Promise(resolve => setTimeout(resolve, 80));
+    service.controller.abort();
+    await service.done;
+  };
+  await result.harness.behavior.setSettings({ prReviews: true, migrationHold: 'TEST', migrationReview: `7:${FULL_B}` });
+  await pass();
+  assert.equal((await result.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'review1', '--verdict', 'approve', '--pr', '7'], { threadId: 'thr_review1' })).exitCode, 0);
+  assert.equal((await result.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'approve', '--pr', '7'], { threadId: 'thr_security' })).exitCode, 0);
+  await result.harness.behavior.setSettings({ prReviews: true, migrationHold: '', migrationReview: '' });
+  const beforeWatch = await result.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(beforeWatch.exitCode, 0, 'merge must be refused while stored headSha lags GitHub head');
+  assert.match(beforeWatch.stderr, /hasn't processed the latest push/);
+  assert.equal(ghCalls.filter(args => args[1] === 'merge').length, 0);
+  await pass();
+  const afterWatch = await result.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(afterWatch.exitCode, 0, 'after classifying sensitive push, Reviewer 2 is required');
+  assert.match(afterWatch.stderr, /Reviewer 2/);
+  assert.equal(ghCalls.filter(args => args[1] === 'merge').length, 0);
+});
+
+test('desvio-stage cutover normalizes LAB hold, surfaces redacted diagnostics, keeps interrupted targets isolated, and honors live-first marker', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { FACTORY_MIGRATIONS } = await import('./factory-storage.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'desvio-cli-cutover-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'plugins', 'factory'), { recursive: true });
+  mkdirSync(join(dir, 'plugins', 'desvio'), { recursive: true });
+  const main = new DatabaseSync(join(dir, 'bb.db'));
+  main.exec("CREATE TABLE plugins(id,enabled); CREATE TABLE plugin_kv(plugin_id,key,value); CREATE TABLE plugin_schedules(plugin_id,name,cron,next_run_at,last_run_at,last_status); CREATE TABLE plugin_settings(plugin_id,key,value)");
+  main.exec("INSERT INTO plugins VALUES('factory',0),('desvio',1); INSERT INTO plugin_kv VALUES('factory','agents','{}'),('desvio','agents','{\"live\":true}'),('desvio','agents-migrated','true')");
+  main.close();
+  for (const [id, prefix] of [['factory', 'LAB'], ['desvio', 'SF']]) {
+    const src = new DatabaseSync(join(dir, 'plugins', id, 'data.db'));
+    for (const sql of FACTORY_MIGRATIONS) src.exec(sql);
+    src.prepare("INSERT INTO factory_metadata VALUES(?,?)").run(prefix, JSON.stringify({
+      prefix, name: prefix, bbProjectId: 'proj_' + prefix, trackerProjectId: 'tr_' + prefix, blockedLabelId: 'blk_' + prefix,
+      leadThreadId: 'lead_' + prefix, createdAt: '', archivedAt: null,
+    }));
+    if (id === 'factory') src.prepare("INSERT INTO factory_holdouts VALUES('LAB',0,'LAB-1',?)").run(JSON.stringify({
+      taskKey: 'LAB-1', writerThreadId: null, startedAt: '', scenarios: [{ id: 's1', title: 'S1', body: 'top-secret-holdout' }],
+    }));
+    src.close();
+  }
+  const host = createFakePluginHost({ pluginId: 'desvio-factory', settings: { allowFactoryStage: true, migrationHold: ' lab ' } });
+  t.after(() => host.harness.lifecycle.dispose());
+  Object.defineProperty(host.bb.server, 'experimental_dataDir', { value: dir });
+  await plugin(host.bb);
+  assert.equal((await host.harness.behavior.runCli(['stage-legacy'])).exitCode, 0);
+  // Stale factory source produces fixed redacted diagnostic on both rehearse and cutover without leaking private records.
+  const fEdit = new DatabaseSync(join(dir, 'plugins', 'factory', 'data.db'));
+  fEdit.prepare("UPDATE factory_holdouts SET payload=? WHERE prefix='LAB'").run(JSON.stringify({
+    taskKey: 'LAB-1', writerThreadId: null, startedAt: '', scenarios: [{ id: 's1', title: 'S1', body: 'changed-secret' }],
+  }));
+  fEdit.close();
+  for (const cmd of ['rehearse', 'cutover']) {
+    const stale = await host.harness.behavior.runCli([cmd]);
+    assert.notEqual(stale.exitCode, 0);
+    assert.match(stale.stderr, /Staged source changed\. Stop and stage again on a clean target/);
+    assert.doesNotMatch(stale.stderr, /top-secret-holdout|changed-secret/);
+  }
+  const fRestore = new DatabaseSync(join(dir, 'plugins', 'factory', 'data.db'));
+  fRestore.prepare("UPDATE factory_holdouts SET payload=? WHERE prefix='LAB'").run(JSON.stringify({
+    taskKey: 'LAB-1', writerThreadId: null, startedAt: '', scenarios: [{ id: 's1', title: 'S1', body: 'top-secret-holdout' }],
+  }));
+  fRestore.close();
+  // Padded lowercase " lab " passes the hold gate and surfaces the disabled-source error.
+  const enabledErr = await host.harness.behavior.runCli(['cutover']);
+  assert.notEqual(enabledErr.exitCode, 0);
+  assert.match(enabledErr.stderr, /Source must be installed and disabled/);
+  // Disable desvio, simulate a failed final marker write, then reload and verify isolation + unconditional refusal.
+  const main2 = new DatabaseSync(join(dir, 'bb.db'));
+  main2.exec("UPDATE plugins SET enabled=0");
+  main2.close();
+  const realSet = host.bb.storage.kv.set.bind(host.bb.storage.kv);
+  let failOnce = true;
+  host.bb.storage.kv.set = async (key, value) => {
+    if (key === 'desvio-live-v1' && failOnce) { failOnce = false; throw new Error('disk full: secret-detail'); }
+    return realSet(key, value);
+  };
+  const failed = await host.harness.behavior.runCli(['cutover']);
+  assert.notEqual(failed.exitCode, 0);
+  assert.match(failed.stderr, /Cutover state uncertain\. Stop and verify target before recovery/);
+  assert.doesNotMatch(failed.stderr, /secret-detail|rolled back/i);
+  assert.equal(await host.bb.storage.kv.get('desvio-live-v1'), undefined);
+  // Recreated host with allowFactoryStage off stays isolated in desvio-stage with no live RPCs.
+  const restartOff = createFakePluginHost({ pluginId: 'desvio-factory', settings: { allowFactoryStage: false } });
+  t.after(() => restartOff.harness.lifecycle.dispose());
+  Object.defineProperty(restartOff.bb, 'storage', { value: host.bb.storage });
+  Object.defineProperty(restartOff.bb.server, 'experimental_dataDir', { value: dir });
+  await plugin(restartOff.bb);
+  assert.equal((await restartOff.harness.behavior.runCli(['list'])).exitCode, 1);
+  await assert.rejects(restartOff.harness.behavior.callRpc('factories_list', null), /no rpc method/i);
+  // Recreated host with staging gate open refuses both cutover and rehearse unconditionally.
+  const restartRetry = createFakePluginHost({ pluginId: 'desvio-factory', settings: { allowFactoryStage: true, migrationHold: ' lab ' } });
+  t.after(() => restartRetry.harness.lifecycle.dispose());
+  Object.defineProperty(restartRetry.bb, 'storage', { value: host.bb.storage });
+  Object.defineProperty(restartRetry.bb.server, 'experimental_dataDir', { value: dir });
+  await plugin(restartRetry.bb);
+  for (const cmd of ['rehearse', 'cutover']) {
+    const retry = await restartRetry.harness.behavior.runCli([cmd]);
+    assert.notEqual(retry.exitCode, 0);
+    assert.match(retry.stderr, /Cutover state uncertain\. Stop and verify target before recovery/);
+  }
+  assert.equal(await host.bb.storage.kv.get('desvio-live-v1'), undefined);
+  // A persisted true marker takes the normal live path on restart even with old state present and sources unavailable.
+  await realSet('desvio-live-v1', true);
+  rmSync(dir, { recursive: true, force: true });
+  const liveRestart = createFakePluginHost({
+    pluginId: 'desvio-factory',
+    settings: { allowFactoryStage: true },
+    sdk: { projects: { get: async () => ({ name: 'Test', gitRemoteUrl: null, sources: [] }) }, providers: { models: async () => ({ models: [] }) }, threads: { list: async () => [] } },
+  });
+  t.after(() => liveRestart.harness.lifecycle.dispose());
+  Object.defineProperty(liveRestart.bb, 'storage', { value: host.bb.storage });
+  Object.defineProperty(liveRestart.bb.server, 'experimental_dataDir', { value: dir });
+  await plugin(liveRestart.bb);
+  assert.equal((await liveRestart.harness.behavior.runCli(['list'])).exitCode, 0);
+  const rpc = await liveRestart.harness.behavior.callRpc('factories_list', null);
+  assert.equal(rpc.factories.length, 2);
+});
+
+test('imported desvio-factory resolves prior-origin threads and recovers prior-origin agents', async t => {
+  const listedOrigins = [];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: 'desvio-factory',
+    sdk: {
+      projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: null }] }) },
+      providers: { models: async () => ({ models: [] }) },
+      threads: {
+        list: async ({ originPluginId }) => {
+          listedOrigins.push(originPluginId);
+          if (originPluginId === 'desvio-factory') return [];
+          if (originPluginId === 'desvio') return [
+            { id: 'thr_sf_builder', environmentBranchName: 'sf-branch' },
+            { id: 'thr_unrelated', environmentBranchName: 'other' },
+          ];
+          return [];
+        },
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: 'proj_test', originPluginId: threadId === 'thr_foreign' ? 'other-plugin' : 'desvio', providerId: 'codex' }),
+        getPluginMetadata: async ({ threadId, pluginId }) => {
+          if (threadId === 'thr_foreign') throw new Error('should not read metadata for foreign origin');
+          return pluginId === 'desvio' ? { factory: 'SF', taskKey: 'SF-1', role: 'build' } : null;
+        },
+      },
+      plugins: {
+        callRpc: async ({ method }) => {
+          if (method === 'listTasks') return { tasks: [{ id: 't1', key: 'SF-1', projectId: 'tracker', title: 'Imported', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' }] };
+          if (method === 'getTaskByKey') return { task: { id: 't1', key: 'SF-1', projectId: 'tracker', title: 'Imported', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' } };
+          return {};
+        },
+      },
+    },
+  });
+  t.after(() => harness.lifecycle.dispose());
+  await bb.storage.kv.set('agents-migrated', true);
+  await bb.storage.kv.set('desvio-live-v1', true);
+  await createFactoryStorage(bb.storage, v => v).write({
+    prefix: 'SF', name: 'Software Factory', bbProjectId: 'proj_test', trackerProjectId: 'tracker', blockedLabelId: 'blocked',
+    leadThreadId: 'thr_lead', createdAt: '', archivedAt: null, repo: 'owner/repo', prs: [], plans: [],
+    agents: [{ threadId: 'thr_sf_builder', role: 'build', taskKey: 'SF-1', providerId: 'codex', createdAt: '', pr: null }],
+  });
+  await plugin(bb);
+  const status = await harness.behavior.runCli(['status', 'SF']);
+  assert.equal(status.exitCode, 0, status.stderr);
+  assert.ok(listedOrigins.includes('desvio-factory') && listedOrigins.includes('desvio'));
+  const recovered = await harness.behavior.runCli(['recover-agent', 'SF-1', '--thread', 'thr_sf_recovered']);
+  assert.equal(recovered.exitCode, 0, recovered.stderr);
+  const foreign = await harness.behavior.runCli(['recover-agent', 'SF-1', '--thread', 'thr_foreign']);
+  assert.notEqual(foreign.exitCode, 0);
+});
+
+test('clean desvio-factory install can opt into staging and cutover after default pr-watch initializes trial zero', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { FACTORY_MIGRATIONS } = await import('./factory-storage.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'desvio-optin-after-watch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'plugins', 'factory'), { recursive: true });
+  mkdirSync(join(dir, 'plugins', 'desvio'), { recursive: true });
+  const main = new DatabaseSync(join(dir, 'bb.db'));
+  main.exec("CREATE TABLE plugins(id,enabled); CREATE TABLE plugin_kv(plugin_id,key,value); CREATE TABLE plugin_schedules(plugin_id,name,cron,next_run_at,last_run_at,last_status); CREATE TABLE plugin_settings(plugin_id,key,value)");
+  main.exec("INSERT INTO plugins VALUES('factory',0),('desvio',0); INSERT INTO plugin_kv VALUES('factory','agents','{}'),('desvio','agents','{\"live\":true}'),('desvio','agents-migrated','true')");
+  main.close();
+  for (const [id, prefix] of [['factory', 'LAB'], ['desvio', 'SF']]) {
+    const src = new DatabaseSync(join(dir, 'plugins', id, 'data.db'));
+    for (const sql of FACTORY_MIGRATIONS) src.exec(sql);
+    src.prepare("INSERT INTO factory_metadata VALUES(?,?)").run(prefix, JSON.stringify({ prefix, leadThreadId: 'lead_' + prefix }));
+    src.close();
+  }
+  // Default clean startup runs list and one pr-watch pass, initializing the empty trial 0 placeholder.
+  const fresh = createFakePluginHost({ pluginId: 'desvio-factory', settings: { prReviews: true } });
+  t.after(() => fresh.harness.lifecycle.dispose());
+  await fresh.bb.storage.kv.set('agents-migrated', true);
+  await plugin(fresh.bb);
+  assert.equal((await fresh.harness.behavior.runCli(['list'])).exitCode, 0);
+  const service = fresh.harness.behavior.runService('pr-watch');
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.deepEqual(fresh.bb.storage.database().prepare('SELECT id, payload FROM factory_trials').all(), [{ id: 0, payload: '{"comparisonThreadId":null}' }]);
+  // Operator opts into staging on the same database: stage-legacy, rehearse, and cutover all succeed.
+  const staged = createFakePluginHost({ pluginId: 'desvio-factory', settings: { allowFactoryStage: true, migrationHold: 'LAB' } });
+  t.after(() => staged.harness.lifecycle.dispose());
+  Object.defineProperty(staged.bb, 'storage', { value: fresh.bb.storage });
+  Object.defineProperty(staged.bb.server, 'experimental_dataDir', { value: dir });
+  await plugin(staged.bb);
+  assert.equal((await staged.harness.behavior.runCli(['stage-legacy'])).exitCode, 0);
+  const rehearsed = await staged.harness.behavior.runCli(['rehearse']);
+  assert.equal(rehearsed.exitCode, 0, rehearsed.stderr);
+  const cut = await staged.harness.behavior.runCli(['cutover']);
+  assert.equal(cut.exitCode, 0, cut.stderr);
+  assert.equal(await fresh.bb.storage.kv.get('desvio-live-v1'), true);
 });
