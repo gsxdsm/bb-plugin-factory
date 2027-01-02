@@ -23,6 +23,7 @@ Software Factory runs as the `desvio-factory` plugin. The bb manifest in `packag
 ## Persistence and recovery
 
 - `mutateFactory` queues read, change and save by prefix. Keep slow I/O outside the change callback. The queue is process-local.
+- After waiting on a host call, GitHub, a bb thread or Tasks, treat any factory or PR object you already hold as an older copy. Read the record again right before a step that's hard to undo (merging, marking ready or back to draft, clearing caches, archiving threads, starting an agent) and run its gates on that. To save an answer worked out from the record, compare the fields it came from inside the `mutateFactory` callback. If they changed, save nothing and let the next pass retry. Add a race test for each new case: make the change while the wait is held open. See the merge races in `server.test.mjs`.
 - In `createFactoryStorage`, `factory:<prefix>` in KV becomes a version 2 locator. Legacy conversion backs up the original in `factory_legacy_backups`. Committed database rows take precedence if the locator write fails.
 - A transaction writes `factory_metadata`, ordered `factory_records` for agents, plans and PRs with reviews and scans linked by parent position, and separate `factory_holdouts` for private scenarios. Keep scenarios out of metadata.
 - `factory_trials` and `factory_trial_runs` store comparisons. `factory_runs` and `factory_run_cursors` track finished work and processing progress. `factory_lessons` and `factory_lesson_hits` associate recurring findings with tasks.

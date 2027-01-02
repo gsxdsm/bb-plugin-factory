@@ -7838,31 +7838,44 @@ ${sections.join("\n\n---\n\n")}`;
 
   async function mergePr(args: { taskKey: string; pr: number | null; threadId: string | null; expectedHead?: string; via?: "command" | "card" }): Promise<{ pr: Pr; sha: string }> {
     const task = await getTaskByKey(args.taskKey);
-    const factory = await factoryForTaskKey(task.key);
-    if (await held(factory.prefix)) throw new PluginCliError("Migration hold: merging is paused.", {code:"migration_hold"});
-    const isLead = args.threadId !== null && (args.threadId === factory.leadThreadId || factory.agents.some((agent) => agent.threadId === args.threadId && agent.role === "lead"));
-    if (args.threadId !== null && !isLead) {
-      throw new PluginCliError("Only the factory's Lead or the person can merge a pull request.", { code: "not_allowed_to_merge" });
+    const initial = await factoryForTaskKey(task.key);
+    if (await held(initial.prefix)) throw new PluginCliError("Migration hold: merging is paused.", {code:"migration_hold"});
+    const checkAuthority = (record: Factory): boolean => {
+      const isLead = args.threadId !== null && (args.threadId === record.leadThreadId || record.agents.some((agent) => agent.threadId === args.threadId && agent.role === "lead"));
+      if (args.threadId !== null && !isLead) {
+        throw new PluginCliError("Only the factory's Lead or the person can merge a pull request.", { code: "not_allowed_to_merge" });
+      }
+      if (isLead && record.mergePolicy !== "when-green") {
+        throw new PluginCliError(`${record.prefix}'s merge policy is ${record.mergePolicy}, so the Lead can't merge. Tell the person the PR is ready.`, {
+          code: "merge_policy",
+          hint: `Only the person can change this, with \`bb factory merge-policy ${record.prefix} when-green\`.`,
+        });
+      }
+      return isLead;
+    };
+    checkAuthority(initial);
+    const initialPr = args.pr === null ? latestPr(initial, task.key) : initial.prs.find((candidate) => candidate.number === args.pr) ?? null;
+    if (initialPr === null || initialPr.taskKey !== task.key) {
+      throw new PluginCliError(`${task.key} has no pull request the factory is tracking.`, { code: "no_pr" });
     }
-    if (isLead && factory.mergePolicy !== "when-green") {
-      throw new PluginCliError(`${factory.prefix}'s merge policy is ${factory.mergePolicy}, so the Lead can't merge. Tell the person the PR is ready.`, {
-        code: "merge_policy",
-        hint: `Only the person can change this, with \`bb factory merge-policy ${factory.prefix} when-green\`.`,
-      });
+    const { hostId, repo } = await projectHost(initial);
+    if (repo === null) throw new PluginCliError(`Factory ${initial.prefix} has no GitHub repository.`, { code: "no_repo" });
+    const view = prMergeViewSchema.parse(JSON.parse(await gh(hostId, ["pr", "view", String(initialPr.number), "--repo", repo, "--json", "state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup"])));
+    // A card shows one commit, so a merge from it is for that commit only.
+    if (args.expectedHead !== undefined && view.headRefOid !== args.expectedHead) {
+      throw new PluginCliError(`PR #${initialPr.number} has new commits since this card was shown, so it wasn't merged. A new card comes once they're reviewed.`, { code: "merge_head_moved" });
     }
-    const pr = args.pr === null ? latestPr(factory, task.key) : factory.prs.find((candidate) => candidate.number === args.pr) ?? null;
+    const required = await requiredChecks(hostId, repo, initialPr.number);
+    // Re-read after the GitHub waits so a policy, review, QA, or hold change refuses the merge.
+    if (await held(initial.prefix)) throw new PluginCliError("Migration hold: merging is paused.", {code:"migration_hold"});
+    const factory = await findFactory(initial.prefix);
+    const pr = factory.prs.find((candidate) => candidate.number === initialPr.number) ?? null;
     if (pr === null || pr.taskKey !== task.key) {
       throw new PluginCliError(`${task.key} has no pull request the factory is tracking.`, { code: "no_pr" });
     }
-    const { hostId, repo } = await projectHost(factory);
-    if (repo === null) throw new PluginCliError(`Factory ${factory.prefix} has no GitHub repository.`, { code: "no_repo" });
-    const view = prMergeViewSchema.parse(JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup"])));
-    // A card shows one commit, so a merge from it is for that commit only.
-    if (args.expectedHead !== undefined && view.headRefOid !== args.expectedHead) {
-      throw new PluginCliError(`PR #${pr.number} has new commits since this card was shown, so it wasn't merged. A new card comes once they're reviewed.`, { code: "merge_head_moved" });
-    }
     const { shadowBlocks, shadowMode } = await settings.get();
-    const blockers = mergeBlockers(pr, view, shadowBlocks, shadowMode, await requiredChecks(hostId, repo, pr.number));
+    const isLead = checkAuthority(factory);
+    const blockers = mergeBlockers(pr, view, shadowBlocks, shadowMode, required);
     // The watcher hasn't caught up, so what's stored for this PR is from before it closed.
     if (pr.state === "closed" && view.state === "OPEN") blockers.push("it was reopened and the factory hasn't caught up yet, so try again in a couple of minutes");
     if (view.headRefOid !== pr.headSha) blockers.push("the factory hasn't processed the latest push yet, so try again in a couple of minutes");
