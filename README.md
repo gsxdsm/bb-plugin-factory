@@ -592,7 +592,7 @@ so in the plugin log:
 - answering a plan's question or an escalated finding;
 - changing a task's track;
 - dismissing a shadow block;
-- changing the agent roster, applying a preset, or changing/resetting agent permissions on the Factory settings page;
+- changing the agent roster, applying a preset, or changing/resetting agent permissions on the Factory settings page (changes to those same settings from the CLI or an agent thread also send a push notification naming where they came from);
 - deleting a factory, including a delete that stops partway.
 
 Other settings on the Factory page can only tighten guards (or change non-guard options), so they don't notify.

@@ -6363,6 +6363,13 @@ test('roster changes and a factory deleted from the page tell the person', async
   const seats = preview.seats.filter(entry => entry.ticked).map(entry => ({ key: entry.key, proposed: entry.proposed }));
   await fx2.harness.behavior.callRpc('agents_preset_apply', { preset: 'lower-cost', seats });
   assert.match(notices.at(-1).body, /^The Lower cost preset was applied on the settings page to Lead, Explorer, QA, Design reviewer, Scenario writer, Risk reviewer\./);
+  // Passing an unchanged seat alongside a changed one must name only the changed role in the notice.
+  const unchangedSeat = preview.seats.find(entry => !entry.changed);
+  if (unchangedSeat) {
+    const beforeUnchanged = notices.length;
+    await fx2.harness.behavior.callRpc('agents_preset_apply', { preset: 'lower-cost', seats: [{ key: unchangedSeat.key, proposed: unchangedSeat.proposed }] });
+    assert.equal(notices.length, beforeUnchanged, 'applying only unchanged seats must send no notice');
+  }
   const before = notices.length;
   await fx2.harness.behavior.callRpc('factory_delete', { prefix: 'TEST', deleteTasks: false, archiveThreads: false });
   assert.equal(notices.length, before + 1);

@@ -2184,6 +2184,59 @@ describe("SettingsPage UI", () => {
     await waitFor(() => expect(inputB.value).toBe("400000"));
   });
 
+  it("SF-50 round 2: NumberSettingRow keeps typed number on conflict with external reset and on board-changed reload", async () => {
+    const user = userEvent.setup();
+    const snapProject = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" }, revision: "rev-p1" });
+    const rowP = snapProject.rows.find((r) => r.key === "leadCompactAtTokens")!;
+    rowP.effective = 300000;
+    rowP.default = 300000;
+    rowP.source = "project";
+    rowP.allowedActions = ["edit", "reset"];
+
+    const snapExternalReset = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" }, revision: "rev-p2" });
+    const rowR = snapExternalReset.rows.find((r) => r.key === "leadCompactAtTokens")!;
+    rowR.effective = 300000;
+    rowR.default = 300000;
+    rowR.source = "default";
+
+    let readCount = 0;
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") {
+        readCount += 1;
+        return readCount === 1 ? snapProject : snapExternalReset;
+      }
+      if (name === "settings_apply") {
+        return { kind: "conflict", latest: snapExternalReset };
+      }
+      return snapProject;
+    });
+
+    const view = render(
+      <SettingsPage scope={{ kind: "project", prefix: "SHOP" }} section="upkeep" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const input = await screen.findByLabelText("Shorten the Lead's memory above N tokens") as HTMLInputElement;
+    await user.clear(input);
+    await user.type(input, "250000");
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/Your draft was kept/i));
+    expect(input.value).toBe("250000");
+
+    // board-changed reload while typing with external reset keeps the typed number too.
+    view.unmount();
+    readCount = 0;
+    realtimeListeners.clear();
+    render(
+      <SettingsPage scope={{ kind: "project", prefix: "SHOP" }} section="upkeep" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const input2 = await screen.findByLabelText("Shorten the Lead's memory above N tokens") as HTMLInputElement;
+    await user.clear(input2);
+    await user.type(input2, "250000");
+    const listeners = realtimeListeners.get("board-changed") ?? [];
+    for (const cb of listeners) cb();
+    await waitFor(() => expect(readCount).toBeGreaterThanOrEqual(2));
+    expect(input2.value).toBe("250000");
+  });
+
   it("SF-50 round 1: Shadow editor discloses when a typed custom model is cleared by moving rows", async () => {
     const user = userEvent.setup();
     const snap = makeSnapshot({ scope: { kind: "defaults" } });
@@ -2202,6 +2255,9 @@ describe("SettingsPage UI", () => {
     await user.click(screen.getByRole("button", { name: "Move Codex up" }));
     expect(customInput.value).toBe("");
     expect(await screen.findByText(/Cleared custom model \(claude-custom-id\)/i)).toBeInTheDocument();
+    // Moving the original provider back clears the stale disclosure.
+    await user.click(screen.getByRole("button", { name: "Move Claude Code up" }));
+    expect(screen.queryByText(/Cleared custom model \(claude-custom-id\)/i)).not.toBeInTheDocument();
   });
 
   it("SF-50: conflict where quota mode changed hides Save mine in RoleEditDialog", async () => {

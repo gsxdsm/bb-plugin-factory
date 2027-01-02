@@ -14253,8 +14253,10 @@ ${findings}`;
           { kind: "page" },
           confirm,
           {
-            formatNotice: (committedSnapshot, uncertain) => {
-              const affected = (seats.map(({ key }) => roleName(key))).join(", ");
+            formatNotice: (committedSnapshot, uncertain, changedPresetKeys) => {
+              const affectedKeys = changedPresetKeys ?? seats.map(({ key }) => key);
+              if (affectedKeys.length === 0) return null;
+              const affected = affectedKeys.map((key) => roleName(key)).join(", ");
               const base = `The ${ROSTER_PRESET_LABELS[preset]} preset was applied on the settings page to ${affected}.`;
               void committedSnapshot;
               return {
@@ -14395,7 +14397,7 @@ ${findings}`;
     options?: {
       catalog?: RosterCatalog;
       revision?: string;
-      formatNotice?: (committedSnapshot: SettingsSnapshot, uncertain: boolean) => PageNotice | null;
+      formatNotice?: (committedSnapshot: SettingsSnapshot, uncertain: boolean, changedPresetKeys?: string[]) => PageNotice | null;
     },
   ) {
     const current = await settingsService.read(scope);
@@ -14409,7 +14411,7 @@ ${findings}`;
       catalog: options?.catalog,
       onCommitted: async (committedSnapshot, meta) => {
         if (options?.formatNotice) {
-          const custom = options.formatNotice(committedSnapshot, meta.uncertain);
+          const custom = options.formatNotice(committedSnapshot, meta.uncertain, meta.changedPresetKeys);
           if (custom !== null) await notifyPageAction(custom, caller.kind === "page");
           return;
         }

@@ -1333,9 +1333,12 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     change: SettingsChange,
     caller: SettingsCaller,
     confirm?: string,
-    options?: { catalog?: RosterCatalog; onCommitted?: (committed: SettingsSnapshot, meta: { uncertain: boolean }) => void | Promise<void> },
+    options?: {
+      catalog?: RosterCatalog;
+      onCommitted?: (committed: SettingsSnapshot, meta: { uncertain: boolean; changedPresetKeys?: string[] }) => void | Promise<void>;
+    },
   ): Promise<SettingsOutcome> {
-    let pendingNotice: { state: "committed" | "uncertain"; snapshot: SettingsSnapshot } | null = null;
+    let pendingNotice: { state: "committed" | "uncertain"; snapshot: SettingsSnapshot; changedPresetKeys?: string[] } | null = null;
     try {
       return await withWriteLock(async () => {
         const state = await loadState();
@@ -1362,8 +1365,11 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
             : state.factoryDefaults,
           factories: plannedFactories,
         });
+        const changedPresetKeys = evaluated.impact.presetProposals
+          ? evaluated.impact.presetProposals.filter((seat) => seat.changed).map((seat) => seat.key)
+          : undefined;
         const setCommitState = (next: "none" | "committed" | "uncertain") => {
-          pendingNotice = next === "none" ? null : { state: next, snapshot: plannedSnapshot };
+          pendingNotice = next === "none" ? null : { state: next, snapshot: plannedSnapshot, changedPresetKeys };
         };
 
         if (plan.rosterPatch !== undefined && plan.nativePatch?.providerChains !== undefined) {
@@ -1537,8 +1543,11 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     } finally {
       // Send after the write lock is released so a slow notification service never blocks other saves.
       if (pendingNotice !== null && options?.onCommitted !== undefined) {
-        const noticeToSend = pendingNotice as { state: "committed" | "uncertain"; snapshot: SettingsSnapshot };
-        await options.onCommitted(noticeToSend.snapshot, { uncertain: noticeToSend.state === "uncertain" });
+        const noticeToSend = pendingNotice as { state: "committed" | "uncertain"; snapshot: SettingsSnapshot; changedPresetKeys?: string[] };
+        await options.onCommitted(noticeToSend.snapshot, {
+          uncertain: noticeToSend.state === "uncertain",
+          ...(noticeToSend.changedPresetKeys !== undefined ? { changedPresetKeys: noticeToSend.changedPresetKeys } : {}),
+        });
       }
     }
   }

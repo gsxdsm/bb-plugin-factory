@@ -319,6 +319,7 @@ export function SettingsPage({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [resetSeqByKey, setResetSeqByKey] = useState<Record<string, number>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingChallenge, setPendingChallenge] = useState<{
@@ -466,6 +467,9 @@ export function SettingsPage({
       }
       if (outcome.kind === "ok") {
         setSnapshot(outcome.snapshot);
+        if (change.kind === "reset") {
+          setResetSeqByKey((prev) => ({ ...prev, [change.key]: (prev[change.key] ?? 0) + 1 }));
+        }
         if (!options?.ownedByDialog) {
           setPendingChallenge(null);
           challengeOriginRef.current = null;
@@ -840,6 +844,7 @@ export function SettingsPage({
             projectName={projectDisplayName}
             projectNames={projectNames}
             busy={busyKey !== null}
+            resetSeqByKey={resetSeqByKey}
             onSet={handleScalarChange}
             onReset={handleResetKey}
           />
@@ -864,6 +869,7 @@ export function SettingsPage({
             projectName={projectDisplayName}
             projectNames={projectNames}
             busy={busyKey !== null}
+            resetSeqByKey={resetSeqByKey}
             onSet={handleScalarChange}
             onReset={handleResetKey}
           />
@@ -876,6 +882,7 @@ export function SettingsPage({
             projectName={projectDisplayName}
             projectNames={projectNames}
             busy={busyKey !== null}
+            resetSeqByKey={resetSeqByKey}
             onApply={applyChange}
             onSet={handleScalarChange}
             onReset={handleResetKey}
@@ -1486,12 +1493,12 @@ function RoleEditDialog({
   const applyDraftEdit = (next: (prev: RoleDraft) => RoleDraft) => {
     setDraft((prev) => {
       const updated = next(prev);
-      if (role === "shadow" && prev.base.role.custom == null && prev.custom !== null && updated.custom === null) {
-        const prevProv = projectRoleDraft(prev).role.provider;
-        const nextProv = projectRoleDraft(updated).role.provider;
-        if (prevProv !== nextProv) {
-          setTypedCustomCleared({ model: prev.custom, from: prevProv, to: nextProv });
-        }
+      const prevProv = projectRoleDraft(prev).role.provider;
+      const nextProv = projectRoleDraft(updated).role.provider;
+      if (role === "shadow" && prev.base.role.custom == null && prev.custom !== null && updated.custom === null && prevProv !== nextProv) {
+        setTypedCustomCleared({ model: prev.custom, from: prevProv, to: nextProv });
+      } else {
+        setTypedCustomCleared((curr) => (curr !== null && (nextProv === curr.from || updated.custom !== null) ? null : curr));
       }
       return updated;
     });
@@ -2825,6 +2832,7 @@ function NumberSettingRow({
   onSet,
   onReset,
   tightenOnlyIncreaseBlocked,
+  resetSeq = 0,
 }: {
   snapshot: SettingsSnapshotDto;
   rowKey: string;
@@ -2838,6 +2846,7 @@ function NumberSettingRow({
   onSet: (key: string, value: unknown, revision?: string) => Promise<SaveResult>;
   onReset: (key: string) => void;
   tightenOnlyIncreaseBlocked?: boolean;
+  resetSeq?: number;
 }) {
   const row = getRow(snapshot, rowKey);
   const current = Number(row?.effective ?? min);
@@ -2847,12 +2856,12 @@ function NumberSettingRow({
   const [blockedHelp, setBlockedHelp] = useState<{ reason: string; command: string | null } | null>(null);
   const draftRevisionRef = useRef<string | null>(null);
   const skipBlurCommitRef = useRef(false);
-  const prevSourceRef = useRef(row?.source);
+  const prevResetSeqRef = useRef(resetSeq);
 
   useEffect(() => {
-    const prevSource = prevSourceRef.current;
-    prevSourceRef.current = row?.source;
-    if (prevSource === "project" && row?.source !== undefined && row.source !== "project") {
+    // Only clear a dirty draft when this page's own reset succeeded (never on an external reset or reload).
+    if (resetSeq !== prevResetSeqRef.current) {
+      prevResetSeqRef.current = resetSeq;
       setDirty(false);
       draftRevisionRef.current = null;
       skipBlurCommitRef.current = false;
@@ -2866,7 +2875,7 @@ function NumberSettingRow({
       draftRevisionRef.current = null;
       skipBlurCommitRef.current = false;
     }
-  }, [current, dirty, row?.source]);
+  }, [current, dirty, resetSeq]);
 
   if (!row) return null;
 
@@ -2976,6 +2985,7 @@ function ReviewsSection(props: {
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
+  resetSeqByKey?: Record<string, number>;
   onSet: (key: string, value: unknown, revision?: string) => Promise<SaveResult>;
   onReset: (key: string) => void;
 }) {
@@ -2998,7 +3008,7 @@ function ReviewsSection(props: {
         <h2 className="text-base font-semibold">Reviews</h2>
         <div className="divide-y divide-border rounded-lg border border-border bg-card">
           <GuardBoolRow {...props} rowKey="prReviews" />
-          <NumberSettingRow key={`${scopeKey(scope)}:deepReviewLines`} {...props} rowKey="deepReviewLines" unit="changed lines" min={1} max={100_000} tightenOnlyIncreaseBlocked />
+          <NumberSettingRow key={`${scopeKey(scope)}:deepReviewLines`} {...props} rowKey="deepReviewLines" unit="changed lines" min={1} max={100_000} tightenOnlyIncreaseBlocked resetSeq={props.resetSeqByKey?.deepReviewLines ?? 0} />
           <GuardBoolRow {...props} rowKey="evidenceContract" turnOffHelp={terminalHelpForSet("evidenceContract", false, scope)} />
           <GuardBoolRow {...props} rowKey="visualProofEnabled" turnOffHelp={terminalHelpForSet("visualProofEnabled", false, scope)} />
           <GuardBoolRow {...props} rowKey="rafterScans" turnOffHelp={terminalHelpForSet("rafterScans", false, scope)} />
@@ -3151,6 +3161,7 @@ function UpkeepSection(props: {
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
+  resetSeqByKey?: Record<string, number>;
   onSet: (key: string, value: unknown, revision?: string) => Promise<SaveResult>;
   onReset: (key: string) => void;
 }) {
@@ -3163,7 +3174,7 @@ function UpkeepSection(props: {
         <GuardBoolRow {...props} rowKey="nightlyChecks" />
         <GuardBoolRow {...props} rowKey="outcomesEnabled" turnOffHelp={terminalHelpForSet("outcomesEnabled", false, scope)} />
         <GuardBoolRow {...props} rowKey="taskCleanupEnabled" />
-        <NumberSettingRow key={`${scopeKey(scope)}:leadCompactAtTokens`} {...props} rowKey="leadCompactAtTokens" unit="tokens" min={0} max={2_000_000} />
+        <NumberSettingRow key={`${scopeKey(scope)}:leadCompactAtTokens`} {...props} rowKey="leadCompactAtTokens" unit="tokens" min={0} max={2_000_000} resetSeq={props.resetSeqByKey?.leadCompactAtTokens ?? 0} />
       </div>
     </div>
   );
@@ -3177,6 +3188,7 @@ function TrialSection(props: {
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
+  resetSeqByKey?: Record<string, number>;
   onApply: (change: ChangePayload, options?: { confirm?: string; revision?: string; ownedByDialog?: boolean }) => Promise<SaveResult>;
   onSet: (key: string, value: unknown, revision?: string) => Promise<SaveResult>;
   onReset: (key: string) => void;
@@ -3250,7 +3262,7 @@ function TrialSection(props: {
           <InheritorHint row={modeRow} scope={scope} projectNames={projectNames} />
         </div>
 
-        <NumberSettingRow key={`${scopeKey(scope)}:shadowPrs`} {...props} rowKey="shadowPrs" unit="PRs" min={0} max={50} />
+        <NumberSettingRow key={`${scopeKey(scope)}:shadowPrs`} {...props} rowKey="shadowPrs" unit="PRs" min={0} max={50} resetSeq={props.resetSeqByKey?.shadowPrs ?? 0} />
         <GuardBoolRow {...props} rowKey="shadowBlocks" turnOffHelp={terminalHelpForSet("shadowBlocks", false, scope)} />
 
         {TRIAL_ROLES.map((role) => {
