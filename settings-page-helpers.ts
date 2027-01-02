@@ -60,6 +60,7 @@ export const MAIN_AGENT_ROLES: readonly AgentKey[] = [
   "review1",
   "review2",
   "security",
+  "risk",
 ];
 
 export const HELPER_ROLES: readonly AgentKey[] = ["designreview", "scenarios"];

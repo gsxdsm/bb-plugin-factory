@@ -186,20 +186,27 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
   if (kind === "custom") {
     return { ...d, custom: value };
   }
+  const prevProvider = d.base.role.custom == null ? projectRoleDraft(d).role.provider : null;
+  const finish = (next: RoleDraft): RoleDraft => {
+    if (prevProvider !== null && projectRoleDraft(next).role.provider !== prevProvider) {
+      return { ...next, custom: null };
+    }
+    return next;
+  };
   const rows = d.rows.slice();
   if (kind === "move") {
     if (i < 0 || i >= rows.length || value < 0 || value >= rows.length) return d;
     [rows[i], rows[value]] = [rows[value]!, rows[i]!];
-    return { ...d, rows };
+    return finish({ ...d, rows });
   }
   if (kind === "remove") {
     if (i < 0 || i >= rows.length) return d;
     rows.splice(i, 1);
-    return { ...d, rows };
+    return finish({ ...d, rows });
   }
   if (kind === "add") {
     rows.push({ ...row(value), preferObject: false });
-    return { ...d, rows };
+    return finish({ ...d, rows });
   }
   const rawBefore = i === -1 ? d.active : rows[i];
   if (!rawBefore) return d;
@@ -238,9 +245,9 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
         originIndex: (before as DraftRow).originIndex,
       })
       : { ...before, [kind]: value };
-  if (i === -1) return { ...d, active: execution(after) };
+  if (i === -1) return finish({ ...d, active: execution(after) });
   rows[i] = after;
-  return { ...d, rows };
+  return finish({ ...d, rows });
 }
 
 /**
@@ -259,7 +266,8 @@ export function projectRoleDraft(d: RoleDraft): ProjectedRoleDraft {
   const customClearedReason: "moved_first" | "replaced_provider" | null = clearedByMoveOrReplace
     ? (providerChanged ? "replaced_provider" : "moved_first")
     : null;
-  const effectiveCustom = (firstReplaced || providerChanged) ? null : d.custom;
+  const customDisabled = firstReplaced || (providerChanged && base.role.custom != null);
+  const effectiveCustom = customDisabled ? null : d.custom;
   const role: RoleRowValue = {
     provider: nextRoleOrdinary.provider,
     model: nextRoleOrdinary.model,
@@ -280,7 +288,7 @@ export function projectRoleDraft(d: RoleDraft): ProjectedRoleDraft {
     const followsRole = r.quotaSource === null && (
       d.active !== null
         ? (isOriginBareRef(r, base) && !providerChanged)
-        : (!firstReplaced && !providerChanged && (
+        : (!firstReplaced && !(providerChanged && base.role.custom != null) && (
           keepDormantRole
             ? isOriginBareRef(r, base)
             : (i === 0 && (r.originIndex === undefined || base.originBare[r.originIndex] === true) && r.provider === role.provider)
@@ -317,7 +325,7 @@ export function projectRoleDraft(d: RoleDraft): ProjectedRoleDraft {
     customCleared: clearedByMoveOrReplace,
     customClearedReason,
     customInactive,
-    customDisabled: firstReplaced || (providerChanged && base.role.custom != null),
+    customDisabled,
     displacedCustom,
   };
 }
