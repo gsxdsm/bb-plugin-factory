@@ -43,6 +43,16 @@ import { DESIGN_LENS_LABELS, MERGE_CHOICES, ROLES, TRACKS, WORKER_ROLE_IDS, merg
 import { ROSTER_PRESETS, ROSTER_PRESET_LABELS, ROSTER_PRESET_NOTES, rosterWarnings, showExec, type RosterPreset } from "./roster";
 import { TOKEN_OUTCOME_LABELS, shareBarWidth, sharePercent } from "./token-profile";
 import { holdoutCounts, holdoutPassRate } from "./holdout-text";
+import {
+  acceptPickerChange,
+  armPickerFromKeyDown,
+  armPickerFromNativeChange,
+  armPickerFromPointerDown,
+  armPickerFromTouchStart,
+  createPickerGuard,
+  resetPickerGuard,
+  type PickerGuard,
+} from "./picker-guard";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -2901,6 +2911,7 @@ function AgentsSettings() {
   const rpc = useRpc<typeof rpcContract>();
   const [view, setView] = useState<AgentsView | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{ input: Parameters<typeof rpc.call<"agent_set">>[1]; challenge: NonNullable<AgentsView["confirmRequired"]> } | null>(null);
   const refetch = useCallback(() => {
     rpc.call("agents_get", null).then(setView, (cause) => setError(errorText(cause)));
   }, [rpc]);
@@ -2911,7 +2922,9 @@ function AgentsSettings() {
     async (input: Parameters<typeof rpc.call<"agent_set">>[1]) => {
       setError(null);
       try {
-        setView(await rpc.call("agent_set", input));
+        const next = await rpc.call("agent_set", input);
+        setView(next);
+        setPendingConfirm(next.confirmRequired ? { input, challenge: next.confirmRequired } : null);
       } catch (cause) {
         setError(errorText(cause));
         refetch();
@@ -2925,6 +2938,18 @@ function AgentsSettings() {
   }
   return (
     <div className="space-y-3">
+      {pendingConfirm === null ? null : (
+        <div className="space-y-2 rounded border border-amber-500/50 p-2.5 text-xs">
+          <div className="font-medium">{pendingConfirm.challenge.reasons.join(" ")}</div>
+          {pendingConfirm.challenge.suggestions.length === 0 ? null : (
+            <div className="text-muted-foreground">{pendingConfirm.challenge.suggestions.join(" ")}</div>
+          )}
+          <div className="flex gap-2">
+            <Button size="sm" onClick={() => void save({ ...pendingConfirm.input, confirm: pendingConfirm.challenge.token })}>Save anyway</Button>
+            <Button size="sm" variant="outline" onClick={() => setPendingConfirm(null)}>Cancel</Button>
+          </div>
+        </div>
+      )}
       {view.warnings.map((warning) => (
         <div key={warning.id} className="rounded border border-border p-2.5 text-xs">
           <div className="font-medium">{warning.title}</div>
@@ -2956,6 +2981,7 @@ function PresetPicker({ onApplied }: { onApplied: (view: AgentsView) => void }) 
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshed, setRefreshed] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<NonNullable<AgentsView["confirmRequired"]> | null>(null);
   const applying = useRef(false);
   const load = useCallback(async (preset: RosterPreset, keepTicks?: ReadonlySet<string>) => {
     setPending(preset);
@@ -2980,14 +3006,20 @@ function PresetPicker({ onApplied }: { onApplied: (view: AgentsView) => void }) 
     setRefreshed(true);
     void load(open.preset, chosen);
   });
-  const apply = async () => {
+  const apply = async (confirm?: string) => {
     if (preview === null) return;
     applying.current = true;
     setPending("apply");
     setError(null);
     try {
       const seats = preview.seats.filter((seat) => ticked.has(seat.key)).map((seat) => ({ key: seat.key, proposed: seat.proposed }));
-      onApplied(await rpc.call("agents_preset_apply", { preset: preview.preset, seats }));
+      const next = await rpc.call("agents_preset_apply", { preset: preview.preset, seats, ...(confirm ? { confirm } : {}) });
+      if (next.confirmRequired) {
+        setPendingConfirm(next.confirmRequired);
+        return;
+      }
+      onApplied(next);
+      setPendingConfirm(null);
       setPreview(null);
       setRefreshed(false);
     } catch (cause) {
@@ -3020,6 +3052,9 @@ function PresetPicker({ onApplied }: { onApplied: (view: AgentsView) => void }) 
       {preview === null ? null : (
         <>
           {refreshed ? <p className="text-xs text-muted-foreground">The roster changed, so this preview was updated.</p> : null}
+          <p className="text-xs text-muted-foreground">
+            When quota policy is off, each role choice below is used. When routing is enabled, another model or effort from the saved list can be used instead.
+          </p>
           <ul className="divide-y divide-border text-xs">
             {preview.seats.map((seat) => (
               <li key={seat.key} className="flex items-start gap-2 py-1.5">
@@ -3031,7 +3066,10 @@ function PresetPicker({ onApplied }: { onApplied: (view: AgentsView) => void }) 
                 />
                 <div className="min-w-0">
                   <div className="font-medium">{seat.label}{seat.reviewer ? " (reviewer: your choice)" : ""}</div>
-                  <div className="text-muted-foreground">{seat.changed ? `${showExec(seat.current)} → ${showExec(seat.proposed)}` : `No change: ${showExec(seat.current)}`}</div>
+                  <div className="text-muted-foreground">Role choice: {seat.changed ? `${showExec(seat.current)} → ${showExec(seat.proposed)}` : `No change (${showExec(seat.current)})`}</div>
+                  {seat.listChoices?.length ? (
+                    <div className="text-muted-foreground">List choice (routing only, not guaranteed): {seat.listChoices.join(", ")}</div>
+                  ) : null}
                   <div className="text-muted-foreground">{seat.why.join(". ")}.</div>
                 </div>
               </li>
@@ -3043,6 +3081,16 @@ function PresetPicker({ onApplied }: { onApplied: (view: AgentsView) => void }) 
               <div className="text-muted-foreground">{warning.detail}</div>
             </div>
           ))}
+          {pendingConfirm === null ? null : (
+            <div className="space-y-2 rounded border border-amber-500/50 p-2 text-xs">
+              <div className="font-medium">{pendingConfirm.reasons.join(" ")}</div>
+              {pendingConfirm.suggestions.length === 0 ? null : <div className="text-muted-foreground">{pendingConfirm.suggestions.join(" ")}</div>}
+              <div className="flex gap-2">
+                <Button size="sm" disabled={pending !== null} onClick={() => void apply(pendingConfirm.token)}>Save anyway</Button>
+                <Button size="sm" variant="outline" onClick={() => setPendingConfirm(null)}>Cancel</Button>
+              </div>
+            </div>
+          )}
           <div className="flex gap-1">
             <Button size="sm" disabled={pending !== null || ticked.size === 0} onClick={() => void apply()}>
               {pending === "apply" ? "Applying…" : `Apply to ${ticked.size} seat${ticked.size === 1 ? "" : "s"}`}
@@ -3069,23 +3117,84 @@ function AgentSettingRow({
 }) {
   const { exec, defaultModel, defaultReasoning } = row;
   const usesDefaults = exec.model === null && exec.reasoningLevel === null;
-  const value: ExperimentalProviderModelPickerValue = {
-    providerId: exec.providerId,
-    model: exec.model ?? defaultModel ?? "",
-    reasoningLevel: exec.reasoningLevel ?? defaultReasoning ?? "medium",
-  };
-  const onChange = (next: ExperimentalProviderModelPickerValue) => {
-    const sameProvider = next.providerId === exec.providerId;
-    // Keep "provider default" for a part the person didn't change.
-    const changed: AgentExec = {
-      providerId: next.providerId,
-      model: sameProvider && exec.model === null && next.model === value.model ? null : next.model,
-      reasoningLevel: sameProvider && exec.reasoningLevel === null && next.reasoningLevel === value.reasoningLevel ? null : next.reasoningLevel,
+  const value = useMemo<ExperimentalProviderModelPickerValue>(
+    () => ({
+      providerId: exec.providerId,
+      model: exec.model ?? defaultModel ?? "",
+      reasoningLevel: exec.reasoningLevel ?? defaultReasoning ?? "medium",
+    }),
+    [exec.providerId, exec.model, exec.reasoningLevel, defaultModel, defaultReasoning],
+  );
+  const guardRef = useRef<PickerGuard | null>(null);
+  if (guardRef.current === null) guardRef.current = createPickerGuard();
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const latestRef = useRef({ exec, defaultModel, defaultReasoning, onExec });
+  latestRef.current = { exec, defaultModel, defaultReasoning, onExec };
+  useEffect(() => {
+    resetPickerGuard(guardRef.current!);
+  }, [exec.providerId, exec.model, exec.reasoningLevel]);
+  useEffect(() => {
+    const wrapper = wrapperRef.current;
+    if (wrapper === null) return;
+    let closeTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearCloseTimer = () => {
+      if (closeTimer !== null) {
+        clearTimeout(closeTimer);
+        closeTimer = null;
+      }
     };
-    // The picker can re-emit the value it was given; only a real change is saved.
-    if (changed.providerId === exec.providerId && changed.model === exec.model && changed.reasoningLevel === exec.reasoningLevel) return;
-    onExec(changed);
-  };
+    const isInPickerUi = (target: EventTarget | null) => {
+      if (!(target instanceof Node)) return false;
+      if (wrapper.contains(target)) return true;
+      return target instanceof Element && target.closest("[data-radix-popper-content-wrapper],[role='dialog'],[role='listbox'],[role='menu']") !== null;
+    };
+    // Disarm when the popover closes (after a short tick so React's effect-based model selection commits first).
+    const observer = new MutationObserver(() => {
+      const trigger = wrapper.querySelector("[aria-expanded],[data-state]");
+      const expanded = trigger?.getAttribute("aria-expanded");
+      const state = trigger?.getAttribute("data-state");
+      if (expanded === "false" || state === "closed") {
+        clearCloseTimer();
+        closeTimer = setTimeout(() => {
+          closeTimer = null;
+          resetPickerGuard(guardRef.current!);
+        }, 100);
+      } else {
+        clearCloseTimer();
+      }
+    });
+    observer.observe(wrapper, { attributes: true, subtree: true, attributeFilter: ["aria-expanded", "data-state"] });
+    const onOutsidePointerDown = (event: PointerEvent) => {
+      if (isInPickerUi(event.target)) return;
+      clearCloseTimer();
+      resetPickerGuard(guardRef.current!);
+    };
+    const onFocusOut = (event: FocusEvent) => {
+      // Closed-button arrow grants end as soon as focus leaves the trigger wrapper.
+      if (guardRef.current!.mode === "reasoning-only" || !isInPickerUi(event.relatedTarget)) {
+        clearCloseTimer();
+        resetPickerGuard(guardRef.current!);
+      }
+    };
+    window.addEventListener("pointerdown", onOutsidePointerDown, true);
+    wrapper.addEventListener("focusout", onFocusOut);
+    return () => {
+      clearCloseTimer();
+      observer.disconnect();
+      window.removeEventListener("pointerdown", onOutsidePointerDown, true);
+      wrapper.removeEventListener("focusout", onFocusOut);
+    };
+  }, []);
+  const onChange = useCallback((next: ExperimentalProviderModelPickerValue) => {
+    const latest = latestRef.current;
+    const changed = acceptPickerChange(guardRef.current!, {
+      exec: latest.exec,
+      defaultModel: latest.defaultModel,
+      defaultReasoning: latest.defaultReasoning,
+      next,
+    });
+    if (changed !== null) latest.onExec(changed as AgentExec);
+  }, []);
   return (
     <div className="py-2.5">
       <div className="flex items-center justify-between gap-4">
@@ -3096,7 +3205,19 @@ function AgentSettingRow({
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
-          <ProviderModelPicker value={value} onChange={onChange} align="end" />
+          <div
+            ref={wrapperRef}
+            onPointerDownCapture={(event) => armPickerFromPointerDown(guardRef.current!, event.currentTarget.contains(event.target as Node))}
+            onTouchStartCapture={(event) => armPickerFromTouchStart(guardRef.current!, event.currentTarget.contains(event.target as Node))}
+            onKeyDownCapture={(event) => armPickerFromKeyDown(guardRef.current!, event.currentTarget.contains(event.target as Node), event.key, event.metaKey || event.ctrlKey || event.altKey)}
+            onChangeCapture={(event) => {
+              if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) {
+                armPickerFromNativeChange(guardRef.current!);
+              }
+            }}
+          >
+            <ProviderModelPicker value={value} onChange={onChange} align="end" />
+          </div>
           {usesDefaults ? null : (
             <Button
               variant="ghost"
