@@ -3103,14 +3103,19 @@ function AgentSettingRow({
 }) {
   const { exec, defaultModel, defaultReasoning } = row;
   const usesDefaults = exec.model === null && exec.reasoningLevel === null;
-  const value: ExperimentalProviderModelPickerValue = {
-    providerId: exec.providerId,
-    model: exec.model ?? defaultModel ?? "",
-    reasoningLevel: exec.reasoningLevel ?? defaultReasoning ?? "medium",
-  };
+  const value = useMemo<ExperimentalProviderModelPickerValue>(
+    () => ({
+      providerId: exec.providerId,
+      model: exec.model ?? defaultModel ?? "",
+      reasoningLevel: exec.reasoningLevel ?? defaultReasoning ?? "medium",
+    }),
+    [exec.providerId, exec.model, exec.reasoningLevel, defaultModel, defaultReasoning],
+  );
   const guardRef = useRef<PickerGuard | null>(null);
   if (guardRef.current === null) guardRef.current = createPickerGuard();
   const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const latestRef = useRef({ exec, defaultModel, defaultReasoning, onExec });
+  latestRef.current = { exec, defaultModel, defaultReasoning, onExec };
   useEffect(() => {
     resetPickerGuard(guardRef.current!);
   }, [exec.providerId, exec.model, exec.reasoningLevel]);
@@ -3123,6 +3128,11 @@ function AgentSettingRow({
         clearTimeout(closeTimer);
         closeTimer = null;
       }
+    };
+    const isInPickerUi = (target: EventTarget | null) => {
+      if (!(target instanceof Node)) return false;
+      if (wrapper.contains(target)) return true;
+      return target instanceof Element && target.closest("[data-radix-popper-content-wrapper],[role='dialog'],[role='listbox'],[role='menu']") !== null;
     };
     // Disarm when the popover closes (after a short tick so React's effect-based model selection commits first).
     const observer = new MutationObserver(() => {
@@ -3141,24 +3151,36 @@ function AgentSettingRow({
     });
     observer.observe(wrapper, { attributes: true, subtree: true, attributeFilter: ["aria-expanded", "data-state"] });
     const onOutsidePointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (!(target instanceof Node)) return;
-      if (wrapper.contains(target)) return;
-      if (target instanceof Element && target.closest("[data-radix-popper-content-wrapper],[role='dialog'],[role='listbox'],[role='menu']")) return;
+      if (isInPickerUi(event.target)) return;
       clearCloseTimer();
       resetPickerGuard(guardRef.current!);
     };
+    const onFocusOut = (event: FocusEvent) => {
+      // Closed-button arrow grants end as soon as focus leaves the trigger wrapper.
+      if (guardRef.current!.mode === "reasoning-only" || !isInPickerUi(event.relatedTarget)) {
+        clearCloseTimer();
+        resetPickerGuard(guardRef.current!);
+      }
+    };
     window.addEventListener("pointerdown", onOutsidePointerDown, true);
+    wrapper.addEventListener("focusout", onFocusOut);
     return () => {
       clearCloseTimer();
       observer.disconnect();
       window.removeEventListener("pointerdown", onOutsidePointerDown, true);
+      wrapper.removeEventListener("focusout", onFocusOut);
     };
   }, []);
-  const onChange = (next: ExperimentalProviderModelPickerValue) => {
-    const changed = acceptPickerChange(guardRef.current!, { exec, defaultModel, defaultReasoning, next });
-    if (changed !== null) onExec(changed as AgentExec);
-  };
+  const onChange = useCallback((next: ExperimentalProviderModelPickerValue) => {
+    const latest = latestRef.current;
+    const changed = acceptPickerChange(guardRef.current!, {
+      exec: latest.exec,
+      defaultModel: latest.defaultModel,
+      defaultReasoning: latest.defaultReasoning,
+      next,
+    });
+    if (changed !== null) latest.onExec(changed as AgentExec);
+  }, []);
   return (
     <div className="py-2.5">
       <div className="flex items-center justify-between gap-4">

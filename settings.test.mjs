@@ -1438,39 +1438,74 @@ test('QA-2a: picker guard drops catalog-load auto-emits and only allows delibera
     { providerId: 'codex', model: 'gpt-6.3-astra', reasoningLevel: 'medium' },
   );
 
-  // Any non-modifier, non-Tab/Escape key (including ArrowUp/ArrowDown/Home/End) arms; modifiers and Tab do not.
-  for (const ignored of ['Tab', 'Shift', 'Control', 'Alt', 'Meta']) {
+  // On the closed button, scroll keys, letters, Enter, Space, Tab, and modifiers save nothing.
+  for (const ignored of ['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', 'x', 'Enter', ' ', 'Tab', 'Shift', 'Control', 'Alt', 'Meta']) {
     armPickerFromKeyDown(guard, true, ignored);
-    assert.equal(acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }), null);
+    assert.equal(
+      acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }),
+      null,
+      `expected closed-button key ${JSON.stringify(ignored)} to save nothing`,
+    );
   }
   armPickerFromKeyDown(guard, true, 'r', true);
   assert.equal(acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }), null);
-  armPickerFromKeyDown(guard, true, 'ArrowDown');
-  assert.deepEqual(
-    acceptPickerChange(guard, {
-      exec: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
-      defaultModel: 'claude-opus-4',
-      defaultReasoning: 'medium',
-      next: { providerId: 'claude-code', model: 'claude-opus-4', reasoningLevel: 'high' },
-    }),
-    { providerId: 'claude-code', model: null, reasoningLevel: 'high' },
-  );
+  armPickerFromKeyDown(guard, true, 'ArrowRight', true);
+  assert.equal(acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }), null);
 
-  // ArrowLeft and ArrowRight change reasoning level directly on both the closed trigger button and inside the open popover.
-  for (const insideTrigger of [true, false]) {
-    for (const key of ['ArrowLeft', 'ArrowRight']) {
-      armPickerFromKeyDown(guard, insideTrigger, key);
-      assert.deepEqual(
-        acceptPickerChange(guard, {
-          exec: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
-          defaultModel: 'claude-opus-4',
-          defaultReasoning: 'medium',
-          next: { providerId: 'claude-code', model: 'claude-opus-4', reasoningLevel: key === 'ArrowRight' ? 'high' : 'low' },
-        }),
-        { providerId: 'claude-code', model: null, reasoningLevel: key === 'ArrowRight' ? 'high' : 'low' },
-        `expected ${key} (insideTrigger=${insideTrigger}) to save`,
-      );
-    }
+  // On the closed button, ArrowLeft and ArrowRight allow ONLY a reasoning-level change on the exact same provider and model.
+  for (const key of ['ArrowLeft', 'ArrowRight']) {
+    armPickerFromKeyDown(guard, true, key);
+    assert.deepEqual(
+      acceptPickerChange(guard, {
+        exec: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+        defaultModel: 'claude-opus-4',
+        defaultReasoning: 'medium',
+        next: { providerId: 'claude-code', model: 'claude-opus-4', reasoningLevel: key === 'ArrowRight' ? 'high' : 'low' },
+      }),
+      { providerId: 'claude-code', model: null, reasoningLevel: key === 'ArrowRight' ? 'high' : 'low' },
+      `expected closed-button ${key} reasoning change to save`,
+    );
+    // Reject late fallback provider switch after closed-button arrow press (even when key changed nothing).
+    armPickerFromKeyDown(guard, true, key);
+    assert.equal(
+      acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }),
+      null,
+      `expected closed-button ${key} to reject provider switch`,
+    );
+    // Reject model change on the same provider after closed-button arrow press.
+    armPickerFromKeyDown(guard, true, key);
+    assert.equal(
+      acceptPickerChange(guard, {
+        exec: { providerId: 'claude-code', model: 'claude-opus-4', reasoningLevel: 'medium' },
+        defaultModel: 'claude-opus-4',
+        defaultReasoning: 'medium',
+        next: { providerId: 'claude-code', model: 'claude-sonnet-4', reasoningLevel: key === 'ArrowRight' ? 'high' : 'low' },
+      }),
+      null,
+      `expected closed-button ${key} to reject model change`,
+    );
+    // Inside the open popover, ArrowLeft and ArrowRight save reasoning changes too.
+    armPickerFromKeyDown(guard, false, key);
+    assert.deepEqual(
+      acceptPickerChange(guard, {
+        exec: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+        defaultModel: 'claude-opus-4',
+        defaultReasoning: 'medium',
+        next: { providerId: 'claude-code', model: 'claude-opus-4', reasoningLevel: key === 'ArrowRight' ? 'high' : 'low' },
+      }),
+      { providerId: 'claude-code', model: null, reasoningLevel: key === 'ArrowRight' ? 'high' : 'low' },
+      `expected open-popover ${key} to save`,
+    );
+  }
+
+  // Inside the open popover, Enter, Space, and ArrowDown arm full selection changes.
+  for (const key of ['Enter', ' ', 'ArrowDown']) {
+    armPickerFromKeyDown(guard, false, key);
+    assert.deepEqual(
+      acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }),
+      { providerId: 'codex', model: 'gpt-6.3-astra', reasoningLevel: 'medium' },
+      `expected open-popover ${JSON.stringify(key)} to save`,
+    );
   }
 
   // External exec update resets any armed flag.
