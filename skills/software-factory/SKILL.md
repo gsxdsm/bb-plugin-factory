@@ -255,6 +255,7 @@ skip docs-only changes. PRs stay drafts until every reviewer approves, so
 | `bb factory scenario APP-12 S2 --result pass\|fail\|invalid --sha <commit> [--note "..."]` | Latest QA thread only: record one scenario's result at a commit. Invalid needs a note. |
 | `bb factory merge APP-12 [--pr N]` | Lead under `when-green` (small PRs) or `when-green-all` (all PRs, with exact-commit QA pass for large/sensitive PRs), or the person: squash-merge after checking approvals and the checks GitHub requires (every check, if none are required) on the exact head. Fix what it names if it refuses. |
 | `bb factory merge-card APP-12` | Show the merge card again in the Lead's chat after the person chose Not now. It only shows the card: merging stays with the person. |
+| `bb factory live APP-12 [APP-13 ...] --sha <commit>` | Lead or person: after a deploy or update, record that these merged tasks are live. |
 | `bb factory merge-policy APP [person\|when-green\|when-green-all]` | Show the policy. Only the person can set it, from outside an agent thread. |
 | `bb factory nightly [APP]` | Show the latest nightly check's findings. |
 | `bb factory task-kind APP-12 [coordination\|person\|work]` | Lead or person: stop reporting a task as stalled, or undo that with `work`. |
@@ -270,6 +271,7 @@ skip docs-only changes. PRs stay drafts until every reviewer approves, so
 | `bb factory shadow compare [--now]` | Start the shadow reviewer comparison if its condition is met, or say what it waits for. |
 | `bb factory shadow backfill APP-12` | Add an already-reviewed open PR to the shadow reviewer trial. |
 | `bb factory block APP-12 --reason "..."` | Mark the task Blocked and record why. |
+| `bb factory block APP-12 --paused --reason "..."` | Lead or person: mark it Blocked because the person asked to pause it. The Overview then offers them Resume. |
 | `bb factory block APP-12 --stop-report <comment-id> --reason "..."` | Task's latest Builder only: record a stop report, a task comment starting "Factory stop report:", block the task and tell the Lead. |
 | `bb factory unblock APP-12 [--note "..."]` | Clear Blocked. |
 | `bb factory status [APP]` | Print the board, the agents on each task, and each task's branch or PR with its verdicts. |

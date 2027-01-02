@@ -10,6 +10,7 @@ import { activate, clearStagedFactory, hasActiveFactories, hasStagingState, stag
 // them through its RPC. Factory history lives in the plugin database; KV holds locators.
 import { chainEntryId, defaultChain, parseProviderChains, quotaOK, type ChainEntry } from "./routing";
 import {
+  type QuotaReading,
   QUOTA_CATALOG_TIMEOUT_MS,
   QUOTA_MAX_AGE_MS,
   QUOTA_USAGE_TIMEOUT_MS,
@@ -92,6 +93,8 @@ import {
   type PlatformBy,
 } from "./platform";
 import { createFactoryStorage } from "./factory-storage";
+import { START_WAIT_MS, clearedWords, readPr, readTask, reportUndecided, tightestWindow, type Hold, type PrFacts, type PrReading, type TaskFacts } from "./overview";
+import { overviewRpcEntries, type CheckState, type OverviewDay, type OverviewFactory, type OverviewMerge, type OverviewNeed, type OverviewNow, type OverviewPace, type OverviewPr, type OverviewQuota, type OverviewTask } from "./overview-rpc";
 import {
   AGENT_KEYS,
   AGENT_LABELS,
@@ -119,7 +122,7 @@ import { TOKEN_OUTCOMES, TOKEN_OUTCOME_LABELS, compactTokens, computeTokenProfil
 export { computeTokenProfile };
 export type { RosterWarning, PresetSeat } from "./roster";
 import type { RosterWarning } from "./roster";
-import type { CommittedFactory, Lesson, RunCursor, RunRow } from "./factory-storage";
+import type { CommittedFactory, Lesson, Mark, MarkKind, RunCursor, RunRow } from "./factory-storage";
 import {
   CORE_DESIGN_LENSES,
   DESIGN_LENSES,
@@ -169,6 +172,7 @@ import {
   type RoleId,
   type WorkerRoleId,
 } from "./roles";
+import { TASK_DESCRIPTION_MAX, TASK_PRIORITIES, TASK_TITLE_MAX } from "./task-limits";
 
 // ---------- Tasks plugin wire shapes (the subset this plugin reads) ----------
 
@@ -182,7 +186,7 @@ const taskSchema = z.object({
   title: z.string(),
   description: z.string(),
   status: z.enum(TASK_STATUSES),
-  priority: z.enum(["urgent", "high", "medium", "low", "none"]),
+  priority: z.enum(TASK_PRIORITIES),
   position: z.number(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -2272,6 +2276,20 @@ export const rpcContract = defineRpcContract({
       liveThreadsError: z.boolean().default(false),
     }),
   },
+  ...overviewRpcEntries,
+  /** One task with its own agents, for the task dialog on the overview: the board's data without the rest of the board. */
+  factory_task: {
+    input: z.object({ taskId: z.string() }),
+    output: z.object({
+      prefix: z.string(),
+      task: boardTaskSchema,
+      hasLead: z.boolean(),
+      tracksEnabled: z.boolean(),
+      holdoutsEnabled: z.boolean(),
+      agents: z.array(agentSchema),
+      liveThreads: z.array(liveThreadSchema),
+    }),
+  },
   factory_doctor: {
     input: z.object({ prefix: z.string() }),
     output: factoryDoctorSchema,
@@ -2336,7 +2354,12 @@ export const rpcContract = defineRpcContract({
     output: z.object({ threadId: z.string() }),
   },
   task_create: {
-    input: z.object({ prefix: z.string(), title: z.string().trim().min(1).max(200) }),
+    input: z.object({
+      prefix: z.string(),
+      title: z.string().trim().min(1).max(TASK_TITLE_MAX),
+      description: z.string().max(TASK_DESCRIPTION_MAX).optional(),
+      priority: z.enum(TASK_PRIORITIES).optional(),
+    }).strict(),
     output: boardTaskSchema,
   },
   task_move: {
@@ -2684,6 +2707,15 @@ export function analyzeIdleTurn(
 
 /** One page of a project's unarchived threads, and how many hidden quiet agents a factory remembers. */
 const QUIET_THREAD_PAGE = 500;
+/** When the nightly check runs, on this machine's clock. */
+const NIGHTLY_HOUR = 3;
+/** How the factory's comment on a Blocked task starts. */
+const BLOCKED_COMMENT = "**Blocked:**";
+/** A hold's reason on one line, short enough for a row. */
+const shortReason = (reason: string): string => {
+  const line = reason.replace(/\s+/g, " ").trim();
+  return line.length > 160 ? `${line.slice(0, 159).trimEnd()}…` : line;
+};
 const QUIET_DISMISSED_KEPT = 50;
 
 /** The fields of a thread event the run ledger reads. */
@@ -5591,21 +5623,32 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ----- Project Alignment & Factory Doctor -----
 
-  /** The factory's agents that are at work, with whether each waits for the person's answer. */
-  async function workingAgents(factory: Factory): Promise<{ agent: Agent; asking: boolean }[]> {
+  /** The factory's agents whose threads aren't archived, with those threads. */
+  async function agentThreads(factory: Factory) {
     const agents = new Map(listedAgents(factory).map((agent) => [agent.threadId, agent]));
-    const working: { agent: Agent; asking: boolean }[] = [];
-    if (agents.size === 0) return working;
+    const found: { agent: Agent; thread: Awaited<ReturnType<typeof bb.sdk.threads.list>>[number] }[] = [];
+    if (agents.size === 0) return found;
     // By project, not by thread: a factory has thousands of agents, but few threads that aren't archived.
     for (let offset = 0; ; offset += QUIET_THREAD_PAGE) {
       const page = await bb.sdk.threads.list({ projectId: factory.bbProjectId, archived: false, includeHidden: true, limit: QUIET_THREAD_PAGE, offset });
       for (const thread of page) {
         const agent = agents.get(thread.id);
         if (agent === undefined || thread.archivedAt !== null || thread.deletedAt !== null) continue;
-        if (thread.status === "active" || thread.status === "starting" || thread.status === "pending") working.push({ agent, asking: thread.hasPendingInteraction });
+        found.push({ agent, thread });
       }
-      if (page.length < QUIET_THREAD_PAGE) return working;
+      if (page.length < QUIET_THREAD_PAGE) return found;
     }
+  }
+  const AT_WORK = new Set(["active", "starting", "pending"]);
+  /** The factory's agents that are at work, with whether each waits for the person's answer. */
+  async function workingAgents(factory: Factory): Promise<{ agent: Agent; asking: boolean }[]> {
+    return (await agentThreads(factory)).filter(({ thread }) => AT_WORK.has(thread.status)).map(({ agent, thread }) => ({ agent, asking: thread.hasPendingInteraction }));
+  }
+  /** The question an agent's thread is waiting on, or null when it has been answered. */
+  async function pendingQuestion(threadId: string): Promise<{ question: string; askedAt: number } | null> {
+    const [asked] = await bb.sdk.threads.events.list({ threadId, types: ["system/interaction/lifecycle"], order: "desc", limit: "1" });
+    const question = asked === undefined ? null : openQuestion(asked);
+    return asked === undefined || question === null ? null : { question, askedAt: asked.createdAt };
   }
   /** Agents at work that have shown nothing for SILENCE_LIMIT_MS, and those waiting for the person, longest first. */
   async function quietAgents(factory: Factory): Promise<QuietAgent[]> {
@@ -5614,10 +5657,9 @@ export default async function plugin(bb: BbPluginApi) {
       const who = { threadId: agent.threadId, taskKey: agent.taskKey, role: ROLES[agent.role].label };
       try {
         if (asking) {
-          const [asked] = await bb.sdk.threads.events.list({ threadId: agent.threadId, types: ["system/interaction/lifecycle"], order: "desc", limit: "1" });
-          const question = asked === undefined ? null : openQuestion(asked);
+          const asked = await pendingQuestion(agent.threadId);
           // Answered since the listing: it is working again.
-          if (asked !== undefined && question !== null) quiet.push({ ...who, state: "waiting", since: new Date(asked.createdAt).toISOString(), last: question });
+          if (asked !== null) quiet.push({ ...who, state: "waiting", since: new Date(asked.askedAt).toISOString(), last: asked.question });
           continue;
         }
         const latest = await bb.sdk.threads.events.list({ threadId: agent.threadId, order: "desc", limit: "10" });
@@ -5632,6 +5674,15 @@ export default async function plugin(bb: BbPluginApi) {
     return quiet.sort((a, b) => a.since.localeCompare(b.since));
   }
 
+  /** The blockers of a task that hasn't started, once every one of them has finished; null while it still waits, or when it never did. */
+  function clearedBlockersOf(factory: Factory, task: Task, tasksByKey: ReadonlyMap<string, Task>): { done: string[]; canceled: string[] } | null {
+    if (factory.taskKinds[task.key] !== undefined || (task.status !== "backlog" && task.status !== "todo") || latestPr(factory, task.key)?.state === "open") return null;
+    const blockers = blockerKeys(task.description, task.key);
+    const done = blockers.filter((key) => tasksByKey.get(key)?.status === "done" || latestPr(factory, key)?.state === "merged");
+    const canceled = blockers.filter((key) => !done.includes(key) && tasksByKey.get(key)?.status === "canceled");
+    // A key that isn't on the board can't be shown finished, so it holds the task back like an open one.
+    return blockers.length > 0 && done.length + canceled.length === blockers.length ? { done, canceled } : null;
+  }
   async function computeDoctorReport(factory: Factory, preloadedTasks?: Task[]): Promise<FactoryDoctorReport> {
     const inspected = await inspectProjectRepo(factory);
     const boardTasks = preloadedTasks ?? (await listTasks(factory));
@@ -5720,15 +5771,8 @@ export default async function plugin(bb: BbPluginApi) {
         if (task.status !== "done") markedNotStalled.push({ taskKey: task.key, kind });
         continue;
       }
-      if ((task.status === "backlog" || task.status === "todo") && pr?.state !== "open") {
-        const blockers = blockerKeys(task.description, task.key);
-        const done = blockers.filter((key) => tasksByKey.get(key)?.status === "done" || latestPr(factory, key)?.state === "merged");
-        const canceled = blockers.filter((key) => !done.includes(key) && tasksByKey.get(key)?.status === "canceled");
-        // A key that isn't on the board can't be shown finished, so it holds the task back like an open one.
-        if (blockers.length > 0 && done.length + canceled.length === blockers.length && !(await anyAgentActive(agentsOf(task.key)))) {
-          clearedBlockers.push({ taskKey: task.key, title: task.title, done, canceled });
-        }
-      }
+      const cleared = clearedBlockersOf(factory, task, tasksByKey);
+      if (cleared !== null && !(await anyAgentActive(agentsOf(task.key)))) clearedBlockers.push({ taskKey: task.key, title: task.title, ...cleared });
       const plan = factory.plans.find((entry) => entry.taskKey === task.key);
       const hasBuilder = factory.agents.some((agent) => agent.taskKey === task.key && agent.role === "build");
       // Only a plan a Builder could start on: design review and the person's answers come first.
@@ -7838,11 +7882,13 @@ export default async function plugin(bb: BbPluginApi) {
     return thread.id;
   }
 
-  async function setBlocked(taskKey: string, blocked: boolean, reason: string | null): Promise<Task> {
+  /** `paused`: the person asked for it, so the overview offers them Resume. */
+  async function setBlocked(taskKey: string, blocked: boolean, reason: string | null, paused = false): Promise<Task> {
     const task = await getTaskByKey(taskKey);
     const factory = await factoryForTaskKey(task.key);
+    const before = task.labelIds.includes(factory.blockedLabelId);
     let updated = task;
-    if (task.labelIds.includes(factory.blockedLabelId) !== blocked) {
+    if (before !== blocked) {
       const labelIds = blocked
         ? [...task.labelIds, factory.blockedLabelId]
         : task.labelIds.filter((id) => id !== factory.blockedLabelId);
@@ -7850,9 +7896,21 @@ export default async function plugin(bb: BbPluginApi) {
         await tasksRpc("updateTask", { taskId: task.id, labelIds, authorName: "Factory" }, taskResultSchema),
       );
     }
-    if (reason !== null) await comment(task.id, `${blocked ? "**Blocked:**" : "**Unblocked:**"} ${reason}`);
+    recordHold(factory, task, blocked, reason, paused, before);
+    if (reason !== null) await comment(task.id, `${blocked ? BLOCKED_COMMENT : "**Unblocked:**"} ${reason}`);
     bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
     return updated;
+  }
+
+  /** Keeps why a task is on hold, and whether the person asked for it. Only they end a pause, so an agent's later reason doesn't replace theirs. */
+  function recordHold(factory: Factory, task: Task, blocked: boolean, reason: string | null, paused: boolean, before: boolean): void {
+    blockedComments.delete(task.id);
+    if (!blocked) {
+      factoryStorage.clearMark(factory.prefix, "hold", task.key);
+      return;
+    }
+    if (before && !paused && factoryStorage.mark(factory.prefix, "hold", task.key)?.payload.paused === true) return;
+    factoryStorage.putMark(factory.prefix, "hold", task.key, { reason, paused });
   }
 
   /**
@@ -7904,12 +7962,15 @@ export default async function plugin(bb: BbPluginApi) {
     if (column === "blocked") {
       if (isBlocked) return task;
       const labelIds = [...task.labelIds, factory.blockedLabelId];
-      return unwrap(await tasksRpc("updateTask", { taskId, labelIds, authorName: "You" }, taskResultSchema));
+      const held = unwrap(await tasksRpc("updateTask", { taskId, labelIds, authorName: "You" }, taskResultSchema));
+      recordHold(factory, task, true, "Moved to Blocked on the board.", true, false);
+      return held;
     }
     let current = task;
     if (isBlocked) {
       const labelIds = task.labelIds.filter((id) => id !== factory.blockedLabelId);
       current = unwrap(await tasksRpc("updateTask", { taskId, labelIds, authorName: "You" }, taskResultSchema));
+      recordHold(factory, task, false, null, false, true);
     }
     if (current.status === column) return current;
     return unwrap(await tasksRpc("boardMove", { taskId, status: column, authorName: "You" }, taskResultSchema));
@@ -13195,7 +13256,7 @@ ${findings}`;
     if (lines.length === 1) lines.push("  Nothing to report.");
     return lines.join("\n");
   }
-  bb.background.schedule("nightly-check", "0 3 * * *", async () => {
+  bb.background.schedule("nightly-check", `0 ${NIGHTLY_HOUR} * * *`, async () => {
     const failed: string[] = [];
     for (const factory of await listFactories()) {
       if (factory.archivedAt !== null || await held(factory.prefix)) continue;
@@ -13220,6 +13281,451 @@ ${findings}`;
   async function shownQuietAgents(factory: Factory): Promise<QuietAgent[]> {
     const dismissed = await dismissedQuiet(factory.prefix);
     return (await quietAgents(factory)).filter((agent) => !dismissed.includes(quietKey(agent)));
+  }
+
+  // ----- The Factory overview: one small summary of every factory (see overview.ts for its rules) -----
+
+  /** Marks a deleted and re-created factory could have left behind, when an older version deleted it, don't count. */
+  function factoryMarks(factory: Factory): Mark[] {
+    const created = Date.parse(factory.createdAt);
+    return factoryStorage.marks(factory.prefix).filter((mark) => !(Date.parse(mark.at) < created));
+  }
+  const markKey = (kind: MarkKind, ref: string) => `${kind}\0${ref}`;
+  /** Blocked reasons read from task comments, for holds older than the factory's own record of them. */
+  const blockedComments = new Map<string, { at: number; hold: Hold }>();
+  const BLOCKED_COMMENT_MS = 5 * 60_000;
+  async function holdOf(factory: Factory, task: Task, marks: ReadonlyMap<string, Mark>): Promise<Hold | null> {
+    if (!task.labelIds.includes(factory.blockedLabelId) || task.status === "done" || task.status === "canceled") return null;
+    const mark = marks.get(markKey("hold", task.key));
+    const recorded = mark?.payload as { reason?: unknown; paused?: unknown } | undefined;
+    const paused = recorded?.paused === true;
+    if (typeof recorded?.reason === "string") return { reason: shortReason(recorded.reason), paused, at: mark!.at };
+    const cached = blockedComments.get(task.id);
+    if (cached !== undefined && Date.now() - cached.at < BLOCKED_COMMENT_MS) return { ...cached.hold, paused };
+    try {
+      const { comments } = await tasksRpc("listComments", { taskId: task.id }, z.object({ comments: z.array(commentSchema) }));
+      const latest = comments.filter((entry) => entry.body.startsWith(BLOCKED_COMMENT)).sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);
+      const hold: Hold = { reason: latest === undefined ? null : shortReason(latest.body.slice(BLOCKED_COMMENT.length)), paused: false, at: latest?.createdAt ?? null };
+      blockedComments.set(task.id, { at: Date.now(), hold });
+      return { ...hold, paused };
+    } catch (error) {
+      bb.log.warn(`could not read why ${task.key} is Blocked: ${String(error)}`);
+      return { reason: null, paused, at: mark?.at ?? null };
+    }
+  }
+
+  function overviewPace(prs: readonly Pr[]): OverviewPace {
+    const health = computeHealth(prs, new Map());
+    return { prs: health.prs, rounds: health.roundsPerMergedPr, readyMs: health.timeToReadyMs, sentBack: health.changesRequested };
+  }
+
+  function overviewMerges(factory: Factory, marks: readonly Mark[], tasks: ReadonlyMap<string, Task>, from: number, until: number): { merged: OverviewMerge[]; live: OverviewMerge[] | null } {
+    const row = (pr: Pr, at: number): OverviewMerge => {
+      const task = tasks.get(pr.taskKey);
+      return { number: pr.number, url: pr.url, taskKey: pr.taskKey, taskId: task?.id ?? null, title: task?.title ?? `Pull request #${pr.number}`, at };
+    };
+    const newest = (rows: OverviewMerge[]) => rows.filter((entry) => entry.at >= from && entry.at < until).sort((a, b) => b.at - a.at);
+    const merged = factory.prs.filter((pr) => pr.state === "merged").map((pr) => row(pr, mergedTime(pr)));
+    const wentLive = marks.filter((mark) => mark.kind === "live");
+    return {
+      merged: newest(merged),
+      // Nothing recorded yet isn't the same as nothing live.
+      live: wentLive.length === 0 ? null : newest(wentLive.flatMap((mark) => {
+        const pr = factory.prs.find((candidate) => String(candidate.number) === mark.ref);
+        return pr === undefined ? [] : [row(pr, Date.parse(mark.at))];
+      })),
+    };
+  }
+
+  /** What the overview reads from a pull request, as plain facts. */
+  function overviewPrFacts(factory: Factory, pr: Pr, context: { working: ReadonlySet<string>; hold: Hold | null; reviewsPaused: boolean; shadowBlocks: boolean; shadowMode: string }): PrFacts {
+    const roles = requiredReviewRoles(pr);
+    const atHead = (role: PrReviewRole) => {
+      const review = latestReview(pr, role);
+      return review !== null && review.sha === pr.headSha && review.verdict !== "pending" ? review.verdict : null;
+    };
+    const waiting = roles.filter((role) => atHead(role) === null);
+    const sentBack: PrReviewRole[] = roles.filter((role) => atHead(role) === "changes");
+    if (shadowHolds(pr, context.shadowBlocks, context.shadowMode)) (atHead("shadow") === "changes" ? sentBack : waiting).push("shadow");
+    const qa = pr.qa ?? null;
+    const byLead = leadMayMerge(factory, pr);
+    const settled = !pr.isDraft && pr.approvedNotifiedSha === pr.headSha && !riskPending(factory, pr) && !baseRestartPending(pr);
+    const heldNotice = pr.mergeCardHeldNotice?.startsWith(`${pr.headSha}|`) === true ? pr.mergeCardHeldNotice.slice(pr.headSha.length + 1) : null;
+    const leadNotice = byLead && pr.leadMergeNotice?.startsWith(`${pr.headSha}|`) === true ? pr.leadMergeNotice.slice(pr.headSha.length + 1) : null;
+    const cardOpen = openMergeCards.get(factory.prefix)?.pr === pr.number;
+    return {
+      isDraft: pr.isDraft,
+      sentBackBy: sentBack.map((role) => ROLES[role].label),
+      // A failure on an earlier commit has been answered by a push, so QA is what's next.
+      qaFailed: qa?.verdict === "fail" && (qa.sha === null || sameCommit(qa.sha, pr.headSha)),
+      waitingReviewers: waiting.map((role) => ROLES[role].label),
+      recheck: waiting.length > 0 && waiting.every((role) => pr.reviews.some((review) => review.role === role && review.verdict !== "pending")),
+      reviewsPaused: context.reviewsPaused,
+      scanRunning: pr.scans.some((scan) => scan.status === "running"),
+      qaNeeded: mergeQaHold(factory, pr, pr.headSha, byLead) !== null,
+      qaWorking: context.working.has("qa"),
+      qaRanBefore: qa !== null || factory.agents.filter((agent) => agent.role === "qa" && agent.taskKey === pr.taskKey).length > 1,
+      builderWorking: context.working.has("build") || context.working.has("design"),
+      checkedBefore: qa !== null || pr.reviews.some((review) => review.verdict !== "pending"),
+      needsMac: pr.wrongMachine !== null,
+      hold: context.hold,
+      personMerges: !byLead && settled && (cardOpen || heldNotice === null),
+      notNow: pr.mergeCardDismissedSha === pr.headSha,
+      leadMerges: byLead && settled,
+      mergeHeld: heldNotice ?? (leadNotice === null || leadNotice === "ready" ? null : shortReason(leadNotice)),
+    };
+  }
+
+  function overviewChecks(factory: Factory, pr: Pr, facts: PrFacts): OverviewPr["checks"] {
+    const required = requiredReviewRoles(pr);
+    const review = (role: PrReviewRole): CheckState => {
+      const latest = latestReview(pr, role);
+      if (latest === null) return required.includes(role) ? "none" : "off";
+      if (latest.verdict === "changes") return latest.sha === pr.headSha ? "fail" : "working";
+      return latest.verdict === "approve" && latest.sha === pr.headSha ? "pass" : "working";
+    };
+    const qa: CheckState = facts.qaWorking ? "working"
+      : facts.qaFailed ? "fail"
+      : pr.qa?.verdict === "skipped" && !facts.qaNeeded ? "off"
+      : pr.qa?.verdict === "pass" ? (facts.qaNeeded ? "working" : "pass")
+      : facts.qaNeeded || factory.evidenceContract ? "none" : "off";
+    return { review1: review("review1"), review2: review("review2"), security: review("security"), qa };
+  }
+
+  async function overviewFactory(factory: Factory, slot: number, since: number, now: number): Promise<OverviewFactory> {
+    const scalars = (await effectiveSettings(factory)).scalars;
+    const marks = factoryMarks(factory);
+    const markMap = new Map(marks.map((mark) => [markKey(mark.kind, mark.ref), mark]));
+    const reviewsPaused = !scalars.prReviews || (await bb.storage.kv.get(`${PR_WATCH_PAUSED_PREFIX}${factory.prefix}`)) === true;
+    const [tasks, threads] = await Promise.all([
+      listTasks(factory).catch((error: unknown) => {
+        bb.log.warn(`the overview could not read ${factory.prefix}'s tasks: ${String(error)}`);
+        return null;
+      }),
+      agentThreads(factory).catch((error: unknown) => {
+        bb.log.warn(`the overview could not read ${factory.prefix}'s threads: ${redactThreadIds(String(error))}`);
+        return null;
+      }),
+    ]);
+    const byKey = new Map((tasks ?? []).map((task) => [task.key, task]));
+    const atWork = (threads ?? []).filter(({ thread }) => AT_WORK.has(thread.status) && !thread.hasPendingInteraction);
+    const workingOn = (taskKey: string) => new Set<string>(atWork.filter(({ agent }) => agent.taskKey === taskKey).map(({ agent }) => agent.role));
+
+    const holds = new Map<string, Hold>();
+    for (const task of tasks ?? []) {
+      const hold = await holdOf(factory, task, markMap);
+      if (hold !== null) holds.set(task.key, hold);
+    }
+
+    const prReadings = new Map<string, { pr: Pr; facts: PrFacts; reading: PrReading }>();
+    const prs: OverviewPr[] = [];
+    for (const pr of factory.prs.filter((candidate) => candidate.state === "open").sort((a, b) => a.openedAt.localeCompare(b.openedAt))) {
+      const hold = holds.get(pr.taskKey) ?? null;
+      const facts = overviewPrFacts(factory, pr, { working: workingOn(pr.taskKey), hold, reviewsPaused, shadowBlocks: scalars.shadowBlocks, shadowMode: scalars.shadowMode });
+      const reading = readPr(facts);
+      // A task with two open pull requests is where its latest one is, as on the board.
+      if (latestPr(factory, pr.taskKey) === pr) prReadings.set(pr.taskKey, { pr, facts, reading });
+      const task = byKey.get(pr.taskKey);
+      prs.push({
+        number: pr.number, url: pr.url, taskKey: pr.taskKey, taskId: task?.id ?? null, title: task?.title ?? `Pull request #${pr.number}`, openedAt: pr.openedAt,
+        who: reading.who, what: reading.what, bad: reading.bad, hold: hold !== null, checks: overviewChecks(factory, pr, facts),
+      });
+    }
+
+    const needs: OverviewNeed[] = [];
+    // A question comes first: an agent is standing still until it's answered.
+    for (const { agent, thread } of (threads ?? []).filter((entry) => entry.thread.hasPendingInteraction)) {
+      const question = await pendingQuestion(thread.id).then((asked) => asked?.question ?? null, () => "a question");
+      // Answered since the listing, or the merge card, which the merges below list.
+      if (question === null || (agent.role === "lead" && openMergeCards.has(factory.prefix) && /^Merge PR #\d+/.test(question))) continue;
+      const task = agent.taskKey === null ? undefined : byKey.get(agent.taskKey);
+      needs.push({ kind: "question", taskKey: agent.taskKey, taskId: task?.id ?? null, title: task?.title ?? `${factory.name}'s ${ROLES[agent.role].label}`, detail: `${ROLES[agent.role].label} asks: ${question}`, threadId: thread.id, url: null });
+    }
+
+    const rows: OverviewTask[] = [];
+    for (const task of tasks ?? []) {
+      const entry = prReadings.get(task.key);
+      const reading = readTask(overviewTaskFacts(factory, task, {
+        pr: entry?.reading ?? null, hold: holds.get(task.key) ?? null, working: [...workingOn(task.key)], marks: markMap, tasks: byKey, tracksOn: scalars.tracksEnabled,
+      }), now);
+      if (reading.stage === null) continue;
+      rows.push({
+        id: task.id, key: task.key, title: task.title, stage: reading.stage, note: reading.note, on: reading.on, bad: reading.bad, need: reading.need,
+        hold: holds.get(task.key) ?? null, openedAt: entry?.pr.openedAt ?? null,
+      });
+      if (reading.need === null) continue;
+      const card = reading.need === "merge" && openMergeCards.get(factory.prefix)?.pr === entry?.pr.number;
+      needs.push({
+        kind: reading.need, taskKey: task.key, taskId: task.id, title: task.title, detail: reading.need === "merge" ? `Pull request #${entry!.pr.number} passed every check.` : reading.note,
+        threadId: card ? factory.leadThreadId : null, url: reading.need === "merge" ? entry!.pr.url : null,
+      });
+    }
+
+    const health = computeHealth(factory.prs, factoryStorage.tokensByTask(factory.prefix));
+    const scenarios = computeHoldoutHealth(factory.holdouts, null, null);
+    const outcomes = factory.prs.some((pr) => pr.postMergeCi !== null || pr.outcomes.length > 0) ? outcomeHealthFor(factory, null, null) : null;
+    return {
+      prefix: factory.prefix,
+      name: factory.name,
+      slot,
+      hasLead: factory.leadThreadId !== null,
+      nightlyCheck: scalars.nightlyChecks,
+      tasks: tasks === null ? null : rows,
+      agents: threads === null ? null : atWork.map(({ agent, thread }) => ({
+        threadId: thread.id,
+        role: ROLES[agent.role].label,
+        taskKey: agent.taskKey,
+        title: agent.taskKey === null ? null : byKey.get(agent.taskKey)?.title ?? null,
+        machineId: agent.machine?.id ?? thread.environmentHostId ?? null,
+        startedAt: agent.role === "lead" || !Number.isFinite(Date.parse(agent.createdAt)) ? null : agent.createdAt,
+      })),
+      needs,
+      prs,
+      ...overviewMerges(factory, marks, byKey, since, Number.POSITIVE_INFINITY),
+      totals: {
+        merged: health.merged,
+        pace: overviewPace(factory.prs),
+        tokensPerTask: health.tokensPerMergedTask,
+        scenarios: scenarios === null ? null : { passed: scenarios.passed, judged: scenarios.passed + scenarios.failed },
+        bugs: outcomes === null ? null : Object.values(outcomes.byRisk).reduce((sum, level) => sum + level.withOutcome, 0),
+      },
+    };
+  }
+
+  function overviewTaskFacts(factory: Factory, task: Task, context: { pr: PrReading | null; hold: Hold | null; working: string[]; marks: ReadonlyMap<string, Mark>; tasks: ReadonlyMap<string, Task>; tracksOn: boolean }): TaskFacts {
+    const { marks } = context;
+    const plan = factory.plans.find((entry) => entry.taskKey === task.key && entry.commentId !== null);
+    const round = latestRound(factory, task.key);
+    const reports = round !== null && round.every(explorationSettled) ? round.filter((entry) => entry.reportedAt !== null) : [];
+    const reportedAt = reports.map((entry) => entry.reportedAt!).sort().at(-1);
+    const undecided = reportedAt !== undefined && reportUndecided({
+      reportedAt,
+      decided: marks.has(markKey("decided", `report:${round![0]!.round}`)),
+      track: context.tracksOn ? factory.tracks[task.key] ?? null : null,
+      workersStartedAt: factory.agents.filter((agent) => agent.taskKey === task.key && (agent.role === "plan" || agent.role === "build")).map((agent) => agent.createdAt),
+    });
+    const advice = factory.closeAdvice[task.key];
+    const adviceOpen = advice !== undefined && !marks.has(markKey("decided", `close:${advice.commentId}`));
+    const escalated = factory.designRounds.filter((entry) => entry.taskKey === task.key).at(-1);
+    const decisions = escalated === undefined || escalated.outcome !== null ? 0
+      : escalated.findings.filter((finding) => finding.resolution?.as === "escalate" && finding.decision === null).length;
+    const gateOpen = (() => { try { designGate(factory, task.key); personQuestionsGate(factory, task.key); return true; } catch { return false; } })();
+    return {
+      status: task.status,
+      hold: context.hold,
+      kind: factory.taskKinds[task.key] ?? null,
+      pr: context.pr,
+      merged: latestPr(factory, task.key)?.state === "merged",
+      cleared: clearedBlockersOf(factory, task, context.tasks),
+      startedAt: marks.get(markKey("start", task.key))?.at ?? null,
+      report: undecided ? { recommendations: reports.flatMap((entry) => entry.recommendation ?? []) } : null,
+      closeAdvice: adviceOpen ? ROLES[advice.role].label : null,
+      questions: (plan?.personQuestions ?? []).filter((question) => question.answer === null).length + decisions,
+      readyPlan: plan !== undefined && gateOpen && !factory.agents.some((agent) => agent.taskKey === task.key && agent.role === "build"),
+      working: context.working,
+    };
+  }
+
+  /** Every factory that isn't archived, oldest first, each with its place among all of them. */
+  async function overviewFactories(): Promise<{ factory: Factory; slot: number }[]> {
+    return [...(await listFactories())].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.prefix.localeCompare(b.prefix))
+      .map((factory, slot) => ({ factory, slot })).filter(({ factory }) => factory.archivedAt === null);
+  }
+  /** The machines a factory's agents can run on: its project's own, and those it may also pick from. */
+  async function overviewHostIds(factory: Factory): Promise<string[]> {
+    const pool = (await effectiveSettings(factory)).scalars.machinePool;
+    try {
+      const { sources } = await bb.sdk.projects.get({ projectId: factory.bbProjectId });
+      const own = (sources.find((source) => source.isDefault) ?? sources[0])?.hostId;
+      return [...new Set([...(own === undefined ? [] : [own]), ...pool])];
+    } catch {
+      return [...pool];
+    }
+  }
+
+  async function buildOverview(since: number): Promise<OverviewNow> {
+    const at = Date.now();
+    const factories = await overviewFactories();
+    const rows = await Promise.all(factories.map(({ factory, slot }) => overviewFactory(factory, slot, Math.max(since, at - 2 * 24 * 60 * 60_000), at)));
+    const ids = [...new Set([...(await Promise.all(factories.map(({ factory }) => overviewHostIds(factory)))).flat(), ...rows.flatMap((row) => (row.agents ?? []).flatMap((agent) => agent.machineId ?? []))])];
+    const [load, hosts] = await Promise.all([
+      machineLoad(ids),
+      bb.sdk.hosts.list().catch((error: unknown) => {
+        bb.log.warn(`the overview could not read machine names: ${String(error)}`);
+        return [];
+      }),
+    ]);
+    const hostNames = new Map(hosts.map((host) => [host.id, host.name || host.id]));
+    const nightly = new Date(at);
+    nightly.setHours(NIGHTLY_HOUR, 0, 0, 0);
+    if (nightly.getTime() <= at) nightly.setDate(nightly.getDate() + 1);
+    return {
+      at,
+      factories: rows,
+      machines: ids.map((id) => ({
+        id,
+        name: hostNames.get(id) ?? id,
+        used: load.runningKnown ? load.runningByHost.get(id) ?? 0 : null,
+        limit: load.limitsByHost.get(id) ?? null,
+      })),
+      nightlyAt: nightly.getTime(),
+    };
+  }
+
+  async function buildOverviewDay({ start, end, before }: { start: number; end: number; before: number }): Promise<OverviewDay> {
+    const inside = (time: number, from: number, until: number) => time >= from && time < until;
+    return {
+      factories: await Promise.all((await overviewFactories()).map(async ({ factory }) => {
+        const tasks = await listTasks(factory).catch(() => []);
+        return {
+          prefix: factory.prefix,
+          ...overviewMerges(factory, factoryMarks(factory), new Map(tasks.map((task) => [task.key, task])), start, end),
+          mergedBefore: factory.prs.filter((pr) => pr.state === "merged" && inside(mergedTime(pr), before, start)).length,
+          pace: overviewPace(prsOpenedBetween(factory.prs, start, end).prs),
+          paceBefore: overviewPace(prsOpenedBetween(factory.prs, before, start).prs),
+          hours: factoryStorage.roleTime(factory.prefix, start, Math.min(end, Date.now())).map((row) => ({ ...row, label: roleName(row.role) })),
+        };
+      })),
+    };
+  }
+
+  /** Quota for every provider the factories' agents use. Read at most once a minute, however many pages ask. */
+  const OVERVIEW_QUOTA_MS = 60_000;
+  let overviewQuota: { at: number; reading: Promise<OverviewQuota> } | null = null;
+  function readOverviewQuota(): Promise<OverviewQuota> {
+    if (overviewQuota !== null && Date.now() - overviewQuota.at < OVERVIEW_QUOTA_MS) return overviewQuota.reading;
+    const reading = buildOverviewQuota();
+    const entry = { at: Date.now(), reading };
+    overviewQuota = entry;
+    reading.catch(() => { if (overviewQuota === entry) overviewQuota = null; });
+    return reading;
+  }
+  async function buildOverviewQuota(): Promise<OverviewQuota> {
+    const factories = (await overviewFactories()).map(({ factory }) => factory);
+    const hostIds = [...new Set((await Promise.all(factories.map(overviewHostIds))).flat())];
+    const providerIds = new Set<string>();
+    for (const factory of factories) {
+      const { roles } = await effectiveSettings(factory);
+      for (const role of AGENT_KEYS) for (const entry of roles[role].effectiveChain) providerIds.add(entry.provider);
+    }
+    const [observations, states] = await Promise.all([
+      Promise.all(hostIds.map(async (hostId): Promise<HostUsageObservation> => {
+        const startedAtMs = Date.now();
+        const outcome = await raceWithDeadline(QUOTA_USAGE_TIMEOUT_MS, (signal) => bb.sdk.system.usageLimits({ hostId, refresh: true, signal }));
+        return { hostId, startedAtMs, status: outcome.status, ...(outcome.status === "ok" ? { usage: outcome.value } : {}) };
+      })),
+      Promise.all(hostIds.map(async (hostId) => {
+        const outcome = await raceWithDeadline(QUOTA_USAGE_TIMEOUT_MS, () => bb.sdk.system.providerStates({ hostId }));
+        return [hostId, outcome.status === "ok" ? outcome.value.providers : []] as const;
+      })),
+    ]);
+    const now = Date.now();
+    const candidates = [...providerIds].flatMap((providerId) => hostIds.map((hostId) => ({ hostId, providerId, model: null })));
+    const { readings } = normalizeQuotaBatch({ observations, candidates, catalogs: new Map(), nowMs: now });
+    const nameOf = (providerId: string) => safeProviderLabel(providerId, states.flatMap(([, list]) => list).find((state) => state.providerId === providerId)?.displayName);
+    const signedOut = (providerId: string) => {
+      const seen = states.flatMap(([, list]) => list).filter((state) => state.providerId === providerId);
+      return seen.length > 0 && seen.every((state) => CREDENTIAL_EXCLUDED_STATUSES.has(state.status));
+    };
+    const providers: OverviewQuota["providers"] = [];
+    for (const providerId of providerIds) {
+      const unread = { id: providerId, name: nameOf(providerId), remaining: null, limit: null, resetsAt: null, runsOutAt: null, state: signedOut(providerId) ? "signed_out" as const : "unreadable" as const };
+      // One account on two machines is one quota: show each account once.
+      const pools = new Map<number, QuotaReading>();
+      for (const reading of readings) if (reading.providerId === providerId && reading.windows.length > 0 && !pools.has(reading.pool.id)) pools.set(reading.pool.id, reading);
+      if (pools.size === 0) {
+        providers.push(unread);
+        continue;
+      }
+      for (const reading of pools.values()) {
+        const machine = pools.size > 1 ? ` on ${await hostDisplayName(reading.hostId)}` : "";
+        // With no limit that covers every model, each model group has a quota of its own.
+        const scopes = new Set(reading.windows.map((window) => (window.scope.kind === "model" ? window.scope.value : null)));
+        const groups = scopes.has(null) ? [null] : [...scopes];
+        for (const group of groups) {
+          const windows = group === null ? reading.windows : reading.windows.filter((window) => window.scope.kind === "model" && window.scope.value === group);
+          const { window, forecast } = tightestWindow(windows, now)!;
+          const split = groups.length > 1 ? `: ${group}` : "";
+          providers.push({
+            id: `${providerId}:${reading.pool.id}:${group ?? ""}`,
+            name: `${nameOf(providerId)}${split}${machine}`,
+            remaining: Math.max(0, Math.round(100 - window.usedPercent)),
+            limit: window.durationHours === 5 ? "5-hour limit" : window.durationHours === 168 ? "weekly limit" : window.durationHours === 24 ? "daily limit" : null,
+            resetsAt: window.resetsAtMs,
+            state: forecast.state,
+            runsOutAt: forecast.runsOutAtMs,
+          });
+        }
+      }
+    }
+    // The fullest first, and what can't be read last.
+    return { at: now, providers: providers.sort((a, b) => (b.remaining ?? -1) - (a.remaining ?? -1) || a.name.localeCompare(b.name)) };
+  }
+
+  /** The person's Start: the Lead starts the task as it would any other, so the plan and review gates still apply. */
+  async function startTask(taskKey: string): Promise<{ task: Task; leadThreadId: string | null }> {
+    return withTaskLock(taskKey.trim().toUpperCase(), async () => {
+      const task = await getTaskByKey(taskKey);
+      const tasks = new Map((await listTasks(await factoryForTaskKey(task.key))).map((entry) => [entry.key, entry]));
+      const factory = await factoryForTaskKey(task.key);
+      assertActive(factory);
+      if (factory.leadThreadId === null) throw new PluginCliError(`${factory.name} has no Lead to start it. Start one on its board first.`, { code: "no_lead" });
+      if (task.labelIds.includes(factory.blockedLabelId)) throw new PluginCliError(`${task.key} is Blocked.`, { code: "task_blocked" });
+      const cleared = clearedBlockersOf(factory, task, tasks);
+      if (cleared === null) throw new PluginCliError(`${task.key} isn't waiting for a go: it has started, or something it waits for isn't finished.`, { code: "not_waiting" });
+      const mark = factoryMarks(factory).find((entry) => entry.kind === "start" && entry.ref === task.key);
+      if (mark !== undefined && Date.now() - Date.parse(mark.at) < START_WAIT_MS) throw new PluginCliError(`The Lead already has your go for ${task.key}.`, { code: "already_started" });
+      const told = await tellLead(factory, [
+        `[factory] Start was pressed on the Factory page for ${task.key} (${task.title}). ${clearedWords(cleared)}`,
+        "Start it now as you would any other task: the usual track, plan, design, QA and review steps all apply.",
+        "If it shouldn't start yet, tell the person why.",
+      ].join(" "));
+      if (!told) throw new PluginCliError(`The Lead of ${factory.name} couldn't be reached, so ${task.key} hasn't started. Try again.`, { code: "lead_unreachable" });
+      factoryStorage.putMark(factory.prefix, "start", task.key);
+      bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
+      return { task, leadThreadId: factory.leadThreadId };
+    });
+  }
+  /** The person's Resume. Only for a pause they asked for: another hold stays until whoever set it clears it. */
+  async function resumeTask(taskKey: string): Promise<{ task: Task; leadThreadId: string | null; leadTold: boolean }> {
+    return withTaskLock(taskKey.trim().toUpperCase(), async () => {
+      const task = await getTaskByKey(taskKey);
+      const factory = await factoryForTaskKey(task.key);
+      const mark = factoryMarks(factory).find((entry) => entry.kind === "hold" && entry.ref === task.key);
+      if (!task.labelIds.includes(factory.blockedLabelId) || mark?.payload.paused !== true) throw new PluginCliError(`${task.key} isn't paused.`, { code: "not_paused" });
+      await setBlocked(task.key, false, "Resumed on the Factory page.");
+      // tellLead counts a factory with no Lead as told, which isn't true here.
+      const leadTold = factory.leadThreadId !== null && await tellLead(factory, `[factory] Resume was pressed on the Factory page for ${task.key} (${task.title}), and it's no longer Blocked. Carry on from where it stopped: the usual plan, QA and review steps all apply.`);
+      return { task, leadThreadId: factory.leadThreadId, leadTold };
+    });
+  }
+  /** Takes the report or the advice to close that the task shows now off the list. A later one shows again. */
+  async function settleReport(taskKey: string): Promise<void> {
+    const task = await getTaskByKey(taskKey);
+    const factory = await factoryForTaskKey(task.key);
+    const round = latestRound(factory, task.key);
+    const advice = factory.closeAdvice[task.key];
+    if (advice === undefined && !round?.some((entry) => entry.reportedAt !== null)) throw new PluginCliError(`${task.key} has no report to decide on.`, { code: "no_report" });
+    if (round !== null && round.some((entry) => entry.reportedAt !== null)) factoryStorage.putMark(factory.prefix, "decided", `report:${round[0]!.round}`);
+    if (advice !== undefined) factoryStorage.putMark(factory.prefix, "decided", `close:${advice.commentId}`);
+    bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
+  }
+  /** The Lead's record of what a deploy or an update made live. Every task is checked before any is recorded. */
+  async function recordLive(taskKeys: readonly string[], sha: string, threadId: string | null): Promise<{ taskKey: string; pr: number }[]> {
+    const commit = sha.trim().toLowerCase();
+    if (!/^[0-9a-f]{7,40}$/.test(commit)) throw new PluginCliError("--sha must be the commit that went live, 7 to 40 characters of its hash.", { code: "bad_sha" });
+    const found: { factory: Factory; pr: Pr }[] = [];
+    for (const key of new Set(taskKeys.flatMap((entry) => entry.split(",")).map((entry) => entry.trim().toUpperCase()).filter(Boolean))) {
+      const factory = await factoryForTaskKey(key);
+      if (threadId !== null && !isLeadThread(factory, threadId)) throw new PluginCliError("Only the factory's Lead or the person can record what went live.", { code: "live_not_allowed" });
+      const pr = factory.prs.filter((candidate) => candidate.taskKey === key && candidate.state === "merged").sort((a, b) => mergedTime(a) - mergedTime(b)).at(-1);
+      if (pr === undefined) throw new PluginCliError(`${key} has no merged pull request, so nothing of it can be live.`, { code: "not_merged" });
+      found.push({ factory, pr });
+    }
+    if (found.length === 0) throw new PluginCliError("Name at least one task.", { code: "no_tasks" });
+    for (const { factory, pr } of found) factoryStorage.putMark(factory.prefix, "live", String(pr.number), { taskKey: pr.taskKey, sha: commit, by: threadId === null ? "person" : "lead" });
+    for (const prefix of new Set(found.map(({ factory }) => factory.prefix))) bb.realtime.publish(BOARD_CHANGED, { prefix });
+    return found.map(({ pr }) => ({ taskKey: pr.taskKey, pr: pr.number }));
   }
 
   // ----- Settings Page RPC helpers (SF-13 PR 2) -----
@@ -14099,6 +14605,37 @@ ${findings}`;
         liveThreadsError: live.error,
       };
     },
+    factory_overview: async ({ since }) => buildOverview(since),
+    factory_overview_day: async (input) => buildOverviewDay(input),
+    factory_overview_quota: async () => readOverviewQuota(),
+    factory_task: async ({ taskId }) => {
+      const task = await getTask(taskId);
+      const factory = await factoryForTaskKey(task.key);
+      const agents = listedAgents(factory).filter((agent) => agent.taskKey === task.key);
+      const { scalars } = await effectiveSettings(factory);
+      return {
+        prefix: factory.prefix, task: toBoardTask(factory, task), hasLead: factory.leadThreadId !== null,
+        tracksEnabled: scalars.tracksEnabled, holdoutsEnabled: scalars.holdoutsEnabled,
+        agents, liveThreads: (await liveAgentThreads(factory, agents)).threads,
+      };
+    },
+    task_start: async ({ taskKey }, ctx) => {
+      await pageAction(ctx, "Only the Factory page can start a task this way.", () => startTask(taskKey), ({ task, leadThreadId }) => ({
+        title: `${task.key}: the Lead was told to start it`, body: "Start was pressed on the Factory page.", threadId: leadThreadId,
+      }));
+      return { ok: true as const };
+    },
+    task_resume: async ({ taskKey }, ctx) => {
+      const { leadTold } = await pageAction(ctx, "Only the Factory page can resume a task this way.", () => resumeTask(taskKey), ({ task, leadThreadId }) => ({
+        title: `${task.key}: resumed`, body: "Resume was pressed on the Factory page, which clears its Blocked mark.", threadId: leadThreadId,
+      }));
+      return { leadTold };
+    },
+    // Hiding a report changes nothing an agent could use, so no notice.
+    task_report_decided: async ({ taskKey }, ctx) => {
+      await pageAction(ctx, "Only the Factory page can take a report off the list.", () => settleReport(taskKey), () => null);
+      return { ok: true as const };
+    },
     factory_nightly: async ({ prefix }) => readNightlyReport((await findFactory(prefix)).prefix),
     factory_nightly_dismiss: async ({ prefix }, ctx) => {
       // Hiding a report changes nothing an agent could use, so no notice.
@@ -14325,12 +14862,18 @@ ${findings}`;
       });
     },
     settings_now: async ({ prefix, hostId }) => buildSettingsNowDto(prefix, hostId),
-    task_create: async ({ prefix, title }) => {
+    task_create: async ({ prefix, title, description, priority }) => {
       const factory = await findFactory(prefix);
       const task = unwrap(
         await tasksRpc(
           "createTask",
-          { projectId: factory.trackerProjectId, title, status: "backlog" },
+          {
+            projectId: factory.trackerProjectId,
+            title,
+            ...(description === undefined ? {} : { description }),
+            ...(priority === undefined ? {} : { priority }),
+            status: "backlog",
+          },
           taskResultSchema,
         ),
       );
@@ -16058,6 +16601,7 @@ ${findings}`;
           positionals: [{ name: "task", description: "Task key", required: true }],
           options: {
             reason: { type: "string", required: true, description: "What is needed to continue" },
+            paused: { type: "boolean", description: "Lead or person: the person asked to pause this, so the Factory page offers them Resume" },
             "stop-report": { type: "string", description: `The task's Builder only: ID of your task comment starting with "${STOP_REPORT_MARKER}", when you stop rather than work around a rule or a check` },
           },
           async run(input, ctx) {
@@ -16069,8 +16613,12 @@ ${findings}`;
               const task = await recordStopReport(input.positionals.task, stopReport, reason, ctx.threadId ?? null);
               return { exitCode: 0, stdout: `${task.key} is Blocked and your stop report is recorded. Stop here: a stop report is a valid result, and the Lead takes it from here.` };
             }
-            const task = await setBlocked(input.positionals.task, true, input.options.reason);
-            return { exitCode: 0, stdout: `${task.key} is Blocked.` };
+            const paused = input.options.paused === true;
+            if (paused && ctx.threadId != null && !isLeadThread(await factoryForTaskKey((await getTaskByKey(input.positionals.task)).key), ctx.threadId)) {
+              throw new PluginCliError("Only the factory's Lead or the person can record that the person paused a task.", { code: "pause_not_allowed", hint: "Leave out --paused to mark it Blocked." });
+            }
+            const task = await setBlocked(input.positionals.task, true, input.options.reason, paused);
+            return { exitCode: 0, stdout: `${task.key} is Blocked${paused ? ", paused by the person" : ""}.` };
           },
         }),
         unblock: cliCommand({
@@ -16080,6 +16628,15 @@ ${findings}`;
           async run(input) {
             const task = await setBlocked(input.positionals.task, false, input.options.note ?? null);
             return { exitCode: 0, stdout: `${task.key} is no longer Blocked.` };
+          },
+        }),
+        live: cliCommand({
+          summary: "Record that merged tasks went live, after a deploy or an update",
+          positionals: [{ name: "tasks", description: "Task keys that are now live", required: true, variadic: true }],
+          options: { sha: { type: "string", required: true, description: "The commit that went live" } },
+          async run(input, ctx) {
+            const recorded = await recordLive(input.positionals.tasks, input.options.sha, ctx.threadId ?? null);
+            return { exitCode: 0, stdout: `Recorded as live: ${recorded.map(({ taskKey, pr }) => `${taskKey} (PR #${pr})`).join(", ")}.` };
           },
         }),
         status: cliCommand({

@@ -39,6 +39,12 @@ export type RunGroup = {
   tokensCached: number;
   tokensOutput: number;
 };
+/**
+ * hold: why a task is Blocked (ref: task key); start: the person pressed Start (task key);
+ * decided: they settled a report (its comment); live: a merged PR went live (its number).
+ */
+export type MarkKind = "hold" | "start" | "decided" | "live";
+export type Mark = { kind: MarkKind; ref: string; payload: Record<string, unknown>; at: string };
 export type Lesson = { id: number; rule: string; createdAt: string; notifiedAt: string | null; tasks: string[] };
 
 /**
@@ -88,6 +94,11 @@ export const FACTORY_MIGRATIONS = [
     `CREATE TABLE factory_holdouts (
        prefix TEXT NOT NULL, position INTEGER NOT NULL, task_key TEXT NOT NULL, payload TEXT NOT NULL,
        PRIMARY KEY (prefix, position));`,
+    // The overview's marks: why a task is on hold, a Start or a report decision, and what went live. Their own
+    // table for the same reason as holdouts: an earlier version never reads it, so rolling back stays safe.
+    `CREATE TABLE factory_marks (
+       prefix TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL, payload TEXT NOT NULL, at TEXT NOT NULL,
+       PRIMARY KEY (prefix, kind, ref));`,
 ];
 
 /** KV is only a fixed-size locator. Histories grow as rows, never as KV values
@@ -184,6 +195,7 @@ export function createFactoryStorage(storage: BbPluginApi["storage"], parse: (va
       db.prepare("DELETE FROM factory_runs WHERE prefix = ?").run(prefix);
       db.prepare("DELETE FROM factory_lesson_hits WHERE lesson_id IN (SELECT id FROM factory_lessons WHERE prefix = ?)").run(prefix);
       db.prepare("DELETE FROM factory_lessons WHERE prefix = ?").run(prefix);
+      db.prepare("DELETE FROM factory_marks WHERE prefix = ?").run(prefix);
     })();
     // Immutable pre-migration backups are deliberately retained.
   }
@@ -318,6 +330,33 @@ export function createFactoryStorage(storage: BbPluginApi["storage"], parse: (va
     return new Map(rows.map((row) => [row.threadId, row.model]));
   }
 
+  /** Time spent in finished turns inside [from, until), by role. A turn that crosses an edge counts only the part inside. */
+  function roleTime(prefix: string, from: number, until: number): { role: string; ms: number }[] {
+    return db.prepare(
+      `SELECT role, SUM(MIN(ended_at, @until) - MAX(started_at, @from)) AS ms
+       FROM factory_runs WHERE prefix = @prefix AND ended_at > @from AND started_at < @until
+       GROUP BY role ORDER BY ms DESC, role`,
+    ).all({ prefix, from, until }) as { role: string; ms: number }[];
+  }
+
+  // ----- Marks for the overview -----
+  function marks(prefix: string): Mark[] {
+    return (db.prepare("SELECT kind, ref, payload, at FROM factory_marks WHERE prefix = ?").all(prefix) as { kind: MarkKind; ref: string; payload: string; at: string }[])
+      .map((row) => ({ ...row, payload: JSON.parse(row.payload) as Record<string, unknown> }));
+  }
+  function mark(prefix: string, kind: MarkKind, ref: string): Mark | null {
+    return marks(prefix).find((entry) => entry.kind === kind && entry.ref === ref) ?? null;
+  }
+  function putMark(prefix: string, kind: MarkKind, ref: string, payload: Record<string, unknown> = {}, at = new Date().toISOString()): void {
+    db.prepare(
+      `INSERT INTO factory_marks VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(prefix, kind, ref) DO UPDATE SET payload=excluded.payload, at=excluded.at`,
+    ).run(prefix, kind, ref, JSON.stringify(payload), at);
+  }
+  function clearMark(prefix: string, kind: MarkKind, ref: string): void {
+    db.prepare("DELETE FROM factory_marks WHERE prefix = ? AND kind = ? AND ref = ?").run(prefix, kind, ref);
+  }
+
   // ----- Recurring review findings -----
   function lessons(prefix: string): Lesson[] {
     const rows = db.prepare("SELECT id, rule, created_at AS createdAt, notified_at AS notifiedAt FROM factory_lessons WHERE prefix = ? ORDER BY id").all(prefix) as Omit<Lesson, "tasks">[];
@@ -341,6 +380,6 @@ export function createFactoryStorage(storage: BbPluginApi["storage"], parse: (va
   return {
     read, write, remove, readTrial, writeTrial, createTrial, retireTrial, prefixes,
     runCursor, appendRuns, runGroups, recentRuns, tokenTurns, tokensByTask, threadModels,
-    lessons, recordLesson, markLessonNotified,
+    lessons, recordLesson, markLessonNotified, roleTime, marks, mark, putMark, clearMark,
   };
 }

@@ -766,6 +766,41 @@ keep working as before until you turn it on, from outside an agent thread:
 Turning it on affects open PRs too: an approved PR without QA is held until QA passes or is
 skipped, and the Lead is told.
 
+## Overview
+
+The Factory page opens on **Overview**, which covers every factory that isn't archived. It has
+four views. Switch at the top, at the bottom on a phone, or with the keys 1 to 4. Each view has
+its own link, and the page opens on the one you used last.
+
+- **Needs you:** questions, merges, tasks whose blockers have finished, reports to decide on and
+  work you paused. Below are pull requests that wait on someone else, and who is working.
+- **The line:** every open task at its stop, from Backlog to Live. A stop is marked as piling up
+  when one factory has 3 or more tasks in Review, QA or Merging.
+- **Today:** merges by hour, yesterday and today compared, hours worked by role, what landed and
+  what's coming up. Go back a day to see an earlier one.
+- **Numbers:** the counts, the factories side by side, and each open pull request's checks.
+
+The filter narrows all four views to one factory. Every count opens the list behind it, and each
+row opens its thread, task or pull request. A figure bb can't read says so instead of showing 0.
+A pull request open for more than 12 hours shows its age in red.
+
+Four buttons and records go with it:
+
+- **Start** tells the Lead to start a task whose blockers have finished. Planning and review
+  still apply. If nothing has started after 2 hours, the task is back on your list.
+- **Resume** clears the Blocked mark of a task you paused and tells the Lead. A task counts as
+  paused by you when you move its card to Blocked, or when the Lead records it with
+  `bb factory block APP-12 --paused --reason "..."`. Any other Blocked task is on hold, and
+  Overview shows its reason without asking you for anything.
+- **Decided** takes an Explorer's report, or advice to close a task, off your list. It also
+  leaves by itself when the task's track changes or a Planner or Builder starts on it.
+- **Live** counts what the Lead records after a deploy or a plugin update, with
+  `bb factory live APP-12 APP-13 --sha <commit>`. Nothing is recorded for earlier merges, so a
+  factory shows "not recorded yet" until its first one.
+
+**Quota left** says when a limit runs out if its use goes on at the speed it's had since it last
+reset. It reads the limits again every few minutes, not with each change.
+
 ## Health
 
 Open **Health** on the Factory page, or run `bb factory health APP [--json]`, to see how
@@ -932,7 +967,8 @@ while paused.
 ```sh
 npm install
 npx tsc --noEmit -p .
-node --test factory-storage.test.mjs server.test.mjs host.test.mjs
+node --test *.test.mjs
+npm run test:ui
 bb plugin install .   # registers this directory in place
 bb plugin dev         # rebuilds and reloads on save
 ```
@@ -949,6 +985,8 @@ bb plugin dev         # rebuilds and reloads on save
 - `roles.ts`: the Lead and specialist prompts, and the short standing rules
   re-supplied every turn.
 - `app.tsx`: the Factory page.
+- `OverviewPage.tsx`, `overview-views.tsx` and `overview-parts.tsx`: the page's Overview.
+  `overview.ts` and `overview-lists.ts` hold its rules and lists, and `overview-rpc.ts` its calls.
 
 ## License
 

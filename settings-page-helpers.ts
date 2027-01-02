@@ -1,6 +1,7 @@
 // Pure helpers for SF-13 Factory settings screen: route parsing, plain-language quota labels,
 // age/reset formatting, provider/chain display, and section summaries.
 import { AGENT_KEYS, AGENT_LABELS, type AgentKey } from "./roster";
+import { OVERVIEW_VIEWS, type OverviewView } from "./overview";
 import { MERGE_CHOICES, MERGE_POLICIES } from "./roles";
 import {
   buildDraftApplyPayload,
@@ -88,15 +89,21 @@ export function isSettingsSection(value: string | undefined): value is SettingsS
 export type ParsedFactoryRoute =
   | { kind: "settings"; scope: { kind: "defaults" }; section: SettingsSection | null }
   | { kind: "settings"; scope: { kind: "project"; prefix: string }; section: SettingsSection | null }
+  /** view is null for the page's own address, which opens the view used last. day is a past day in Today. */
+  | { kind: "overview"; view: OverviewView | null; day: string | null }
   | { kind: "board"; prefix: string };
 
 /**
- * Parse Factory panel subPath. Lowercase `settings` is checked BEFORE canonical uppercase
- * factory prefixes so `/factory/settings/...` never collides with a factory named `SETTINGS`.
+ * Parse Factory panel subPath. Lowercase `overview` and `settings` are checked BEFORE canonical
+ * uppercase factory prefixes so they never collide with a factory named `OVERVIEW` or `SETTINGS`.
  */
 export function parseFactorySubPath(subPath: string): ParsedFactoryRoute {
   const parts = subPath.split("/").filter(Boolean);
   const first = parts[0] ?? "";
+  if (first === "" || first === "overview") {
+    const view = OVERVIEW_VIEWS.find((entry) => entry === parts[1]) ?? null;
+    return { kind: "overview", view, day: view === "today" ? parts[2] ?? null : null };
+  }
   if (first === "settings") {
     const rawSection = parts[1]?.toLowerCase();
     return {
@@ -114,6 +121,10 @@ export function parseFactorySubPath(subPath: string): ParsedFactoryRoute {
     };
   }
   return { kind: "board", prefix: first.toUpperCase() };
+}
+
+export function buildOverviewSubPath(view: OverviewView, day: string | null = null): string {
+  return day === null ? `overview/${view}` : `overview/${view}/${day}`;
 }
 
 export function buildSettingsSubPath(scope: { kind: "defaults" } | { kind: "project"; prefix: string }, section: SettingsSection | null): string {

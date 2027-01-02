@@ -1,6 +1,6 @@
 ## What you get
 
-- **A Factory page in the navigation rail.** See agents, alignment, health and a board with PR verdicts.
+- **A Factory page in the navigation rail.** It opens on an Overview of every factory: what needs you, where work is, what merged today and the numbers side by side. Each factory also has a tab with its agents, alignment, health and a board with PR verdicts.
 - **Greenfield and Brownfield onboarding.** It detects whether the repo is new or existing, scaffolds missing alignment files (`AGENTS.md`, a constitution, architecture and roadmap docs) without overwriting existing ones, and gives the Lead the matching playbook.
 - **A Lead you talk to.** Tell it what to build. It starts specialists: Planner, Explorer, Builder, QA and Designer. Each task takes a track: direct to a Builder, plan (no Builder until the Planner signs off), or explore (a time-boxed Explorer tries it, no PR, then you decide).
 - **Automatic PR review.** When a builder is done, the Lead opens a draft PR. The factory then starts Reviewer 1 and a Security reviewer, plus Reviewer 2 when the diff is large or touches sensitive paths. Each posts APPROVE or REQUEST CHANGES on the PR. The Lead sends all findings to the builder in one message; new commits re-run the Security reviewer and any reviewer who asked for changes, over just the new delta. When every verdict is APPROVE on the latest commit, the factory marks the PR ready, which runs your full CI.

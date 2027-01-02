@@ -1,6 +1,7 @@
 // bb-plugin-factory frontend: the Factory page in the left navigation rail.
 //
-// One page per factory (/plugins/desvio-factory/factory/<PREFIX>): the agents strip
+// The page opens on the Overview of every factory (OverviewPage.tsx). Each factory also has its
+// own tab (/plugins/desvio-factory/factory/<PREFIX>): the agents strip
 // on top, with live status from the host's own thread cache, and the board
 // below, read from the server and refetched on its "board-changed" signal.
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -34,13 +35,16 @@ import type {
   rpcContract,
 } from "./server";
 import { describeClearedBlocker } from "./blockers";
+import type { OverviewView } from "./overview";
 import { describeQuietAgent, quietKey, type QuietAgent } from "./silence";
 import type { RepoInspection } from "./host-contract";
 import { DESIGN_LENS_LABELS, ROLES, TRACKS, WORKER_ROLE_IDS, type AssignableRoleId, type ProjectMode, type Track } from "./roles";
 import { TOKEN_OUTCOME_LABELS, shareBarWidth, sharePercent } from "./token-profile";
 import { holdoutCounts, holdoutPassRate } from "./holdout-text";
+import { NewTaskDialog, QuickAdd } from "./NewTaskDialog";
+import { OverviewPage, lastView } from "./OverviewPage";
 import { SettingsPage } from "./SettingsPage";
-import { buildSettingsSubPath, parseFactorySubPath } from "./settings-page-helpers";
+import { buildOverviewSubPath, buildSettingsSubPath, parseFactorySubPath } from "./settings-page-helpers";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -658,8 +662,15 @@ function FactoryPage({ subPath }: { subPath: string }) {
   const factories = useMemo(() => all?.filter((factory) => factory.archivedAt === null) ?? null, [all]);
   const archived = useMemo(() => all?.filter((factory) => factory.archivedAt !== null) ?? [], [all]);
   const parsedRoute = useMemo(() => parseFactorySubPath(subPath), [subPath]);
-  const selected = parsedRoute.kind === "board" ? parsedRoute.prefix : (parsedRoute.scope.kind === "project" ? parsedRoute.scope.prefix : "");
-  const first = factories?.[0]?.prefix ?? null;
+  const selected = parsedRoute.kind === "board" ? parsedRoute.prefix : "";
+  // Kept here so it survives a visit to a board and back.
+  const [overviewFilter, setOverviewFilter] = useState<string | null>(null);
+  const openOverview = useCallback(
+    (view: OverviewView, day: string | null) => navigate.toPluginPanel(PANEL_PATH, { subPath: buildOverviewSubPath(view, day) }),
+    [navigate],
+  );
+  const openBoard = useCallback((prefix: string) => navigate.toPluginPanel(PANEL_PATH, { subPath: prefix }), [navigate]);
+  const loaded = factories !== null && factories.length > 0;
   const known = parsedRoute.kind === "board" && (factories?.some((factory) => factory.prefix === selected) ?? false);
 
   const setArchived = (factory: FactorySummary, archive: boolean) => {
@@ -699,8 +710,8 @@ function FactoryPage({ subPath }: { subPath: string }) {
     );
 
   useEffect(() => {
-    if (parsedRoute.kind === "board" && first !== null && !known) navigate.toPluginPanel(PANEL_PATH, { subPath: first, replace: true });
-  }, [parsedRoute.kind, first, known, navigate]);
+    if (parsedRoute.kind === "board" && loaded && !known) navigate.toPluginPanel(PANEL_PATH, { subPath: "overview", replace: true });
+  }, [parsedRoute.kind, loaded, known, navigate]);
 
   if (error !== null && factories === null) {
     return (
@@ -762,6 +773,14 @@ function FactoryPage({ subPath }: { subPath: string }) {
   return (
     <div className="@container flex h-full min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-4 py-2 md:px-5">
+        <Button
+          variant="ghost"
+          size="sm"
+          aria-pressed={parsedRoute.kind === "overview"}
+          onClick={() => navigate.toPluginPanel(PANEL_PATH, { subPath: "overview" })}
+        >
+          Overview
+        </Button>
         {factories.map((factory) => (
           <ContextMenu key={factory.prefix}>
             <ContextMenuTrigger asChild>
@@ -803,6 +822,17 @@ function FactoryPage({ subPath }: { subPath: string }) {
           <Alert>{actionError}</Alert>
         </div>
       )}
+      {parsedRoute.kind === "overview" ? (
+        <OverviewPage
+          view={parsedRoute.view ?? lastView()}
+          day={parsedRoute.day}
+          filter={overviewFilter}
+          onFilter={setOverviewFilter}
+          onOpen={openOverview}
+          onOpenBoard={openBoard}
+          renderTask={renderOverviewTask}
+        />
+      ) : null}
       {known ? <FactoryView key={selected} prefix={selected} /> : null}
       {dialogs}
     </div>
@@ -952,6 +982,7 @@ function FactoryView({ prefix }: { prefix: string }) {
   const live = useLiveAgents(board?.agents ?? EMPTY_AGENTS, board?.liveThreads ?? EMPTY_LIVE_THREADS);
   const navigate = useBbNavigate();
   const [openTaskId, setOpenTaskId] = useState<string | null>(null);
+  const [showNewTask, setShowNewTask] = useState(false);
   const [showAlignment, setShowAlignment] = useState(false);
   const [showRuns, setShowRuns] = useState(false);
   const [showHealth, setShowHealth] = useState(false);
@@ -986,6 +1017,10 @@ function FactoryView({ prefix }: { prefix: string }) {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Metrics tasks={board.tasks} live={live} />
           <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" onClick={() => setShowNewTask(true)}>
+              <Icon name="Plus" className="size-3.5" />
+              New task
+            </Button>
             <Button size="sm" variant="secondary" onClick={() => setShowHealth(true)}>
               Health
             </Button>
@@ -1026,6 +1061,13 @@ function FactoryView({ prefix }: { prefix: string }) {
         onMove={move}
         onClose={() => setOpenTaskId(null)}
       />
+      <NewTaskDialog
+        open={showNewTask}
+        prefix={prefix}
+        projectName={board.factory.name}
+        onCreated={refreshAll}
+        onClose={() => setShowNewTask(false)}
+      />
       <RunsDialog open={showRuns} prefix={prefix} onClose={() => setShowRuns(false)} />
       <HealthDialog open={showHealth} prefix={prefix} onClose={() => setShowHealth(false)} />
       <AlignmentDialog
@@ -1041,6 +1083,59 @@ function FactoryView({ prefix }: { prefix: string }) {
     </div>
   );
 }
+const renderOverviewTask = (taskId: string, close: () => void) => <OverviewTask key={taskId} taskId={taskId} onClose={close} />;
+
+/** The board's task dialog for one task, without loading the board it's on. */
+function OverviewTask({ taskId, onClose }: { taskId: string; onClose: () => void }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [data, setData] = useState<OverviewTaskData | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const live = useLiveAgents(data?.agents ?? EMPTY_AGENTS, data?.liveThreads ?? EMPTY_LIVE_THREADS);
+  const refetch = useCallback(() => {
+    rpc.call("factory_task", { taskId }).then(
+      (result) => {
+        setData(result);
+        setError(null);
+      },
+      (cause) => setError(errorText(cause)),
+    );
+  }, [rpc, taskId]);
+  useEffect(refetch, [refetch]);
+  const prefix = data?.prefix;
+  useRealtime("board-changed", (payload) => {
+    const changed = (payload as { prefix?: string } | null)?.prefix;
+    if (changed === undefined || prefix === undefined || changed === prefix) refetch();
+  });
+  const move = (id: string, column: Column) => {
+    if (data === null) return;
+    setError(null);
+    rpc.call("task_move", { prefix: data.prefix, taskId: id, column }).then(refetch, (cause) => setError(errorText(cause)));
+  };
+  if (data === null || error !== null) {
+    return (
+      <Dialog open onOpenChange={(open) => (open ? undefined : onClose())}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{error === null ? "Opening the task…" : "That didn't work"}</DialogTitle>
+            <DialogDescription>{error ?? "Reading it from Tasks."}</DialogDescription>
+          </DialogHeader>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+  return (
+    <TaskDialog
+      task={data.task}
+      hasLead={data.hasLead}
+      tracksEnabled={data.tracksEnabled}
+      holdoutsEnabled={data.holdoutsEnabled}
+      live={live}
+      onMove={move}
+      onClose={onClose}
+    />
+  );
+}
+type OverviewTaskData = Pick<FactorySummary, "prefix" | "tracksEnabled" | "holdoutsEnabled"> & { task: BoardTask; hasLead: boolean; agents: Agent[]; liveThreads: LiveThread[] };
 const EMPTY_AGENTS: Agent[] = [];
 const EMPTY_LIVE_THREADS: LiveThread[] = [];
 
@@ -1153,7 +1248,7 @@ function NightlyNotice({ prefix }: { prefix: string }) {
     <div className="flex items-start justify-between gap-3 rounded-md border border-border bg-muted/20 p-3 text-xs">
       <div className="min-w-0 space-y-1">
         <div className="font-medium">Nightly check · {new Date(report.at).toLocaleString()}</div>
-        {lines.map((line) => <div key={line} className="text-muted-foreground">{line}</div>)}
+        {lines.map((line) => <div key={line} className="break-words text-muted-foreground">{line}</div>)}
       </div>
       <Button
         size="sm"
@@ -2009,7 +2104,7 @@ function AlignmentDialog({
               {doctor.boardHealth.readyPlansAwaitingBuilder.length === 0 ? (
                 <span className="text-muted-foreground">None</span>
               ) : (
-                <span>
+                <span className="break-words">
                   {doctor.boardHealth.readyPlansAwaitingBuilder
                     .map((t) => `${t.taskKey} (${t.title})`)
                     .join(", ")}
@@ -2207,7 +2302,7 @@ const TaskCard = memo(function TaskCard({
           <span className={cn("ml-auto capitalize", PRIORITY_STYLE[task.priority])}>{task.priority}</span>
         )}
       </div>
-      <div className="line-clamp-3 text-sm leading-snug">{task.title}</div>
+      <div className="line-clamp-3 break-words text-sm leading-snug">{task.title}</div>
       <TrackChips task={task} />
       {task.pr === null ? null : <PrChips pr={task.pr} />}
       {agents.length === 0 ? null : (
@@ -2230,36 +2325,6 @@ const TaskCard = memo(function TaskCard({
     </button>
   );
 });
-
-function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: () => void }) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [title, setTitle] = useState("");
-  const [pending, setPending] = useState(false);
-  const add = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const next = title.trim();
-    if (next === "" || pending) return;
-    setPending(true);
-    try {
-      await rpc.call("task_create", { prefix, title: next });
-      setTitle("");
-      onCreated();
-    } finally {
-      setPending(false);
-    }
-  };
-  return (
-    <form onSubmit={add}>
-      <Input
-        value={title}
-        onChange={(event) => setTitle(event.target.value)}
-        placeholder="+ Add a task"
-        aria-label="New task title"
-        className="h-8 text-xs"
-      />
-    </form>
-  );
-}
 
 // ---------- Task detail ----------
 
@@ -2335,9 +2400,9 @@ function TaskDialog({
         {task === null ? null : (
           <>
             <DialogHeader>
-              <DialogTitle className="flex items-baseline gap-2">
-                <span className="font-mono text-sm text-muted-foreground">{task.key}</span>
-                {task.title}
+              <DialogTitle className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="shrink-0 font-mono text-sm text-muted-foreground">{task.key}</span>
+                <span className="min-w-0 break-words">{task.title}</span>
               </DialogTitle>
               <DialogDescription>
                 {COLUMNS.find((column) => column.id === task.column)?.label}
