@@ -179,31 +179,40 @@ drop any free-form tail.
 For a retryable error, the factory persists a small `startup-retry:<threadId>`
 record in plugin KV (re-reading the original prompt from `client/turn/requested`
 on dispatch) and uses the existing `board-watch` service to resend the same
-message after a short wait (15 s, then 30 s; at most twice). It skips retrying
-if the thread is no longer the active assignment, is not idle, is archived or
-deleted, has queued messages, has a pending BB Provider Retry decision, or moved
-on to a newer request. State is persisted as `sent` before dispatch so a restart
-or ambiguous error never sends twice; `board-watch` re-checks `sent` records
-(treating failed reads as unknown and retrying next pass) and escalates if the
-resend never landed. When a retry succeeds (including long turns over 50 item
-events), the factory posts one `Automatic recovery` note on the task and stays
-silent to the Lead.
+message after a short wait (15 s, then 30 s; at most twice). One shared guard
+(`startupStanding`) covers every resend, escalation, and cancellation: it
+checks that the factory, agent, and thread are still active, the latest request
+still matches (checked before assignment so a fast Scenario writer keeps its
+recovery note), the assignment is still current, and the thread is idle with no
+background agents, queued messages, or pending BB Provider Retry decision.
+State is persisted as `sent` before dispatch so a restart or ambiguous error
+never sends twice; `board-watch` re-checks `sent` records (treating failed
+reads as unknown and retrying next pass) and escalates if the resend never
+landed. If a resend had thrown and a newer turn later completes, the record is
+cancelled with no `Automatic recovery` note. When a retry succeeds (including
+long turns over 50 item events), the factory posts one `Automatic recovery` note
+on the task and stays silent to the Lead.
 
 If both retries fail, the factory reuses the existing handoff path (same entry
 and quota-source skipping) for roles that allow handoff when quota routing is
 on. Otherwise it marks the task Blocked once (saving `blocked` before retrying
 Lead delivery; excluding Lead, Scenario writer, Risk reviewer, and Shadow
-security) and tells the Lead once with the error and what was tried. Billing,
-sign-in, permission, and policy errors are never retried and go straight to the
-Lead (or a person notification for the Lead thread itself), guarded by the same
-active-assignment and idle-thread checks. Coverage includes all factory roles:
-design reviewers suppress quiet alerts while retrying or escalated, Scenario
-writers withhold `writerEndedAt` while retrying, never leak their thread ID,
-never clear `writerStartFailed` or a person's `waived` decision on recovery, and
-skip a duplicate Lead alert if `writerStartFailed.notifiedAt` is already set,
-QA holdout relay holds back error replies until a retry succeeds, PR reviewers
-suppress duplicate stall alerts, and `riskSettled` waits while a Risk
-reviewer's retry is `waiting` or `sent`.
+security) and tells the Lead once with the error and what was tried. If a task
+was already marked Blocked before the Lead could be reached and the agent was
+later replaced or moved on to a newer message, the factory still tells the Lead
+once with `bb factory unblock <KEY>` instead of `bb thread retry`; unblocked
+records are simply cancelled. Billing, sign-in, permission, and policy errors
+are never retried and go straight through the same guard and step to the Lead
+(or a person notification for the Lead thread itself). Coverage includes all
+factory roles: design reviewers suppress quiet alerts while retrying or
+escalated, Scenario writers withhold `writerEndedAt` while retrying, never leak
+their thread ID, never clear `writerStartFailed` or a person's `waived` decision
+on recovery, and skip a duplicate Lead alert if `writerStartFailed.notifiedAt`
+is already set, QA holdout relay holds back error replies (including while a
+resend is in flight or a message is queued) and always scans QA task comments
+for holdout leaks after any idle outcome, PR reviewers suppress duplicate stall
+alerts, and `riskSettled` waits while a Risk reviewer's retry is `waiting` or
+`sent`.
 
 ## Settings
 
