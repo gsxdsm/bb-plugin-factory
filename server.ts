@@ -2215,6 +2215,7 @@ export function supervisorAction(
 export const MAX_STARTUP_RETRIES = 2;
 export const STARTUP_RETRY_WAIT_MS = 15_000;
 export const STARTUP_RETRY_SECOND_WAIT_MS = 30_000;
+export const STARTUP_SETTLE_MS = 5_000;
 const STARTUP_RETRY_CHECK_MS = 15_000;
 const STARTUP_RETRY_MAX_TEXT = 500;
 const STARTUP_RETRY_KV_PREFIX = "startup-retry:";
@@ -5243,11 +5244,11 @@ export default async function plugin(bb: BbPluginApi) {
    * null: the writer's thread couldn't be read, so QA waits a little. A writer still unreadable well
    * after it started counts as gone (deleted, or lost), so it can't hold QA or block a replacement for good.
    */
-  async function holdoutWriterRunning(set: HoldoutSet | undefined, now = Date.now()): Promise<boolean | null> {
+  async function holdoutWriterRunning(set: HoldoutSet | undefined, now = Date.now(), options?: { ignorePendingEscalation?: boolean }): Promise<boolean | null> {
     if (set === undefined || set.version > 0 || set.writerThreadId === null) return false;
     const lost = holdoutWriterLost(set, now);
-    const retry = startupRetryCache.get(set.writerThreadId)?.status;
-    if (!lost && (retry === "waiting" || retry === "sent")) return true;
+    const pending = options?.ignorePendingEscalation ? ["waiting", "sent"].includes(startupRetryCache.get(set.writerThreadId)?.status ?? "") : startupRetryPending(set.writerThreadId);
+    if (!lost && pending) return true;
     const thread = await bb.sdk.threads.get({ threadId: set.writerThreadId }).catch(() => null);
     if (thread === null) return lost ? false : null;
     if (thread.deletedAt !== null) return false;
@@ -5264,13 +5265,13 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /** A writer that ended with nothing saved is recorded, and the Lead told once. What its reply says plays no part. */
-  async function reportEmptyWriter(prefix: string, taskKey: string, reason = "stopped without saving any scenarios"): Promise<void> {
+  async function reportEmptyWriter(prefix: string, taskKey: string, reason = "stopped without saving any scenarios", options?: { ignorePendingEscalation?: boolean }): Promise<void> {
     const open = (set: HoldoutSet | undefined): set is HoldoutSet =>
       set !== undefined && set.version === 0 && set.writerThreadId !== null && set.writerStartFailed === null && set.waived === null && set.writerEmpty?.notifiedAt == null;
     await withTaskLock(`holdouts-empty:${taskKey}`, async () => {
       let factory = await findFactory(prefix);
       const found = factory.holdouts.find((entry) => entry.taskKey === taskKey);
-      if (!factory.holdoutsEnabled || !open(found) || (await holdoutWriterRunning(found)) !== false) return;
+      if (!factory.holdoutsEnabled || !open(found) || (await holdoutWriterRunning(found, Date.now(), options)) !== false) return;
       const blocks = await missingScenariosBlock(factory);
       const update = (change: (set: HoldoutSet) => void) => mutateFactory(prefix, (current) => {
         const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
@@ -7422,7 +7423,7 @@ ${sections.join("\n\n---\n\n")}`;
 
   /** A shadow review that ended without a verdict holds the PR; say so once so the person can dismiss it. */
   async function maybeReportShadowStall(factory: Factory, hostId: string, repo: string, pr: Pr, shadow: Pr["reviews"][number]): Promise<void> {
-    if (pr.shadowStallNotifiedAt !== null || shadow.threadId === null) return;
+    if (pr.shadowStallNotifiedAt !== null || shadow.threadId === null || startupRetryPending(shadow.threadId)) return;
     if (Date.now() - Date.parse(shadow.at) < 5 * 60_000) return;
     const thread = await bb.sdk.threads.get({ threadId: shadow.threadId }).catch(() => null);
     // Unknown state stays "still running": report only a thread positively known to have stopped.
@@ -8190,8 +8191,7 @@ ${sections.join("\n\n---\n\n")}`;
     if (risk.review !== null || risk.threadId === null) return true;
     const age = Date.now() - Date.parse(risk.startedAt);
     if (!(age < RISK_REVIEW_WAIT_MS)) return true;
-    const retryStatus = startupRetryCache.get(risk.threadId)?.status;
-    if (retryStatus === "waiting" || retryStatus === "sent") return false;
+    if (startupRetryPending(risk.threadId)) return false;
     // A thread that was just spawned may not have started its turn yet.
     return age > 60_000 && (await threadDone(risk.threadId));
   }
@@ -9727,6 +9727,10 @@ ${findings}`;
     startupRetryCache.set(record.threadId, record);
     await bb.storage.kv.set(startupRetryKey(record.threadId), record);
   }
+  function startupRetryPending(threadId: string): boolean {
+    const record = startupRetryCache.get(threadId);
+    return record !== undefined && (record.status === "waiting" || record.status === "sent" || (record.status === "escalated" && record.escalatedAt === null));
+  }
   function startupRetrySuppressesIdle(threadId: string): boolean {
     const status = startupRetryCache.get(threadId)?.status;
     return status === "waiting" || status === "sent" || status === "escalated" || status === "handed-off";
@@ -9799,7 +9803,7 @@ ${findings}`;
     const failure = `hit a provider startup/connection error (${record.attempts} automatic ${record.attempts === 1 ? "retry" : "retries"} ${record.noWork ? "sent, but the resent turn did no work" : "failed"}${record.note ? `; ${record.note.replace(/[.!?]+$/, "")}` : ""}): ${record.errorText}`;
     if (agent.role === "scenarios" && agent.taskKey !== null) {
       await markScenarioWriterEnded(factory.prefix, agent.taskKey, agent.threadId);
-      await reportEmptyWriter(factory.prefix, agent.taskKey, failure);
+      await reportEmptyWriter(factory.prefix, agent.taskKey, failure, { ignorePendingEscalation: true });
       await told(record);
       return;
     }
@@ -9982,16 +9986,39 @@ ${findings}`;
     }
   }
 
-  /** Applies the startup-retry state table to one due record; the only caller of `deliverStartupEscalation`. */
+  /** Applies the startup-retry state table to one due record; the only caller of `tryStartupHandoff` and `deliverStartupEscalation`. */
   async function stepStartupRetry(record: StartupRetryRecord): Promise<void> {
     const waitingOrSentDue = (record.status === "waiting" || record.status === "sent") && record.sendAt !== null && Date.now() >= record.sendAt;
-    const escalationDue = record.status === "escalated" && record.escalatedAt === null;
+    const escalationDue = record.status === "escalated" && record.escalatedAt === null && (record.sendAt === null || Date.now() >= record.sendAt);
     if (!waitingOrSentDue && !escalationDue) return;
     const standing = await startupStanding(record);
     if (standing === null) return;
     if (record.status === "escalated") {
       if (standing.kind === "ready") {
-        await deliverStartupEscalation(standing.factory, standing.agent, record);
+        let current = record;
+        if (!current.noWork && current.note === null && !current.blocked && !standing.stuck) {
+          try {
+            const handoff = await tryStartupHandoff(standing.factory, standing.agent, current);
+            if (handoff.ok) {
+              await saveStartupRetry({ ...current, status: "handed-off", sendAt: null, escalatedAt: new Date().toISOString(), note: `handed off to ${handoff.providerId}` });
+              return;
+            }
+            current = { ...current, note: handoff.reason, sendAt: null };
+          } catch (error) {
+            current = { ...current, note: `handoff failed: ${asSentence(String(error), 160)}`, sendAt: null };
+            bb.log.warn(`startup recovery handoff failed for ${current.threadId}: ${String(error)}`);
+          }
+          await saveStartupRetry(current);
+          const after = await startupStanding(current);
+          if (after === null || after.kind === "busy") return;
+          if (after.kind === "newer" || after.kind === "gone") {
+            await saveStartupRetry({ ...current, status: "cancelled", sendAt: null });
+            return;
+          }
+          await deliverStartupEscalation(after.factory, after.agent, current);
+          return;
+        }
+        await deliverStartupEscalation(standing.factory, standing.agent, current);
       } else if (standing.kind === "newer" || standing.kind === "gone") {
         if (record.blocked && standing.factory !== null && record.taskKey !== null) {
           await tellLeadAlreadyBlocked(standing.factory, record, standing.kind);
@@ -10076,11 +10103,11 @@ ${findings}`;
           threadId, prefix: factory.prefix, taskKey: agent.taskKey, role: agent.role, pr: agent.pr,
           requestId: nextRequestId, attempts: existing.attempts,
           errorText: quick ?? existing.errorText, noWork: quick === null,
-          sendAt: null, status: "escalated", blocked: false, escalatedAt: null,
+          sendAt: Date.now() + STARTUP_SETTLE_MS, status: "escalated", blocked: false, escalatedAt: null,
           note: quick === null ? null : "retry ended in an error after work or a mid-turn message",
         };
         await saveStartupRetry(failed);
-        // Leave escalation to the next board-watch pass so a message bb just popped off the queue isn't missed.
+        // Settle via board-watch after STARTUP_SETTLE_MS so a message bb just popped off the queue isn't missed.
         // Without a listed error the role's own steps still run, such as passing QA's reply through the holdout filter.
         return quick === null ? "normal" : "escalated";
       };
@@ -10154,22 +10181,15 @@ ${findings}`;
         return "retry-pending";
       }
 
-      const exhausted: StartupRetryRecord = { ...baseRecord, attempts: priorAttempts, sendAt: null, status: "escalated", note: hasInput ? null : "original request input unavailable" };
-      if (hasInput) {
-        try {
-          const handoff = await tryStartupHandoff(factory, agent, exhausted);
-          if (handoff.ok) {
-            await saveStartupRetry({ ...exhausted, status: "handed-off", escalatedAt: new Date().toISOString(), note: `handed off to ${handoff.providerId}` });
-            return "handed-off";
-          }
-          exhausted.note = handoff.reason;
-        } catch (error) {
-          exhausted.note = `handoff failed: ${asSentence(String(error), 160)}`;
-          bb.log.warn(`startup recovery handoff failed for ${threadId}: ${String(error)}`);
-        }
-      }
+      const exhausted: StartupRetryRecord = {
+        ...baseRecord,
+        attempts: priorAttempts,
+        sendAt: Date.now() + STARTUP_SETTLE_MS,
+        status: "escalated",
+        note: hasInput ? null : "original request input unavailable",
+      };
       await saveStartupRetry(exhausted);
-      // Leave escalation to the next board-watch pass so a message bb just popped off the queue isn't missed.
+      // Handoff and escalation both run from board-watch after STARTUP_SETTLE_MS so a message bb just popped off the queue isn't missed.
       return "escalated";
     });
   }
@@ -10178,7 +10198,7 @@ ${findings}`;
     const due = [...startupRetryCache.values()].filter(
       (record) =>
         ((record.status === "waiting" || record.status === "sent") && record.sendAt !== null && Date.now() >= record.sendAt) ||
-        (record.status === "escalated" && record.escalatedAt === null),
+        (record.status === "escalated" && record.escalatedAt === null && (record.sendAt === null || Date.now() >= record.sendAt)),
     );
     for (const candidate of due) {
       try {
@@ -10230,8 +10250,7 @@ ${findings}`;
     }
     const { agent } = entry;
     if (agent.role === "scenarios" && agent.taskKey !== null) {
-      const pendingEscalation = startupRetryCache.get(thread.id);
-      if (outcome !== "retry-pending" && outcome !== "escalated" && !(pendingEscalation?.status === "escalated" && pendingEscalation.escalatedAt === null)) {
+      if (outcome !== "retry-pending" && outcome !== "escalated" && !startupRetryPending(thread.id)) {
         await markScenarioWriterEnded(entry.factory.prefix, agent.taskKey, thread.id);
         await reportEmptyWriter(entry.factory.prefix, agent.taskKey);
       }
@@ -10271,6 +10290,7 @@ ${findings}`;
       return;
     }
     if (entry.factory.archivedAt === null && agent.pr !== null && agent.role !== "shadow" && (PR_REVIEW_ROLES as readonly string[]).includes(agent.role)) {
+      if (startupRetryPending(thread.id)) return;
       const factory = await findFactory(entry.factory.prefix);
       const pr = factory.prs.find((candidate) => candidate.number === agent.pr && candidate.state === "open");
       if (pr === undefined) return;
