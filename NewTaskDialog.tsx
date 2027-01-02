@@ -294,6 +294,10 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           variant="secondary"
           disabled={pending || title.trim() === ""}
           aria-label="Add task"
+          // Prevent mousedown from blurring the textarea before click fires:
+          // on iOS Safari with a short board, closing the keyboard shifts the
+          // button away mid-tap so click misses it.
+          onMouseDown={(event) => event.preventDefault()}
           className="h-8 shrink-0 px-2.5 text-xs max-md:pointer-coarse:h-10 max-md:pointer-coarse:px-2.5"
         >
           {pending ? "Adding…" : "Add"}
@@ -596,6 +600,7 @@ export function NewTaskDialog({
                   type="button"
                   size="sm"
                   variant="outline"
+                  onMouseDown={(event) => event.preventDefault()}
                   onClick={moveTitleToDescription}
                   className="bg-background text-foreground"
                 >
@@ -619,6 +624,7 @@ export function NewTaskDialog({
                   type="button"
                   size="sm"
                   variant="outline"
+                  onMouseDown={(event) => event.preventDefault()}
                   onClick={() => {
                     setConfirmDiscard(false);
                     titleInputRef.current?.focus();
@@ -626,7 +632,13 @@ export function NewTaskDialog({
                 >
                   Keep editing
                 </Button>
-                <Button type="button" size="sm" variant="destructive" onClick={forceClose}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={forceClose}
+                >
                   Discard
                 </Button>
               </div>
@@ -634,10 +646,20 @@ export function NewTaskDialog({
           )}
 
           <DialogFooter className="sticky bottom-0 border-t border-border/60 bg-background pt-3 sm:static sm:border-0 sm:pt-1">
-            <Button type="button" variant="outline" disabled={pending} onClick={requestClose}>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={pending}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={requestClose}
+            >
               Cancel
             </Button>
-            <Button type="submit" disabled={pending}>
+            <Button
+              type="submit"
+              disabled={pending}
+              onMouseDown={(event) => event.preventDefault()}
+            >
               {pending ? "Creating…" : "Create task"}
             </Button>
           </DialogFooter>

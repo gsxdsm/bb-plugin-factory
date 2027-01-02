@@ -125,6 +125,14 @@ describe("QuickAdd", () => {
     const button = screen.getByRole("button", { name: "Add task" });
     await userEvent.type(input, "Button add");
     expect(button).toBeEnabled();
+    expect(input).toHaveFocus();
+
+    // iOS Safari closes the keyboard and shifts the button mid-tap if mousedown blurs the field.
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    button.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+    expect(input).toHaveFocus();
+
     await userEvent.click(button);
 
     await waitFor(() => {
@@ -132,6 +140,7 @@ describe("QuickAdd", () => {
     });
     expect(rpcCallMock).toHaveBeenCalledWith("task_create", { prefix: "DEMO", title: "Button add" });
     await waitFor(() => expect(input).toHaveValue(""));
+    expect(input).toHaveFocus();
     expect(onCreated).toHaveBeenCalledTimes(1);
   });
 
@@ -530,6 +539,9 @@ describe("NewTaskDialog", () => {
     expect(rpcCallMock).not.toHaveBeenCalled();
 
     const moveButton = screen.getByRole("button", { name: "Move to description" });
+    const moveDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    moveButton.dispatchEvent(moveDown);
+    expect(moveDown.defaultPrevented).toBe(true);
     await userEvent.click(moveButton);
 
     const shortened = (screen.getByLabelText(/Title/i) as HTMLInputElement).value;
@@ -796,12 +808,28 @@ describe("Phone layout (compact viewport)", () => {
     );
 
     const titleInput = await screen.findByLabelText(/Title/i);
+    await waitFor(() => expect(titleInput).toHaveFocus());
+
+    // Action buttons must prevent mousedown blur so the drawer doesn't shift mid-tap under an open keyboard.
+    for (const name of ["Cancel", "Create task"]) {
+      const btn = screen.getByRole("button", { name });
+      const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+      btn.dispatchEvent(down);
+      expect(down.defaultPrevented, `${name} must preventDefault on mousedown`).toBe(true);
+    }
+
     fireEvent.change(titleInput, { target: { value: "Unsaved mobile draft" } });
 
     const { panel, backdrop } = swipeHandleDown();
 
     expect(onClose).not.toHaveBeenCalled();
     expect(await screen.findByRole("alert", { name: "Discard draft?" })).toBeInTheDocument();
+    for (const name of ["Keep editing", "Discard"]) {
+      const btn = screen.getByRole("button", { name });
+      const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+      btn.dispatchEvent(down);
+      expect(down.defaultPrevented, `${name} must preventDefault on mousedown`).toBe(true);
+    }
     expect(panel.style.transform).toBe("translate3d(0px, 0px, 0px)");
     expect(backdrop.style.opacity).toBe("1");
   });
