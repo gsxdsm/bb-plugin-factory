@@ -8,7 +8,19 @@ import { activate, clearStagedFactory, hasActiveFactories, hasStagingState, stag
 //
 // Tasks are owned by the built-in Tasks plugin; this plugin reads and moves
 // them through its RPC. Factory history lives in the plugin database; KV holds locators.
-import { chainEntryId, defaultChain, headroom, parseProviderChains, quotaOK, type ChainEntry } from "./routing";
+import { chainEntryId, defaultChain, parseProviderChains, quotaOK, type ChainEntry } from "./routing";
+import {
+  QUOTA_CATALOG_TIMEOUT_MS,
+  QUOTA_MAX_AGE_MS,
+  QUOTA_USAGE_TIMEOUT_MS,
+  catalogKey,
+  normalizeQuotaBatch,
+  type CatalogPair,
+  type CatalogProjectionEntry,
+  type HostUsageObservation,
+  type QuotaCandidateInput,
+  type QuotaReasonCode,
+} from "./quota";
 import {
   DEFAULT_PROVIDERS,
   factorySettingsOverridesSchema,
@@ -2570,6 +2582,129 @@ export default async function plugin(bb: BbPluginApi) {
     const model = key === "shadow" && effRole.shadowCustomModel !== null ? effRole.shadowCustomModel : effRole.exec.model;
     return `${effRole.exec.providerId}/${model ?? "default"}`;
   }
+  type ValidatedCatalogModel = {
+    id: string;
+    model: string;
+    isDefault: boolean;
+    defaultReasoningEffort: string;
+    supportedReasoningEfforts: readonly { reasoningEffort: string }[];
+  };
+  type BatchCatalogResult =
+    | { ok: true; models: ValidatedCatalogModel[]; pairs: CatalogPair[] }
+    | { ok: false; code: "load_error" | "malformed" };
+
+  function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+
+  function isValidCatalogModelItem(item: unknown, requirePrimaryFields: boolean): boolean {
+    if (!isPlainRecord(item)) return false;
+    if (typeof item.id !== "string" || !item.id.trim()) return false;
+    if (typeof item.model !== "string" || !item.model.trim()) return false;
+    const validEfforts = (v: unknown) =>
+      Array.isArray(v) && v.every((e) => isPlainRecord(e) && typeof e.reasoningEffort === "string");
+    if (requirePrimaryFields) {
+      if (typeof item.isDefault !== "boolean") return false;
+      if (typeof item.defaultReasoningEffort !== "string") return false;
+      if (!validEfforts(item.supportedReasoningEfforts)) return false;
+    } else {
+      if (item.isDefault !== undefined && typeof item.isDefault !== "boolean") return false;
+      if (item.defaultReasoningEffort !== undefined && typeof item.defaultReasoningEffort !== "string") return false;
+      if (item.supportedReasoningEfforts !== undefined && !validEfforts(item.supportedReasoningEfforts)) return false;
+    }
+    return true;
+  }
+
+  function validateBatchCatalogResponse(res: unknown, expectedProviderId: string): BatchCatalogResult {
+    if (!isPlainRecord(res)) return { ok: false, code: "malformed" };
+    if (!Object.prototype.hasOwnProperty.call(res, "modelLoadError")) return { ok: false, code: "malformed" };
+    if (res.modelLoadError !== null) {
+      if (!isPlainRecord(res.modelLoadError)) return { ok: false, code: "malformed" };
+      if (res.modelLoadError.providerId !== expectedProviderId) return { ok: false, code: "malformed" };
+      return { ok: false, code: "load_error" };
+    }
+    if (!Array.isArray(res.models) || !Array.isArray(res.selectedOnlyModels)) {
+      return { ok: false, code: "malformed" };
+    }
+    if (!res.models.every((item) => isValidCatalogModelItem(item, true))) return { ok: false, code: "malformed" };
+    if (!res.selectedOnlyModels.every((item) => isValidCatalogModelItem(item, false))) return { ok: false, code: "malformed" };
+    const models = res.models as ValidatedCatalogModel[];
+    const pairs: CatalogPair[] = [
+      ...models.map((m) => ({ id: m.id, model: m.model })),
+      ...(res.selectedOnlyModels as { id: string; model: string }[]).map((m) => ({ id: m.id, model: m.model })),
+    ];
+    return { ok: true, models, pairs };
+  }
+
+  function raceWithDeadline<T>(
+    timeoutMs: number,
+    start: (signal: AbortSignal) => Promise<T> | T,
+  ): Promise<{ status: "ok"; value: T } | { status: "timeout" } | { status: "error" }> {
+    const controller = new AbortController();
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return new Promise((resolve) => {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { controller.abort(); } catch {}
+        resolve({ status: "timeout" });
+      }, timeoutMs);
+      let pending: Promise<T>;
+      try {
+        pending = Promise.resolve(start(controller.signal));
+      } catch {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        resolve({ status: "error" });
+        return;
+      }
+      pending.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) clearTimeout(timer);
+          resolve({ status: "ok", value });
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) clearTimeout(timer);
+          resolve({ status: "error" });
+        },
+      );
+    });
+  }
+
+  function resolveExecutionFromModels(
+    key: AgentKey,
+    effRole: { exec: { providerId: string; model: string | null; reasoningLevel: ReasoningLevel | null }; shadowCustomModel: string | null },
+    providerId: string,
+    models: readonly ValidatedCatalogModel[] | null,
+  ): { execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel }; reasoningWarning?: string } {
+    const original = effRole.exec;
+    const customModel = key === "shadow" && effRole.shadowCustomModel !== null ? effRole.shadowCustomModel : original.model;
+    let model = providerId === original.providerId ? customModel : null;
+    let level = providerId === original.providerId ? original.reasoningLevel : null;
+    let reasoningWarning: string | undefined;
+    if (models !== null) {
+      const entry = model === null ? models.find((m) => m.isDefault) : models.find((m) => m.id === model || m.model === model);
+      if (entry !== undefined) {
+        model ??= entry.id;
+        if (level === null) level = entry.defaultReasoningEffort;
+        else if (!entry.supportedReasoningEfforts.some((e) => e.reasoningEffort === level)) {
+          const offered = entry.supportedReasoningEfforts.map((e) => e.reasoningEffort).join(", ") || "none";
+          reasoningWarning = `${providerId}/${entry.id} doesn't advertise reasoning level ${level}; the ${key} agent sends it anyway because the person set it. It advertises: ${offered}.`;
+        }
+      }
+    }
+    return {
+      execution: { providerId, ...(model === null ? {} : { model }), ...(level === null ? {} : { reasoningLevel: level }) },
+      ...(reasoningWarning === undefined ? {} : { reasoningWarning }),
+    };
+  }
+
   /**
    * Spawn options for an agent, always naming the model and level the Agents section shows: an
    * unset model or level resolves to the provider's catalog default here, because leaving it unset
@@ -2582,26 +2717,20 @@ export default async function plugin(bb: BbPluginApi) {
     const effRole = (await effectiveSettings(factory)).roles[key];
     const original = effRole.exec;
     const providerId = target ?? original.providerId;
-    const customModel = key === "shadow" && effRole.shadowCustomModel !== null ? effRole.shadowCustomModel : original.model;
-    let model = providerId === original.providerId ? customModel : null;
-    let level = providerId === original.providerId ? original.reasoningLevel : null;
+    let models: readonly ValidatedCatalogModel[] | null = null;
     try {
-      const { models } = await bb.sdk.providers.models({ providerId });
-      const entry = model === null ? models.find((m) => m.isDefault) : models.find((m) => m.id === model || m.model === model);
-      if (entry !== undefined) {
-        model ??= entry.id;
-        if (level === null) level = entry.defaultReasoningEffort;
-        else if (!entry.supportedReasoningEfforts.some((e) => e.reasoningEffort === level)) {
-          const offered = entry.supportedReasoningEfforts.map((e) => e.reasoningEffort).join(", ") || "none";
-          bb.log.warn(
-            `${providerId}/${entry.id} doesn't advertise reasoning level ${level}; the ${key} agent sends it anyway because the person set it. It advertises: ${offered}.`,
-          );
-        }
+      const response = await bb.sdk.providers.models({ providerId });
+      if (isPlainRecord(response) && Array.isArray(response.models)) {
+        models = (response.models as unknown[]).filter((item): item is ValidatedCatalogModel => isValidCatalogModelItem(item, true));
+      } else {
+        bb.log.warn(`could not read ${providerId}'s models for the ${key} agent; leaving the model and level to bb`);
       }
-    } catch (error) {
-      bb.log.warn(`could not read ${providerId}'s models for the ${key} agent; leaving the model and level to bb: ${String(error)}`);
+    } catch {
+      bb.log.warn(`could not read ${providerId}'s models for the ${key} agent; leaving the model and level to bb`);
     }
-    return { providerId, ...(model === null ? {} : { model }), ...(level === null ? {} : { reasoningLevel: level }) };
+    const { execution, reasoningWarning } = resolveExecutionFromModels(key, effRole, providerId, models);
+    if (reasoningWarning !== undefined) bb.log.warn(reasoningWarning);
+    return execution;
   }
 
   function logStart(
@@ -2673,58 +2802,188 @@ export default async function plugin(bb: BbPluginApi) {
       ids = pool.filter(id => project.sources.some(s => s.hostId === id) &&
         hosts.some(h => h.id === id && h.status === "connected" && h.lifecycle.phase === "active"));
     } else ids = [pinnedHost ?? (await projectHost(factory)).hostId];
-    type Candidate = {
+    ids = [...new Set(ids)];
+
+    // Sharded off branch: readiness only, zero usage calls, zero batch catalog probes.
+    if (quotaPolicy === "off") {
+      const readyHosts = await Promise.all(ids.map(async (hostId) => {
+        try {
+          const { providers } = await bb.sdk.system.providerStates({ hostId });
+          const entry = chain[0];
+          if (
+            !entry ||
+            skipEntries.has(chainEntryId(entry.provider, entry.model)) ||
+            skipQuotaSources.has(entry.quotaSource ?? entry.provider) ||
+            skipProviders.has(entry.provider) ||
+            !providers.some(p => p.providerId === entry.provider && p.status === "ready")
+          ) return null;
+          return hostId;
+        } catch {
+          bb.log.warn("Factory could not check providers on " + hostId);
+          return null;
+        }
+      }));
+      const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
+      const ordered = readyHosts.slice(start).concat(readyHosts.slice(0, start)).filter((id): id is string => id !== null);
+      const selectedHost = ordered[0];
+      if (selectedHost !== undefined) {
+        cursors.set(factory.bbProjectId, ids.indexOf(selectedHost) + 1);
+        const execution = await executionFor(role, chain[0]!.provider, factory);
+        const log = () => logStart(factory.prefix, role, execution, "quotaPolicy=off; sharded", selectedHost);
+        if (!options?.deferLog) log();
+        return { execution, hostId: selectedHost, quotaSource: undefined as string | undefined, log };
+      }
+      throw new Error(`No eligible machine/provider for ${role}; check the pool, logins, models and quota policy.`);
+    }
+
+    // Phase 1: check readiness on every eligible distinct host before starting usage freshness clocks.
+    type ReadyHost = { hostId: string; readyProviders: Set<string> };
+    const readinessResults = await Promise.all(ids.map(async (hostId): Promise<ReadyHost | null> => {
+      try {
+        const { providers } = await bb.sdk.system.providerStates({ hostId });
+        const readyProviders = new Set<string>(
+          providers.filter(p => p.status === "ready").map(p => p.providerId),
+        );
+        return { hostId, readyProviders };
+      } catch {
+        bb.log.warn("Factory could not check providers on " + hostId);
+        return null;
+      }
+    }));
+
+    const readyHosts = readinessResults.filter((h): h is ReadyHost => {
+      if (h === null) return false;
+      return chain.some((entry) => {
+        const entryId = chainEntryId(entry.provider, entry.model);
+        const quotaSource = entry.quotaSource ?? entry.provider;
+        return !skipEntries.has(entryId) &&
+          !skipQuotaSources.has(quotaSource) &&
+          !skipProviders.has(entry.provider) &&
+          h.readyProviders.has(entry.provider);
+      });
+    });
+
+    // Phase 2: launch usage refresh and required model catalog probes concurrently with independent deadlines.
+    const catalogTargets: { hostId: string; providerId: string; key: string }[] = [];
+    const seenCatalogKeys = new Set<string>();
+    for (const host of readyHosts) {
+      for (const entry of chain) {
+        const entryId = chainEntryId(entry.provider, entry.model);
+        const quotaSource = entry.quotaSource ?? entry.provider;
+        if (
+          skipEntries.has(entryId) ||
+          skipQuotaSources.has(quotaSource) ||
+          skipProviders.has(entry.provider) ||
+          !host.readyProviders.has(entry.provider)
+        ) continue;
+        const key = catalogKey(host.hostId, entry.provider);
+        if (seenCatalogKeys.has(key)) continue;
+        seenCatalogKeys.add(key);
+        catalogTargets.push({ hostId: host.hostId, providerId: entry.provider, key });
+      }
+    }
+
+    const usageProbes = readyHosts.map((host) => {
+      const startedAtMs = Date.now();
+      return raceWithDeadline(QUOTA_USAGE_TIMEOUT_MS, (signal) =>
+        bb.sdk.system.usageLimits({ hostId: host.hostId, refresh: true, signal }),
+      ).then((outcome): HostUsageObservation => ({
+        hostId: host.hostId,
+        startedAtMs,
+        status: outcome.status,
+        ...(outcome.status === "ok" ? { usage: outcome.value } : {}),
+      }));
+    });
+
+    const catalogProbes = catalogTargets.map((target) =>
+      raceWithDeadline(QUOTA_CATALOG_TIMEOUT_MS, (signal) =>
+        bb.sdk.providers.models({ hostId: target.hostId, providerId: target.providerId, signal }),
+      ).then((outcome) => ({ target, outcome })),
+    );
+
+    const [observations, catalogResults] = await Promise.all([
+      Promise.all(usageProbes),
+      Promise.all(catalogProbes),
+    ]);
+    const nowMs = Date.now();
+
+    const catalogs = new Map<string, CatalogProjectionEntry>();
+    const primaryModelsByKey = new Map<string, ValidatedCatalogModel[] | null>();
+    for (const { target, outcome } of catalogResults) {
+      if (outcome.status === "timeout") {
+        bb.log.warn(`Factory could not load model catalog for ${target.providerId} on ${target.hostId} (timeout)`);
+        catalogs.set(target.key, { status: "unavailable" });
+        primaryModelsByKey.set(target.key, null);
+        continue;
+      }
+      if (outcome.status === "error") {
+        bb.log.warn(`Factory could not load model catalog for ${target.providerId} on ${target.hostId} (unavailable)`);
+        catalogs.set(target.key, { status: "unavailable" });
+        primaryModelsByKey.set(target.key, null);
+        continue;
+      }
+      const validated = validateBatchCatalogResponse(outcome.value, target.providerId);
+      if (!validated.ok) {
+        bb.log.warn(`Factory could not load model catalog for ${target.providerId} on ${target.hostId} (${validated.code})`);
+        catalogs.set(target.key, { status: "unavailable" });
+        primaryModelsByKey.set(target.key, null);
+        continue;
+      }
+      catalogs.set(target.key, { status: "ok", pairs: validated.pairs });
+      primaryModelsByKey.set(target.key, validated.models);
+    }
+
+    const observationByHost = new Map<string, HostUsageObservation>();
+    for (const obs of observations) observationByHost.set(obs.hostId, obs);
+    const readyByHost = new Map<string, ReadyHost>();
+    for (const host of readyHosts) readyByHost.set(host.hostId, host);
+
+    // Phase 3: build candidates and resolve executions from the single roster snapshot and fetched catalogs.
+    type PendingCandidate = {
       hostId: string;
       entry: ChainEntry;
       quotaSource: string;
       rank: number;
-      score: number;
-      resolvedModel?: { providerId: string; model: string; reasoningLevel?: ReasoningLevel };
+      execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel };
+      reasoningWarning?: string;
     };
-    const candidates = await Promise.all(ids.map(async hostId => {
-      try {
-        const { providers } = await bb.sdk.system.providerStates({ hostId });
-        const usage = quotaPolicy === "off" ? undefined : await bb.sdk.system.usageLimits({ hostId }).catch(() => undefined);
-        const modelCache = new Map<string, Awaited<ReturnType<typeof bb.sdk.providers.models>>["models"] | null>();
-        const modelsOnHost = async (providerId: string) => {
-          if (!modelCache.has(providerId)) {
-            try {
-              const { models } = await bb.sdk.providers.models({ providerId, hostId });
-              modelCache.set(providerId, models);
-            } catch (error) {
-              bb.log.warn(`could not read ${providerId}'s models on ${hostId} for ${role}: ${String(error)}`);
-              modelCache.set(providerId, null);
-            }
-          }
-          return modelCache.get(providerId) ?? null;
-        };
-        const eligible: Candidate[] = [];
-        for (const [rank, entry] of chain.entries()) {
-          const entryId = chainEntryId(entry.provider, entry.model);
-          const quotaSource = entry.quotaSource ?? entry.provider;
-          if (
-            skipEntries.has(entryId) ||
-            skipQuotaSources.has(quotaSource) ||
-            skipProviders.has(entry.provider) ||
-            !providers.some(p => p.providerId === entry.provider && p.status === "ready")
-          ) continue;
-          const ownInfo = usage?.[entry.provider];
-          if (ownInfo && ownInfo.status !== "ok" && ownInfo.status !== "error") continue;
-          const info = usage?.[quotaSource];
-          if (quotaSource !== entry.provider && (!info || info.status !== "ok")) {
-            const status = info ? `status "${info.status}"` : "missing";
-            bb.log.warn(`quota source "${quotaSource}" for ${entry.provider}${entry.model ? `/${entry.model}` : ""} (${role} on ${hostId}) is ${status}; treating as no reading`);
-          }
-          const windows = info?.status === "ok" ? info.windows : [];
-          if (!quotaOK(quotaPolicy, windows)) continue;
-          let resolvedModel: Candidate["resolvedModel"];
-          if (entry.model !== undefined) {
-            const models = await modelsOnHost(entry.provider);
-            if (models === null) {
-              bb.log.warn(`skipping ${entry.provider}/${entry.model} for ${role} on ${hostId}: could not verify the machine offers it`);
-              continue;
-            }
-            const modelEntry = models.find(m => m.id === entry.model || m.model === entry.model);
+    const pending: PendingCandidate[] = [];
+    const batchCandidates: QuotaCandidateInput[] = [];
+    const CREDENTIAL_EXCLUDED = new Set(["not_installed", "unauthenticated", "expired"]);
+    for (const hostId of ids) {
+      const host = readyByHost.get(hostId);
+      if (!host) continue;
+      const obs = observationByHost.get(hostId);
+      const usageObj = obs?.status === "ok" && obs.startedAtMs !== null && nowMs >= obs.startedAtMs && nowMs - obs.startedAtMs < QUOTA_MAX_AGE_MS && isPlainRecord(obs.usage)
+        ? obs.usage
+        : null;
+      for (const [rank, entry] of chain.entries()) {
+        const entryId = chainEntryId(entry.provider, entry.model);
+        const quotaSource = entry.quotaSource ?? entry.provider;
+        if (
+          skipEntries.has(entryId) ||
+          skipQuotaSources.has(quotaSource) ||
+          skipProviders.has(entry.provider) ||
+          !host.readyProviders.has(entry.provider)
+        ) continue;
+        // Credential exclusions apply to the execution provider itself.
+        const ownInfo = usageObj?.[entry.provider];
+        if (isPlainRecord(ownInfo) && typeof ownInfo.status === "string" && CREDENTIAL_EXCLUDED.has(ownInfo.status)) {
+          continue;
+        }
+        const primaryModels = primaryModelsByKey.get(catalogKey(hostId, entry.provider)) ?? null;
+        let execution: PendingCandidate["execution"];
+        let reasoningWarning: string | undefined;
+        if (entry.model !== undefined) {
+          if (primaryModels === null) {
+            bb.log.warn(`could not verify ${entry.provider}/${entry.model} for ${role} on ${hostId}: catalog unavailable; keeping entry`);
+            execution = {
+              providerId: entry.provider,
+              model: entry.model,
+              ...(entry.reasoningLevel === undefined ? {} : { reasoningLevel: entry.reasoningLevel }),
+            };
+          } else {
+            const modelEntry = primaryModels.find(m => m.id === entry.model || m.model === entry.model);
             if (modelEntry === undefined) {
               bb.log.warn(`skipping ${entry.provider}/${entry.model} for ${role} on ${hostId}: model is not offered on this machine`);
               continue;
@@ -2732,34 +2991,79 @@ export default async function plugin(bb: BbPluginApi) {
             const level = entry.reasoningLevel ?? modelEntry.defaultReasoningEffort ?? null;
             if (entry.reasoningLevel !== undefined && !modelEntry.supportedReasoningEfforts.some(e => e.reasoningEffort === entry.reasoningLevel)) {
               const offered = modelEntry.supportedReasoningEfforts.map(e => e.reasoningEffort).join(", ") || "none";
-              bb.log.warn(`${entry.provider}/${modelEntry.id} doesn't advertise reasoning level ${entry.reasoningLevel}; the ${role} agent sends it anyway because the list set it. It advertises: ${offered}.`);
+              reasoningWarning = `${entry.provider}/${modelEntry.id} doesn't advertise reasoning level ${entry.reasoningLevel}; the ${role} agent sends it anyway because the list set it. It advertises: ${offered}.`;
             }
-            resolvedModel = { providerId: entry.provider, model: modelEntry.id, ...(level === null ? {} : { reasoningLevel: level }) };
+            execution = { providerId: entry.provider, model: modelEntry.id, ...(level === null ? {} : { reasoningLevel: level }) };
           }
-          eligible.push({ hostId, entry, quotaSource, rank, score: quotaPolicy === "most_quota" ? headroom(windows) : -1, resolvedModel });
+        } else {
+          ({ execution, reasoningWarning } = resolveExecutionFromModels(role, effRole, entry.provider, primaryModels));
         }
-        return eligible;
-      } catch {
-        bb.log.warn("Factory could not check providers on " + hostId);
-        return [];
+        pending.push({ hostId, entry, quotaSource, rank, execution, ...(reasoningWarning === undefined ? {} : { reasoningWarning }) });
+        batchCandidates.push({
+          hostId,
+          providerId: quotaSource,
+          model: quotaSource === entry.provider ? (execution.model ?? null) : null,
+          reasoningLevel: execution.reasoningLevel ?? null,
+        });
       }
-    }));
-    // Stable sort preserves machine rotation on ties. Advance synchronously after probing.
+    }
+
+    // Phase 4: batch normalize readings (shared-account pooling + model-scope projection) and select synchronously.
+    const batch = normalizeQuotaBatch({ observations, candidates: batchCandidates, catalogs, nowMs });
+    const UNREADABLE_REASONS = new Set<QuotaReasonCode>([
+      "missing_provider", "usage_error", "usage_timeout", "usage_failed",
+      "not_installed", "unauthenticated", "expired",
+      "stale_observation", "future_observation", "invalid_observation",
+      "malformed_provider_entry", "missing_usage",
+    ]);
+    type EligibleCandidate = PendingCandidate & {
+      score: number;
+      remainingPercent: number | null;
+      state: "known" | "unknown";
+      reasons: readonly QuotaReasonCode[];
+    };
+    const eligibleByHost = new Map<string, EligibleCandidate[]>();
+    for (let i = 0; i < pending.length; i++) {
+      const candidate = pending[i]!;
+      const reading = batch.readings[i]!;
+      if (candidate.quotaSource !== candidate.entry.provider) {
+        const badReason = reading.reasons.find(r => UNREADABLE_REASONS.has(r));
+        if (badReason !== undefined) {
+          bb.log.warn(`quota source "${candidate.quotaSource}" for ${candidate.entry.provider}${candidate.entry.model ? `/${candidate.entry.model}` : ""} (${role} on ${candidate.hostId}) is ${badReason}; treating as no reading`);
+        }
+      }
+      if (!quotaOK(quotaPolicy, reading.windows, nowMs)) continue;
+      const list = eligibleByHost.get(candidate.hostId) ?? [];
+      list.push({
+        ...candidate,
+        score: quotaPolicy === "most_quota" ? (reading.remainingPercent ?? -1) : -1,
+        remainingPercent: reading.remainingPercent,
+        state: reading.state,
+        reasons: reading.reasons,
+      });
+      eligibleByHost.set(candidate.hostId, list);
+    }
+
+    // Stable sort preserves machine rotation on ties. Advance cursor synchronously after probing.
     const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-    const ordered = candidates.slice(start).concat(candidates.slice(0, start)).flat();
+    const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+    const ordered = rotatedIds.flatMap(hostId => eligibleByHost.get(hostId) ?? []);
     const selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
     if (selected) {
+      if (selected.reasoningWarning !== undefined) bb.log.warn(selected.reasoningWarning);
       if (sharded) cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
-      const execution = selected.resolvedModel ?? await executionFor(role, selected.entry.provider, factory);
       const sourceNote = selected.entry.quotaSource ? ` via ${selected.entry.quotaSource}` : "";
-      const reason = quotaPolicy === "off"
-        ? "quotaPolicy=off; sharded"
-        : selected.score < 0
-          ? `${quotaPolicy}${selected.quotaSource !== selected.entry.provider ? ` (quota: ${selected.quotaSource})` : ""}`
-          : `${quotaPolicy}: ${selected.score}% remaining${sourceNote}`;
-      const log = () => logStart(factory.prefix, role, execution, reason, selected.hostId);
+      const unknownCodes = selected.state === "unknown" && selected.reasons.length > 0
+        ? selected.reasons.join(",")
+        : "";
+      const reason = quotaPolicy === "most_quota"
+        ? (selected.remainingPercent !== null
+          ? `${quotaPolicy}: ${selected.remainingPercent}% remaining${sourceNote}`
+          : `${quotaPolicy}: unknown fallback (${unknownCodes || "unknown"})${sourceNote}`)
+        : `${quotaPolicy}${unknownCodes ? ` (unknown: ${unknownCodes})` : ""}${selected.quotaSource !== selected.entry.provider ? ` (quota: ${selected.quotaSource})` : ""}`;
+      const log = () => logStart(factory.prefix, role, selected.execution, reason, selected.hostId);
       if (!options?.deferLog) log();
-      return { execution, hostId: sharded ? selected.hostId : undefined, quotaSource: selected.entry.quotaSource, log };
+      return { execution: selected.execution, hostId: sharded ? selected.hostId : undefined, quotaSource: selected.entry.quotaSource, log };
     }
     const excludedNote = excluded.size > 0
       ? ` (excluded ${[...excluded].join(", ")}${options?.excludeReason ? `: ${options.excludeReason}` : ""})`

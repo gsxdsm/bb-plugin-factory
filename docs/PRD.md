@@ -15,3 +15,37 @@ People should be able to see and change how their factory picks providers, falls
 
 - Quota ranking changes (SF-3), quota reading normalization (SF-2), tier rules and Jev (SF-10), decision history and detailed dry run (SF-6).
 - Changing any live installation setting or updating the live plugin without explicit operator approval.
+
+## Quota reading normalization (SF-2)
+
+Software Factory normalizes provider quota readings per assignment so routing sees one consistent, conservative view across machines and shared subscriptions without persisting account identifiers or guessing missing data.
+
+### Time limits and observation freshness
+
+- The SDK does not guarantee an upstream provider sample timestamp, so freshness is measured strictly from local refresh start time using a single decision instant after probes settle.
+- Usage refresh deadline: `5s` per ready host (`refresh: true`, abort on expiry, settle locally without waiting for an SDK that ignores cancellation).
+- Model catalog deadline: `2s` per distinct ready host/provider, launched concurrently with usage refresh so a stalled catalog cannot consume the usage freshness window.
+- Freshness window: `30s` from that host's refresh start. Negative age or age `>= 30s` marks the observation stale and discards both its windows and account identity.
+- Off paths (`quotaPolicy = "off"`): unsharded off skips readiness, usage, and batch catalog probes; sharded off checks readiness only and makes zero usage or batch catalog calls.
+
+### Partial evidence and validation
+
+- Percentages must be finite numbers in `0..100` inclusive. `0` used is `100` remaining; `100` used with a valid live or `null` reset proves exhaustion even beside malformed sibling inputs.
+- Resets must be `null` (active without known end) or a valid timezone-qualified ISO 8601 instant without calendar rollover. Windows resetting at or before the decision instant are ignored.
+- Invalid percentages or resets mark applicable readings incomplete (`unknown`, `remainingPercent: null`) unless a valid active exhaustion proves `0`. Other valid active constraints remain available for policy floor and pace checks.
+- Missing labels leave duration unknown without marking the window incomplete. Only explicitly recognized `5h`/`5 hours` and `weekly`/`week`/`7d` labels infer pacing durations.
+- Ready providers with missing usage, `status: "error"`, timeouts, rejected calls, empty windows, or expired-only windows stay `unknown` rather than being dropped or treated as exhausted/full. Execution credential exclusions (`not_installed`, `unauthenticated`, `expired`) continue to exclude that execution provider. When a separate `quotaSource` is unreadable, the ready execution provider remains eligible with `unknown` quota and a fixed sanitized warning.
+
+### Shared-account pooling and model-scope projection
+
+- Fresh reports (`status: "ok"` and identified `status: "error"`) are grouped request-locally by exact `(providerId, trimmed case-folded valid accountEmail)`. Anonymous, invalid, stale, or cross-provider reports never merge.
+- Applicable windows are evaluated per reporting host before collapsing identical normalized constraints. One exhausted member vetoes every matching member until the constraint resets or a newer assignment supersedes it. A host with only error or empty data stays `unknown` even when associated with a usable peer, unless a peer proves exhaustion; a usable peer keeps its own measurement.
+- Global windows always apply. Model-scoped windows (`window.model` or legacy `Weekly Opus limit` / `Weekly Sonnet limit` on `claude-code` when `window.model` is absent) exclude a candidate only when provably disjoint:
+  - Bounded-token Claude families (`opus`, `sonnet`, `haiku`, `fable`) match all members of the same family and exclude unambiguous different families only when any catalog-derived family evidence is unique and agreed by both catalogs.
+  - Non-family scopes (when the scope has no Claude family) use both reporting and candidate host catalogs (the union of validated `(id, model)` pairs from `models` and `selectedOnlyModels`) and exclude only when both catalogs agree on unique normalized IDs that differ. Missing, failed, malformed, timed-out, swapped, or ambiguous catalogs retain constraints conservatively.
+- Execution defaults and effort lookup use only validated primary `models` (`modelLoadError === null` and two valid arrays). `selectedOnlyModels` never supplies an execution default. A named-model chain entry is skipped only when a valid catalog lacks the model; if the catalog times out or fails, the ready entry is kept with its named model and reasoning level and a fixed warning.
+
+### Privacy
+
+- Account emails, plan labels, window labels, provider error messages, catalog error details, tokens, hashes, and raw exceptions are never logged, persisted, returned in RPC payloads, or included in spawn arguments.
+- Diagnostics use allowlisted reason codes, configured identifiers (`hostId`, `providerId`, `model`, `reasoningLevel`, `role`), and numeric remaining percentages.

@@ -55,7 +55,7 @@ async function fixture(t, fallback = false, initial = {}, overrides = {}) {
       ...overrides.routingSdk,
       ...(overrides.environments === undefined ? {} : { environments: overrides.environments }),
       projects: { get: async () => ({ name: 'Test', gitRemoteUrl: overrides.gitRemoteUrl === undefined ? 'https://github.com/owner/repo.git' : overrides.gitRemoteUrl, sources: [{ hostId: 'host_test', isDefault: true, path: overrides.projectPath ?? null }] }), ...overrides.projects },
-      providers: { models: async () => ({ models: [] }), ...overrides.providers },
+      providers: { models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }), ...overrides.providers },
       threads: {
         get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }),
         list: async () => [],
@@ -8577,7 +8577,7 @@ test('SF-25 criterion 2: design reviewers, scenario writer and trial comparison 
     },
     providers: {
       list: async () => providers.map(p => ({ id: p.providerId, available: true })),
-      models: async ({ providerId }) => ({ models: modelCatalog[providerId] ?? [] }),
+      models: async ({ providerId }) => ({ modelLoadError: null, models: modelCatalog[providerId] ?? [], selectedOnlyModels: [] }),
     },
     routingSdk: {
       environments: { get: async () => ({ hostId: 'host_test' }) },
@@ -8675,7 +8675,9 @@ test('SF-25 criterion 6: handoff succeeds even when the failed provider was remo
     extra: {
       providers: {
         models: async ({ providerId }) => ({
+          modelLoadError: null,
           models: providerId === 'pi' ? [{ id: 'omniroute/opencode-go/glm-5.3', model: 'omniroute/opencode-go/glm-5.3', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] : [],
+          selectedOnlyModels: [],
         }),
       },
       routingSdk: {
@@ -8717,10 +8719,12 @@ test('SF-25 criterion 3: most_quota compares entries by tightest active window o
     extra: {
       providers: {
         models: async ({ providerId }) => ({
+          modelLoadError: null,
           models: providerId === 'pi' ? [
             { id: 'omniroute/opencode-go/glm-5.3', model: 'omniroute/opencode-go/glm-5.3', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
             { id: 'omniroute/untracked-model', model: 'omniroute/untracked-model', isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
           ] : [],
+          selectedOnlyModels: [],
         }),
       },
       routingSdk: {
@@ -8757,10 +8761,12 @@ test('SF-25 criterion 3: most_quota compares entries by tightest active window o
     extra: {
       providers: {
         models: async ({ providerId }) => ({
+          modelLoadError: null,
           models: providerId === 'pi' ? [
             { id: 'omniroute/opencode-go/glm-5.3', model: 'omniroute/opencode-go/glm-5.3', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
             { id: 'omniroute/untracked-model', model: 'omniroute/untracked-model', isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
           ] : [],
+          selectedOnlyModels: [],
         }),
       },
       routingSdk: {
@@ -8801,10 +8807,12 @@ test('SF-25 criterion 4: unoffered model is skipped with a warning and never rep
         models: async ({ providerId, hostId }) => {
           seenHosts.push({ providerId, hostId });
           return {
+            modelLoadError: null,
             models: providerId === 'pi' ? [
               { id: 'default-model', model: 'default-model', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
               { id: 'omniroute/offered-model', model: 'omniroute/offered-model', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
             ] : [],
+            selectedOnlyModels: [],
           };
         },
       },
@@ -8832,7 +8840,9 @@ test('SF-25 criterion 4: unoffered model is skipped with a warning and never rep
     extra: {
       providers: {
         models: async () => ({
+          modelLoadError: null,
           models: [{ id: 'default-model', model: 'default-model', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }],
+          selectedOnlyModels: [],
         }),
       },
       routingSdk: {
@@ -8918,7 +8928,7 @@ test('SF-25 round 2 finding 1: handoff reaches another entry on the same provide
   }, routed({
     settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: JSON.stringify({ build: chain }) },
     extra: {
-      providers: { models: async ({ providerId }) => ({ models: providerId === 'pi' ? [makeModel('go/glm'), makeModel('go/deepseek'), makeModel('other/x')] : [] }) },
+      providers: { models: async ({ providerId }) => ({ modelLoadError: null, models: providerId === 'pi' ? [makeModel('go/glm'), makeModel('go/deepseek'), makeModel('other/x')] : [], selectedOnlyModels: [] }) },
       routingSdk: {
         environments: { get: async () => ({ hostId: 'b' }) },
         hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
@@ -8942,7 +8952,7 @@ test('SF-25 round 2 finding 1: handoff reaches another entry on the same provide
   }, routed({
     settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: JSON.stringify({ build: [chain[2], 'claude-code'] }) },
     extra: {
-      providers: { models: async ({ providerId }) => ({ models: providerId === 'pi' ? [makeModel('other/x')] : [] }) },
+      providers: { models: async ({ providerId }) => ({ modelLoadError: null, models: providerId === 'pi' ? [makeModel('other/x')] : [], selectedOnlyModels: [] }) },
       routingSdk: {
         environments: { get: async () => ({ hostId: 'b' }) },
         hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
@@ -8972,7 +8982,7 @@ test('SF-25 round 2 finding 2: reviewer 1 excludes every builder provider on the
   }, routed({
     settings: { quotaPolicy: 'most_quota', machinePool: '', providerChains: JSON.stringify({ review1: ['claude-code', 'codex', { provider: 'pi', model: 'm1' }] }) },
     extra: {
-      providers: { models: async ({ providerId }) => ({ models: providerId === 'pi' ? [makeModel('m1')] : [] }) },
+      providers: { models: async ({ providerId }) => ({ modelLoadError: null, models: providerId === 'pi' ? [makeModel('m1')] : [], selectedOnlyModels: [] }) },
       routingSdk: {
         environments: { get: async () => ({ hostId: 'b' }) },
         hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
@@ -9024,7 +9034,7 @@ test('SF-25 round 2 finding 3: unreadable separate quotaSource ranks last with a
         providerChains: JSON.stringify({ build: [{ provider: 'pi', model: 'go/glm', quotaSource: 'acp-opencode' }] }),
       },
       extra: {
-        providers: { models: async ({ providerId }) => ({ models: providerId === 'pi' ? [makeModel('go/glm')] : [] }) },
+        providers: { models: async ({ providerId }) => ({ modelLoadError: null, models: providerId === 'pi' ? [makeModel('go/glm')] : [], selectedOnlyModels: [] }) },
         routingSdk: {
           environments: { get: async () => ({ hostId: 'b' }) },
           hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
@@ -9058,7 +9068,7 @@ test('SF-25 round 2 finding 4: failed scenario writer start blocks QA pass once,
       providerChains: JSON.stringify({ scenarios: [{ provider: 'pi', model: 'does-not-exist' }], qa: ['claude-code'] }),
     },
     extra: {
-      providers: { models: async () => ({ models: [] }) },
+      providers: { models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }) },
       routingSdk: {
         environments: { get: async () => ({ hostId: 'b' }) },
         hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
@@ -9121,7 +9131,9 @@ test('SF-25 round 2 notes: canonical modelEntry.id, missing-model field error, a
     extra: {
       providers: {
         models: async ({ providerId }) => ({
+          modelLoadError: null,
           models: providerId === 'pi' ? [{ id: 'canonical-id', model: 'alias-name', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] : [],
+          selectedOnlyModels: [],
         }),
       },
       routingSdk: {
@@ -9152,7 +9164,7 @@ test('SF-25 round 3: failed writer start only blocks QA with routing on and a sc
     }, routed({
       settings,
       extra: {
-        providers: { list: async () => provs.map(p => ({ id: p.providerId, available: true })), models: async () => ({ models: [] }) },
+        providers: { list: async () => provs.map(p => ({ id: p.providerId, available: true })), models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }) },
         routingSdk: {
           environments: { get: async () => ({ hostId: 'b' }) },
           hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
@@ -9188,7 +9200,9 @@ test('SF-25 round 3: failed writer start only blocks QA with routing on and a sc
     extra: {
       providers: {
         models: async ({ providerId }) => ({
+          modelLoadError: null,
           models: providerId === 'pi' ? [{ id: 'm1', model: 'm1', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }] : [],
+          selectedOnlyModels: [],
         }),
       },
       routingSdk: {
@@ -9210,6 +9224,571 @@ test('SF-25 round 3: failed writer start only blocks QA with routing on and a sc
   const set = stored.holdouts.find(entry => entry.taskKey === 'TEST-1');
   assert.ok(set, 'holdout set should exist');
   assert.equal(set.writerStartFailed, null);
+});
+
+test('SF-2 regression: shared Codex account exhaustion across hosts vetoes dispatch', async t => {
+  const { harness, spawns } = await fixture(t, false, {}, routed({
+    settings: { quotaPolicy: 'most_quota', providerChains: JSON.stringify({ build: ['codex'] }) },
+    usage: hostId => ({
+      codex: {
+        status: 'ok',
+        accountEmail: 'shared@example.test',
+        planLabel: 'Pro',
+        windows: [{ label: 'Weekly limit', usedPercent: hostId === 'a' ? 10 : 100, resetsAt: null }],
+      },
+    }),
+  }));
+  await assert.rejects(assignBuild(harness), /No eligible/);
+  assert.equal(spawns.length, 0);
+});
+
+test('SF-2 regression: unrelated model-scoped exhaustion does not block another Claude model', async t => {
+  const claudeModels = [
+    { id: 'claude-sonnet-4-6', model: 'claude-sonnet-4-6', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+    { id: 'claude-opus-4-6', model: 'claude-opus-4-6', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+  ];
+  const { harness, spawns } = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ build: [{ provider: 'claude-code', model: 'claude-sonnet-4-6' }] }),
+    },
+    usage: () => ({
+      'claude-code': {
+        status: 'ok',
+        accountEmail: 'claude@example.test',
+        planLabel: 'Max',
+        windows: [
+          { label: 'Weekly limit', usedPercent: 20, resetsAt: null },
+          { label: 'Opus', kind: 'weekly', model: 'opus', usedPercent: 100, resetsAt: null },
+        ],
+      },
+    }),
+    extra: {
+      providers: {
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: providerId === 'claude-code' ? claudeModels : [],
+          selectedOnlyModels: [],
+        }),
+      },
+    },
+  }));
+  await assignBuild(harness);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].providerId, 'claude-code');
+  assert.equal(spawns[0].model, 'claude-sonnet-4-6');
+});
+
+test('SF-2 criterion 1: off paths skip usage and batch catalogs; sharded off checks readiness only', async t => {
+  // Off with empty machinePool: providerStates throws if called.
+  let usageCalls = 0;
+  let catalogCalls = 0;
+  const offEmpty = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'off', machinePool: '' },
+    providers: { models: async () => { catalogCalls++; return { modelLoadError: null, models: [], selectedOnlyModels: [] }; } },
+    routingSdk: {
+      system: {
+        providerStates: async () => { throw new Error('providerStates must not be called'); },
+        usageLimits: async () => { usageCalls++; return {}; },
+      },
+    },
+  });
+  await assignBuild(offEmpty.harness);
+  assert.equal(offEmpty.spawns.length, 1);
+  assert.equal(usageCalls, 0);
+
+  // Non-fresh off with configured machinePool: zero readiness and zero usage calls.
+  const offNonFresh = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'off', machinePool: 'a,b' },
+    routingSdk: {
+      system: {
+        providerStates: async () => { throw new Error('providerStates must not be called for non-fresh off'); },
+        usageLimits: async () => { usageCalls++; return {}; },
+      },
+    },
+    threads: { get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentHostId: 'a' }) },
+  });
+  await offNonFresh.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  assert.equal(offNonFresh.spawns.length, 1);
+  assert.equal(usageCalls, 0);
+
+  // Fresh sharded off: A fails readiness, B ready, offline skipped; zero usage calls.
+  const probedHosts = [];
+  const offSharded = await fixture(t, false, {}, routed({
+    settings: { quotaPolicy: 'off', machinePool: 'a,b,offline' },
+    extra: {
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => ['a', 'b', 'offline'].map(id => ({ id, status: id === 'offline' ? 'disconnected' : 'connected', lifecycle: { phase: 'active' } })) },
+        system: {
+          providerStates: async ({ hostId }) => {
+            probedHosts.push(hostId);
+            if (hostId === 'a') throw new Error('host down');
+            return { providers: [{ providerId: 'claude-code', status: 'ready' }] };
+          },
+          usageLimits: async () => { usageCalls++; return {}; },
+        },
+      },
+    },
+  }));
+  await assignBuild(offSharded.harness);
+  assert.deepEqual(probedHosts.sort(), ['a', 'b']);
+  assert.equal(usageCalls, 0);
+  assert.equal(offSharded.spawns[0].environment.hostId, 'b');
+});
+
+test('SF-2 criterion 2 & 3: parallel catalog timeout at 2s aborts cleanly, preserves Codex veto, keeps roster explicit model, and ignores late settlement', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const now = Date.parse('2027-01-01T12:00:00.000Z');
+  t.mock.timers.setTime(now);
+
+  const codexDefault = { id: 'codex-default', model: 'codex-default', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] };
+  const events = [];
+  let claudeAborted = false;
+  let resolveLate;
+  const r = await fixture(t, false, {}, routed({
+    settings: { quotaPolicy: 'exhausted', machinePool: '', providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }) },
+    extra: {
+      projects: { get: async () => ({ sources: [{ hostId: 'a', isDefault: true, path: '/repo' }] }) },
+      providers: {
+        models: async ({ providerId, signal }) => {
+          events.push(`catalog:${providerId}`);
+          if (providerId === 'claude-code') {
+            signal?.addEventListener('abort', () => { claudeAborted = true; });
+            return new Promise(resolve => { resolveLate = resolve; });
+          }
+          return { modelLoadError: null, models: [codexDefault], selectedOnlyModels: [] };
+        },
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'a' }) },
+        hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'codex', status: 'ready' }, { providerId: 'claude-code', status: 'ready' }] }),
+          usageLimits: async ({ refresh }) => {
+            events.push(`usage:refresh=${refresh}`);
+            return {
+              codex: { status: 'ok', accountEmail: null, planLabel: null, windows: [{ label: 'Weekly', usedPercent: 100, resetsAt: null }] },
+              'claude-code': { status: 'ok', accountEmail: null, planLabel: null, windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+            };
+          },
+        },
+      },
+    },
+  }));
+  const pending = assignBuild(r.harness);
+  // Wait (with real setImmediate, since only setTimeout/Date are mocked) until readiness finishes and concurrent probes launch.
+  for (let i = 0; i < 50 && (!events.includes('usage:refresh=true') || !events.includes('catalog:codex') || !events.includes('catalog:claude-code')); i++) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.ok(events.includes('usage:refresh=true'), `events=${JSON.stringify(events)}`);
+  assert.ok(events.includes('catalog:codex'), `events=${JSON.stringify(events)}`);
+  assert.ok(events.includes('catalog:claude-code'), `events=${JSON.stringify(events)}`);
+  assert.equal(claudeAborted, false);
+  t.mock.timers.tick(2000);
+  await pending;
+  assert.equal(claudeAborted, true);
+  assert.equal(r.spawns.length, 1);
+  assert.equal(r.spawns[0].providerId, 'claude-code');
+  assert.equal(r.spawns[0].model, undefined); // unresolved default left unset
+  assert.equal(r.spawns[0].reasoningLevel, undefined);
+
+  const logsBefore = r.logs.length;
+  const eventsBefore = events.length;
+  t.mock.timers.tick(31000);
+  resolveLate?.({ modelLoadError: null, models: [{ id: 'late-model', model: 'late-model', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [] }], selectedOnlyModels: [] });
+  for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(r.logs.length, logsBefore);
+  assert.equal(events.length, eventsBefore);
+  assert.equal(r.spawns.length, 1);
+
+  // Roster provider timeout preserves explicit configured model and reasoning level.
+  let r2CatalogStarted = false;
+  const r2 = await fixture(t, false, {}, routed({
+    settings: { quotaPolicy: 'exhausted', machinePool: '', providerChains: JSON.stringify({ build: ['codex'] }) },
+    extra: {
+      projects: { get: async () => ({ sources: [{ hostId: 'a', isDefault: true, path: '/repo' }] }) },
+      providers: {
+        models: async () => { r2CatalogStarted = true; return new Promise(() => {}); },
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'a' }) },
+        hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'codex', status: 'ready' }] }),
+          usageLimits: async () => ({ codex: { status: 'ok', accountEmail: null, planLabel: null, windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: null }] } }),
+        },
+      },
+    },
+  }));
+  await r2.bb.storage.kv.set('agents', {
+    roles: {
+      lead: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      plan: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      explore: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      build: { providerId: 'codex', model: 'roster-model', reasoningLevel: 'high' },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review1: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review2: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      security: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      designreview: { providerId: 'codex', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'codex', model: null, reasoningLevel: null },
+      shadow: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      risk: { providerId: 'codex', model: null, reasoningLevel: null },
+      comparison: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    },
+    shadowCustomModel: null,
+  });
+  const pending2 = assignBuild(r2.harness);
+  for (let i = 0; i < 50 && !r2CatalogStarted; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(r2CatalogStarted, true);
+  t.mock.timers.tick(2000);
+  await pending2;
+  assert.equal(r2.spawns[0].providerId, 'codex');
+  assert.equal(r2.spawns[0].model, 'roster-model');
+  assert.equal(r2.spawns[0].reasoningLevel, 'high');
+});
+
+test('SF-2 criterion 5 & 6: shared identified error vetoes, cross-provider same email does not, and selectedOnlyModels collisions retain', async t => {
+  // Codex-only most_quota: A identified error same email, B 100% same email -> reject!
+  const errPeer = await fixture(t, false, {}, routed({
+    settings: { quotaPolicy: 'most_quota', providerChains: JSON.stringify({ build: ['codex'] }) },
+    usage: hostId => ({
+      codex: hostId === 'a'
+        ? { status: 'error', accountEmail: 'shared@example.test', planLabel: 'PLAN_SECRET', message: 'MSG_SECRET' }
+        : { status: 'ok', accountEmail: 'shared@example.test', planLabel: 'PLAN_SECRET', windows: [{ label: 'Weekly', usedPercent: 100, resetsAt: null }] },
+    }),
+  }));
+  await assert.rejects(assignBuild(errPeer.harness), /No eligible/);
+  assert.equal(errPeer.spawns.length, 0);
+
+  // Default chain: Codex shared exhaustion, Claude ready unknown -> spawns Claude once.
+  const fallback = await fixture(t, false, {}, routed({
+    settings: { quotaPolicy: 'most_quota' },
+    usage: hostId => ({
+      codex: { status: 'ok', accountEmail: 'shared@example.test', planLabel: null, windows: [{ label: 'Weekly', usedPercent: hostId === 'a' ? 10 : 100, resetsAt: null }] },
+    }),
+  }));
+  await assignBuild(fallback.harness);
+  assert.equal(fallback.spawns.length, 1);
+  assert.equal(fallback.spawns[0].providerId, 'claude-code');
+
+  // Codex exhausted on both, Claude fresh 10% with SAME email -> Claude wins!
+  const crossProv = await fixture(t, false, {}, routed({
+    settings: { quotaPolicy: 'most_quota' },
+    usage: () => ({
+      codex: { status: 'ok', accountEmail: 'shared@example.test', planLabel: null, windows: [{ label: 'Weekly', usedPercent: 100, resetsAt: null }] },
+      'claude-code': { status: 'ok', accountEmail: 'shared@example.test', planLabel: null, windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+    }),
+  }));
+  await assignBuild(crossProv.harness);
+  assert.equal(crossProv.spawns[0].providerId, 'claude-code');
+
+  // selectedOnlyModels alias collision on A blocks B targeting beta; duplicate pair allows B!
+  const mkModel = (id, model, isDefault = false) => ({ id, model, isDefault, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] });
+  const runCollision = async (selectedOnA) => fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'most_quota',
+      machinePool: 'a,b',
+      providerChains: JSON.stringify({ build: [{ provider: 'custom', model: 'beta' }] }),
+    },
+    extra: {
+      projects: { get: async () => ({ sources: [{ hostId: 'a', isDefault: true, path: '/r' }, { hostId: 'b', isDefault: false, path: '/r' }] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }, { id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'custom', status: 'ready' }] }),
+          usageLimits: async ({ hostId }) => ({
+            custom: {
+              status: 'ok',
+              accountEmail: 'shared@example.test',
+              planLabel: null,
+              windows: hostId === 'a'
+                ? [{ label: 'S', model: 'alias-a', usedPercent: 100, resetsAt: null }]
+                : [{ label: 'Weekly', usedPercent: 20, resetsAt: null }],
+            },
+          }),
+        },
+      },
+      providers: {
+        models: async ({ hostId }) => ({
+          modelLoadError: null,
+          models: [mkModel('alpha', 'alias-a'), mkModel('beta', 'alias-b', true)],
+          selectedOnlyModels: hostId === 'a' ? selectedOnA : [],
+        }),
+      },
+    },
+  }));
+  const blocked = await runCollision([mkModel('gamma', 'alias-a', true)]);
+  await assert.rejects(assignBuild(blocked.harness), /No eligible/);
+  assert.equal(blocked.spawns.length, 0);
+
+  const allowed = await runCollision([mkModel('alpha', 'alias-a', true)]);
+  await assignBuild(allowed.harness);
+  assert.equal(allowed.spawns.length, 1);
+  assert.equal(allowed.spawns[0].model, 'beta');
+
+  // selectedOnlyModels default cannot override primary default or supply an absent primary default.
+  const noPrimaryDefault = await fixture(t, false, {}, routed({
+    settings: { quotaPolicy: 'exhausted', machinePool: '', providerChains: JSON.stringify({ build: ['custom'] }) },
+    extra: {
+      projects: { get: async () => ({ sources: [{ hostId: 'a', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'a' }) },
+        hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'custom', status: 'ready' }] }),
+          usageLimits: async () => ({ custom: { status: 'ok', accountEmail: null, planLabel: null, windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: null }] } }),
+        },
+      },
+      providers: {
+        models: async () => ({
+          modelLoadError: null,
+          models: [mkModel('alpha', 'alias-a', false)],
+          selectedOnlyModels: [mkModel('selected-default', 'selected-default', true)],
+        }),
+      },
+    },
+  }));
+  await assignBuild(noPrimaryDefault.harness);
+  assert.equal(noPrimaryDefault.spawns[0].model, undefined);
+});
+
+test('SF-2 criterion 3 & 7: modelLoadError, malformed selectedOnlyModels, antigravity error, and sentinel privacy', async t => {
+  const S_EMAIL = 'SENTINEL_EMAIL@private.invalid';
+  const S_LABEL = 'SENTINEL_LABEL_XYZ';
+  const S_PLAN = 'SENTINEL_PLAN_XYZ';
+  const S_MSG = 'SENTINEL_MSG_XYZ';
+  const S_DETAIL = 'SENTINEL_DETAIL_XYZ';
+  const S_ERR = 'SENTINEL_THROWN_XYZ';
+
+  // modelLoadError auth_required and timeout with populated lists: no sentinel leaks, fixed warning, ready provider still runs.
+  for (const code of ['auth_required', 'timeout']) {
+    const r = await fixture(t, false, {}, routed({
+      settings: { quotaPolicy: 'exhausted', machinePool: '', providerChains: JSON.stringify({ build: ['codex'] }) },
+      extra: {
+        projects: { get: async () => ({ sources: [{ hostId: 'a', isDefault: true, path: '/r' }] }) },
+        providers: {
+          models: async () => ({
+            modelLoadError: { code, detail: S_DETAIL, providerId: 'codex' },
+            models: [{ id: 'tempting-default', model: 'tempting-default', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [] }],
+            selectedOnlyModels: [],
+          }),
+        },
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'a' }) },
+          hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }] },
+          system: {
+            providerStates: async () => ({ providers: [{ providerId: 'codex', status: 'ready' }] }),
+            usageLimits: async () => ({
+              codex: { status: 'ok', accountEmail: S_EMAIL, planLabel: S_PLAN, windows: [{ label: S_LABEL, usedPercent: 20, resetsAt: null }] },
+            }),
+          },
+        },
+      },
+    }));
+    const captured = [];
+    for (const lvl of ['info', 'warn', 'error', 'debug']) {
+      const orig = r.bb.log[lvl]?.bind(r.bb.log);
+      r.bb.log[lvl] = (...a) => { captured.push(a.join(' ')); orig?.(...a); };
+    }
+    await assignBuild(r.harness);
+    assert.equal(r.spawns.length, 1);
+    assert.equal(r.spawns[0].model, undefined); // tempting-default must NOT be used!
+    const allText = [...r.logs, ...captured, JSON.stringify(r.spawns)].join('\n');
+    for (const s of [S_EMAIL, S_LABEL, S_PLAN, S_MSG, S_DETAIL, S_ERR]) {
+      assert.equal(allText.includes(s), false, `sentinel leaked: ${s}`);
+    }
+    assert.match(allText, /load_error/);
+  }
+
+  // Malformed selectedOnlyModels follows same failure path.
+  const mal = await fixture(t, false, {}, routed({
+    settings: { quotaPolicy: 'exhausted', machinePool: '', providerChains: JSON.stringify({ build: ['codex'] }) },
+    extra: {
+      projects: { get: async () => ({ sources: [{ hostId: 'a', isDefault: true, path: '/r' }] }) },
+      providers: { models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [{ id: 'missing-model-field' }] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'a' }) },
+        hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'codex', status: 'ready' }] }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', accountEmail: S_EMAIL, planLabel: S_PLAN, windows: [{ label: S_LABEL, usedPercent: 20, resetsAt: null }] },
+          }),
+        },
+      },
+    },
+  }));
+  await assignBuild(mal.harness);
+  assert.equal(mal.spawns.length, 1);
+  assert.ok(mal.logs.some(l => /malformed/.test(l)));
+
+  // Real case: acp-antigravity status error with message stays eligible as unknown fallback and never leaks message.
+  const ag = await fixture(t, false, {}, routed({
+    settings: { quotaPolicy: 'most_quota', providerChains: JSON.stringify({ build: ['codex', 'acp-antigravity'] }) },
+    extra: {
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'a' }) },
+        hosts: { list: async () => ['a', 'b'].map(id => ({ id, status: 'connected', lifecycle: { phase: 'active' } })) },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'codex', status: 'ready' }, { providerId: 'acp-antigravity', status: 'ready' }] }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', accountEmail: S_EMAIL, planLabel: S_PLAN, windows: [{ label: S_LABEL, usedPercent: 100, resetsAt: null }] },
+            'acp-antigravity': { status: 'error', accountEmail: S_EMAIL, planLabel: S_PLAN, message: 'Antigravity returned invalid usage information' },
+          }),
+        },
+      },
+    },
+  }));
+  await assignBuild(ag.harness);
+  assert.equal(ag.spawns.length, 1);
+  assert.equal(ag.spawns[0].providerId, 'acp-antigravity');
+  const agLogs = ag.logs.join('\n');
+  assert.match(agLogs, /unknown fallback \(usage_error\)/);
+  assert.equal(agLogs.includes('Antigravity returned invalid usage information'), false);
+  assert.equal(agLogs.includes(S_EMAIL), false);
+
+  // Real case: acp-opencode unauthenticated on A, readable on B -> selects B!
+  const oc = await fixture(t, false, {}, routed({
+    settings: { quotaPolicy: 'most_quota', machinePool: 'a,b', providerChains: JSON.stringify({ build: ['acp-opencode'] }) },
+    extra: {
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => ['a', 'b'].map(id => ({ id, status: 'connected', lifecycle: { phase: 'active' } })) },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'acp-opencode', status: 'ready' }] }),
+          usageLimits: async ({ hostId }) => ({
+            'acp-opencode': hostId === 'a'
+              ? { status: 'unauthenticated' }
+              : { status: 'ok', accountEmail: S_EMAIL, planLabel: 'Go', windows: [{ label: '5 hour', usedPercent: 10, resetsAt: null }] },
+          }),
+        },
+      },
+    },
+  }));
+  await assignBuild(oc.harness);
+  assert.equal(oc.spawns.length, 1);
+  assert.equal(oc.spawns[0].environment.hostId, 'b');
+
+  // Thrown catalog lookup error with sentinel never escapes in logs.
+  const thrown = await fixture(t, false, {}, routed({
+    settings: { quotaPolicy: 'exhausted', machinePool: '', providerChains: JSON.stringify({ build: ['codex'] }) },
+    extra: {
+      projects: { get: async () => ({ sources: [{ hostId: 'a', isDefault: true, path: '/r' }] }) },
+      providers: { models: async () => { throw new Error(S_ERR); } },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'a' }) },
+        hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'codex', status: 'ready' }] }),
+          usageLimits: async () => ({ codex: { status: 'error', accountEmail: S_EMAIL, planLabel: S_PLAN, message: S_MSG } }),
+        },
+      },
+    },
+  }));
+  await assignBuild(thrown.harness);
+  const thrownLogs = thrown.logs.join('\n');
+  for (const s of [S_EMAIL, S_PLAN, S_MSG, S_ERR]) {
+    assert.equal(thrownLogs.includes(s), false, `sentinel leaked in logs: ${s}`);
+  }
+});
+
+test('SF-2 review: catalog timeout keeps ready named-model entry, off executionFor keeps desvio behavior, and reasoning warning logs only for winner', async t => {
+  // 1. Slow/timed-out catalog keeps a named-model entry with its requested model and reasoning level.
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.setTime(Date.parse('2027-01-01T12:00:00.000Z'));
+  let slowStarted = false;
+  const slow = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ build: [{ provider: 'codex', model: 'm1', reasoningLevel: 'high' }] }),
+    },
+    extra: {
+      projects: { get: async () => ({ sources: [{ hostId: 'a', isDefault: true, path: '/r' }] }) },
+      providers: { models: async () => { slowStarted = true; return new Promise(() => {}); } },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'a' }) },
+        hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'codex', status: 'ready' }] }),
+          usageLimits: async () => ({ codex: { status: 'ok', accountEmail: null, planLabel: null, windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: null }] } }),
+        },
+      },
+    },
+  }));
+  const pendingSlow = assignBuild(slow.harness);
+  for (let i = 0; i < 50 && !slowStarted; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(slowStarted, true);
+  t.mock.timers.tick(2000);
+  await pendingSlow;
+  assert.equal(slow.spawns.length, 1);
+  assert.equal(slow.spawns[0].providerId, 'codex');
+  assert.equal(slow.spawns[0].model, 'm1');
+  assert.equal(slow.spawns[0].reasoningLevel, 'high');
+  assert.ok(slow.logs.some(l => /catalog unavailable; keeping entry/.test(l)));
+  t.mock.timers.reset();
+
+  // 2. Off path executionFor keeps desvio behavior (uses populated models even when modelLoadError is set).
+  const offWithErr = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'off', machinePool: '' },
+    providers: {
+      models: async () => ({
+        modelLoadError: { code: 'timeout', detail: 'slow', providerId: 'claude-code' },
+        models: [{ id: 'default-m', model: 'default-m', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }],
+        selectedOnlyModels: [],
+      }),
+    },
+  });
+  await assignBuild(offWithErr.harness);
+  assert.equal(offWithErr.spawns[0].model, 'default-m');
+  assert.equal(offWithErr.spawns[0].reasoningLevel, 'low');
+
+  // 3. Reasoning-level warning prints only for the chosen candidate, not losing ones.
+  const warnTest = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'most_quota',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        build: [
+          { provider: 'codex', model: 'loser-model', reasoningLevel: 'ultra' },
+          { provider: 'claude-code', model: 'winner-model', reasoningLevel: 'high' },
+        ],
+      }),
+    },
+    extra: {
+      projects: { get: async () => ({ sources: [{ hostId: 'a', isDefault: true, path: '/r' }] }) },
+      providers: {
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: providerId === 'codex'
+            ? [{ id: 'loser-model', model: 'loser-model', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+            : [{ id: 'winner-model', model: 'winner-model', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+          selectedOnlyModels: [],
+        }),
+      },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'a' }) },
+        hosts: { list: async () => [{ id: 'a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'codex', status: 'ready' }, { providerId: 'claude-code', status: 'ready' }] }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', accountEmail: null, planLabel: null, windows: [{ label: 'Weekly', usedPercent: 80, resetsAt: null }] },
+            'claude-code': { status: 'ok', accountEmail: null, planLabel: null, windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+          }),
+        },
+      },
+    },
+  }));
+  await assignBuild(warnTest.harness);
+  assert.equal(warnTest.spawns[0].providerId, 'claude-code');
+  assert.equal(warnTest.logs.some(l => /loser-model.*doesn't advertise reasoning level/.test(l)), false);
 });
 
 test('Desvio owns its own plugin ID and can recover its own agents', async t => {
@@ -9318,7 +9897,7 @@ test('deleting an imported factory clears staged records and allows recreating t
     pluginId: 'desvio-factory',
     sdk: {
       projects: { get: async () => ({ name: 'Old', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: null }] }) },
-      providers: { models: async () => ({ models: [] }) },
+      providers: { models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }) },
       threads: { list: async () => [], get: async () => makeThreadResponse({ id: 'thr_old' }) },
       plugins: {
         callRpc: async ({ method }) => {
@@ -9553,7 +10132,7 @@ test('imported desvio-factory resolves prior-origin threads and recovers prior-o
     pluginId: 'desvio-factory',
     sdk: {
       projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: null }] }) },
-      providers: { models: async () => ({ models: [] }) },
+      providers: { models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }) },
       threads: {
         list: async ({ originPluginId }) => {
           listedOrigins.push(originPluginId);
