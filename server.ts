@@ -3042,10 +3042,23 @@ export default async function plugin(bb: BbPluginApi) {
       return null;
     }
   }
-  async function loadPermissionModesByHost(hostIds: readonly string[]): Promise<Map<string, Map<string, readonly string[] | null>>> {
+  async function loadPermissionModesByHost(
+    hostIds: readonly string[],
+    options?: { warn?: boolean },
+  ): Promise<Map<string, Map<string, readonly string[] | null>>> {
+    const warn = options?.warn !== false;
     const map = new Map<string, Map<string, readonly string[] | null>>();
     await Promise.all(hostIds.map(async (hid) => {
-      const list = await listProviders(hid);
+      let list: { id: string; available: boolean; capabilities?: { permissionModes?: readonly string[] } }[] | null = null;
+      if (warn) {
+        list = await listProviders(hid);
+      } else {
+        try {
+          list = await bb.sdk.providers.list({ hostId: hid });
+        } catch {
+          return;
+        }
+      }
       if (list === null) return;
       const inner = new Map<string, readonly string[] | null>();
       for (const p of list) {
@@ -13195,7 +13208,7 @@ ${findings}`;
     const [observations, catalogResults, permissionModesByHost] = await Promise.all([
       Promise.all(usageProbes),
       Promise.all(catalogProbes),
-      loadPermissionModesByHost(probeHostIds),
+      loadPermissionModesByHost(probeHostIds, { warn: false }),
     ]);
     const activePermissionMode: PermissionMode = eff.scalars.agentPermissions;
     const nowMs = Date.now();
