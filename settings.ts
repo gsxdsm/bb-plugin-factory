@@ -242,7 +242,7 @@ export const roleExecValueSchema = z.object({
 
 export const roleValueSchema = roleExecValueSchema.extend({
   entries: z.array(chainEntrySchema).min(1).max(8).nullable(),
-  shadowCustomModel: z.string().trim().min(1).max(200).nullable().optional(),
+  shadowCustomModel: z.string().trim().min(1).max(200, "Custom model ID must be 200 characters or fewer.").nullable().optional(),
 });
 export type RoleValue = {
   providerId: string;
@@ -369,6 +369,7 @@ export type FactorySettingsInput = {
   prefix: string;
   archivedAt: string | null;
   mergePolicy: FactoryDefaults["mergePolicy"];
+  mergeLarge?: boolean;
   evidenceContract: boolean;
   tracksEnabled: boolean;
   designReviewEnabled: boolean;
@@ -1052,7 +1053,7 @@ export function formatChainTuple(entry: ChainEntry): string {
 }
 
 export type ChainListOp =
-  | { kind: "edit"; nextEntriesRaw: unknown }
+  | { kind: "edit"; nextEntriesRaw: unknown; preserveBareShorthand?: boolean }
   | { kind: "preset"; proposed: Exec };
 
 /**
@@ -1138,8 +1139,9 @@ export function transformChainList(
     if (entry.model !== undefined) nextExplicitProviders.add(entry.provider);
   }
   const resolved: ChainEntry[] = [];
+  const preserveShorthand = op.preserveBareShorthand !== false;
   for (const entry of nextEntries) {
-    if (entry.model !== undefined || hadBareProvider.has(entry.provider) || nextExplicitProviders.has(entry.provider)) {
+    if (!preserveShorthand || entry.model !== undefined || hadBareProvider.has(entry.provider) || nextExplicitProviders.has(entry.provider)) {
       resolved.push(entry);
       continue;
     }
@@ -1194,8 +1196,13 @@ export function applyChainWithRoster(
   currentCustomModel: string | null,
   currentEntries: ChainEntry[] | null,
   nextEntriesRaw: unknown,
+  options?: { preserveBareShorthand?: boolean },
 ): { ok: true; exec: Exec; shadowCustomModel: string | null; entries: ChainEntry[]; displaced: string[] } | { ok: false; error: string } {
-  const transformed = transformChainList(currentEntries, { kind: "edit", nextEntriesRaw });
+  const transformed = transformChainList(currentEntries, {
+    kind: "edit",
+    nextEntriesRaw,
+    preserveBareShorthand: options?.preserveBareShorthand,
+  });
   if (!transformed.ok) return transformed;
   const entries = transformed.entries!;
   if (transformed.unchanged) {
@@ -1212,12 +1219,21 @@ export function applyChainWithRoster(
   const first = entries[0]!;
   let exec: Exec;
   let shadowCustomModel = role === "shadow" ? currentCustomModel : null;
+  const explicitClear = options?.preserveBareShorthand === false;
 
   if (first.provider === currentExec.providerId) {
+    const nextModel = first.model !== undefined ? first.model : (explicitClear ? null : currentExec.model);
+    const nextReasoning = first.reasoningLevel !== undefined ? first.reasoningLevel : (explicitClear ? null : currentExec.reasoningLevel);
+    if (explicitClear && currentExec.model !== null && nextModel === null) {
+      displaced.push(`${currentExec.providerId}/${currentExec.model}`);
+    }
+    if (explicitClear && currentExec.reasoningLevel !== null && nextReasoning === null) {
+      displaced.push(`${currentExec.providerId}/${currentExec.reasoningLevel} (reasoning level)`);
+    }
     exec = {
       providerId: first.provider,
-      model: first.model !== undefined ? first.model : currentExec.model,
-      reasoningLevel: first.reasoningLevel !== undefined ? first.reasoningLevel : currentExec.reasoningLevel,
+      model: nextModel,
+      reasoningLevel: nextReasoning,
     };
   } else {
     if (currentExec.model !== null) {
@@ -1258,8 +1274,7 @@ export function checkTransitionAuthority(args: {
   effectiveShadowMode?: ShadowMode;
 }): AuthorityResult {
   const { caller, key, prev, next, scope, effectiveShadowMode } = args;
-  const target = scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`;
-  const cliHint = (cmd?: string) => cmd ?? `bb factory settings set ${key} <value> ${target}`;
+  const cliHint = (cmd?: string) => cmd ?? "";
 
   if (caller.kind === "cli-agent") {
     return {
@@ -1295,7 +1310,7 @@ export function checkTransitionAuthority(args: {
       return {
         allowed: false,
         reason: `Loosening agent permissions (${prevMode} -> ${nextMode}) requires your own terminal.`,
-        command: cliHint(`bb factory settings set agentPermissions ${nextMode} ${target}`),
+        command: cliHint(),
       };
     }
     if (caller.kind === "cli-person" && nextMode === "full" && prevMode !== "full") {
@@ -1431,6 +1446,7 @@ export function computeSettingsRevision(input: {
     prefix: f.prefix,
     archived: f.archivedAt !== null,
     legacyPaused: legacyPausedByPrefix[f.prefix] === true,
+    mergeLarge: f.mergeLarge === true,
     initialized: f.settingsOverrides?.initialized === true,
     overrides: f.settingsOverrides ?? null,
     scalars: f.settingsOverrides?.initialized === true ? null : {

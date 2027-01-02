@@ -28,9 +28,13 @@ import {
   createProviderChainsSettingSchema,
   factorySettingsOverridesSchema,
   formatChainTuple,
+  isAgentKey,
   machinePoolSettingSchema,
   promotePresetList,
+  toWireChainEntries,
   safeProviderChainWarnings,
+  type QuotaPolicy,
+  type ResolvedRole,
   type ResolvedSettings,
   type SettingsCaller,
   type SettingsScope,
@@ -39,7 +43,31 @@ import {
   PR_WATCH_PAUSED_PREFIX,
   createSettingsService,
   type SettingsChange,
+  type SettingsImpact,
+  type SettingsOutcome,
+  type SettingsSnapshot,
 } from "./settings-service";
+import {
+  buildScopeWarnings,
+  countProjectOverrides,
+  settingsChangeSchema,
+  settingsNowSchema,
+  settingsOutcomeSchema,
+  settingsPresetPreviewSchema,
+  settingsScopeSchema,
+  settingsSnapshotSchema,
+  type SettingsCatalogModel,
+  type SettingsCatalogProvider,
+  type SettingsMachineDto,
+  type SettingsNowDto,
+  type SettingsNowProviderDto,
+  type SettingsNowRoleDto,
+  type SettingsNowWindowDto,
+  type SettingsPresetPreviewDto,
+  type SettingsScopeInput,
+  type SettingsSnapshotDto,
+} from "./settings-rpc";
+import { checkProviderPermissionMode, describeProviderReadiness, effectivePermissionModeForProvider, type PermissionMode } from "./settings-page-helpers";
 import {
   PluginCliError,
   cliCommand,
@@ -2086,7 +2114,7 @@ export type AgentExec = z.infer<typeof agentExecSchema>;
 const agentsConfigSchema = z.object({
   roles: z.record(z.string(), agentExecSchema),
   /** A model id sent as-is for the shadow reviewer, for models the picker can't list (such as Codex's gpt-daybreak-blue-latest). */
-  shadowCustomModel: z.string().trim().min(1).max(200).nullable().default(null),
+  shadowCustomModel: z.string().trim().min(1).max(200, "Custom model ID must be 200 characters or fewer.").nullable().default(null),
 });
 export type AgentsConfig = { roles: Record<AgentKey, AgentExec>; shadowCustomModel: string | null };
 /** Published when an agent's provider, model or reasoning level changes. */
@@ -2217,6 +2245,7 @@ export const rpcContract = defineRpcContract({
       prefix: prefixSchema,
       name: z.string().trim().min(1).max(80),
       projectMode: z.enum(PROJECT_MODES).optional(),
+      revision: z.string().optional(),
       initSpecs: z.boolean().optional(),
     }),
     output: factorySummarySchema,
@@ -2254,7 +2283,6 @@ export const rpcContract = defineRpcContract({
   factory_init_specs: {
     input: z.object({
       prefix: z.string(),
-      mode: z.enum(["greenfield", "brownfield"]).optional(),
     }),
     output: z.object({
       created: z.array(z.string()),
@@ -2302,6 +2330,7 @@ export const rpcContract = defineRpcContract({
       prefix: z.string(),
       goal: z.string().trim().max(4000).nullable(),
       projectMode: z.enum(PROJECT_MODES).optional(),
+      revision: z.string().optional(),
       initSpecs: z.boolean().optional(),
     }),
     output: z.object({ threadId: z.string() }),
@@ -2386,9 +2415,41 @@ export const rpcContract = defineRpcContract({
   agent_set: {
     input: z.discriminatedUnion("kind", [
       z.object({ kind: z.literal("exec"), key: z.enum(AGENT_KEYS), exec: agentExecSchema, confirm: z.string().optional() }),
-      z.object({ kind: z.literal("shadowCustomModel"), model: z.string().trim().min(1).max(200).nullable(), confirm: z.string().optional() }),
+      z.object({ kind: z.literal("shadowCustomModel"), model: z.string().trim().min(1).max(200, "Custom model ID must be 200 characters or fewer.").nullable(), confirm: z.string().optional() }),
     ]),
     output: agentsViewSchema,
+  },
+  settings_read: {
+    input: z.object({ scope: settingsScopeSchema, includeCatalog: z.boolean().optional() }),
+    output: settingsSnapshotSchema,
+  },
+  settings_preset_preview: {
+    input: z.object({ scope: settingsScopeSchema, preset: z.enum(ROSTER_PRESETS) }),
+    output: settingsPresetPreviewSchema,
+  },
+  settings_preview: {
+    input: z.object({
+      scope: settingsScopeSchema,
+      revision: z.string(),
+      change: settingsChangeSchema,
+    }),
+    output: settingsOutcomeSchema,
+  },
+  settings_apply: {
+    input: z.object({
+      scope: settingsScopeSchema,
+      revision: z.string(),
+      change: settingsChangeSchema,
+      confirm: z.string().optional(),
+    }),
+    output: settingsOutcomeSchema,
+  },
+  settings_now: {
+    input: z.object({
+      prefix: z.string(),
+      hostId: z.string().optional(),
+    }),
+    output: settingsNowSchema,
   },
   /**
    * A factory's own settings, for the Factory page. Agents can make this call too, so it refuses to
@@ -2969,9 +3030,7 @@ export default async function plugin(bb: BbPluginApi) {
     return mode === "full" || mode === "accept-edits" ? mode : "auto";
   }
   async function permissionModeFor(providerId: string, factory: Factory): Promise<"auto" | "accept-edits" | "full"> {
-    const mode = await permissionMode(factory);
-    // Cursor offers only accept-edits and full.
-    return providerId === "acp-cursor" && mode === "auto" ? "accept-edits" : mode;
+    return effectivePermissionModeForProvider(providerId, await permissionMode(factory));
   }
 
   // ----- Agents: provider, model and reasoning level per role -----
@@ -2985,13 +3044,53 @@ export default async function plugin(bb: BbPluginApi) {
     return { roles, shadowCustomModel: "gemini-4-argon-high" };
   }
   /** The provider list, or null if it can't be read, which the roster check must not read as "unavailable". */
-  async function listProviders(): Promise<{ id: string; available: boolean }[] | null> {
+  async function listProviders(hostId?: string): Promise<{ id: string; available: boolean; capabilities?: { permissionModes?: readonly string[] } }[] | null> {
     try {
-      return await bb.sdk.providers.list();
+      return hostId === undefined ? await bb.sdk.providers.list() : await bb.sdk.providers.list({ hostId });
     } catch (error) {
       bb.log.warn(`could not read the provider list: ${String(error)}`);
       return null;
     }
+  }
+  async function loadProviderMetaByHost(
+    hostIds: readonly string[],
+    options?: { warn?: boolean },
+  ): Promise<{
+    permissionModesByHost: Map<string, Map<string, readonly string[] | null>>;
+    availableByHost: Map<string, Map<string, boolean>>;
+  }> {
+    const warn = options?.warn !== false;
+    const permissionModesByHost = new Map<string, Map<string, readonly string[] | null>>();
+    const availableByHost = new Map<string, Map<string, boolean>>();
+    await Promise.all(hostIds.map(async (hid) => {
+      let list: { id: string; available: boolean; capabilities?: { permissionModes?: readonly string[] } }[] | null = null;
+      if (warn) {
+        list = await listProviders(hid);
+      } else {
+        try {
+          list = await bb.sdk.providers.list({ hostId: hid });
+        } catch {
+          return;
+        }
+      }
+      if (list === null) return;
+      const modesMap = new Map<string, readonly string[] | null>();
+      const availMap = new Map<string, boolean>();
+      for (const p of list) {
+        const modes = p.capabilities?.permissionModes;
+        modesMap.set(p.id, Array.isArray(modes) ? modes : null);
+        availMap.set(p.id, p.available);
+      }
+      permissionModesByHost.set(hid, modesMap);
+      availableByHost.set(hid, availMap);
+    }));
+    return { permissionModesByHost, availableByHost };
+  }
+  async function loadPermissionModesByHost(
+    hostIds: readonly string[],
+    options?: { warn?: boolean },
+  ): Promise<Map<string, Map<string, readonly string[] | null>>> {
+    return (await loadProviderMetaByHost(hostIds, options)).permissionModesByHost;
   }
   /** Copy the old per-role settings into AGENTS_KV once, then reload so the old fields leave the settings page. */
   async function migrateLegacyAgents(): Promise<void> {
@@ -3176,6 +3275,51 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
+   * Resolve the execution a role's first choice produces using the exact same rule as real starts
+   * (`resolveExecutionFromModels`), without catalog lookups or side effects. Used by every
+   * "Factory agents changed" notice and the CLI confirmation line so they cannot drift from starts.
+   */
+  function resolveFirstEntryExecution(
+    role: AgentKey,
+    effRole: {
+      exec: { providerId: string; model: string | null; reasoningLevel: ReasoningLevel | null };
+      shadowCustomModel: string | null;
+      effectiveChain?: ReadonlyArray<ChainEntry>;
+    },
+    quotaPolicy: string,
+  ): { providerId: string; model: string | null; reasoningLevel: ReasoningLevel | null; customModel: string | null } {
+    const firstEntry = quotaPolicy !== "off" && effRole.effectiveChain && effRole.effectiveChain.length > 0
+      ? effRole.effectiveChain[0]!
+      : undefined;
+    if (firstEntry && firstEntry.model !== undefined) {
+      return {
+        providerId: firstEntry.provider,
+        model: firstEntry.model,
+        reasoningLevel: firstEntry.reasoningLevel ?? null,
+        customModel: null,
+      };
+    }
+    const providerId = firstEntry ? firstEntry.provider : effRole.exec.providerId;
+    const { execution } = resolveExecutionFromModels(role, effRole, providerId, null);
+    const usesShadowCustom = role === "shadow" && effRole.shadowCustomModel !== null && providerId === effRole.exec.providerId;
+    return {
+      providerId: execution.providerId,
+      model: usesShadowCustom ? effRole.exec.model : (execution.model ?? null),
+      reasoningLevel: execution.reasoningLevel ?? null,
+      customModel: usesShadowCustom ? effRole.shadowCustomModel : null,
+    };
+  }
+
+  function describeFirstEntryExecution(
+    role: AgentKey,
+    effRole: Parameters<typeof resolveFirstEntryExecution>[1],
+    quotaPolicy: string,
+  ): string {
+    const resolved = resolveFirstEntryExecution(role, effRole, quotaPolicy);
+    return `${showExec(resolved)}${resolved.customModel ? ` (custom model ${resolved.customModel})` : ""}`;
+  }
+
+  /**
    * Spawn options for an agent, always naming the model and level the Agents section shows: an
    * unset model or level resolves to the provider's catalog default here, because leaving it unset
    * would let bb fall back to whatever that project used last. A model or level the catalog doesn't
@@ -3236,6 +3380,8 @@ export default async function plugin(bb: BbPluginApi) {
     skip?: RouteSkip;
     deferLog?: boolean;
     platform?: Platform;
+    /** Verify permission compatibility against this host on single-host `quotaPolicy === "off"` starts without pinning the return value. */
+    checkHostId?: string;
   };
   const concurrencyLimitConfigSchema = z.object({
     hosts: z.array(z.object({
@@ -3380,6 +3526,445 @@ export default async function plugin(bb: BbPluginApi) {
     return `most free: ${stats.free} of ${stats.limit} slots`;
   }
 
+  const CREDENTIAL_EXCLUDED_STATUSES = new Set(["not_installed", "unauthenticated", "expired"]);
+  const UNREADABLE_QUOTA_REASONS = new Set<QuotaReasonCode>([
+    "missing_provider", "usage_error", "usage_timeout", "usage_failed",
+    "not_installed", "unauthenticated", "expired",
+    "stale_observation", "future_observation", "invalid_observation",
+    "malformed_provider_entry", "missing_usage",
+  ]);
+  type RouteReadyHost = { hostId: string; readyProviders: Set<string> };
+  type PendingRouteCandidate = {
+    hostId: string;
+    entry: ChainEntry;
+    quotaSource: string;
+    rank: number;
+    execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel };
+    reasoningWarning?: string;
+  };
+  type EligibleRouteCandidate = PendingRouteCandidate & {
+    score: number;
+    remainingPercent: number | null;
+    state: "known" | "unknown";
+    reasons: readonly QuotaReasonCode[];
+    observedAtMs: number | null;
+  };
+
+  /**
+   * Side-effect-free candidate building, model validation, quota normalization, and quotaOK filtering
+   * shared by `route()` and the Settings page "Who would start now" preview.
+   * Returns warnings and skip notes as data so callers control logging without side effects.
+   */
+  function evaluateRouteCandidates(args: {
+    role: AgentKey;
+    effRole: ResolvedRole;
+    quotaPolicy: QuotaPolicy;
+    chain: readonly ChainEntry[];
+    ids: readonly string[];
+    readyByHost: ReadonlyMap<string, RouteReadyHost>;
+    observationByHost: ReadonlyMap<string, HostUsageObservation>;
+    observations: readonly HostUsageObservation[];
+    catalogs: ReadonlyMap<string, CatalogProjectionEntry>;
+    primaryModelsByKey: ReadonlyMap<string, ValidatedCatalogModel[] | null>;
+    nowMs: number;
+    skipEntries: ReadonlySet<string>;
+    skipQuotaSources: ReadonlySet<string>;
+    skipProviders: ReadonlySet<string>;
+    hostNames: ReadonlyMap<string, string>;
+    providerDisplayName?: (hostId: string, providerId: string) => string;
+    permissionMode?: PermissionMode;
+    permissionModesByHost?: ReadonlyMap<string, ReadonlyMap<string, readonly string[] | null>>;
+  }): {
+    eligibleByHost: Map<string, EligibleRouteCandidate[]>;
+    warnings: string[];
+    skippedNotes: string[];
+  } {
+    const {
+      role, effRole, quotaPolicy, chain, ids, readyByHost, observationByHost, observations,
+      catalogs, primaryModelsByKey, nowMs, skipEntries, skipQuotaSources, skipProviders,
+      hostNames, providerDisplayName, permissionMode: activePermissionMode, permissionModesByHost,
+    } = args;
+    const labelOf = (hostId: string, providerId: string) =>
+      providerDisplayName ? providerDisplayName(hostId, providerId) : providerId;
+    const pending: PendingRouteCandidate[] = [];
+    const batchCandidates: QuotaCandidateInput[] = [];
+    const warnings: string[] = [];
+    const skippedNotes: string[] = [];
+
+    for (const hostId of ids) {
+      const host = readyByHost.get(hostId);
+      if (!host) continue;
+      const obs = observationByHost.get(hostId);
+      const usageObj = obs?.status === "ok" && obs.startedAtMs !== null && nowMs >= obs.startedAtMs && nowMs - obs.startedAtMs < QUOTA_MAX_AGE_MS && isPlainRecord(obs.usage)
+        ? obs.usage
+        : null;
+      for (const [rank, entry] of chain.entries()) {
+        const entryId = chainEntryId(entry.provider, entry.model);
+        const quotaSource = entry.quotaSource ?? entry.provider;
+        const pName = labelOf(hostId, entry.provider);
+        if (
+          skipEntries.has(entryId) ||
+          skipQuotaSources.has(quotaSource) ||
+          skipProviders.has(entry.provider)
+        ) continue;
+        if (!host.readyProviders.has(entry.provider)) {
+          skippedNotes.push(`${pName} is not ready or signed in on ${hostNames.get(hostId) ?? hostId}`);
+          continue;
+        }
+        if (activePermissionMode !== undefined && permissionModesByHost !== undefined) {
+          const supportedModes = permissionModesByHost.get(hostId)?.get(entry.provider);
+          const compat = checkProviderPermissionMode(entry.provider, activePermissionMode, supportedModes, pName);
+          if (compat.state === "incompatible") {
+            warnings.push(compat.message);
+            skippedNotes.push(compat.message);
+            continue;
+          }
+        }
+        // Credential exclusions apply to the execution provider itself.
+        const ownInfo = usageObj?.[entry.provider];
+        if (isPlainRecord(ownInfo) && typeof ownInfo.status === "string" && CREDENTIAL_EXCLUDED_STATUSES.has(ownInfo.status)) {
+          skippedNotes.push(ownInfo.status === "unauthenticated" || ownInfo.status === "expired"
+            ? `${pName} is signed out`
+            : `${pName} is ${ownInfo.status}`);
+          continue;
+        }
+        const primaryModels = primaryModelsByKey.get(catalogKey(hostId, entry.provider)) ?? null;
+        let execution: PendingRouteCandidate["execution"];
+        let reasoningWarning: string | undefined;
+        if (entry.model !== undefined) {
+          if (primaryModels === null) {
+            warnings.push(`could not verify ${entry.provider}/${entry.model} for ${role} on ${hostId}: catalog unavailable; keeping entry`);
+            execution = {
+              providerId: entry.provider,
+              model: entry.model,
+              ...(entry.reasoningLevel === undefined ? {} : { reasoningLevel: entry.reasoningLevel }),
+            };
+          } else {
+            const modelEntry = primaryModels.find(m => m.id === entry.model || m.model === entry.model);
+            if (modelEntry === undefined) {
+              warnings.push(`skipping ${entry.provider}/${entry.model} for ${role} on ${hostId}: model is not offered on this machine`);
+              skippedNotes.push(`${pName}/${entry.model} isn't offered on ${hostNames.get(hostId) ?? hostId}`);
+              continue;
+            }
+            const level = entry.reasoningLevel ?? modelEntry.defaultReasoningEffort ?? null;
+            if (entry.reasoningLevel !== undefined && !modelEntry.supportedReasoningEfforts.some(e => e.reasoningEffort === entry.reasoningLevel)) {
+              const offered = modelEntry.supportedReasoningEfforts.map(e => e.reasoningEffort).join(", ") || "none";
+              reasoningWarning = `${entry.provider}/${modelEntry.id} doesn't advertise reasoning level ${entry.reasoningLevel}; the ${role} agent sends it anyway because the list set it. It advertises: ${offered}.`;
+            }
+            execution = { providerId: entry.provider, model: modelEntry.id, ...(level === null ? {} : { reasoningLevel: level }) };
+          }
+        } else {
+          ({ execution, reasoningWarning } = resolveExecutionFromModels(role, effRole, entry.provider, primaryModels));
+        }
+        pending.push({ hostId, entry, quotaSource, rank, execution, ...(reasoningWarning === undefined ? {} : { reasoningWarning }) });
+        batchCandidates.push({
+          hostId,
+          providerId: quotaSource,
+          model: quotaSource === entry.provider ? (execution.model ?? null) : null,
+          reasoningLevel: execution.reasoningLevel ?? null,
+        });
+      }
+    }
+
+    const batch = normalizeQuotaBatch({ observations: [...observations], candidates: batchCandidates, catalogs: catalogs as Map<string, CatalogProjectionEntry>, nowMs });
+    const eligibleByHost = new Map<string, EligibleRouteCandidate[]>();
+    for (let i = 0; i < pending.length; i++) {
+      const candidate = pending[i]!;
+      const reading = batch.readings[i]!;
+      if (candidate.quotaSource !== candidate.entry.provider) {
+        const badReason = reading.reasons.find(r => UNREADABLE_QUOTA_REASONS.has(r));
+        if (badReason !== undefined) {
+          warnings.push(`quota source "${candidate.quotaSource}" for ${candidate.entry.provider}${candidate.entry.model ? `/${candidate.entry.model}` : ""} (${role} on ${candidate.hostId}) is ${badReason}; treating as no reading`);
+        }
+      }
+      if (!quotaOK(quotaPolicy, reading.windows, nowMs)) {
+        const pName = labelOf(candidate.hostId, candidate.entry.provider);
+        skippedNotes.push(reading.remainingPercent !== null
+          ? `${pName} skipped (${reading.remainingPercent}% left)`
+          : `${pName} skipped by quota rule`);
+        continue;
+      }
+      const list = eligibleByHost.get(candidate.hostId) ?? [];
+      list.push({
+        ...candidate,
+        score: quotaPolicy === "most_quota" ? (reading.remainingPercent ?? -1) : -1,
+        remainingPercent: reading.remainingPercent,
+        state: reading.state,
+        reasons: reading.reasons,
+        observedAtMs: reading.observedAtMs,
+      });
+      eligibleByHost.set(candidate.hostId, list);
+    }
+
+    return { eligibleByHost, warnings, skippedNotes };
+  }
+
+  /**
+   * Synchronous, side-effect-free host selection for the `quotaPolicy === "off"` branch.
+   * Never mutates cursors or reserves hosts; callers do that synchronously right after.
+   */
+  function selectOffHostCandidate(args: {
+    ids: string[];
+    readyHostIds: readonly (string | null)[];
+    loadSnapshot: MachineLoadSnapshot | null;
+    cursorStart: number;
+    hostNames: ReadonlyMap<string, string>;
+  }): {
+    selectedHost: string | undefined;
+    loadStats: HostLoadStats | null;
+    loadMode: LoadReasonMode;
+    nextCursor: number | null;
+    pausedReasons: { hostId: string; name: string; reason: string }[];
+    allPaused: boolean;
+  } {
+    const { ids, readyHostIds, loadSnapshot, cursorStart, hostNames } = args;
+    const nameOf = (hostId: string) => hostNames.get(hostId) ?? hostId;
+    const pausedReasons: { hostId: string; name: string; reason: string }[] = [];
+    if (loadSnapshot !== null) {
+      const statsByHost = computeHostLoadStats(ids, loadSnapshot);
+      const activeIds = ids.filter(id => {
+        if (statsByHost.get(id)!.limit === 0) {
+          pausedReasons.push({ hostId: id, name: nameOf(id), reason: "paused: its thread limit is 0" });
+          return false;
+        }
+        return true;
+      });
+      if (activeIds.length === 0) {
+        return { selectedHost: undefined, loadStats: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: true };
+      }
+      const readySet = new Set(readyHostIds.filter((id): id is string => id !== null));
+      let poolHosts = activeIds.filter(id => readySet.has(id));
+      const allLimitsKnown = loadSnapshot.runningKnown && poolHosts.every(id => statsByHost.get(id)!.limit !== null);
+      if (allLimitsKnown && poolHosts.some(id => statsByHost.get(id)!.free! > 0)) {
+        poolHosts = poolHosts.filter(id => statsByHost.get(id)!.free! > 0);
+      }
+      const start = cursorStart % (ids.length || 1);
+      const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+      const rotatedSet = new Set(poolHosts);
+      const ordered = rotatedIds.filter(id => rotatedSet.has(id));
+      const hasUnknownLimit = ordered.some(id => statsByHost.get(id)!.limit === null);
+      const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
+      const selectedHost = ordered.sort((a, b) => compareHostLoad(statsByHost.get(a)!, statsByHost.get(b)!, loadUnknown))[0];
+      if (selectedHost !== undefined) {
+        const loadStats = statsByHost.get(selectedHost)!;
+        const loadMode: LoadReasonMode = !loadSnapshot.runningKnown
+          ? "unknown_running"
+          : hasUnknownLimit
+            ? "unknown_limit"
+            : loadStats.free! <= 0
+              ? "all_full"
+              : "most_free";
+        return { selectedHost, loadStats, loadMode, nextCursor: ids.indexOf(selectedHost) + 1, pausedReasons, allPaused: false };
+      }
+      return { selectedHost: undefined, loadStats: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: false };
+    }
+    const start = cursorStart % (ids.length || 1);
+    const ordered = readyHostIds.slice(start).concat(readyHostIds.slice(0, start)).filter((id): id is string => id !== null);
+    return { selectedHost: ordered[0], loadStats: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: false };
+  }
+
+  /**
+   * Synchronous, side-effect-free candidate selection for quota-enabled routing.
+   * Never mutates cursors or reserves hosts; callers do that synchronously right after.
+   */
+  function selectRouteCandidate(args: {
+    ids: string[];
+    eligibleByHost: ReadonlyMap<string, EligibleRouteCandidate[]>;
+    loadSnapshot: MachineLoadSnapshot | null;
+    quotaPolicy: QuotaPolicy;
+    cursorStart: number;
+    hostNames: ReadonlyMap<string, string>;
+  }): {
+    selected: EligibleRouteCandidate | undefined;
+    selectedLoad: HostLoadStats | null;
+    loadMode: LoadReasonMode;
+    nextCursor: number | null;
+    pausedReasons: { hostId: string; name: string; reason: string }[];
+    allPaused: boolean;
+  } {
+    const { ids, eligibleByHost, loadSnapshot, quotaPolicy, cursorStart, hostNames } = args;
+    const nameOf = (hostId: string) => hostNames.get(hostId) ?? hostId;
+    const pausedReasons: { hostId: string; name: string; reason: string }[] = [];
+    if (loadSnapshot !== null) {
+      const statsByHost = computeHostLoadStats(ids, loadSnapshot);
+      const activeIds = ids.filter(id => {
+        if (statsByHost.get(id)!.limit === 0) {
+          pausedReasons.push({ hostId: id, name: nameOf(id), reason: "paused: its thread limit is 0" });
+          return false;
+        }
+        return true;
+      });
+      if (activeIds.length === 0) {
+        return { selected: undefined, selectedLoad: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: true };
+      }
+      let candidateIds = activeIds.filter(id => (eligibleByHost.get(id) ?? []).length > 0);
+      const allLimitsKnown = loadSnapshot.runningKnown && candidateIds.every(id => statsByHost.get(id)!.limit !== null);
+      if (allLimitsKnown && candidateIds.some(id => statsByHost.get(id)!.free! > 0)) {
+        candidateIds = candidateIds.filter(id => statsByHost.get(id)!.free! > 0);
+      }
+      const start = cursorStart % (ids.length || 1);
+      const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+      const allowedSet = new Set(candidateIds);
+      const ordered = rotatedIds.filter(id => allowedSet.has(id)).flatMap(hostId => eligibleByHost.get(hostId) ?? []);
+      const winner = ordered.slice().sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+      if (winner) {
+        // Apply the known/unknown split and 10-point tolerance only for most_quota; other policies tie on rank alone.
+        const tied = quotaPolicy === "most_quota"
+          ? ordered.filter(c =>
+              c.rank === winner.rank &&
+              (winner.remainingPercent === null
+                ? c.remainingPercent === null
+                // shortcut: 10-point quota tolerance stops small differences between readings of one shared account from deciding the machine, remove once shared-account pooling covers every provider without accountEmail.
+                : c.remainingPercent !== null && c.score >= winner.score - 10),
+            )
+          : ordered.filter(c => c.rank === winner.rank);
+        const hasUnknownLimit = tied.some(c => statsByHost.get(c.hostId)!.limit === null);
+        const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
+        const selected = tied.sort((a, b) => compareHostLoad(statsByHost.get(a.hostId)!, statsByHost.get(b.hostId)!, loadUnknown))[0];
+        if (selected) {
+          const selectedLoad = statsByHost.get(selected.hostId)!;
+          const loadMode: LoadReasonMode = !loadSnapshot.runningKnown
+            ? "unknown_running"
+            : hasUnknownLimit
+              ? "unknown_limit"
+              : selectedLoad.free! <= 0
+                ? "all_full"
+                : "most_free";
+          return { selected, selectedLoad, loadMode, nextCursor: ids.indexOf(selected.hostId) + 1, pausedReasons, allPaused: false };
+        }
+      }
+      return { selected: undefined, selectedLoad: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: false };
+    }
+    // Stable sort preserves machine rotation on ties.
+    const start = cursorStart % (ids.length || 1);
+    const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+    const ordered = rotatedIds.flatMap(hostId => eligibleByHost.get(hostId) ?? []);
+    const selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+    return { selected, selectedLoad: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: false };
+  }
+
+  function computePlacementScope(args: {
+    fresh: boolean;
+    machinePool: readonly string[];
+    platform: MachinePlatform | "any" | null | undefined;
+  }): {
+    pool: string[];
+    sharded: boolean;
+    requiredPlatform: MachinePlatform | null;
+    multiHost: boolean;
+  } {
+    const pool = args.fresh ? [...args.machinePool] : [];
+    const sharded = pool.length > 0;
+    const requiredPlatform: MachinePlatform | null =
+      args.fresh && args.platform && args.platform !== "any" ? args.platform : null;
+    return { pool, sharded, requiredPlatform, multiHost: sharded || requiredPlatform !== null };
+  }
+
+  async function evaluateMachineEligibility(args: {
+    factory: Factory;
+    pool: readonly string[];
+    sharded: boolean;
+    requiredPlatform: MachinePlatform | null;
+    hosts: ReadonlyArray<{ id: string; name?: string | null; status: string; lifecycle: { phase: string } }>;
+    projectSources: ReadonlyArray<{ hostId: string; isDefault?: boolean; path?: string }>;
+    gitRemoteUrl: string | null;
+    warnUnknown?: boolean;
+  }): Promise<{
+    ids: string[];
+    unknownMachines: string[];
+    machineReasons: Array<{ hostId: string; name: string; reason: string }>;
+    checkedPlatforms: Map<string, MachinePlatform>;
+  }> {
+    const { factory, pool, sharded, requiredPlatform, hosts, projectSources, gitRemoteUrl, warnUnknown = true } = args;
+    const hostNames = new Map(hosts.map((entry) => [entry.id, entry.name ?? entry.id]));
+    const nameOf = (hostId: string) => hostNames.get(hostId) ?? hostId;
+    const unknownMachines: string[] = [];
+    const checkedPlatforms = new Map<string, MachinePlatform>();
+    const machineReasons: Array<{ hostId: string; name: string; reason: string }> = [];
+
+    if (sharded) {
+      for (const id of pool) {
+        if (!hosts.some((h) => h.id === id) && !unknownMachines.includes(id)) {
+          unknownMachines.push(id);
+          machineReasons.push({ hostId: id, name: nameOf(id), reason: "unknown machine" });
+        }
+      }
+      if (warnUnknown && unknownMachines.length > 0) {
+        bb.log.warn(`Unknown machine(s) in machinePool for ${factory.prefix}: ${unknownMachines.join(", ")}; fresh worktrees will not use them.`);
+      }
+    }
+    const repo = parseGithubRepoFromRemote(gitRemoteUrl);
+    const candidatePool = sharded ? pool : [...new Set(projectSources.map((s) => s.hostId))];
+    if (sharded) {
+      const poolSet = new Set(pool);
+      for (const source of projectSources) {
+        if (!poolSet.has(source.hostId)) {
+          machineReasons.push({ hostId: source.hostId, name: nameOf(source.hostId), reason: "not in the machine list" });
+        }
+      }
+    }
+    const checked = await Promise.all(candidatePool.map(async (hostId) => {
+      if (unknownMachines.includes(hostId)) return null;
+      const source = projectSources.find((s) => s.hostId === hostId);
+      const projectPath = typeof source?.path === "string" && source.path.trim() !== "" ? source.path.trim() : null;
+      if (projectPath === null) {
+        machineReasons.push({ hostId, name: nameOf(hostId), reason: "no checkout of this project is registered" });
+        return null;
+      }
+      const hostEntry = hosts.find((h) => h.id === hostId);
+      if (!hostEntry || hostEntry.status !== "connected" || hostEntry.lifecycle.phase !== "active") {
+        machineReasons.push({ hostId, name: nameOf(hostId), reason: "disconnected" });
+        return null;
+      }
+      let result: { platform: MachinePlatform; problems: MachineCheckProblem[] };
+      try {
+        result = await host.call("machine_check", { projectPath, repo, xcode: requiredPlatform === "mac" }, { hostId, timeoutMs: 30_000 });
+      } catch {
+        machineReasons.push({ hostId, name: nameOf(hostId), reason: "machine did not answer" });
+        return null;
+      }
+      if (requiredPlatform !== null && result.platform !== requiredPlatform) {
+        machineReasons.push({ hostId, name: nameOf(hostId), reason: `runs ${result.platform}, needs ${requiredPlatform}` });
+        return null;
+      }
+      if (result.problems.length > 0) {
+        machineReasons.push({ hostId, name: nameOf(hostId), reason: result.problems.map(describeMachineProblem).join(", ") });
+        return null;
+      }
+      checkedPlatforms.set(hostId, result.platform);
+      return hostId;
+    }));
+    return {
+      ids: [...new Set(checked.filter((id): id is string => id !== null))],
+      unknownMachines,
+      machineReasons,
+      checkedPlatforms,
+    };
+  }
+
+  function formatNoMachineMessage(args: {
+    role: AgentKey;
+    requiredPlatform: MachinePlatform | null;
+    machineReasons: ReadonlyArray<{ hostId: string; name: string; reason: string }>;
+    unknownProviders?: ReadonlySet<string>;
+  }): string {
+    const details = args.machineReasons.length === 0
+      ? "no machines configured"
+      : args.machineReasons.map((m) => `${m.name}: ${m.reason}`).join("; ");
+    const label = args.requiredPlatform === null ? "" : `${args.requiredPlatform} `;
+    const providerNote = args.unknownProviders && args.unknownProviders.size > 0
+      ? ` (unknown provider(s): ${[...args.unknownProviders].join(", ")})`
+      : "";
+    return `No eligible ${label}machine for ${roleName(args.role)} (${details})${providerNote}.`;
+  }
+
+  async function loadPlacementSnapshot(
+    multiHost: boolean,
+    ids: string[],
+  ): Promise<MachineLoadSnapshot | null> {
+    return multiHost && ids.length > 0 ? machineLoad(ids) : null;
+  }
+
   async function route(
     factory: Factory,
     role: AgentKey,
@@ -3390,11 +3975,22 @@ export default async function plugin(bb: BbPluginApi) {
     const eff = await effectiveSettings(factory);
     const quotaPolicy = eff.scalars.quotaPolicy;
     const effRole = eff.roles[role];
-    const pool = fresh ? eff.scalars.machinePool : [];
-    const sharded = pool.length > 0;
-    const requiredPlatform = fresh && options?.platform && options.platform !== "any" ? options.platform : null;
-    const multiHost = sharded || requiredPlatform !== null;
+    const { pool, sharded, requiredPlatform, multiHost } = computePlacementScope({
+      fresh,
+      machinePool: eff.scalars.machinePool,
+      platform: options?.platform,
+    });
+    const activePermissionMode: PermissionMode = eff.scalars.agentPermissions;
     if (!multiHost && quotaPolicy === "off") {
+      const hostIdToCheck = pinnedHost ?? options?.checkHostId ?? (await projectHost(factory).catch(() => null))?.hostId ?? null;
+      if (hostIdToCheck) {
+        const permMap = await loadPermissionModesByHost([hostIdToCheck]);
+        const supported = permMap.get(hostIdToCheck)?.get(effRole.exec.providerId);
+        const compat = checkProviderPermissionMode(effRole.exec.providerId, activePermissionMode, supported);
+        if (compat.state === "incompatible") {
+          throw new PluginCliError(`Can't start ${roleName(role)}: ${compat.message} ${compat.remedy}`, { code: "incompatible_permission_mode" });
+        }
+      }
       const execution = await executionFor(role, undefined, factory);
       const log = () => logStart(factory.prefix, role, execution, "quotaPolicy=off");
       if (!options?.deferLog) log();
@@ -3420,59 +4016,20 @@ export default async function plugin(bb: BbPluginApi) {
     if (multiHost) {
       const [project, hosts] = await Promise.all([bb.sdk.projects.get({ projectId: factory.bbProjectId }), bb.sdk.hosts.list()]);
       for (const entry of hosts) hostNames.set(entry.id, entry.name ?? entry.id);
-      if (sharded) {
-        for (const id of pool) {
-          if (!hosts.some(h => h.id === id) && !unknownMachines.includes(id)) {
-            unknownMachines.push(id);
-            machineReasons.push({ hostId: id, name: nameOf(id), reason: "unknown machine" });
-          }
-        }
-        if (unknownMachines.length > 0) {
-          bb.log.warn(`Unknown machine(s) in machinePool for ${factory.prefix}: ${unknownMachines.join(", ")}; fresh worktrees will not use them.`);
-        }
-      }
-      const repo = parseGithubRepoFromRemote(project.gitRemoteUrl ?? null);
-      const sources = project.sources ?? [];
-      const candidatePool = sharded ? pool : [...new Set(sources.map(s => s.hostId))];
-      if (sharded) {
-        const poolSet = new Set(pool);
-        for (const source of sources) {
-          if (!poolSet.has(source.hostId)) {
-            machineReasons.push({ hostId: source.hostId, name: nameOf(source.hostId), reason: "not in the machine list" });
-          }
-        }
-      }
-      const checked = await Promise.all(candidatePool.map(async hostId => {
-        const source = sources.find(s => s.hostId === hostId);
-        const projectPath = typeof source?.path === "string" && source.path.trim() !== "" ? source.path.trim() : null;
-        if (projectPath === null) {
-          machineReasons.push({ hostId, name: nameOf(hostId), reason: "no checkout of this project is registered" });
-          return null;
-        }
-        const hostEntry = hosts.find(h => h.id === hostId);
-        if (!hostEntry || hostEntry.status !== "connected" || hostEntry.lifecycle.phase !== "active") {
-          machineReasons.push({ hostId, name: nameOf(hostId), reason: "disconnected" });
-          return null;
-        }
-        let result: { platform: MachinePlatform; problems: MachineCheckProblem[] };
-        try {
-          result = await host.call("machine_check", { projectPath, repo, xcode: requiredPlatform === "mac" }, { hostId, timeoutMs: 30_000 });
-        } catch {
-          machineReasons.push({ hostId, name: nameOf(hostId), reason: "machine did not answer" });
-          return null;
-        }
-        if (requiredPlatform !== null && result.platform !== requiredPlatform) {
-          machineReasons.push({ hostId, name: nameOf(hostId), reason: `runs ${result.platform}, needs ${requiredPlatform}` });
-          return null;
-        }
-        if (result.problems.length > 0) {
-          machineReasons.push({ hostId, name: nameOf(hostId), reason: result.problems.map(describeMachineProblem).join(", ") });
-          return null;
-        }
-        checkedPlatforms.set(hostId, result.platform);
-        return hostId;
-      }));
-      ids = checked.filter((id): id is string => id !== null);
+      const eligibility = await evaluateMachineEligibility({
+        factory,
+        pool,
+        sharded,
+        requiredPlatform,
+        hosts,
+        projectSources: project.sources ?? [],
+        gitRemoteUrl: project.gitRemoteUrl ?? null,
+        warnUnknown: true,
+      });
+      unknownMachines.push(...eligibility.unknownMachines);
+      machineReasons.push(...eligibility.machineReasons);
+      for (const [hid, plat] of eligibility.checkedPlatforms) checkedPlatforms.set(hid, plat);
+      ids = eligibility.ids;
     } else ids = [pinnedHost ?? (await projectHost(factory)).hostId];
     ids = [...new Set(ids)];
     const unknownProviders = new Set<string>();
@@ -3484,16 +4041,14 @@ export default async function plugin(bb: BbPluginApi) {
     };
 
     const throwNoMachine = (): never => {
-      const details = machineReasons.length === 0
-        ? "no machines configured"
-        : machineReasons.map((m) => `${m.name}: ${m.reason}`).join("; ");
-      const label = requiredPlatform === null ? "" : `${requiredPlatform} `;
       throw new PluginCliError(
-        `No eligible ${label}machine for ${roleName(role)} (${details})${unknownNote()}.`,
+        formatNoMachineMessage({ role, requiredPlatform, machineReasons, unknownProviders }),
         { code: "no_machine" },
       );
     };
     if (multiHost && ids.length === 0) throwNoMachine();
+
+    const permissionModesByHost = await loadPermissionModesByHost(ids);
 
     // Sharded / platform-checked off branch: readiness only, zero usage calls, zero batch catalog probes.
     if (quotaPolicy === "off") {
@@ -3517,6 +4072,11 @@ export default async function plugin(bb: BbPluginApi) {
             }
             return null;
           }
+          const compat = checkProviderPermissionMode(entry.provider, activePermissionMode, permissionModesByHost.get(hostId)?.get(entry.provider));
+          if (compat.state === "incompatible") {
+            if (multiHost) machineReasons.push({ hostId, name: nameOf(hostId), reason: compat.message });
+            return null;
+          }
           return hostId;
         } catch {
           bb.log.warn("Factory could not check providers on " + hostId);
@@ -3527,53 +4087,24 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }));
       const execution = await executionFor(role, chain[0]!.provider, factory);
-      const loadSnapshot = multiHost ? await machineLoad(ids) : null;
+      const loadSnapshot = await loadPlacementSnapshot(multiHost, ids);
       if (loadSnapshot !== null) {
         for (const warning of loadSnapshot.warnings) bb.log.warn(warning);
       }
-      let selectedHost: string | undefined;
-      let loadStats: HostLoadStats | null = null;
-      let loadMode: LoadReasonMode = "most_free";
+      const offPick = selectOffHostCandidate({
+        ids,
+        readyHostIds: readyHosts,
+        loadSnapshot,
+        cursorStart: cursors.get(factory.bbProjectId) ?? 0,
+        hostNames,
+      });
+      for (const reason of offPick.pausedReasons) machineReasons.push(reason);
+      if (offPick.allPaused) throwNoMachine();
+      const { selectedHost, loadStats, loadMode } = offPick;
       let reservation: ReservationHandle | null = null;
-      if (loadSnapshot !== null) {
-        const statsByHost = computeHostLoadStats(ids, loadSnapshot);
-        const activeIds = ids.filter(id => {
-          if (statsByHost.get(id)!.limit === 0) {
-            machineReasons.push({ hostId: id, name: nameOf(id), reason: "paused: its thread limit is 0" });
-            return false;
-          }
-          return true;
-        });
-        if (activeIds.length === 0) throwNoMachine();
-        const readySet = new Set(readyHosts.filter((id): id is string => id !== null));
-        let poolHosts = activeIds.filter(id => readySet.has(id));
-        const allLimitsKnown = loadSnapshot.runningKnown && poolHosts.every(id => statsByHost.get(id)!.limit !== null);
-        if (allLimitsKnown && poolHosts.some(id => statsByHost.get(id)!.free! > 0)) {
-          poolHosts = poolHosts.filter(id => statsByHost.get(id)!.free! > 0);
-        }
-        const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-        const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
-        const rotatedSet = new Set(poolHosts);
-        const ordered = rotatedIds.filter(id => rotatedSet.has(id));
-        const hasUnknownLimit = ordered.some(id => statsByHost.get(id)!.limit === null);
-        const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
-        selectedHost = ordered.sort((a, b) => compareHostLoad(statsByHost.get(a)!, statsByHost.get(b)!, loadUnknown))[0];
-        if (selectedHost !== undefined) {
-          loadStats = statsByHost.get(selectedHost)!;
-          loadMode = !loadSnapshot.runningKnown
-            ? "unknown_running"
-            : hasUnknownLimit
-              ? "unknown_limit"
-              : loadStats.free! <= 0
-                ? "all_full"
-                : "most_free";
-          cursors.set(factory.bbProjectId, ids.indexOf(selectedHost) + 1);
-          reservation = reserveHost(selectedHost);
-        }
-      } else {
-        const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-        const ordered = readyHosts.slice(start).concat(readyHosts.slice(0, start)).filter((id): id is string => id !== null);
-        selectedHost = ordered[0];
+      if (selectedHost !== undefined && offPick.nextCursor !== null) {
+        cursors.set(factory.bbProjectId, offPick.nextCursor);
+        reservation = reserveHost(selectedHost);
       }
       if (selectedHost !== undefined) {
         const baseReason = `quotaPolicy=off; ${requiredPlatform !== null ? `matched ${requiredPlatform}` : "sharded"}`;
@@ -3596,8 +4127,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
 
     // Phase 1: check readiness on every eligible distinct host before starting usage freshness clocks.
-    type ReadyHost = { hostId: string; readyProviders: Set<string> };
-    const readinessResults = await Promise.all(ids.map(async (hostId): Promise<ReadyHost | null> => {
+    const readinessResults = await Promise.all(ids.map(async (hostId): Promise<RouteReadyHost | null> => {
       try {
         const { providers } = await bb.sdk.system.providerStates({ hostId });
         const knownProviders = new Set<string>(providers.map(p => p.providerId));
@@ -3620,7 +4150,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }));
 
-    const readyHosts = readinessResults.filter((h): h is ReadyHost => {
+    const readyHosts = readinessResults.filter((h): h is RouteReadyHost => {
       if (h === null) return false;
       const hasReady = chain.some((entry) => {
         const entryId = chainEntryId(entry.provider, entry.model);
@@ -3708,178 +4238,53 @@ export default async function plugin(bb: BbPluginApi) {
 
     const observationByHost = new Map<string, HostUsageObservation>();
     for (const obs of observations) observationByHost.set(obs.hostId, obs);
-    const readyByHost = new Map<string, ReadyHost>();
+    const readyByHost = new Map<string, RouteReadyHost>();
     for (const host of readyHosts) readyByHost.set(host.hostId, host);
 
-    // Phase 3: build candidates and resolve executions from the single roster snapshot and fetched catalogs.
-    type PendingCandidate = {
-      hostId: string;
-      entry: ChainEntry;
-      quotaSource: string;
-      rank: number;
-      execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel };
-      reasoningWarning?: string;
-    };
-    const pending: PendingCandidate[] = [];
-    const batchCandidates: QuotaCandidateInput[] = [];
-    const CREDENTIAL_EXCLUDED = new Set(["not_installed", "unauthenticated", "expired"]);
-    for (const hostId of ids) {
-      const host = readyByHost.get(hostId);
-      if (!host) continue;
-      const obs = observationByHost.get(hostId);
-      const usageObj = obs?.status === "ok" && obs.startedAtMs !== null && nowMs >= obs.startedAtMs && nowMs - obs.startedAtMs < QUOTA_MAX_AGE_MS && isPlainRecord(obs.usage)
-        ? obs.usage
-        : null;
-      for (const [rank, entry] of chain.entries()) {
-        const entryId = chainEntryId(entry.provider, entry.model);
-        const quotaSource = entry.quotaSource ?? entry.provider;
-        if (
-          skipEntries.has(entryId) ||
-          skipQuotaSources.has(quotaSource) ||
-          skipProviders.has(entry.provider) ||
-          !host.readyProviders.has(entry.provider)
-        ) continue;
-        // Credential exclusions apply to the execution provider itself.
-        const ownInfo = usageObj?.[entry.provider];
-        if (isPlainRecord(ownInfo) && typeof ownInfo.status === "string" && CREDENTIAL_EXCLUDED.has(ownInfo.status)) {
-          continue;
-        }
-        const primaryModels = primaryModelsByKey.get(catalogKey(hostId, entry.provider)) ?? null;
-        let execution: PendingCandidate["execution"];
-        let reasoningWarning: string | undefined;
-        if (entry.model !== undefined) {
-          if (primaryModels === null) {
-            bb.log.warn(`could not verify ${entry.provider}/${entry.model} for ${role} on ${hostId}: catalog unavailable; keeping entry`);
-            execution = {
-              providerId: entry.provider,
-              model: entry.model,
-              ...(entry.reasoningLevel === undefined ? {} : { reasoningLevel: entry.reasoningLevel }),
-            };
-          } else {
-            const modelEntry = primaryModels.find(m => m.id === entry.model || m.model === entry.model);
-            if (modelEntry === undefined) {
-              bb.log.warn(`skipping ${entry.provider}/${entry.model} for ${role} on ${hostId}: model is not offered on this machine`);
-              continue;
-            }
-            const level = entry.reasoningLevel ?? modelEntry.defaultReasoningEffort ?? null;
-            if (entry.reasoningLevel !== undefined && !modelEntry.supportedReasoningEfforts.some(e => e.reasoningEffort === entry.reasoningLevel)) {
-              const offered = modelEntry.supportedReasoningEfforts.map(e => e.reasoningEffort).join(", ") || "none";
-              reasoningWarning = `${entry.provider}/${modelEntry.id} doesn't advertise reasoning level ${entry.reasoningLevel}; the ${role} agent sends it anyway because the list set it. It advertises: ${offered}.`;
-            }
-            execution = { providerId: entry.provider, model: modelEntry.id, ...(level === null ? {} : { reasoningLevel: level }) };
-          }
-        } else {
-          ({ execution, reasoningWarning } = resolveExecutionFromModels(role, effRole, entry.provider, primaryModels));
-        }
-        pending.push({ hostId, entry, quotaSource, rank, execution, ...(reasoningWarning === undefined ? {} : { reasoningWarning }) });
-        batchCandidates.push({
-          hostId,
-          providerId: quotaSource,
-          model: quotaSource === entry.provider ? (execution.model ?? null) : null,
-          reasoningLevel: execution.reasoningLevel ?? null,
-        });
-      }
-    }
+    // Phases 3 & 4: shared side-effect-free candidate evaluation, model validation, and quota normalization.
+    const evaluated = evaluateRouteCandidates({
+      role,
+      effRole,
+      quotaPolicy,
+      chain,
+      ids,
+      readyByHost,
+      observationByHost,
+      observations,
+      catalogs,
+      primaryModelsByKey,
+      nowMs,
+      skipEntries,
+      skipQuotaSources,
+      skipProviders,
+      hostNames,
+      permissionMode: activePermissionMode,
+      permissionModesByHost,
+    });
+    for (const warning of evaluated.warnings) bb.log.warn(warning);
+    const { eligibleByHost } = evaluated;
 
-    // Phase 4: batch normalize readings (shared-account pooling + model-scope projection) and select synchronously.
-    const batch = normalizeQuotaBatch({ observations, candidates: batchCandidates, catalogs, nowMs });
-    const UNREADABLE_REASONS = new Set<QuotaReasonCode>([
-      "missing_provider", "usage_error", "usage_timeout", "usage_failed",
-      "not_installed", "unauthenticated", "expired",
-      "stale_observation", "future_observation", "invalid_observation",
-      "malformed_provider_entry", "missing_usage",
-    ]);
-    type EligibleCandidate = PendingCandidate & {
-      score: number;
-      remainingPercent: number | null;
-      state: "known" | "unknown";
-      reasons: readonly QuotaReasonCode[];
-    };
-    const eligibleByHost = new Map<string, EligibleCandidate[]>();
-    for (let i = 0; i < pending.length; i++) {
-      const candidate = pending[i]!;
-      const reading = batch.readings[i]!;
-      if (candidate.quotaSource !== candidate.entry.provider) {
-        const badReason = reading.reasons.find(r => UNREADABLE_REASONS.has(r));
-        if (badReason !== undefined) {
-          bb.log.warn(`quota source "${candidate.quotaSource}" for ${candidate.entry.provider}${candidate.entry.model ? `/${candidate.entry.model}` : ""} (${role} on ${candidate.hostId}) is ${badReason}; treating as no reading`);
-        }
-      }
-      if (!quotaOK(quotaPolicy, reading.windows, nowMs)) continue;
-      const list = eligibleByHost.get(candidate.hostId) ?? [];
-      list.push({
-        ...candidate,
-        score: quotaPolicy === "most_quota" ? (reading.remainingPercent ?? -1) : -1,
-        remainingPercent: reading.remainingPercent,
-        state: reading.state,
-        reasons: reading.reasons,
-      });
-      eligibleByHost.set(candidate.hostId, list);
-    }
-
-    const loadSnapshot = multiHost ? await machineLoad(ids) : null;
+    const loadSnapshot = await loadPlacementSnapshot(multiHost, ids);
     if (loadSnapshot !== null) {
       for (const warning of loadSnapshot.warnings) bb.log.warn(warning);
     }
 
     // Synchronous load-filtering, provider/machine selection, and reservation (no await below).
-    let selected: EligibleCandidate | undefined;
-    let selectedLoad: HostLoadStats | null = null;
-    let loadMode: LoadReasonMode = "most_free";
+    const pick = selectRouteCandidate({
+      ids,
+      eligibleByHost,
+      loadSnapshot,
+      quotaPolicy,
+      cursorStart: cursors.get(factory.bbProjectId) ?? 0,
+      hostNames,
+    });
+    for (const reason of pick.pausedReasons) machineReasons.push(reason);
+    if (pick.allPaused) throwNoMachine();
+    const { selected, selectedLoad, loadMode } = pick;
     let reservation: ReservationHandle | null = null;
-    if (loadSnapshot !== null) {
-      const statsByHost = computeHostLoadStats(ids, loadSnapshot);
-      const activeIds = ids.filter(id => {
-        if (statsByHost.get(id)!.limit === 0) {
-          machineReasons.push({ hostId: id, name: nameOf(id), reason: "paused: its thread limit is 0" });
-          return false;
-        }
-        return true;
-      });
-      if (activeIds.length === 0) throwNoMachine();
-      let candidateIds = activeIds.filter(id => (eligibleByHost.get(id) ?? []).length > 0);
-      const allLimitsKnown = loadSnapshot.runningKnown && candidateIds.every(id => statsByHost.get(id)!.limit !== null);
-      if (allLimitsKnown && candidateIds.some(id => statsByHost.get(id)!.free! > 0)) {
-        candidateIds = candidateIds.filter(id => statsByHost.get(id)!.free! > 0);
-      }
-      const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-      const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
-      const allowedSet = new Set(candidateIds);
-      const ordered = rotatedIds.filter(id => allowedSet.has(id)).flatMap(hostId => eligibleByHost.get(hostId) ?? []);
-      const winner = ordered.slice().sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
-      if (winner) {
-        // Apply the known/unknown split and 10-point tolerance only for most_quota; other policies tie on rank alone.
-        const tied = quotaPolicy === "most_quota"
-          ? ordered.filter(c =>
-              c.rank === winner.rank &&
-              (winner.remainingPercent === null
-                ? c.remainingPercent === null
-                // shortcut: 10-point quota tolerance stops small differences between readings of one shared account from deciding the machine, remove once shared-account pooling covers every provider without accountEmail.
-                : c.remainingPercent !== null && c.score >= winner.score - 10),
-            )
-          : ordered.filter(c => c.rank === winner.rank);
-        const hasUnknownLimit = tied.some(c => statsByHost.get(c.hostId)!.limit === null);
-        const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
-        selected = tied.sort((a, b) => compareHostLoad(statsByHost.get(a.hostId)!, statsByHost.get(b.hostId)!, loadUnknown))[0];
-        if (selected) {
-          selectedLoad = statsByHost.get(selected.hostId)!;
-          loadMode = !loadSnapshot.runningKnown
-            ? "unknown_running"
-            : hasUnknownLimit
-              ? "unknown_limit"
-              : selectedLoad.free! <= 0
-                ? "all_full"
-                : "most_free";
-          cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
-          reservation = reserveHost(selected.hostId);
-        }
-      }
-    } else {
-      // Stable sort preserves machine rotation on ties.
-      const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-      const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
-      const ordered = rotatedIds.flatMap(hostId => eligibleByHost.get(hostId) ?? []);
-      selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+    if (selected && pick.nextCursor !== null) {
+      cursors.set(factory.bbProjectId, pick.nextCursor);
+      reservation = reserveHost(selected.hostId);
     }
     if (selected) {
       if (selected.reasoningWarning !== undefined) bb.log.warn(selected.reasoningWarning);
@@ -3924,6 +4329,120 @@ export default async function plugin(bb: BbPluginApi) {
     throw new Error(`No eligible machine/provider for ${role}${excludedNote}${unknownNote()}; check the pool, logins, models and quota policy.`);
   }
 
+  type DirectAuxDecision =
+    | {
+      outcome: "direct";
+      providerId: string;
+      model: string | null;
+      reasoningLevel: string | null;
+      fellBack: boolean;
+      reason: string;
+    }
+    | {
+      outcome: "cannot_start";
+      providerId: string;
+      model: string | null;
+      reasoningLevel: string | null;
+      reason: string;
+      remedy: string;
+    };
+
+  /**
+   * Shared pure direct-seat chooser used by both `auxiliaryExecution()` and `settings_now`.
+   * Checks host readiness and permission-mode compatibility for the seat (and, for designreview/scenarios,
+   * the alternate's own execution — never its list) so preview and real starts cannot disagree.
+   */
+  function chooseDirectAuxSeat(args: {
+    role: "designreview" | "scenarios" | "comparison";
+    exec: { providerId: string; model: string | null; reasoningLevel: string | null };
+    fallbackRole?: AgentKey;
+    fallbackExec?: { providerId: string; model: string | null; reasoningLevel: string | null };
+    permissionMode: PermissionMode;
+    hostLabel: string;
+    stateByProvider?: ReadonlyMap<string, { displayName?: string; status: string }>;
+    availableByProvider?: ReadonlyMap<string, boolean>;
+    supportedModesByProvider?: ReadonlyMap<string, readonly string[] | null>;
+  }): DirectAuxDecision {
+    const checkSeat = (exec: { providerId: string; model: string | null; reasoningLevel: string | null }) => {
+      const st = args.stateByProvider?.get(exec.providerId);
+      const name = safeProviderLabel(exec.providerId, st?.displayName);
+      const available = args.availableByProvider === undefined
+        ? undefined
+        : args.availableByProvider.get(exec.providerId) === true;
+      const issue = (available === false ? describeProviderReadiness({ available: false }) : null)
+        ?? (st ? describeProviderReadiness({ status: st.status }) : null);
+      const perm = checkProviderPermissionMode(
+        exec.providerId,
+        args.permissionMode,
+        args.supportedModesByProvider?.get(exec.providerId),
+        name,
+      );
+      return { name, issue, perm };
+    };
+    const primary = checkSeat(args.exec);
+    if ((primary.issue || primary.perm.state === "incompatible") && args.fallbackRole !== undefined && args.fallbackExec !== undefined) {
+      const fb = checkSeat(args.fallbackExec);
+      const fbLabel = AGENT_LABELS[args.fallbackRole];
+      if (!fb.issue && fb.perm.state !== "incompatible") {
+        return {
+          outcome: "direct",
+          providerId: args.fallbackExec.providerId,
+          model: args.fallbackExec.model,
+          reasoningLevel: args.fallbackExec.reasoningLevel,
+          fellBack: true,
+          reason: primary.issue
+            ? `${primary.name} is ${primary.issue.shortLabel}; falls back to ${fbLabel}'s seat.`
+            : `${primary.perm.state === "incompatible" ? primary.perm.message : primary.name} Falls back to ${fbLabel}'s seat.`,
+        };
+      }
+      return {
+        outcome: "cannot_start",
+        providerId: args.fallbackExec.providerId,
+        model: args.fallbackExec.model,
+        reasoningLevel: args.fallbackExec.reasoningLevel,
+        reason: `${primary.name} and ${fbLabel} fallback (${fb.name}) are not ready on ${args.hostLabel}.`,
+        remedy: `${primary.issue ? primary.issue.remedy(primary.name) : (primary.perm.state === "incompatible" ? primary.perm.remedy : "")} Or fix ${fb.name}.`.trim(),
+      };
+    }
+    if (primary.perm.state === "incompatible") {
+      return {
+        outcome: "cannot_start",
+        providerId: args.exec.providerId,
+        model: args.exec.model,
+        reasoningLevel: args.exec.reasoningLevel,
+        reason: primary.perm.message,
+        remedy: primary.perm.remedy,
+      };
+    }
+    if (primary.issue) {
+      return {
+        outcome: "cannot_start",
+        providerId: args.exec.providerId,
+        model: args.exec.model,
+        reasoningLevel: args.exec.reasoningLevel,
+        reason: `${primary.name} is ${primary.issue.shortLabel} on ${args.hostLabel}.`,
+        remedy: primary.issue.remedy(primary.name),
+      };
+    }
+    const baseReason = args.role === "designreview"
+      ? "Uses its direct seat (falls back to Planner if unavailable)."
+      : args.role === "scenarios"
+        ? "Uses its direct seat (falls back to QA if unavailable)."
+        : "Uses its direct seat.";
+    const reason = primary.perm.state === "unknown"
+      ? `${baseWhyTrimDot(baseReason)} ${primary.perm.message}`
+      : baseReason;
+    return {
+      outcome: "direct",
+      providerId: args.exec.providerId,
+      model: args.exec.model,
+      reasoningLevel: args.exec.reasoningLevel,
+      fellBack: false,
+      reason,
+    };
+  }
+  const baseWhyTrimDot = (s: string) => s.replace(/\.+$/, "") + ".";
+
   async function auxiliaryExecution(
     factory: Factory,
     role: "designreview" | "scenarios" | "comparison",
@@ -3936,17 +4455,41 @@ export default async function plugin(bb: BbPluginApi) {
       return { execution: routed.execution, fellBack: false, quotaSource: routed.quotaSource };
     }
     for (const warning of eff.warnings) bb.log.warn(warning);
-    let execution = await executionFor(role, undefined, factory);
-    let fellBack = false;
-    if (fallbackRole !== undefined) {
-      const providers = await listProviders();
-      if (providers !== null && !providers.some((provider) => provider.id === execution.providerId && provider.available)) {
-        execution = await executionFor(fallbackRole, undefined, factory);
-        fellBack = true;
-      }
+    const hostInfo = await projectHost(factory).catch(() => null);
+    const hostId = hostInfo?.hostId;
+    const [providers, hostStates, hostLabel] = await Promise.all([
+      listProviders(hostId),
+      hostId && bb.sdk.system?.providerStates
+        ? Promise.resolve().then(() => bb.sdk.system.providerStates({ hostId })).catch(() => null)
+        : Promise.resolve(null),
+      hostId
+        ? Promise.resolve().then(() => bb.sdk.hosts?.list?.()).then((list) => list?.find((h) => h.id === hostId)?.name || hostId, () => hostId)
+        : Promise.resolve("this machine"),
+    ]);
+    const availableByProvider = providers === null ? undefined : new Map(providers.map((p) => [p.id, p.available]));
+    const stateByProvider = hostStates === null
+      ? undefined
+      : new Map(hostStates.providers.map((p) => [p.providerId, { displayName: p.displayName, status: p.status }]));
+    const supportedModesByProvider = providers === null
+      ? undefined
+      : new Map(providers.map((p) => [p.id, Array.isArray(p.capabilities?.permissionModes) ? p.capabilities!.permissionModes! : null]));
+    const decision = chooseDirectAuxSeat({
+      role,
+      exec: effRole.exec,
+      fallbackRole,
+      fallbackExec: fallbackRole !== undefined ? eff.roles[fallbackRole].exec : undefined,
+      permissionMode: eff.scalars.agentPermissions,
+      hostLabel,
+      stateByProvider,
+      availableByProvider,
+      supportedModesByProvider,
+    });
+    if (decision.outcome === "cannot_start") {
+      throw new PluginCliError(`Can't start ${roleName(role)}: ${decision.reason} ${decision.remedy}`, { code: "incompatible_permission_mode" });
     }
-    logStart(factory.prefix, role, execution, fellBack ? "fallback from unavailable seat" : `default seat (${eff.scalars.quotaPolicy === "off" ? "quotaPolicy=off" : "no list"})`);
-    return { execution, fellBack };
+    const execution = await executionFor(decision.fellBack && fallbackRole !== undefined ? fallbackRole : role, undefined, factory);
+    logStart(factory.prefix, role, execution, decision.fellBack ? decision.reason : `default seat (${eff.scalars.quotaPolicy === "off" ? "quotaPolicy=off" : "no list"})`);
+    return { execution, fellBack: decision.fellBack };
   }
   async function rosterCheck(agents?: AgentsConfig): Promise<RosterWarning[]> {
     const providers = await listProviders();
@@ -4788,6 +5331,7 @@ export default async function plugin(bb: BbPluginApi) {
     listFactories: listCommitted,
     findFactory: findCommitted,
     mutateFactory,
+    validateFactory: (record) => { factorySchema.parse(record); },
     onFactoriesChanged: (prefixes, reason) => {
       for (const prefix of prefixes) {
         const cached = indexedFactories.get(prefix);
@@ -7107,6 +7651,7 @@ export default async function plugin(bb: BbPluginApi) {
       {
         ...(builderProviders.length === 0 ? {} : { excludeProviders: builderProviders, excludeReason: `built ${task.key}` }),
         ...(requiredPlatform === null || affinity !== null ? {} : { platform: requiredPlatform }),
+        ...(quotaOff && affinityHostId ? { checkHostId: affinityHostId } : {}),
       },
     );
     const { execution, hostId: shard, quotaSource } = routed;
@@ -7785,7 +8330,7 @@ ${sections.join("\n\n---\n\n")}`;
     for (const factory of await listFactories()) {
       if (factory.archivedAt !== null) continue;
       const eff = await effectiveSettings(factory);
-      if (eff.trial.scope === "private" && eff.scalars.prReviews) {
+      if (eff.trial.scope === "private" && (force || eff.scalars.prReviews)) {
         results.push(`${factory.prefix}: ${await maybeCompareSingleTrial(force, eff.trial.trialId, factory)}`);
       }
     }
@@ -12677,6 +13222,839 @@ ${findings}`;
     return (await quietAgents(factory)).filter((agent) => !dismissed.includes(quietKey(agent)));
   }
 
+  // ----- Settings Page RPC helpers (SF-13 PR 2) -----
+
+  function toSettingsImpactDto(impact: SettingsImpact) {
+    return {
+      affectedProjects: impact.affectedProjects,
+      unchangedProjects: impact.unchangedProjects,
+      displacedChoices: impact.displacedChoices,
+      warnings: impact.warnings,
+      overlaps: impact.overlaps,
+      trialChange: impact.trialChange,
+    };
+  }
+
+  function safeProviderLabel(providerId: string, stateName?: string): string {
+    if (stateName && stateName.trim() !== "") return stateName.trim();
+    const known: Record<string, string> = {
+      "claude-code": "Claude Code",
+      codex: "Codex",
+      "acp-cursor": "Cursor",
+      "acp-antigravity": "Antigravity",
+      "acp-opencode": "OpenCode",
+      "acp-omp": "OMP",
+    };
+    return known[providerId] ?? providerId;
+  }
+
+  async function buildSettingsSnapshotDto(snap: SettingsSnapshot, options?: { includeCatalog?: boolean }): Promise<SettingsSnapshotDto> {
+    const includeCatalog = options?.includeCatalog !== false;
+    const scope: SettingsScopeInput = snap.scope;
+    const allFactories = await listFactories();
+    const factory = scope.kind === "project"
+      ? allFactories.find((f) => f.prefix === scope.prefix)
+      : undefined;
+
+    const projectSummaries = await Promise.all(allFactories.map(async (f) => {
+      const eff = await effectiveSettings(f);
+      return {
+        prefix: f.prefix,
+        name: f.name,
+        archived: f.archivedAt !== null,
+        overrideCount: countProjectOverrides(eff),
+      };
+    }));
+
+    // Hosts and checkout membership (never expose raw error messages).
+    let hosts: Array<{ id: string; name: string; status: string; lifecycle: { phase: string } }> = [];
+    try {
+      hosts = await bb.sdk.hosts.list();
+    } catch {
+      hosts = [];
+    }
+    let projectSources: Array<{ hostId: string; isDefault?: boolean; path?: string }> = [];
+    let projectHostId: string | null = null;
+    if (factory) {
+      try {
+        const proj = await bb.sdk.projects.get({ projectId: factory.bbProjectId });
+        projectSources = proj.sources ?? [];
+        const def = projectSources.find((s) => s.isDefault) ?? projectSources[0];
+        projectHostId = def?.hostId ?? null;
+      } catch {
+        projectSources = [];
+      }
+    }
+    const connectedDefaultHost = hosts.find((h) => h.status === "connected" && h.lifecycle.phase === "active")?.id ?? null;
+    const inspectHostId = projectHostId ?? connectedDefaultHost ?? hosts[0]?.id ?? null;
+
+    const machines: SettingsMachineDto[] = hosts.map((h) => {
+      const hasCheckout = factory ? projectSources.some((s) => s.hostId === h.id) : true;
+      return {
+        id: h.id,
+        name: h.name || h.id,
+        status: h.status,
+        connected: h.status === "connected" && h.lifecycle.phase === "active",
+        hasCheckout,
+        isProjectHost: projectHostId === h.id,
+      };
+    });
+
+    // Provider catalog + readiness states (isolated per-provider errors, never leak emails/plans/messages).
+    let catalogStatus: "ok" | "unavailable" = "ok";
+    let catalogError: string | null = null;
+    let providers: SettingsCatalogProvider[] = [];
+    const listedProviders = includeCatalog ? await listProviders(inspectHostId ?? undefined) : [];
+    if (listedProviders === null) {
+      catalogStatus = "unavailable";
+      catalogError = "Couldn't read the provider list.";
+    } else {
+      const stateByProvider = new Map<string, { displayName: string; status: string }>();
+      if (inspectHostId !== null) {
+        try {
+          const states = await bb.sdk.system.providerStates({ hostId: inspectHostId });
+          for (const st of states.providers) {
+            stateByProvider.set(st.providerId, { displayName: st.displayName, status: st.status });
+          }
+        } catch {
+          // Readiness query failed; leave provider status unknown rather than claiming signed out.
+        }
+      }
+      providers = await Promise.all(listedProviders.map(async (p): Promise<SettingsCatalogProvider> => {
+        const st = stateByProvider.get(p.id);
+        const status = st?.status ?? (p.available ? "ready" : "unavailable");
+        const signedOut = status === "unauthenticated" || status === "expired";
+        let modelsStatus: "ok" | "unavailable" = "ok";
+        let models: SettingsCatalogModel[] = [];
+        let error: string | null = null;
+        if (p.available) {
+          try {
+            const res = await raceWithDeadline(QUOTA_CATALOG_TIMEOUT_MS, (signal) =>
+              inspectHostId !== null
+                ? bb.sdk.providers.models({ hostId: inspectHostId, providerId: p.id, signal })
+                : bb.sdk.providers.models({ providerId: p.id, signal }),
+            );
+            if (res.status === "ok" && res.value.modelLoadError === null) {
+              models = res.value.models.map((m) => ({
+                id: m.id,
+                model: m.model,
+                isDefault: m.isDefault,
+                defaultReasoningEffort: m.defaultReasoningEffort,
+                efforts: m.supportedReasoningEfforts.map((e) => e.reasoningEffort),
+              }));
+            } else {
+              modelsStatus = "unavailable";
+              error = "Couldn't load models for this provider.";
+            }
+          } catch {
+            modelsStatus = "unavailable";
+            error = "Couldn't load models for this provider.";
+          }
+        }
+        return {
+          id: p.id,
+          name: safeProviderLabel(p.id, st?.displayName),
+          available: p.available,
+          signedOut,
+          status,
+          permissionModes: Array.isArray(p.capabilities?.permissionModes) ? [...p.capabilities.permissionModes] : null,
+          modelsStatus,
+          models,
+          error,
+        };
+      }));
+    }
+
+    const trial = await readTrial(snap.resolved.trial.trialId);
+    const warnings = buildScopeWarnings({
+      scope,
+      resolved: snap.resolved,
+      overlap: snap.overlap,
+      catalogStatus: includeCatalog ? catalogStatus : "unavailable",
+      providers,
+      machines,
+      baseWarnings: snap.warnings,
+    });
+
+    return {
+      scope,
+      pluginId: snap.pluginId,
+      revision: snap.revision,
+      rows: snap.rows.map((row) => ({
+        key: row.key,
+        section: row.section as SettingsSnapshotDto["rows"][number]["section"],
+        label: row.label,
+        explanation: row.explanation,
+        effective: row.effective,
+        default: row.default,
+        source: row.source,
+        allowedActions: row.allowedActions,
+        warning: row.warning,
+        affectedProjects: row.affectedProjects,
+        ...(row.effectiveChain !== undefined ? { effectiveChain: row.effectiveChain } : {}),
+        ...(row.defaultEffectiveChain !== undefined ? { defaultEffectiveChain: row.defaultEffectiveChain } : {}),
+        ...(row.chainSource !== undefined ? { chainSource: row.chainSource } : {}),
+        ...(row.routesViaChain !== undefined ? { routesViaChain: row.routesViaChain } : {}),
+      })),
+      warnings,
+      overlap: snap.overlap,
+      projectName: factory?.name ?? null,
+      projectHostId,
+      hostId: inspectHostId,
+      mergeChoice: factory
+        ? mergeChoice({ mergePolicy: snap.resolved.scalars.mergePolicy, mergeLarge: factory.mergeLarge })
+        : snap.resolved.scalars.mergePolicy,
+      catalog: { status: catalogStatus, error: catalogError, providers },
+      machines,
+      trialSummary: {
+        scope: snap.resolved.trial.scope,
+        trialId: snap.resolved.trial.trialId,
+        runs: trial.runs.length,
+        comparedRuns: trial.comparedRuns,
+      },
+      factories: projectSummaries,
+    };
+  }
+
+  async function toSettingsOutcomeDto(outcome: SettingsOutcome) {
+    if (outcome.kind === "preview") {
+      return {
+        kind: "preview" as const,
+        impact: toSettingsImpactDto(outcome.impact),
+        ...(outcome.challenge ? { challenge: outcome.challenge } : {}),
+      };
+    }
+    if (outcome.kind === "ok") {
+      return {
+        kind: "ok" as const,
+        snapshot: await buildSettingsSnapshotDto(outcome.snapshot),
+        impact: toSettingsImpactDto(outcome.impact),
+      };
+    }
+    if (outcome.kind === "invalid") {
+      return { kind: "invalid" as const, errors: outcome.errors };
+    }
+    return {
+      kind: "conflict" as const,
+      latest: await buildSettingsSnapshotDto(outcome.latest),
+    };
+  }
+
+  async function buildSettingsPresetPreviewDto(scope: SettingsScopeInput, preset: RosterPreset): Promise<SettingsPresetPreviewDto> {
+    const snap = await settingsService.read(scope);
+    const catalog = await rosterCatalog();
+    if (catalog === null) {
+      throw new PluginCliError("Couldn't read the providers on this machine.", { code: "preset_providers_unreadable" });
+    }
+    const currentRoles = Object.fromEntries(AGENT_KEYS.map((key) => [key, snap.resolved.roles[key].exec])) as Record<AgentKey, { providerId: string; model: string | null; reasoningLevel: string | null }>;
+    const seats = computePreset(preset, currentRoles, catalog).map((seat) => {
+      const key = seat.key as AgentKey;
+      const effRole = snap.resolved.roles[key];
+      const listChoices = effRole.routesViaChain ? effRole.effectiveChain.map(formatChainTuple) : undefined;
+      const listBefore = seat.changed ? toWireChainEntries(effRole.effectiveChain) : undefined;
+      let listAfter: ReturnType<typeof toWireChainEntries> | undefined;
+      if (seat.changed) {
+        if (effRole.explicitEntries !== null) {
+          const promoted = promotePresetList(effRole.explicitEntries, seat.proposed);
+          if (promoted.ok && promoted.entries !== null) listAfter = toWireChainEntries(promoted.entries);
+        } else {
+          listAfter = toWireChainEntries(
+            effRole.routesViaChain ? defaultChain(key, seat.proposed.providerId) : [{ provider: seat.proposed.providerId }],
+          );
+        }
+      }
+      return {
+        ...seat,
+        key,
+        label: AGENT_LABELS[key],
+        ...(listChoices ? { listChoices } : {}),
+        ...(listBefore ? { listBefore } : {}),
+        ...(listAfter ? { listAfter } : {}),
+      };
+    });
+    return {
+      scope,
+      revision: snap.revision,
+      preset,
+      shadowOn: snap.resolved.scalars.shadowMode !== "off",
+      quotaPolicy: snap.resolved.scalars.quotaPolicy,
+      providers: [...catalog.providers],
+      seats,
+    };
+  }
+
+  /**
+   * Side-effect-free preview of quota readings and who would start now for a project.
+   * Reuses production readiness, usageLimits, model validation, normalizeQuotaBatch, and quotaOK
+   * without advancing cursors, mutating state, logging starts, spawning, or notifying.
+   */
+  async function buildSettingsNowDto(prefix: string, requestedHostId?: string): Promise<SettingsNowDto> {
+    const factory = await findFactory(prefix);
+    const eff = await effectiveSettings(factory);
+    const quotaPolicy = eff.scalars.quotaPolicy;
+    const pool = eff.scalars.machinePool;
+
+    let hosts: Array<{ id: string; name: string; status: string; lifecycle: { phase: string } }> = [];
+    let projectSources: Array<{ hostId: string; isDefault?: boolean; path?: string }> = [];
+    let projectGitRemoteUrl: string | null = null;
+    try {
+      const [hList, proj] = await Promise.all([
+        bb.sdk.hosts.list(),
+        bb.sdk.projects.get({ projectId: factory.bbProjectId }),
+      ]);
+      hosts = hList;
+      projectSources = proj.sources ?? [];
+      projectGitRemoteUrl = proj.gitRemoteUrl ?? null;
+    } catch {
+      return {
+        prefix: factory.prefix,
+        name: factory.name,
+        quotaPolicy,
+        hostId: null,
+        hosts: [],
+        observedAtMs: Date.now(),
+        providers: [],
+        roles: [],
+        error: "Couldn't read machines or project checkout information.",
+      };
+    }
+
+    const hostNames = new Map(hosts.map((h) => [h.id, h.name || h.id]));
+    const defaultHostId = (projectSources.find((s) => s.isDefault) ?? projectSources[0])?.hostId ?? null;
+    const ownWorktreeScope = computePlacementScope({
+      fresh: true,
+      machinePool: pool,
+      platform: factory.platform,
+    });
+    const machineEligibility = ownWorktreeScope.multiHost
+      ? await evaluateMachineEligibility({
+        factory,
+        pool: ownWorktreeScope.pool,
+        sharded: ownWorktreeScope.sharded,
+        requiredPlatform: ownWorktreeScope.requiredPlatform,
+        hosts,
+        projectSources,
+        gitRemoteUrl: projectGitRemoteUrl,
+        warnUnknown: false,
+      })
+      : {
+        ids: defaultHostId ? [defaultHostId] : [],
+        unknownMachines: [],
+        machineReasons: [],
+        checkedPlatforms: new Map<string, MachinePlatform>(),
+      };
+    const candidateHostIds = [...new Set(machineEligibility.ids)];
+    const projectHostIds = defaultHostId ? [defaultHostId] : [];
+    const displayHosts = hosts
+      .filter((h) => projectSources.some((s) => s.hostId === h.id) || pool.includes(h.id))
+      .map((h) => ({ id: h.id, name: h.name || h.id, status: h.status }));
+    const selectedHostId = requestedHostId && hosts.some((h) => h.id === requestedHostId)
+      ? requestedHostId
+      : (candidateHostIds[0] ?? defaultHostId ?? displayHosts[0]?.id ?? null);
+
+    const probeHostIds = [...new Set([...candidateHostIds, ...projectHostIds, ...(selectedHostId ? [selectedHostId] : [])])];
+
+    const stateByHost = new Map<string, Map<string, { displayName: string; status: string }>>();
+    const failedStateHosts = new Set<string>();
+    await Promise.all(probeHostIds.map(async (hid) => {
+      try {
+        const res = await bb.sdk.system.providerStates({ hostId: hid });
+        const map = new Map<string, { displayName: string; status: string }>();
+        for (const st of res.providers) map.set(st.providerId, { displayName: st.displayName, status: st.status });
+        stateByHost.set(hid, map);
+      } catch {
+        failedStateHosts.add(hid);
+      }
+    }));
+
+    const providerIdsToShow = new Set<string>();
+    for (const map of stateByHost.values()) for (const pid of map.keys()) providerIdsToShow.add(pid);
+    for (const role of AGENT_KEYS) {
+      for (const entry of eff.roles[role].effectiveChain) providerIdsToShow.add(entry.provider);
+    }
+
+    const usageProbes = probeHostIds.map((hid) => {
+      const startedAtMs = Date.now();
+      return raceWithDeadline(QUOTA_USAGE_TIMEOUT_MS, (signal) =>
+        bb.sdk.system.usageLimits({ hostId: hid, refresh: true, signal }),
+      ).then((outcome): HostUsageObservation => ({
+        hostId: hid,
+        startedAtMs,
+        status: outcome.status,
+        ...(outcome.status === "ok" ? { usage: outcome.value } : {}),
+      }));
+    });
+
+    const catalogKeys = new Set<string>();
+    const catalogTargets: Array<{ hostId: string; providerId: string; key: string }> = [];
+    for (const hid of probeHostIds) {
+      const stMap = stateByHost.get(hid);
+      for (const pid of providerIdsToShow) {
+        if (stMap?.get(pid)?.status !== "ready") continue;
+        const key = catalogKey(hid, pid);
+        if (catalogKeys.has(key)) continue;
+        catalogKeys.add(key);
+        catalogTargets.push({ hostId: hid, providerId: pid, key });
+      }
+    }
+    const catalogProbes = catalogTargets.map((target) =>
+      raceWithDeadline(QUOTA_CATALOG_TIMEOUT_MS, (signal) =>
+        bb.sdk.providers.models({ hostId: target.hostId, providerId: target.providerId, signal }),
+      ).then((outcome) => ({ target, outcome })),
+    );
+
+    const [observations, catalogResults, providerMeta] = await Promise.all([
+      Promise.all(usageProbes),
+      Promise.all(catalogProbes),
+      loadProviderMetaByHost(probeHostIds, { warn: false }),
+    ]);
+    const { permissionModesByHost, availableByHost } = providerMeta;
+    const activePermissionMode: PermissionMode = eff.scalars.agentPermissions;
+    const nowMs = Date.now();
+
+    const catalogs = new Map<string, CatalogProjectionEntry>();
+    const primaryModelsByKey = new Map<string, ValidatedCatalogModel[] | null>();
+    for (const { target, outcome } of catalogResults) {
+      if (outcome.status !== "ok") {
+        catalogs.set(target.key, { status: "unavailable" });
+        primaryModelsByKey.set(target.key, null);
+        continue;
+      }
+      const validated = validateBatchCatalogResponse(outcome.value, target.providerId);
+      if (!validated.ok) {
+        catalogs.set(target.key, { status: "unavailable" });
+        primaryModelsByKey.set(target.key, null);
+        continue;
+      }
+      catalogs.set(target.key, { status: "ok", pairs: validated.pairs });
+      primaryModelsByKey.set(target.key, validated.models);
+    }
+
+    // Build displayed per-provider quota readings for selectedHostId (strictly redacted).
+    const obsByHost = new Map(observations.map((o) => [o.hostId, o]));
+    const displayProviderIds = [...providerIdsToShow].sort();
+    const displayCandidates: QuotaCandidateInput[] = selectedHostId
+      ? displayProviderIds.map((pid) => ({ hostId: selectedHostId, providerId: pid, model: null }))
+      : [];
+    const displayBatch = selectedHostId
+      ? normalizeQuotaBatch({ observations, candidates: displayCandidates, catalogs, nowMs })
+      : null;
+
+    const formatWindowLabel = (w: { durationHours: number | null; scope: { kind: "global" } | { kind: "model"; value: string } }): string => {
+      const base = w.durationHours === 5 ? "5-hour limit"
+        : w.durationHours === 168 ? "Weekly limit"
+        : w.durationHours === 24 ? "Daily limit"
+        : "Usage limit";
+      return w.scope.kind === "model" ? `${base} (${w.scope.value})` : base;
+    };
+
+    const providerDtos: SettingsNowProviderDto[] = displayProviderIds.map((pid, idx) => {
+      const st = selectedHostId ? stateByHost.get(selectedHostId)?.get(pid) : undefined;
+      const name = safeProviderLabel(pid, st?.displayName);
+      const reading = displayBatch?.readings[idx];
+      const obs = selectedHostId ? obsByHost.get(selectedHostId) : undefined;
+      const ageMs = reading?.observedAtMs != null ? Math.max(0, nowMs - reading.observedAtMs) : (obs?.startedAtMs != null ? Math.max(0, nowMs - obs.startedAtMs) : null);
+      const sharedWithHosts = reading?.pool.shared
+        ? reading.pool.hostIds.filter((hid) => hid !== selectedHostId).map((hid) => hostNames.get(hid) ?? hid)
+        : [];
+      const stIssue = st ? describeProviderReadiness({ status: st.status }, selectedHostId ? hostNames.get(selectedHostId) ?? selectedHostId : null) : null;
+      if (stIssue) {
+        return {
+          providerId: pid,
+          providerName: name,
+          status: stIssue.kind === "signed_out" ? "signed_out" : "unavailable",
+          freshness: stIssue.kind === "signed_out" ? "fresh" : "unavailable",
+          observedAtMs: stIssue.kind === "signed_out" ? (reading?.observedAtMs ?? null) : null,
+          ageMs: stIssue.kind === "signed_out" ? ageMs : null,
+          remainingPercent: null,
+          windows: [],
+          reasons: [st!.status],
+          sharedWithHosts: [],
+          note: stIssue.quotaNote,
+        };
+      }
+      if (!reading || reading.freshness !== "fresh") {
+        const isErr = reading?.reasons.some((r) => r === "usage_error" || r === "usage_failed" || r === "usage_timeout");
+        return {
+          providerId: pid,
+          providerName: name,
+          status: isErr ? "error" : "unknown",
+          freshness: reading?.freshness ?? "unavailable",
+          observedAtMs: reading?.observedAtMs ?? null,
+          ageMs,
+          remainingPercent: null,
+          windows: [],
+          reasons: reading ? [...reading.reasons] : ["missing_usage"],
+          sharedWithHosts,
+          note: isErr ? `Couldn't check ${name}'s quota.` : (quotaPolicy === "most_quota" ? "Unknown quota; comes last." : "Unknown quota; treated as having enough."),
+        };
+      }
+      const windows: SettingsNowWindowDto[] = reading.windows.map((w) => ({
+        label: formatWindowLabel(w),
+        usedPercent: w.usedPercent,
+        remainingPercent: Math.max(0, 100 - w.usedPercent),
+        resetsAtMs: w.resetsAtMs,
+        durationHours: w.durationHours,
+        scope: w.scope.kind,
+        modelScope: w.scope.kind === "model" ? w.scope.value : null,
+      }));
+      const isErr = reading.reasons.some((r) => r === "usage_error" || r === "usage_failed" || r === "usage_timeout" || r === "malformed_provider_entry");
+      return {
+        providerId: pid,
+        providerName: name,
+        status: isErr ? "error" : reading.state === "known" ? "ok" : "unknown",
+        freshness: reading.freshness,
+        observedAtMs: reading.observedAtMs,
+        ageMs,
+        remainingPercent: reading.remainingPercent,
+        windows,
+        reasons: [...reading.reasons],
+        sharedWithHosts,
+        note: reading.state === "unknown"
+          ? (quotaPolicy === "most_quota" ? "Comes last." : "Treated as having enough.")
+          : (reading.remainingPercent === 0 ? "Confirmed 0% remaining." : null),
+      };
+    });
+
+    // Simulate each role using the same pure helpers as route() and auxiliaryExecution()
+    // (never advances cursors, reserves hosts, logs starts, spawns, writes, or notifies).
+    const readyByHost = new Map<string, RouteReadyHost>();
+    for (const [hid, stMap] of stateByHost.entries()) {
+      readyByHost.set(hid, {
+        hostId: hid,
+        readyProviders: new Set(
+          [...stMap.entries()].filter(([, st]) => st.status === "ready").map(([pid]) => pid),
+        ),
+      });
+    }
+    const cursorStart = cursors.get(factory.bbProjectId) ?? 0;
+    const ownWorktreeLoadSnapshot = await loadPlacementSnapshot(ownWorktreeScope.multiHost, candidateHostIds);
+    const emptySkip = new Set<string>();
+    const builderPrimary = eff.roles.build.effectiveChain[0]?.provider ?? null;
+
+    const PREVIEW_ROLES: AgentKey[] = [
+      "lead", "plan", "explore", "build", "qa", "design", "review1", "review2", "security", "shadow", "designreview", "scenarios", "comparison", "risk",
+    ];
+    const roleDtos: SettingsNowRoleDto[] = PREVIEW_ROLES.map((role) => {
+      const effRole = eff.roles[role];
+      const label = AGENT_LABELS[role];
+      const isOwnWorktree = (role as string) in ROLES && ROLES[role as RoleId].environment === "own-worktree";
+      const roleScope = computePlacementScope({
+        fresh: isOwnWorktree,
+        machinePool: pool,
+        platform: factory.platform,
+      });
+      const roleIds = roleScope.multiHost ? candidateHostIds : projectHostIds;
+      const roleLoadSnapshot = roleScope.multiHost ? ownWorktreeLoadSnapshot : null;
+      const isDirectAux = (role === "designreview" || role === "scenarios" || role === "comparison") && !effRole.routesViaChain;
+      const chain = effRole.effectiveChain;
+      const taskNotes: string[] = [];
+      if (role === "review1" && quotaPolicy !== "off" && builderPrimary !== null && chain.some((entry) => entry.provider === builderPrimary)) {
+        taskNotes.push("On a task, Reviewer 1 skips the provider that built it");
+      }
+      const appendNotes = (text: string) => {
+        if (taskNotes.length === 0) return text;
+        const clean = text.endsWith(".") ? text.slice(0, -1) : text;
+        return `${clean}. (${taskNotes.join("; ")}.)`;
+      };
+
+      if (roleIds.length === 0) {
+        return {
+          role,
+          label,
+          outcome: "cannot_start",
+          providerId: null,
+          providerName: null,
+          model: null,
+          reasoningLevel: null,
+          hostId: null,
+          hostName: null,
+          quotaSource: null,
+          reason: roleScope.multiHost
+            ? formatNoMachineMessage({ role, requiredPlatform: roleScope.requiredPlatform, machineReasons: machineEligibility.machineReasons })
+            : "No project checkout host found.",
+          remedy: roleScope.requiredPlatform !== null
+            ? `Register a connected ${roleScope.requiredPlatform} machine with a valid checkout and GitHub sign-in, or change the machine pool or required platform.`
+            : "Check Machines and permissions or connect a machine.",
+          ageMs: null,
+        };
+      }
+
+      if (isDirectAux) {
+        const hid = roleIds[0]!;
+        const fallbackRole: AgentKey | undefined = role === "designreview" ? "plan" : role === "scenarios" ? "qa" : undefined;
+        const decision = chooseDirectAuxSeat({
+          role: role as "designreview" | "scenarios" | "comparison",
+          exec: effRole.exec,
+          fallbackRole,
+          fallbackExec: fallbackRole !== undefined ? eff.roles[fallbackRole].exec : undefined,
+          permissionMode: activePermissionMode,
+          hostLabel: hostNames.get(hid) ?? hid,
+          stateByProvider: stateByHost.get(hid),
+          availableByProvider: availableByHost.get(hid),
+          supportedModesByProvider: permissionModesByHost.get(hid),
+        });
+        const chosenSt = stateByHost.get(hid)?.get(decision.providerId);
+        return {
+          role,
+          label,
+          outcome: decision.outcome,
+          providerId: decision.providerId,
+          providerName: safeProviderLabel(decision.providerId, chosenSt?.displayName),
+          model: decision.model,
+          reasoningLevel: decision.reasoningLevel,
+          hostId: hid,
+          hostName: hostNames.get(hid) ?? hid,
+          quotaSource: null,
+          reason: decision.reason,
+          remedy: decision.outcome === "cannot_start" ? decision.remedy : null,
+          ageMs: null,
+        };
+      }
+
+      if (quotaPolicy === "off") {
+        const entry = chain[0] ?? { provider: effRole.exec.providerId };
+        const readyHostIds = roleIds.map((hid) => {
+          if (!readyByHost.get(hid)?.readyProviders.has(entry.provider)) return null;
+          const compat = checkProviderPermissionMode(entry.provider, activePermissionMode, permissionModesByHost.get(hid)?.get(entry.provider));
+          return compat.state === "incompatible" ? null : hid;
+        });
+        const offPick = selectOffHostCandidate({
+          ids: roleIds,
+          readyHostIds,
+          loadSnapshot: roleLoadSnapshot,
+          cursorStart,
+          hostNames,
+        });
+        if (offPick.allPaused) {
+          return {
+            role,
+            label,
+            outcome: "cannot_start",
+            providerId: null,
+            providerName: null,
+            model: null,
+            reasoningLevel: null,
+            hostId: null,
+            hostName: null,
+            quotaSource: null,
+            reason: offPick.pausedReasons.map((m) => `${m.name}: ${m.reason}`).join("; ") + ".",
+            remedy: "Raise the thread limit on a pool machine or pick another machine.",
+            ageMs: null,
+          };
+        }
+        const chosenHost = offPick.selectedHost ?? roleIds[0]!;
+        const st = stateByHost.get(chosenHost)?.get(entry.provider);
+        const pName = safeProviderLabel(entry.provider, st?.displayName);
+        const offModel = role === "shadow" && effRole.shadowCustomModel !== null
+          ? effRole.shadowCustomModel
+          : effRole.exec.model;
+        if (offPick.selectedHost === undefined) {
+          const pausedText = offPick.pausedReasons.length > 0
+            ? `; ${offPick.pausedReasons.map((m) => `${m.name}: ${m.reason}`).join("; ")}`
+            : "";
+          const offCompat = checkProviderPermissionMode(entry.provider, activePermissionMode, permissionModesByHost.get(chosenHost)?.get(entry.provider), pName);
+          if (offCompat.state === "incompatible") {
+            return {
+              role,
+              label,
+              outcome: "cannot_start",
+              providerId: entry.provider,
+              providerName: pName,
+              model: offModel,
+              reasoningLevel: effRole.exec.reasoningLevel,
+              hostId: chosenHost,
+              hostName: hostNames.get(chosenHost) ?? chosenHost,
+              quotaSource: null,
+              reason: offCompat.message,
+              remedy: offCompat.remedy,
+              ageMs: null,
+            };
+          }
+          const offIssue = describeProviderReadiness(st ? { status: st.status } : { status: "not_installed" });
+          const hostJoined = roleIds.map((id) => hostNames.get(id) ?? id).join(", ");
+          return {
+            role,
+            label,
+            outcome: "cannot_start",
+            providerId: entry.provider,
+            providerName: pName,
+            model: offModel,
+            reasoningLevel: effRole.exec.reasoningLevel,
+            hostId: chosenHost,
+            hostName: hostNames.get(chosenHost) ?? chosenHost,
+            quotaSource: null,
+            reason: `${pName} is ${offIssue?.shortLabel ?? "not ready"} on ${hostJoined}${pausedText}.`,
+            remedy: offIssue?.remedy(pName) ?? `Install or update ${pName}, or pick another provider.`,
+            ageMs: null,
+          };
+        }
+        const offLoadNote = offPick.loadStats !== null ? `; ${formatLoadReason(offPick.loadStats, offPick.loadMode)}` : "";
+        const offStartPerm = checkProviderPermissionMode(entry.provider, activePermissionMode, permissionModesByHost.get(offPick.selectedHost)?.get(entry.provider), pName);
+        const offUnknownNote = offStartPerm.state === "unknown" ? ` ${offStartPerm.message}` : "";
+        return {
+          role,
+          label,
+          outcome: "start",
+          providerId: entry.provider,
+          providerName: pName,
+          model: offModel,
+          reasoningLevel: effRole.exec.reasoningLevel,
+          hostId: offPick.selectedHost,
+          hostName: hostNames.get(offPick.selectedHost) ?? offPick.selectedHost,
+          quotaSource: null,
+          reason: appendNotes(`First choice (fallback is off)${offLoadNote}.${offUnknownNote}`),
+          remedy: null,
+          ageMs: null,
+        };
+      }
+
+      const evaluated = evaluateRouteCandidates({
+        role,
+        effRole,
+        quotaPolicy,
+        chain,
+        ids: roleIds,
+        readyByHost,
+        observationByHost: obsByHost,
+        observations,
+        catalogs,
+        primaryModelsByKey,
+        nowMs,
+        skipEntries: emptySkip,
+        skipQuotaSources: emptySkip,
+        skipProviders: emptySkip,
+        hostNames,
+        providerDisplayName: (hid, pid) => safeProviderLabel(pid, stateByHost.get(hid)?.get(pid)?.displayName),
+        permissionMode: activePermissionMode,
+        permissionModesByHost,
+      });
+      const pick = selectRouteCandidate({
+        ids: roleIds,
+        eligibleByHost: evaluated.eligibleByHost,
+        loadSnapshot: roleLoadSnapshot,
+        quotaPolicy,
+        cursorStart,
+        hostNames,
+      });
+      if (pick.allPaused) {
+        return {
+          role,
+          label,
+          outcome: "cannot_start",
+          providerId: null,
+          providerName: null,
+          model: null,
+          reasoningLevel: null,
+          hostId: null,
+          hostName: null,
+          quotaSource: null,
+          reason: pick.pausedReasons.map((m) => `${m.name}: ${m.reason}`).join("; ") + ".",
+          remedy: "Raise the thread limit on a pool machine or pick another machine.",
+          ageMs: null,
+        };
+      }
+      const winner = pick.selected;
+      const dedupeSkippedNotes = (notes: readonly string[]): string[] => {
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const note of notes) {
+          // Deduplicate per provider/reason when the same provider fails on multiple machines.
+          const key = note.replace(/\s+on\s+[^;,.]+$/, "").trim();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(note);
+        }
+        return out;
+      };
+      if (!winner) {
+        const stateFailedHosts = roleIds.filter((hid) => failedStateHosts.has(hid));
+        if (stateFailedHosts.length > 0 && stateFailedHosts.length === roleIds.length) {
+          const where = stateFailedHosts.map((hid) => hostNames.get(hid) ?? hid).join(", ");
+          return {
+            role,
+            label,
+            outcome: "cannot_start",
+            providerId: null,
+            providerName: null,
+            model: null,
+            reasoningLevel: null,
+            hostId: null,
+            hostName: null,
+            quotaSource: null,
+            reason: `Couldn't check provider status on ${where}.`,
+            remedy: "Try again in a moment.",
+            ageMs: null,
+          };
+        }
+        const pausedNotes = pick.pausedReasons.map((m) => `${m.name}: ${m.reason}`);
+        const uniqueSkipped = dedupeSkippedNotes([...pausedNotes, ...evaluated.skippedNotes]).map((s) => s.replace(/\.+$/, ""));
+        const allPermIncompatible = pausedNotes.length === 0
+          && evaluated.skippedNotes.length > 0
+          && evaluated.skippedNotes.every((note) => /does not support "/.test(note));
+        return {
+          role,
+          label,
+          outcome: "cannot_start",
+          providerId: null,
+          providerName: null,
+          model: null,
+          reasoningLevel: null,
+          hostId: null,
+          hostName: null,
+          quotaSource: null,
+          reason: uniqueSkipped.length > 0 ? `${uniqueSkipped.join("; ")}.` : "No eligible provider found.",
+          remedy: stateFailedHosts.length > 0
+            ? "Provider status check failed on one machine. Try again in a moment."
+            : allPermIncompatible
+              ? "Pick a different provider, or change permissions in Machines and permissions."
+              : "Add a fallback provider, sign in, or wait for quota to reset.",
+          ageMs: null,
+        };
+      }
+      const winName = safeProviderLabel(winner.entry.provider, stateByHost.get(winner.hostId)?.get(winner.entry.provider)?.displayName);
+      const winAge = winner.observedAtMs !== null ? Math.max(0, nowMs - winner.observedAtMs) : null;
+      const winPerm = checkProviderPermissionMode(winner.entry.provider, activePermissionMode, permissionModesByHost.get(winner.hostId)?.get(winner.entry.provider), winName);
+      const winUnknownNote = winPerm.state === "unknown" ? ` ${winPerm.message}` : "";
+      const uniqueWinnerSkipped = dedupeSkippedNotes(evaluated.skippedNotes);
+      const baseWhy = winner.rank === 0
+        ? (chain.length === 1 ? "Its only provider" : "First choice")
+        : uniqueWinnerSkipped.slice(0, 2).join("; ") || "Fallback selected";
+      const quotaNote = winner.state === "unknown"
+        ? (quotaPolicy === "most_quota" ? "unknown quota (comes last)" : "unknown quota (treated as having enough)")
+        : (winner.remainingPercent !== null ? `${winner.remainingPercent}% left` : "");
+      const loadNote = pick.selectedLoad !== null ? formatLoadReason(pick.selectedLoad, pick.loadMode) : "";
+      const detailParts = [quotaNote, loadNote].filter(Boolean).join("; ");
+      return {
+        role,
+        label,
+        outcome: "start",
+        providerId: winner.entry.provider,
+        providerName: winName,
+        model: winner.execution.model ?? null,
+        reasoningLevel: winner.execution.reasoningLevel ?? null,
+        hostId: winner.hostId,
+        hostName: hostNames.get(winner.hostId) ?? winner.hostId,
+        quotaSource: winner.quotaSource !== winner.entry.provider ? winner.quotaSource : null,
+        reason: appendNotes(`${detailParts ? `${baseWhy}; ${detailParts}.` : `${baseWhy}.`}${winUnknownNote}`),
+        remedy: null,
+        ageMs: winAge,
+      };
+    });
+
+    return {
+      prefix: factory.prefix,
+      name: factory.name,
+      quotaPolicy,
+      hostId: selectedHostId,
+      hosts: displayHosts,
+      observedAtMs: nowMs,
+      providers: providerDtos,
+      roles: roleDtos,
+      error: null,
+    };
+  }
+
   // ----- RPC for the Factory page -----
 
   bb.rpc.register(rpcContract, {
@@ -12685,7 +14063,15 @@ ${findings}`;
       projects: (await bb.sdk.projects.list()).map((project) => ({ id: project.id, name: project.name })),
     }),
     project_inspect: async ({ bbProjectId }) => inspectProjectById(bbProjectId),
-    factory_create: async (input) => summarize(await createFactory(input)),
+    factory_create: async (input) => {
+      if (input.projectMode !== undefined) {
+        const snap = await settingsService.read({ kind: "defaults" });
+        if (input.revision === undefined || snap.revision !== input.revision) {
+          throw new PluginCliError("Settings changed while creating; reload and try again.", { code: "settings_conflict" });
+        }
+      }
+      return summarize(await createFactory(input));
+    },
     factory_archive: async ({ prefix }) => summarize(await setArchived(prefix, true)),
     factory_restore: async ({ prefix }) => summarize(await setArchived(prefix, false)),
     factory_delete: async (input, ctx) => {
@@ -12787,23 +14173,158 @@ ${findings}`;
         return summarize(await findFactory(factory.prefix));
       }, () => null);
     },
-    factory_init_specs: async ({ prefix, mode }) => {
-      const factory = await findFactory(prefix);
-      const { created, existing } = await scaffoldProjectSpecs(factory, mode);
-      const doctor = await computeDoctorReport(factory);
-      return { created, existing, doctor };
+    factory_init_specs: async ({ prefix }, ctx) => {
+      return pageAction(ctx, "Only the Factory page can scaffold specs this way.", async () => {
+        const factory = await findFactory(prefix);
+        const eff = await effectiveSettings(factory);
+        const mode = eff.scalars.projectMode === "auto" ? undefined : eff.scalars.projectMode;
+        const { created, existing } = await scaffoldProjectSpecs(factory, mode);
+        const doctor = await computeDoctorReport(factory);
+        return { created, existing, doctor };
+      }, () => null);
     },
     factory_reconcile: async ({ prefix, notifyLead }) => {
       const factory = await findFactory(prefix);
       return reconcileFactory(factory, notifyLead === true);
     },
-    lead_start: async ({ prefix, goal, projectMode, initSpecs }, ctx) => ({
-      threadId: await startLead(await findFactory(prefix), goal, {
-        projectMode,
-        initSpecs,
-        caller: ctx.experimental_caller?.kind === "client" ? { kind: "page" } : { kind: "cli-person" },
-      }),
-    }),
+    lead_start: async ({ prefix, goal, projectMode, revision, initSpecs }, ctx) => {
+      const factory = await findFactory(prefix);
+      if (projectMode !== undefined) {
+        const snap = await settingsService.read({ kind: "project", prefix: factory.prefix });
+        if (revision === undefined || snap.revision !== revision) {
+          throw new PluginCliError("Settings changed while starting the Lead; reload and try again.", { code: "settings_conflict" });
+        }
+      }
+      return {
+        threadId: await startLead(factory, goal, {
+          projectMode,
+          initSpecs,
+          caller: ctx.experimental_caller?.kind === "client" ? { kind: "page" } : { kind: "cli-person" },
+        }),
+      };
+    },
+    settings_read: async ({ scope, includeCatalog }) => {
+      const normalizedScope: SettingsScope = scope.kind === "project"
+        ? { kind: "project", prefix: (await findFactory(scope.prefix)).prefix }
+        : { kind: "defaults" };
+      const snap = await settingsService.read(normalizedScope);
+      return buildSettingsSnapshotDto(snap, { includeCatalog });
+    },
+    settings_preset_preview: async ({ scope, preset }) => {
+      const normalizedScope: SettingsScopeInput = scope.kind === "project"
+        ? { kind: "project", prefix: (await findFactory(scope.prefix)).prefix }
+        : { kind: "defaults" };
+      return buildSettingsPresetPreviewDto(normalizedScope, preset);
+    },
+    settings_preview: async ({ scope, revision, change }) => {
+      const normalizedScope: SettingsScope = scope.kind === "project"
+        ? { kind: "project", prefix: (await findFactory(scope.prefix)).prefix }
+        : { kind: "defaults" };
+      const current = await settingsService.read(normalizedScope);
+      const snap = { ...current, revision };
+      const outcome = await settingsService.preview(snap, change as SettingsChange, { kind: "page" });
+      return toSettingsOutcomeDto(outcome);
+    },
+    settings_apply: async ({ scope, revision, change, confirm }, ctx) => {
+      return pageAction(ctx, "Only the Factory page can change factory settings this way.", async () => {
+        const normalizedScope: SettingsScope = scope.kind === "project"
+          ? { kind: "project", prefix: (await findFactory(scope.prefix)).prefix }
+          : { kind: "defaults" };
+        const current = await settingsService.read(normalizedScope);
+        const snap = { ...current, revision };
+        const outcome = await settingsService.apply(snap, change as SettingsChange, { kind: "page" }, confirm);
+        if (outcome.kind === "ok") {
+          const prefixes = normalizedScope.kind === "project" ? [normalizedScope.prefix] : outcome.impact.affectedProjects;
+          if (change.kind !== "preset" && (change.key === "visualProofEnabled" || change.key === "outcomesEnabled")) {
+            for (const p of prefixes) {
+              if (change.key === "visualProofEnabled") await withdrawCardForProof(p);
+              if (change.key === "outcomesEnabled") outcomeChecks.delete(p);
+            }
+          }
+          if (change.kind !== "preset" && change.key === "mergePolicy" && (change.kind === "reset" || change.value === "person")) {
+            for (const p of prefixes) {
+              await mutateFactory(p, (current) => {
+                current.mergeLarge = false;
+                for (const candidate of current.prs) {
+                  if (candidate.state === "open") candidate.leadMergeNotice = null;
+                }
+              });
+            }
+          }
+        }
+        return toSettingsOutcomeDto(outcome);
+      }, (result) => {
+        if (result.kind !== "ok") return null;
+        const scopeLabel = scope.kind === "defaults" ? "Defaults" : scope.prefix;
+        if (change.kind === "preset") {
+          const affected = change.seats.map((seat) => roleName(seat.key)).join(", ");
+          return {
+            title: "Factory agents changed",
+            body: `The ${ROSTER_PRESET_LABELS[change.preset]} preset was applied to ${affected} on ${scopeLabel}, from the Factory settings page.`,
+            threadId: null,
+          };
+        }
+        if (isAgentKey(change.key)) {
+          const role = change.key;
+          if (change.kind === "reset") {
+            return {
+              title: "Factory agents changed",
+              body: `${roleName(role)} on ${scopeLabel} was reset to the default on the Factory settings page.`,
+              threadId: null,
+            };
+          }
+          const updatedRow = result.snapshot.rows.find((row) => row.key === role);
+          const updatedRole = updatedRow?.effective as
+            | { providerId: string; model: string | null; reasoningLevel: string | null; shadowCustomModel?: string | null }
+            | undefined;
+          const quotaPolicy = String(result.snapshot.rows.find((row) => row.key === "quotaPolicy")?.effective ?? "off");
+          const effectiveChain: ChainEntry[] | undefined = updatedRow?.effectiveChain
+            ? updatedRow.effectiveChain.map((e) => (
+              typeof e === "string"
+                ? { provider: e }
+                : {
+                  provider: e.provider,
+                  ...(e.model !== undefined ? { model: e.model } : {}),
+                  ...(e.reasoningLevel !== undefined ? { reasoningLevel: e.reasoningLevel as ReasoningLevel } : {}),
+                  ...(e.quotaSource !== undefined ? { quotaSource: e.quotaSource } : {}),
+                }
+            ))
+            : undefined;
+          const desc = updatedRole
+            ? describeFirstEntryExecution(
+              role,
+              {
+                exec: {
+                  providerId: updatedRole.providerId,
+                  model: updatedRole.model,
+                  reasoningLevel: updatedRole.reasoningLevel as ReasoningLevel | null,
+                },
+                shadowCustomModel: role === "shadow" ? (updatedRole.shadowCustomModel ?? null) : null,
+                ...(effectiveChain !== undefined ? { effectiveChain } : {}),
+              },
+              quotaPolicy,
+            )
+            : "updated";
+          return {
+            title: "Factory agents changed",
+            body: `${roleName(role)} on ${scopeLabel} now runs on ${desc}, set on the Factory settings page.`,
+            threadId: null,
+          };
+        }
+        if (change.key === "agentPermissions") {
+          const updatedPerm = result.snapshot.rows.find((row) => row.key === "agentPermissions")?.effective;
+          return {
+            title: "Agent permissions changed",
+            body: change.kind === "reset"
+              ? `Reset to default (${String(updatedPerm)}) on ${scopeLabel} from the Factory settings page.`
+              : `Set to ${String(updatedPerm)} on ${scopeLabel} from the Factory settings page.`,
+            threadId: null,
+          };
+        }
+        return null;
+      });
+    },
+    settings_now: async ({ prefix, hostId }) => buildSettingsNowDto(prefix, hostId),
     task_create: async ({ prefix, title }) => {
       const factory = await findFactory(prefix);
       const task = unwrap(
@@ -12938,20 +14459,26 @@ ${findings}`;
     },
     agent_set: async (input, ctx) => {
       // Only the settings page may change which model an agent runs on; other plugins may not.
-      const challenge = await pageAction(ctx, "Only the plugin settings page can change agents.", async () => {
+      const saved = await pageAction(ctx, "Only the plugin settings page can change agents.", async () => {
         const change: SettingsChange = input.kind === "exec"
           ? { kind: "set", key: input.key, value: input.exec }
-          : { kind: "set", key: "shadow", value: { ...(await readAgents()).roles.shadow, shadowCustomModel: input.model } };
-        return (await runSettingChange({ kind: "defaults" }, change, { kind: "page" }, input.confirm)).challenge;
-      }, (pending) => pending !== undefined ? null : {
+          : { kind: "set", key: "shadow", value: { shadowCustomModel: input.model } };
+        const outcome = await runSettingChange({ kind: "defaults" }, change, { kind: "page" }, input.confirm);
+        if (outcome.challenge) return { challenge: outcome.challenge, desc: null as string | null };
+        const role = input.kind === "exec" ? input.key : "shadow";
+        const desc = await settingsService.effectiveDefaults()
+          .then((defaults) => describeFirstEntryExecution(role, defaults.roles[role], defaults.scalars.quotaPolicy))
+          .catch(() => null);
+        return { challenge: undefined, desc };
+      }, ({ challenge: pending, desc }) => pending !== undefined ? null : {
         title: "Factory agents changed",
         body: input.kind === "exec"
-          ? `${roleName(input.key)} now runs on ${showExec(input.exec)}, set on the settings page.`
+          ? `${roleName(input.key)} now runs on ${desc ?? showExec(input.exec)}, set on the settings page.`
           : `The shadow reviewer's custom model is now ${input.model ?? "none"}, set on the settings page.`,
         threadId: null,
       });
       const view = await agentsView();
-      return challenge ? { ...view, confirmRequired: challenge } : view;
+      return saved.challenge ? { ...view, confirmRequired: saved.challenge } : view;
     },
   });
 
@@ -13206,7 +14733,8 @@ ${findings}`;
               ? { ...exec, shadowCustomModel: custom.trim() === "none" || custom.trim() === "" ? null : custom.trim() }
               : exec;
             await applySettingChange({ kind: "defaults" }, { kind: "set", key, value }, callerForCli(ctx), input.options.confirm);
-            return { exitCode: 0, stdout: `${AGENT_LABELS[key]} now runs on ${await agentLabel(key)}, reasoning ${exec.reasoningLevel ?? "default"}.` };
+            const defaults = await settingsService.effectiveDefaults();
+            return { exitCode: 0, stdout: `${AGENT_LABELS[key]} now runs on ${describeFirstEntryExecution(key, defaults.roles[key], defaults.scalars.quotaPolicy)}.` };
           },
         }),
         archive: cliCommand({

@@ -290,6 +290,10 @@ Settings → Plugins → Factory, or `bb plugin config desvio-factory`:
     `--seats review1,plan`. Applying is refused from an agent thread, and when
     the roster or the providers changed since the preview. If it creates or widens
     a Builder/Reviewer 1 provider overlap, pass the returned `--confirm <token>` to apply.
+  - **From the Factory page:** open **Settings** on any board (or `factory/settings` for
+    Defaults) to edit providers, fallbacks, quota rules, machines, reviews, planning,
+    upkeep, trial settings, and view shared key status in one place. bb's plugin
+    settings still edit these same defaults temporarily until PR 4 retires them.
 - **Agent permissions**: `auto` (default) asks you before commands outside the
   sandbox. `full` removes all approvals.
 - **Review factory pull requests automatically**, and the changed-line threshold
@@ -593,10 +597,10 @@ so in the plugin log:
 - answering a plan's question or an escalated finding;
 - changing a task's track;
 - dismissing a shadow block;
-- changing the agent roster or applying a preset;
+- changing the agent roster, applying a preset, or changing/resetting agent permissions on the Factory settings page;
 - deleting a factory, including a delete that stops partway.
 
-Changing a factory's settings on the page only tightens its guards, so it doesn't notify.
+Other settings on the Factory page can only tighten guards (or change non-guard options), so they don't notify.
 Merges, answers, decisions, track changes and dismissals made there are recorded as "from
 the Factory page", not as yours, and that's how the Planner hears about them. Every agent
 is told never to use `bb plugin rpc` on the factory. That stops one following an
@@ -915,9 +919,13 @@ open PR whose branch matches that task's builder. Add `--track-only` to save and
 validate the link without starting a reviewer or writing to GitHub. The watcher
 resumes missing reviewers when automatic reviews are enabled.
 
-For local recovery without automatic GitHub actions, run
-`bb factory reviews pause APP`. Assignments and verdict recording stay available;
-`bb factory reviews resume APP` resumes automatic reviewers, scans and ready gates.
+For local recovery without automatic GitHub actions, the person (outside an
+agent thread) can run `bb factory reviews pause APP`; `bb factory reviews resume APP`
+resumes automatic reviewers, scans and ready gates. Both commands are person-only
+and refused from agent threads (including the Lead). Changing `projectMode` with
+`--mode` on `bb factory start` or `bb factory init-specs` is likewise person-only
+and refused from agent threads. Assignments and verdict recording stay available
+while paused.
 
 ## Develop
 

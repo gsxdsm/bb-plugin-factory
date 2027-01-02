@@ -14880,11 +14880,11 @@ test('SF-13 PR 1: legacy adoption keeps omitted false checks, equal values inher
 
 test('SF-13 PR 1: per-project prReviews override runs only that project inside pr-watch when global default is off', async t => {
   const watched = [];
-  const { bb, harness } = await fixture(t, false, {}, {
+  const { bb, harness, logs } = await fixture(t, false, {}, {
     settings: { prReviews: false },
     hostRpc: async ({ method }) => {
       watched.push(method);
-      return { prs: [] };
+      return { code: 0, stdout: '[]', stderr: '' };
     },
   });
   // Enable prReviews strictly for TEST via sparse project override while global default remains false.
@@ -14898,6 +14898,7 @@ test('SF-13 PR 1: per-project prReviews override runs only that project inside p
   service.controller.abort();
   await service.done;
   assert.ok(watched.length > 0, 'pr-watch must run for a project overriding prReviews to true');
+  assert.equal(logs.some(line => /watch|pr-watch|validation|failed/i.test(line)), false, `unexpected watcher failure logs: ${logs.join('\n')}`);
 });
 
 test('SF-13 PR 1: native settings.onChange wakes listeners and refreshes synchronous instructions cache', async t => {
@@ -17921,6 +17922,288 @@ test('SF-4 PR 1 review: reopened Linux PR stays held and refuses merge even afte
   assert.match(mergeRes.stderr, /needs a Mac and isn't confirmed to be built on one/);
 });
 
+// ---------- SF-13 PR 2: Factory settings RPCs, per-project warnings, settings_now, and carried-over fixes ----------
+
+test('SF-13 PR 2: settings_read redacts secrets and computes per-project overlap and unknown warnings', async t => {
+  const SECRET_API = 'rafter-secret-sentinel-abc123';
+  const SECRET_GH = 'ghp-secret-sentinel-xyz789';
+  const { bb, harness } = await fixture(t, false, {}, {
+    settings: {
+      quotaPolicy: 'balanced',
+      providerChains: JSON.stringify({ build: ['codex'], review1: ['claude-code'] }),
+      rafterApiKey: SECRET_API,
+      rafterGithubToken: SECRET_GH,
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Workshop', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', accountEmail: 'hidden@example.com', planLabel: 'pro', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', accountEmail: 'hidden@example.com', planLabel: 'max', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+      },
+    },
+  });
+  // Give TEST a project-level override that overlaps Builder/Reviewer 1 and names an unknown machine.
+  const store = createFactoryStorage(bb.storage, v => v);
+  const f = await store.read('TEST');
+  f.settingsOverrides = {
+    initialized: true,
+    values: { machinePool: ['ghost-host'] },
+    roles: { review1: { providerId: 'codex', model: null, reasoningLevel: null, entries: ['codex'] } },
+  };
+  await store.write(f);
+
+  const defSnap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const projSnap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+
+  assert.equal(defSnap.overlap.overlaps, false);
+  assert.equal(projSnap.overlap.overlaps, true);
+  assert.ok(projSnap.warnings.some(w => /overlap/i.test(w)));
+  assert.ok(projSnap.warnings.some(w => /Unknown machine "ghost-host"/.test(w)));
+
+  const serialized = JSON.stringify({ defSnap, projSnap });
+  assert.equal(serialized.includes(SECRET_API), false);
+  assert.equal(serialized.includes(SECRET_GH), false);
+  assert.equal(serialized.includes('hidden@example.com'), false);
+  const apiRow = defSnap.rows.find(r => r.key === 'rafterApiKey');
+  assert.deepEqual(apiRow.effective, { set: true });
+});
+
+test('SF-13 PR 2: settings_apply enforces pageAction, authority checks, and overlap confirmation', async t => {
+  const { harness } = await fixture(t, false, { evidenceContract: true }, {
+    settings: { quotaPolicy: 'balanced' },
+  });
+  const snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+
+  // Non-page caller rejected.
+  await assert.rejects(
+    harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'project', prefix: 'TEST' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'evidenceContract', value: false },
+    }, { experimental_caller: { kind: 'plugin', pluginId: 'other' } }),
+    /Only the Factory page/,
+  );
+
+  // Loosening guard from page refused with terminal_only error.
+  const denied = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: snap.revision,
+    change: { kind: 'set', key: 'evidenceContract', value: false },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(denied.kind, 'invalid');
+  assert.equal(denied.errors[0].code, 'terminal_only');
+
+  // Loosening permissions from page refused.
+  const permDenied = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: snap.revision,
+    change: { kind: 'set', key: 'agentPermissions', value: 'full' },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(permDenied.kind, 'invalid');
+  assert.equal(permDenied.errors[0].code, 'terminal_only');
+});
+
+test('SF-13 PR 2: settings_now is side-effect free and redacts account identifiers', async t => {
+  const SECRET_EMAIL = 'private-user@example.com';
+  const SECRET_PLAN = 'enterprise-ultra-secret';
+  const { harness, spawns, logs } = await fixture(t, false, {}, {
+    settings: {
+      quotaPolicy: 'balanced',
+      providerChains: JSON.stringify({ build: ['codex', 'claude-code'], review1: ['claude-code'] }),
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Workshop', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', accountEmail: SECRET_EMAIL, planLabel: SECRET_PLAN, canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', accountEmail: SECRET_EMAIL, planLabel: SECRET_PLAN, canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+        usageLimits: async () => ({
+          codex: { status: 'ok', accountEmail: SECRET_EMAIL, planLabel: SECRET_PLAN, windows: [{ label: 'Weekly', usedPercent: 95, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+          'claude-code': { status: 'ok', accountEmail: SECRET_EMAIL, planLabel: SECRET_PLAN, windows: [] },
+        }),
+      },
+    },
+  });
+
+  const logsBefore = logs.length;
+  const now = await harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  assert.equal(spawns.length, 0, 'settings_now must never spawn threads');
+  assert.equal(logs.length, logsBefore, 'settings_now must not emit start logs');
+  const text = JSON.stringify(now);
+  assert.equal(text.includes(SECRET_EMAIL), false);
+  assert.equal(text.includes(SECRET_PLAN), false);
+  const buildRole = now.roles.find(r => r.role === 'build');
+  assert.equal(buildRole.outcome, 'start');
+  assert.equal(buildRole.providerId, 'claude-code', 'Codex at 5% left should fall back to Claude Code');
+  const claude = now.providers.find(p => p.providerId === 'claude-code');
+  assert.equal(claude.status, 'unknown');
+});
+
+test('SF-13 PR 2: factory_create and lead_start reject stale revision on explicit projectMode, and factory_init_specs enforces pageAction', async t => {
+  const { harness } = await fixture(t, false, {});
+  await assert.rejects(
+    harness.behavior.callRpc('factory_create', {
+      bbProjectId: 'proj_test',
+      prefix: 'NEWF',
+      name: 'New Factory',
+      projectMode: 'brownfield',
+      revision: 'stale-rev',
+    }),
+    /Settings changed/,
+  );
+  await assert.rejects(
+    harness.behavior.callRpc('lead_start', {
+      prefix: 'TEST',
+      goal: 'hi',
+      projectMode: 'brownfield',
+      revision: 'stale-rev',
+    }, { experimental_caller: { kind: 'client' } }),
+    /Settings changed/,
+  );
+  await assert.rejects(
+    harness.behavior.callRpc('factory_init_specs', { prefix: 'TEST' }, { experimental_caller: { kind: 'plugin', pluginId: 'other' } }),
+    /Only the Factory page/,
+  );
+});
+
+test('SF-13 PR 2: agent_set shadowCustomModel does not revert a concurrent shadow provider change', async t => {
+  const { harness } = await fixture(t, false, {}, {
+    providers: {
+      list: async () => [
+        { id: 'acp-cursor', available: true },
+        { id: 'codex', available: true },
+      ],
+      models: async () => ({ modelLoadError: null, models: [] }),
+    },
+  });
+  await harness.behavior.callRpc('agent_set', {
+    kind: 'exec',
+    key: 'shadow',
+    exec: { providerId: 'codex', model: null, reasoningLevel: null },
+  }, { experimental_caller: { kind: 'client' } });
+  const view = await harness.behavior.callRpc('agent_set', {
+    kind: 'shadowCustomModel',
+    model: 'my-custom-model',
+  }, { experimental_caller: { kind: 'client' } });
+  const shadow = view.agents.find(a => a.key === 'shadow');
+  assert.equal(shadow.exec.providerId, 'codex');
+  assert.equal(view.shadowCustomModel, 'my-custom-model');
+});
+
+test('SF-13 PR 2: platform refusal does not list an unknown machine twice', async t => {
+  const { harness } = await fixture(t, false, {
+    taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    tracks: { 'TEST-1': 'direct' },
+  }, {
+    settings: { quotaPolicy: 'off', machinePool: 'ghost-mac' },
+    projects: { get: async () => ({ gitRemoteUrl: null, sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Linux Box', status: 'connected', lifecycle: { phase: 'active' } }] },
+    },
+  });
+  const res = await harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.notEqual(res.exitCode, 0);
+  const matches = res.stderr.match(/ghost-mac/g) ?? [];
+  assert.equal(matches.length, 1, `expected ghost-mac once in refusal, got: ${res.stderr}`);
+});
+
+test('SF-13 PR 2 R1: settings_read exposes built-in effectiveChain, explicitList clears saved model, and role/preset/permission changes notify', async t => {
+  const notices = [];
+  const { harness } = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'balanced', providerChains: '{}' },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+      return undefined;
+    },
+    providers: {
+      list: async () => [
+        { id: 'claude-code', available: true },
+        { id: 'codex', available: true },
+        { id: 'acp-cursor', available: true },
+      ],
+      models: async () => ({
+        modelLoadError: null,
+        models: [{ id: 'opus', model: 'opus', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+      }),
+    },
+  });
+
+  const snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const buildRow = snap.rows.find(r => r.key === 'build');
+  assert.equal(buildRow.chainSource, 'builtin');
+  assert.deepEqual(buildRow.effectiveChain, ['codex', 'claude-code', 'acp-cursor']);
+
+  // Set Designer to claude-code/opus, then clear model using explicitList: true.
+  const setRes = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: snap.revision,
+    change: {
+      kind: 'set',
+      key: 'design',
+      value: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', entries: [{ provider: 'claude-code', model: 'opus', reasoningLevel: 'high' }], explicitList: true },
+    },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(setRes.kind, 'ok');
+  assert.equal(setRes.snapshot.rows.find(r => r.key === 'design').effective.model, 'opus');
+  assert.ok(notices.some(n => /Factory agents changed/i.test(n.title) && /Designer/.test(n.body) && /Defaults/.test(n.body)), `expected role set notice, got ${JSON.stringify(notices)}`);
+
+  const clearRes = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: setRes.snapshot.revision,
+    change: {
+      kind: 'set',
+      key: 'design',
+      value: { providerId: 'claude-code', model: null, reasoningLevel: null, entries: ['claude-code'], explicitList: true },
+    },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(clearRes.kind, 'ok');
+  assert.equal(clearRes.snapshot.rows.find(r => r.key === 'design').effective.model, null, 'explicitList must clear saved model');
+
+  // Role reset and agentPermissions reset notify too.
+  const projSnap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  const projRole = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: projSnap.revision,
+    change: { kind: 'set', key: 'security', value: { providerId: 'claude-code', model: null, reasoningLevel: null, entries: ['claude-code'], explicitList: true } },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(projRole.kind, 'ok');
+  const projReset = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: projRole.snapshot.revision,
+    change: { kind: 'reset', key: 'security' },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(projReset.kind, 'ok');
+  assert.ok(notices.some(n => /Security/.test(n.body) && /TEST/.test(n.body) && /reset/i.test(n.body)), `expected role reset notice, got ${JSON.stringify(notices)}`);
+
+  // Missing revision on explicit projectMode must be refused.
+  await assert.rejects(
+    harness.behavior.callRpc('factory_create', {
+      bbProjectId: 'proj_test',
+      prefix: 'NOREV',
+      name: 'No Rev',
+      projectMode: 'brownfield',
+    }),
+    /Settings changed/,
+  );
+  await assert.rejects(
+    harness.behavior.callRpc('lead_start', {
+      prefix: 'TEST',
+      goal: 'hi',
+      projectMode: 'brownfield',
+    }, { experimental_caller: { kind: 'client' } }),
+    /Settings changed/,
+  );
+});
+
 // ----- SF-4 PR 2: Load balancing -----
 
 function poolFixture(options = {}) {
@@ -18645,8 +18928,13 @@ for (const policy of QUOTA_POLICIES) {
         usage: hostId => hostId === unreadable ? { codex: { status: 'error' } } : readableQuota,
       });
       const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
-      await assignBuild(harness);
       const expected = PREFERS_READABLE_QUOTA.has(policy) && unreadable === 'b' ? 'a' : 'b';
+      const now = await harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+      const nowBuild = now.roles.find(r => r.role === 'build');
+      assert.equal(nowBuild.outcome, 'start', `preview ${policy} unreadable=${unreadable}`);
+      assert.equal(nowBuild.hostId, expected, `preview host must match real start (${policy}, unreadable=${unreadable})`);
+      assert.equal(spawns.length, 0, 'settings_now must not spawn');
+      await assignBuild(harness);
       assert.equal(spawns[0].environment.hostId, expected);
     });
   }
@@ -18657,6 +18945,8 @@ for (const policy of QUOTA_POLICIES) {
       limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
     });
     const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
+    const now = await harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(now.roles.find(r => r.role === 'build').outcome, 'cannot_start');
     await assert.rejects(assignBuild(harness), err =>
       /Host A: chosen provider is not ready/.test(err.message) && /Host B: chosen provider is not ready/.test(err.message));
     assert.equal(spawns.length, 0);
@@ -19935,6 +20225,2504 @@ test('SF-35 after #7: settings overrides, effectiveSettings, no escalation, and 
     required: null, shadowBlocks: false, shadowMode: 'off', byLead: true,
   });
   assert.match(staleApproval.hint, /approval on an older head/);
+});
+
+test('SF-13 PR 2 R1-2/R2-7: settings_now matches route() and auxiliaryExecution() without side effects', async t => {
+  // 1) Offline pool blocks only own-worktree roles (build/explore/design); non-pool roles still start on project host.
+  const poolFx = await fixture(t, false, {}, {
+    settings: {
+      quotaPolicy: 'balanced',
+      machinePool: 'h_off',
+      providerChains: JSON.stringify({
+        build: ['codex', 'claude-code'],
+        review1: ['codex', 'claude-code'],
+        qa: ['codex', 'claude-code'],
+        security: ['codex', 'claude-code'],
+      }),
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h_proj', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: {
+        list: async () => [
+          { id: 'h_off', name: 'Offline', status: 'disconnected', lifecycle: { phase: 'active' } },
+          { id: 'h_proj', name: 'Online', status: 'connected', lifecycle: { phase: 'active' } },
+        ],
+      },
+      system: {
+        providerStates: async ({ hostId }) => ({
+          providers: hostId === 'h_proj'
+            ? [
+                { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+                { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+                { providerId: 'acp-cursor', displayName: 'Cursor', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              ]
+            : [],
+        }),
+        usageLimits: async () => ({
+          codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+        }),
+      },
+    },
+  });
+  const poolLogsBefore = poolFx.logs.length;
+  const poolNow = await poolFx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  assert.equal(poolFx.spawns.length, 0);
+  assert.equal(poolFx.logs.length, poolLogsBefore);
+  for (const r of ['build', 'explore', 'design']) {
+    assert.equal(poolNow.roles.find(x => x.role === r)?.outcome, 'cannot_start', `${r} uses the offline pool`);
+  }
+  for (const r of ['lead', 'plan', 'qa', 'review1', 'review2', 'security', 'shadow', 'designreview', 'scenarios', 'comparison', 'risk']) {
+    const entry = poolNow.roles.find(x => x.role === r);
+    assert.ok(entry, `PREVIEW_ROLES must include ${r}`);
+    assert.notEqual(entry.outcome, 'cannot_start', `${r} must not be blocked by offline pool`);
+  }
+  const rev1 = poolNow.roles.find(x => x.role === 'review1');
+  assert.match(rev1.reason, /skips the provider that built it/i);
+  // designreview/scenarios fall back to Planner/QA when their direct seat is signed out.
+  const poolFb = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'balanced', providerChains: '{}' },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'claude-code', displayName: 'Claude Code', status: 'unauthenticated', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+        usageLimits: async () => ({ codex: { status: 'ok', windows: [] } }),
+      },
+    },
+  });
+  await poolFb.bb.storage.kv.set('agents', {
+    roles: {
+      plan: { providerId: 'codex', model: null, reasoningLevel: null },
+      designreview: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    },
+    shadowCustomModel: null,
+  });
+  const fbNow = await poolFb.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  assert.equal(fbNow.roles.find(x => x.role === 'designreview').outcome, 'direct');
+  assert.equal(fbNow.roles.find(x => x.role === 'designreview').providerId, 'codex');
+  assert.equal(fbNow.roles.find(x => x.role === 'scenarios').outcome, 'direct');
+  assert.equal(fbNow.roles.find(x => x.role === 'scenarios').providerId, 'codex');
+
+  // 2) quotaPolicy=off checks all pool machines, not just the first.
+  const offPool = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'off', machinePool: 'h1,h2', providerChains: JSON.stringify({ build: ['codex'] }) },
+    hostRpc: async ({ method }) => (method === 'machine_check' ? { platform: 'linux', problems: [] } : undefined),
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }, { hostId: 'h2', path: '/r' }] }) },
+    routingSdk: {
+      hosts: {
+        list: async () => [
+          { id: 'h1', name: 'First', status: 'connected', lifecycle: { phase: 'active' } },
+          { id: 'h2', name: 'Second', status: 'connected', lifecycle: { phase: 'active' } },
+        ],
+      },
+      system: {
+        providerStates: async ({ hostId }) => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: hostId === 'h1' ? 'unauthenticated' : 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+      },
+    },
+  });
+  await offPool.bb.storage.kv.set('agents', {
+    roles: { build: { providerId: 'codex', model: null, reasoningLevel: null } },
+    shadowCustomModel: null,
+  });
+  const offNow = await offPool.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  const offBuild = offNow.roles.find(x => x.role === 'build');
+  assert.equal(offBuild.outcome, 'start');
+  assert.equal(offBuild.hostId, 'h2', 'quotaPolicy=off pool preview must check second machine when first is signed out');
+
+  // 3) CREDENTIAL_EXCLUDED from usageLimits excludes provider in preview just like route().
+  const credFx = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'balanced', providerChains: JSON.stringify({ qa: ['codex', 'claude-code'] }) },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+        usageLimits: async () => ({
+          codex: { status: 'unauthenticated', windows: [] },
+          'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+        }),
+      },
+    },
+  });
+  const credNow = await credFx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  assert.equal(credNow.roles.find(x => x.role === 'qa').providerId, 'claude-code', 'usageLimits unauthenticated must exclude codex in preview');
+});
+
+test('SF-13 PR 2 + SF-42 item 2: when-green-all in settings_read and tightening default mergePolicy clears mergeLarge', async t => {
+  // 1) settings_read returns mergeChoice: 'when-green-all'; switching to person clears mergeLarge and open leadMergeNotice.
+  const fx = await sf35Fixture(t, {
+    initial: {
+      mergePolicy: 'when-green',
+      mergeLarge: true,
+      prs: [{
+        number: 77, url: 'https://github.com/o/r/pull/77', branch: 'feat', headSha: 'a'.repeat(40),
+        state: 'open', taskKey: 'TEST-1', authorThreadId: null, deep: true, openedAt: new Date().toISOString(),
+        isDraft: false, scans: [], readyRequested: false, reviews: [], leadMergeNotice: 'x',
+      }],
+    },
+  });
+  const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  assert.equal(snap.mergeChoice, 'when-green-all');
+
+  const toPerson = await fx.harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: snap.revision,
+    change: { kind: 'set', key: 'mergePolicy', value: 'person' },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(toPerson.kind, 'ok');
+  assert.equal(toPerson.snapshot.mergeChoice, 'person');
+  const saved = await fx.readFactory();
+  assert.equal(saved.mergePolicy, 'person');
+  assert.equal(saved.mergeLarge, false);
+  assert.equal(saved.prs[0].leadMergeNotice, null);
+
+  // 2) SF-42 item 2: tightening default mergePolicy to person clears mergeLarge on inheriting factories
+  //    (including stale person+mergeLarge records), while leaving overriding factories intact.
+  const { createSettingsService, FACTORY_DEFAULTS_KV } = await import('./settings-service.ts');
+  const kv = new Map([[FACTORY_DEFAULTS_KV, { mergePolicy: 'when-green' }]]);
+  const factories = new Map([
+    ['INH', { prefix: 'INH', archivedAt: null, mergePolicy: 'when-green', mergeLarge: true, evidenceContract: true, tracksEnabled: true, designReviewEnabled: true, designFixChecksEnabled: false, holdoutsEnabled: true, riskSummaryEnabled: true, outcomesEnabled: true, visualProofEnabled: true, taskCleanupEnabled: true, projectMode: 'auto', settingsOverrides: { initialized: true } }],
+    ['STALE', { prefix: 'STALE', archivedAt: null, mergePolicy: 'person', mergeLarge: true, evidenceContract: true, tracksEnabled: true, designReviewEnabled: true, designFixChecksEnabled: false, holdoutsEnabled: true, riskSummaryEnabled: true, outcomesEnabled: true, visualProofEnabled: true, taskCleanupEnabled: true, projectMode: 'auto', settingsOverrides: { initialized: true } }],
+    ['OVR', { prefix: 'OVR', archivedAt: null, mergePolicy: 'when-green', mergeLarge: true, evidenceContract: true, tracksEnabled: true, designReviewEnabled: true, designFixChecksEnabled: false, holdoutsEnabled: true, riskSummaryEnabled: true, outcomesEnabled: true, visualProofEnabled: true, taskCleanupEnabled: true, projectMode: 'auto', settingsOverrides: { initialized: true, values: { mergePolicy: 'when-green' } } }],
+  ]);
+  const native = {
+    quotaPolicy: 'off', providerChains: '{}', machinePool: '', agentPermissions: 'auto',
+    prReviews: true, deepReviewLines: 500, rafterScans: false, mergeCards: true,
+    superviseAgents: true, nightlyChecks: true, leadCompactAtTokens: 0,
+    shadowMode: 'off', shadowBlocks: false, shadowPrs: 0,
+    migrationHold: '', migrationReview: '', allowFactoryStage: false,
+    rafterApiKey: '', rafterGithubToken: '',
+  };
+  const { AGENT_KEYS } = await import('./roster.ts');
+  const fullRoles = Object.fromEntries(AGENT_KEYS.map(k => [k, { providerId: 'codex', model: null, reasoningLevel: null }]));
+  const svc = createSettingsService({
+    pluginId: 'desvio-factory',
+    readNativeRaw: async () => native,
+    writeNative: async (p) => Object.assign(native, p),
+    readRoster: async () => ({ roles: fullRoles, presets: {} }),
+    writeRoster: async (r) => r,
+    readKv: async (k) => kv.get(k),
+    writeKv: async (k, v) => { kv.set(k, v); },
+    deleteKv: async (k) => { kv.delete(k); },
+    listFactories: async () => [...factories.values()].map(f => ({ ...f })),
+    findFactory: async (p) => ({ ...factories.get(p) }),
+    mutateFactory: async (p, fn) => {
+      const cur = { ...factories.get(p) };
+      fn(cur);
+      factories.set(p, cur);
+      return cur;
+    },
+    onFactoriesChanged: () => {},
+  });
+
+  await svc.initializeExistingFactories();
+  const dSnap1 = await svc.read({ kind: 'defaults' });
+  const tighten = await svc.apply(dSnap1, { kind: 'set', key: 'mergePolicy', value: 'person' }, { kind: 'page' });
+  assert.equal(tighten.kind, 'ok');
+  assert.equal(factories.get('INH').mergePolicy, 'person');
+  assert.equal(factories.get('INH').mergeLarge, false, 'inheriting factory must clear mergeLarge when default tightens to person');
+  assert.equal(factories.get('STALE').mergeLarge, false, 'stale person+mergeLarge factory must clear mergeLarge when default tightens to person');
+  assert.equal(factories.get('OVR').mergePolicy, 'when-green');
+  assert.equal(factories.get('OVR').mergeLarge, true, 'overriding factory must keep mergeLarge');
+
+  // Re-opening default to when-green must NOT turn INH or STALE into when-green-all.
+  const reopen = await svc.apply(tighten.snapshot, { kind: 'set', key: 'mergePolicy', value: 'when-green' }, { kind: 'cli-person' });
+  assert.equal(reopen.kind, 'ok');
+  assert.equal(mergeChoice(factories.get('INH')), 'when-green');
+  assert.equal(mergeChoice(factories.get('STALE')), 'when-green');
+  assert.equal(mergeChoice(factories.get('OVR')), 'when-green-all');
+});
+
+test('SF-13 PR 2 round 2: settings_now honors machine load/paused machines and never prints null machine', async t => {
+  // 1) Factory with platform: null must never print "requires a null machine at start".
+  const nullPlat = poolFixture({
+    settings: { quotaPolicy: 'off', machinePool: 'a,b' },
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+  });
+  const npFx = await fixture(t, false, { agents: [], platform: null }, nullPlat.overrides);
+  const npNow = await npFx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  for (const r of npNow.roles) {
+    assert.doesNotMatch(r.reason, /null machine/i, `${r.role} printed null machine: ${r.reason}`);
+  }
+
+  // 2) Machine load and paused machines across off, balanced, and most_quota.
+  for (const policy of ['off', 'balanced', 'most_quota']) {
+    const pausedA = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: 'a,b' },
+      limits: [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 4 }],
+      usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    });
+    const pAFx = await fixture(t, false, { agents: [] }, pausedA.overrides);
+    const pANow = await pAFx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(pANow.roles.find(r => r.role === 'build').outcome, 'start', policy);
+    assert.equal(pANow.roles.find(r => r.role === 'build').hostId, 'b', `${policy}: paused a must pick b`);
+    await assignBuild(pAFx.harness);
+    assert.equal(pAFx.spawns[0].environment.hostId, 'b', `${policy}: real start must match preview`);
+
+    const bothPaused = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: 'a,b' },
+      limits: [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 0 }],
+      usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    });
+    const bpFx = await fixture(t, false, { agents: [] }, bothPaused.overrides);
+    const bpNow = await bpFx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const bpBuild = bpNow.roles.find(r => r.role === 'build');
+    assert.equal(bpBuild.outcome, 'cannot_start', `${policy}: both paused must say cannot_start`);
+    assert.match(bpBuild.reason, /paused: its thread limit is 0/i, policy);
+
+    const fullA = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: 'a,b' },
+      limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 4 }],
+      running: makeRunning({ a: 1, b: 0 }),
+      usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    });
+    const fAFx = await fixture(t, false, { agents: [] }, fullA.overrides);
+    const fANow = await fAFx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(fANow.roles.find(r => r.role === 'build').hostId, 'b', `${policy}: full a must pick b`);
+  }
+});
+
+test('SF-13 PR 2 round 2 (Security-1, R1-1, R1-5, mergePolicy reset): rejects over-long/non-text shadowCustomModel, reports displaced model, omits unimplemented CLI commands, clears mergeLarge on reset', async t => {
+  const { harness } = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'balanced', providerChains: '{}', shadowMode: 'next', shadowPrs: 3 },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'listProjects') return { projects: [] };
+      if (method === 'createProject') return { project: { id: 'tracker_other', prefix: input.prefix, name: input.name, color: 'blue', nextTaskNumber: 1, linkedBbProjectId: input.linkedBbProjectId ?? null, folderId: null, createdAt: '' } };
+      if (method === 'listLabels') return { labels: [{ id: 'blocked_other', name: 'blocked', color: 'red', projectId: input.projectId }] };
+      if (method === 'createLabel') return { label: { id: 'blocked_other', name: input.name, color: input.color, projectId: input.projectId } };
+      return undefined;
+    },
+    providers: {
+      list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+      models: async () => ({
+        modelLoadError: null,
+        models: [
+          { id: 'gpt-5-max', model: 'gpt-5-max', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+          { id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+        ],
+      }),
+    },
+  });
+  // Add a second project OTHER so we verify it stays readable.
+  await harness.behavior.callRpc('factory_create', { bbProjectId: 'proj_other', prefix: 'OTHER', name: 'Other' });
+
+  const overlong = 'x'.repeat(201);
+  for (const scope of [{ kind: 'project', prefix: 'TEST' }, { kind: 'defaults' }]) {
+    for (const badCustom of [overlong, { nested: true }]) {
+      const snap = await harness.behavior.callRpc('settings_read', { scope });
+      const res = await harness.behavior.callRpc('settings_apply', {
+        scope,
+        revision: snap.revision,
+        change: {
+          kind: 'set',
+          key: 'shadow',
+          value: { providerId: 'codex', model: null, reasoningLevel: null, entries: ['codex'], explicitList: true, shadowCustomModel: badCustom },
+        },
+      }, { experimental_caller: { kind: 'client' } });
+      assert.equal(res.kind, 'invalid', `${scope.kind} must reject bad shadowCustomModel`);
+      assert.equal(res.errors[0].code, 'invalid_value');
+    }
+  }
+  // TEST, OTHER, Defaults, and `bb factory list` must all remain readable.
+  assert.ok(await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } }));
+  assert.ok(await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'OTHER' } }));
+  assert.ok(await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } }));
+  const listed = await harness.behavior.runCli(['list']);
+  assert.equal(listed.exitCode, 0, listed.stderr);
+
+  // R1-1: explicitList clearing a pinned model reports it in displacedChoices.
+  const dSnap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const pinRes = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: dSnap.revision,
+    change: {
+      kind: 'set',
+      key: 'build',
+      value: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high', entries: [{ provider: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' }, 'claude-code'], explicitList: true },
+    },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(pinRes.kind, 'ok');
+  const clearRes = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: pinRes.snapshot.revision,
+    change: { kind: 'set', key: 'build', value: { providerId: 'codex', model: null, reasoningLevel: null, entries: ['codex', 'claude-code'], explicitList: true } },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(clearRes.kind, 'ok');
+  assert.ok(clearRes.impact.displacedChoices.some(c => c.includes('codex/gpt-5-max')), `expected displaced model, got ${JSON.stringify(clearRes.impact.displacedChoices)}`);
+
+  // R1-5: refused shadowPrs change must NOT return non-existent `bb factory settings set`.
+  const refSnap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const refused = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: refSnap.revision,
+    change: { kind: 'set', key: 'shadowPrs', value: 1 },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(refused.kind, 'invalid');
+  assert.equal(refused.errors[0].code, 'terminal_only');
+  assert.equal(refused.errors[0].command, undefined, 'must not return unimplemented command');
+  assert.doesNotMatch(refused.errors[0].message, /bb factory settings set/);
+
+  // Security design note 1: resetting a project's mergePolicy clears mergeLarge even when default is when-green.
+  const { createSettingsService, FACTORY_DEFAULTS_KV } = await import('./settings-service.ts');
+  const { AGENT_KEYS } = await import('./roster.ts');
+  const fullRoles = Object.fromEntries(AGENT_KEYS.map(k => [k, { providerId: 'codex', model: null, reasoningLevel: null }]));
+  const kv = new Map([[FACTORY_DEFAULTS_KV, { mergePolicy: 'when-green' }]]);
+  const fMap = new Map([
+    ['P', { prefix: 'P', archivedAt: null, mergePolicy: 'when-green', mergeLarge: true, evidenceContract: true, tracksEnabled: true, designReviewEnabled: true, designFixChecksEnabled: false, holdoutsEnabled: true, riskSummaryEnabled: true, outcomesEnabled: true, visualProofEnabled: true, taskCleanupEnabled: true, projectMode: 'auto', settingsOverrides: { initialized: true, values: { mergePolicy: 'when-green' } } }],
+  ]);
+  const native = {
+    quotaPolicy: 'off', providerChains: '{}', machinePool: '', agentPermissions: 'auto',
+    prReviews: true, deepReviewLines: 500, rafterScans: false, mergeCards: true,
+    superviseAgents: true, nightlyChecks: true, leadCompactAtTokens: 0,
+    shadowMode: 'off', shadowBlocks: false, shadowPrs: 0,
+    migrationHold: '', migrationReview: '', allowFactoryStage: false,
+    rafterApiKey: '', rafterGithubToken: '',
+  };
+  const svc = createSettingsService({
+    pluginId: 'desvio-factory',
+    readNativeRaw: async () => native,
+    writeNative: async (p) => Object.assign(native, p),
+    readRoster: async () => ({ roles: fullRoles, presets: {} }),
+    writeRoster: async (r) => r,
+    readKv: async (k) => kv.get(k),
+    writeKv: async (k, v) => { kv.set(k, v); },
+    deleteKv: async (k) => { kv.delete(k); },
+    listFactories: async () => [...fMap.values()].map(f => ({ ...f })),
+    findFactory: async (p) => ({ ...fMap.get(p) }),
+    mutateFactory: async (p, fn) => { const cur = { ...fMap.get(p) }; fn(cur); fMap.set(p, cur); return cur; },
+    onFactoriesChanged: () => {},
+  });
+  await svc.initializeExistingFactories();
+  const pSnap = await svc.read({ kind: 'project', prefix: 'P' });
+  const resetRes = await svc.apply(pSnap, { kind: 'reset', key: 'mergePolicy' }, { kind: 'page' });
+  assert.equal(resetRes.kind, 'ok');
+  assert.equal(fMap.get('P').mergeLarge, false, 'resetting mergePolicy override must clear mergeLarge');
+});
+
+test('SF-13 PR 2 round 3 & 4: real editor payload -> settings_apply -> settings_read -> task_assign parity across reported cases', async t => {
+  const { openRoleDraft, editRoleDraft, buildDraftApplyPayload, row: mkRow } = await import('./role-ownership.ts');
+  const modelsCatalog = {
+    codex: [
+      { id: 'default-x', model: 'default-x', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+      { id: 'gpt-5-max', model: 'gpt-5-max', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+      { id: 'gpt-5', model: 'gpt-5', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+    ],
+    'claude-code': [
+      { id: 'claude-default', model: 'claude-default', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+      { id: 'opus', model: 'opus', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+      { id: 'sonnet', model: 'sonnet', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+    ],
+    'acp-cursor': [
+      { id: 'cursor-default', model: 'cursor-default', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+    ],
+    'acp-antigravity': [
+      { id: 'gemini-4', model: 'gemini-4', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+    ],
+  };
+
+  async function runScenario({ role = 'build', quotaPolicy, seedRole, seedCustom = null, seedChains, ready = { codex: true, 'claude-code': true, 'acp-cursor': true, 'acp-antigravity': true }, edit, expectedBefore, expectedAfter, expectInvalid }) {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy, providerChains: seedChains === null ? '{}' : JSON.stringify({ [role]: seedChains }) },
+      hostRpc: async ({ method }) => {
+        if (method === 'inspect_repo') {
+          return {
+            exists: true,
+            isGitRepo: true,
+            commitCount: 1,
+            sourceDirs: [],
+            detectedMode: 'brownfield',
+            files: { agentsMd: null, constitution: null, specs: null, roadmap: null },
+            existingDocs: [],
+            xcodeDirs: [],
+          };
+        }
+        if (method === 'machine_check') return { platform: 'linux', problems: [] };
+        throw new Error(`unexpected hostRpc: ${method}`);
+      },
+      providers: {
+        list: async () => [
+          { id: 'codex', available: true },
+          { id: 'claude-code', available: true },
+          { id: 'acp-cursor', available: true },
+          { id: 'acp-antigravity', available: true },
+        ],
+        models: async ({ providerId }) => ({ modelLoadError: null, models: modelsCatalog[providerId] ?? [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: ['codex', 'claude-code', 'acp-cursor', 'acp-antigravity'].map(pid => ({
+              providerId: pid,
+              displayName: pid,
+              status: ready[pid] ? 'ready' : 'unauthenticated',
+              canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null,
+            })),
+          }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', windows: [] },
+            'claude-code': { status: 'ok', windows: [] },
+            'acp-cursor': { status: 'ok', windows: [] },
+            'acp-antigravity': { status: 'ok', windows: [] },
+          }),
+        },
+      },
+    });
+    await fx.bb.storage.kv.set('agents', { roles: { [role]: seedRole }, shadowCustomModel: seedCustom });
+    if (expectedBefore && role === 'build') {
+      await assignBuild(fx.harness);
+      const s0 = fx.spawns[0];
+      assert.deepEqual({ p: s0.providerId, m: s0.model ?? null, r: s0.reasoningLevel ?? null }, expectedBefore, 'before edit');
+    }
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const roleRow = snap.rows.find(r => r.key === role);
+    const eff = roleRow.effective;
+    const draft = openRoleDraft({
+      role: mkRow(eff.providerId, eff.model, eff.reasoningLevel, null, role === 'shadow' ? (eff.shadowCustomModel ?? null) : null),
+      entries: eff.entries ?? null,
+      builtin: roleRow.effectiveChain ?? [],
+      off: quotaPolicy === 'off',
+      agentRole: role,
+    });
+    const nextDraft = edit(draft);
+    const built = buildDraftApplyPayload(nextDraft, { role });
+    if (!built.ok) {
+      if (expectInvalid) {
+        assert.match(`Row ${built.index + 1}: ${built.error}`, expectInvalid);
+        return built;
+      }
+      assert.fail(`unexpected refusal: Row ${built.index + 1}: ${built.error}`);
+    }
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: role, value: built.payload },
+    }, { experimental_caller: { kind: 'client' } });
+    if (expectInvalid) {
+      assert.equal(applied.kind, 'invalid');
+      assert.match(applied.errors[0].message, expectInvalid);
+      const reread = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+      assert.deepEqual(reread.rows.find(r => r.key === role).effective.providerId, seedRole.providerId);
+      assert.deepEqual(reread.rows.find(r => r.key === role).effective.reasoningLevel, seedRole.reasoningLevel);
+      return applied;
+    }
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const afterStartIdx = fx.spawns.length;
+    const store = createFactoryStorage(fx.bb.storage, v => v);
+    const curFactory = await store.read('TEST');
+    await store.write({ ...curFactory, agents: [] });
+    if (expectedAfter && role === 'build') {
+      await assignBuild(fx.harness);
+      const s1 = fx.spawns[afterStartIdx];
+      assert.deepEqual({ p: s1.providerId, m: s1.model ?? null, r: s1.reasoningLevel ?? null }, expectedAfter, 'after edit');
+    }
+    return applied;
+  }
+
+  // Round 3 cases
+  await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
+    seedChains: ['codex', 'claude-code'],
+    edit: d => editRoleDraft(d, ['default', 0]),
+    expectedBefore: { p: 'codex', m: 'gpt-5-max', r: 'high' },
+    expectedAfter: { p: 'codex', m: 'default-x', r: 'medium' },
+  });
+  await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'codex', model: null, reasoningLevel: 'high' },
+    seedChains: null,
+    edit: d => editRoleDraft(d, ['remove', 2]),
+    expectedBefore: { p: 'codex', m: 'default-x', r: 'high' },
+    expectedAfter: { p: 'codex', m: 'default-x', r: 'high' },
+  });
+  await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    seedChains: null,
+    ready: { codex: false, 'claude-code': true, 'acp-cursor': true, 'acp-antigravity': true },
+    edit: d => editRoleDraft(d, ['remove', 2]),
+    expectedBefore: { p: 'claude-code', m: 'opus', r: 'high' },
+    expectedAfter: { p: 'claude-code', m: 'opus', r: 'high' },
+  });
+  await runScenario({
+    quotaPolicy: 'off',
+    seedRole: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
+    seedChains: [{ provider: 'codex', model: 'gpt-5' }, 'claude-code'],
+    edit: d => editRoleDraft(d, ['remove', 1]),
+    expectedBefore: { p: 'codex', m: 'gpt-5-max', r: 'high' },
+    expectedAfter: { p: 'codex', m: 'gpt-5-max', r: 'high' },
+  });
+  const detached = await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
+    seedChains: ['codex', 'claude-code'],
+    ready: { codex: true, 'claude-code': false, 'acp-cursor': true, 'acp-antigravity': true },
+    edit: d => editRoleDraft(d, ['move', 1, 0]),
+    expectedBefore: { p: 'codex', m: 'gpt-5-max', r: 'high' },
+    expectedAfter: { p: 'codex', m: 'gpt-5-max', r: 'high' },
+  });
+  assert.deepEqual(
+    detached.snapshot.rows.find(r => r.key === 'build').effective.entries,
+    ['claude-code', { provider: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' }],
+  );
+  await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'codex', model: null, reasoningLevel: 'high' },
+    seedChains: ['codex', 'claude-code'],
+    edit: d => editRoleDraft(d, ['move', 1, 0]),
+    expectInvalid: /Row 2: Pick a specific model for this row, or remove this row\./,
+  });
+
+  // Round 4 cases (R1-1, R1-2, R1-3, R1-4, R2 move-then-edit & swap-then-edit)
+  const r4SameProv = await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
+    seedChains: ['codex', { provider: 'codex', model: 'gpt-5' }],
+    edit: d => editRoleDraft(d, ['move', 1, 0]),
+    expectedBefore: { p: 'codex', m: 'gpt-5-max', r: 'high' },
+    expectedAfter: { p: 'codex', m: 'gpt-5', r: 'medium' },
+  });
+  assert.deepEqual(
+    r4SameProv.snapshot.rows.find(r => r.key === 'build').effective.entries,
+    [{ provider: 'codex', model: 'gpt-5' }, { provider: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' }],
+  );
+
+  // R1-2: off editing inactive row leaves active role opus untouched
+  await runScenario({
+    quotaPolicy: 'off',
+    seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    seedChains: ['codex', 'claude-code'],
+    edit: d => editRoleDraft(d, ['model', 1, 'sonnet']),
+    expectedBefore: { p: 'claude-code', m: 'opus', r: 'high' },
+    expectedAfter: { p: 'claude-code', m: 'opus', r: 'high' },
+  });
+
+  // R1-3: off without separate active row — move & remove row 1 change running provider
+  await runScenario({
+    quotaPolicy: 'off',
+    seedRole: { providerId: 'codex', model: null, reasoningLevel: null },
+    seedChains: ['codex', 'claude-code'],
+    edit: d => editRoleDraft(d, ['move', 1, 0]),
+    expectedBefore: { p: 'codex', m: 'default-x', r: 'medium' },
+    expectedAfter: { p: 'claude-code', m: 'claude-default', r: 'medium' },
+  });
+  await runScenario({
+    quotaPolicy: 'off',
+    seedRole: { providerId: 'codex', model: null, reasoningLevel: null },
+    seedChains: ['codex', 'claude-code'],
+    edit: d => editRoleDraft(d, ['remove', 0]),
+    expectedBefore: { p: 'codex', m: 'default-x', r: 'medium' },
+    expectedAfter: { p: 'claude-code', m: 'claude-default', r: 'medium' },
+  });
+
+  // R1-4: Shadow editing reasoning level keeps ordinary model opus and custom-sec-v1
+  const shRes = await runScenario({
+    role: 'shadow',
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    seedCustom: 'custom-sec-v1',
+    seedChains: ['claude-code', 'codex'],
+    edit: d => editRoleDraft(d, ['reasoningLevel', 0, 'low']),
+  });
+  const shEff = shRes.snapshot.rows.find(r => r.key === 'shadow').effective;
+  assert.equal(shEff.model, 'opus');
+  assert.equal(shEff.reasoningLevel, 'low');
+  assert.equal(shEff.shadowCustomModel, 'custom-sec-v1');
+
+  // R2: move codex up, then edit claude-code to sonnet / default
+  const r2MoveEdit = await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    seedChains: ['claude-code', 'codex'],
+    ready: { codex: false, 'claude-code': true, 'acp-cursor': true, 'acp-antigravity': true },
+    edit: d => editRoleDraft(editRoleDraft(d, ['move', 1, 0]), ['model', 1, 'sonnet']),
+    expectedBefore: { p: 'claude-code', m: 'opus', r: 'high' },
+    expectedAfter: { p: 'claude-code', m: 'sonnet', r: 'high' },
+  });
+  assert.equal(r2MoveEdit.snapshot.rows.find(r => r.key === 'build').effective.providerId, 'codex');
+
+  const r2MoveDefault = await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    seedChains: ['claude-code', 'codex'],
+    ready: { codex: false, 'claude-code': true, 'acp-cursor': true, 'acp-antigravity': true },
+    edit: d => editRoleDraft(editRoleDraft(d, ['move', 1, 0]), ['default', 1]),
+    expectedBefore: { p: 'claude-code', m: 'opus', r: 'high' },
+    expectedAfter: { p: 'claude-code', m: 'claude-default', r: 'medium' },
+  });
+  assert.equal(r2MoveDefault.snapshot.rows.find(r => r.key === 'build').effective.providerId, 'codex');
+
+  // R2: swap row 2 to antigravity gemini-4 keeps role claude-code opus high
+  const r2Swap = await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    seedChains: ['codex', 'claude-code'],
+    ready: { codex: false, 'claude-code': false, 'acp-cursor': false, 'acp-antigravity': true },
+    edit: d => editRoleDraft(editRoleDraft(d, ['provider', 1, 'acp-antigravity']), ['model', 1, 'gemini-4']),
+    expectedAfter: { p: 'acp-antigravity', m: 'gemini-4', r: 'medium' },
+  });
+  assert.equal(r2Swap.snapshot.rows.find(r => r.key === 'build').effective.providerId, 'claude-code');
+});
+
+test('SF-13 PR 2 round 5: model-only edit keeps entries null & preserves direct fallbacks, shadow custom clears on move, displacedChoices stays honest', async t => {
+  const { buildRoleDraftFromRow } = await import('./settings-page-helpers.ts');
+  const { editRoleDraft, buildDraftApplyPayload } = await import('./role-ownership.ts');
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  const mkFixture = async ({ quotaPolicy = 'balanced', providerChains = '', rolesPatch = {}, ready = { codex: true, 'claude-code': true, 'acp-cursor': true }, shadowCustomModel = null }) => {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy, providerChains, machinePool: '' },
+      providers: {
+        list: async () => ['codex', 'claude-code', 'acp-cursor'].map(id => ({ id, available: Boolean(ready[id]) })),
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: providerId === 'codex'
+            ? [
+              { id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+              { id: 'gpt-5-max', model: 'gpt-5-max', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+            ]
+            : [
+              { id: 'opus', model: 'opus', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+              { id: 'sonnet', model: 'sonnet', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+            ],
+          selectedOnlyModels: [],
+        }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: ['codex', 'claude-code', 'acp-cursor'].map(pid => ({
+              providerId: pid,
+              displayName: pid,
+              status: ready[pid] ? 'ready' : 'unauthenticated',
+              canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null,
+            })),
+          }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+            'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+            'acp-cursor': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+          }),
+        },
+      },
+    });
+    const baseAgents = {
+      lead: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      plan: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      explore: { providerId: 'claude-code', model: 'opus', reasoningLevel: null },
+      build: { providerId: 'codex', model: 'gpt-5', reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'claude-code', model: 'opus', reasoningLevel: null },
+      review1: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review2: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      security: { providerId: 'claude-code', model: 'opus', reasoningLevel: null },
+      designreview: { providerId: 'codex', model: 'gpt-5', reasoningLevel: null },
+      scenarios: { providerId: 'claude-code', model: 'opus', reasoningLevel: null },
+      comparison: { providerId: 'codex', model: 'gpt-5', reasoningLevel: null },
+      shadow: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    };
+    const merged = { ...baseAgents, ...rolesPatch };
+    await fx.bb.storage.kv.set('agents', { roles: merged, shadowCustomModel });
+    return { fx, merged };
+  };
+
+  // 1. Design reviewer, Scenario writer, and Comparison: model-only edit with no saved list keeps entries: null and preserves direct fallback
+  for (const [role, initialProv, fallbackProv, nextModel] of [
+    ['designreview', 'codex', 'claude-code', 'gpt-5-max'],
+    ['scenarios', 'claude-code', 'codex', 'sonnet'],
+    ['comparison', 'codex', null, 'gpt-5-max'],
+  ]) {
+    const ready = fallbackProv
+      ? { codex: initialProv !== 'codex', 'claude-code': initialProv !== 'claude-code', 'acp-cursor': true }
+      : { codex: true, 'claude-code': true, 'acp-cursor': true };
+    const { fx } = await mkFixture({ ready });
+    const beforeNow = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const beforeRole = beforeNow.roles.find(r => r.role === role);
+    assert.equal(beforeRole.outcome, 'direct', `${role} before edit should use direct seat`);
+    assert.equal(beforeRole.providerId, fallbackProv ?? initialProv, `${role} before edit provider`);
+
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const rowDto = snap.rows.find(r => r.key === role);
+    assert.equal(rowDto.effective.entries, null);
+    const edited = editRoleDraft(buildRoleDraftFromRow(role, rowDto, 'balanced'), ['model', 0, nextModel]);
+    const built = buildDraftApplyPayload(edited, { role });
+    assert.equal(built.ok, true);
+    assert.equal(built.payload.entries, null, `${role} model-only payload must keep entries: null`);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: role, value: built.payload },
+    }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const afterSnap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const afterRow = afterSnap.rows.find(r => r.key === role);
+    assert.equal(afterRow.effective.entries, null, `${role} saved entries must remain null`);
+    assert.equal(afterRow.effective.model, nextModel);
+    assert.equal(afterRow.routesViaChain, false, `${role} must stay on direct seat`);
+
+    const afterNow = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const afterRole = afterNow.roles.find(r => r.role === role);
+    assert.equal(afterRole.outcome, 'direct', `${role} after edit must still use direct seat`);
+    if (fallbackProv) assert.equal(afterRole.providerId, fallbackProv, `${role} after edit must still fall back to ${fallbackProv}`);
+  }
+
+  // 2. Explorer, Designer, Security: model-only edit keeps entries: null so a later roster provider change still takes effect
+  for (const role of ['explore', 'design', 'security']) {
+    const { fx, merged } = await mkFixture({});
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const rowDto = snap.rows.find(r => r.key === role);
+    const edited = editRoleDraft(buildRoleDraftFromRow(role, rowDto, 'balanced'), ['model', 0, 'sonnet']);
+    const built = buildDraftApplyPayload(edited, { role });
+    assert.equal(built.ok, true);
+    assert.equal(built.payload.entries, null, `${role} model-only payload must keep entries: null`);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: role, value: built.payload },
+    }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const afterSnap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    assert.equal(afterSnap.rows.find(r => r.key === role).effective.entries, null);
+    // Simulate `bb factory agents set <role> --provider codex`
+    await fx.bb.storage.kv.set('agents', { roles: { ...merged, [role]: { providerId: 'codex', model: null, reasoningLevel: null } }, shadowCustomModel: null });
+    const afterNow = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(afterNow.roles.find(r => r.role === role).providerId, 'codex', `${role} must follow updated roster provider`);
+  }
+
+  // 3. Shadow custom model moved off first place succeeds, clears custom, and reports ONLY custom shadow model in displacedChoices
+  {
+    const { fx } = await mkFixture({
+      providerChains: JSON.stringify({ shadow: ['claude-code', 'codex'] }),
+      shadowCustomModel: 'custom-sec-v1',
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const edited = editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'balanced'), ['move', 1, 0]);
+    const built = buildDraftApplyPayload(edited, { role: 'shadow' });
+    assert.equal(built.ok, true);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'shadow', value: built.payload },
+    }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    assert.deepEqual(applied.impact.displacedChoices, ['claude-code/custom-sec-v1 (custom shadow model)']);
+    const afterSh = applied.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(afterSh.providerId, 'codex');
+    assert.equal(afterSh.shadowCustomModel, null);
+    assert.deepEqual(afterSh.entries, ['codex', { provider: 'claude-code', model: 'opus', reasoningLevel: 'high' }]);
+  }
+
+  // 4. Round 6 (R2-1 & R1 note): lower-row shadow custom survives add/remove; move-up-then-down restores custom; off preview reports custom model
+  {
+    const { fx } = await mkFixture({
+      quotaPolicy: 'balanced',
+      providerChains: JSON.stringify({ shadow: ['codex', 'claude-code'] }),
+      ready: { codex: false, 'claude-code': true, 'acp-cursor': true },
+      shadowCustomModel: 'custom-sec-v1',
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const added = editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'balanced'), ['add', 2, 'acp-cursor']);
+    const builtAdd = buildDraftApplyPayload(added, { role: 'shadow' });
+    assert.equal(builtAdd.ok, true);
+    const appliedAdd = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'shadow', value: builtAdd.payload },
+    }, caller);
+    assert.equal(appliedAdd.kind, 'ok', JSON.stringify(appliedAdd));
+    assert.deepEqual(appliedAdd.impact.displacedChoices, []);
+    const afterAdd = appliedAdd.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(afterAdd.shadowCustomModel, 'custom-sec-v1');
+    assert.deepEqual(afterAdd.entries, ['codex', 'claude-code', 'acp-cursor']);
+    const nowAfterAdd = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const shadowNow = nowAfterAdd.roles.find(r => r.role === 'shadow');
+    assert.equal(shadowNow.providerId, 'claude-code');
+    assert.equal(shadowNow.model, 'custom-sec-v1');
+  }
+  {
+    const { fx } = await mkFixture({
+      quotaPolicy: 'off',
+      providerChains: JSON.stringify({ shadow: ['codex', 'claude-code'] }),
+      shadowCustomModel: 'custom-sec-v1',
+    });
+    const nowOff = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const shadowOff = nowOff.roles.find(r => r.role === 'shadow');
+    assert.equal(shadowOff.providerId, 'claude-code');
+    assert.equal(shadowOff.model, 'custom-sec-v1');
+  }
+  {
+    const { fx } = await mkFixture({
+      quotaPolicy: 'balanced',
+      providerChains: JSON.stringify({ shadow: ['claude-code', 'codex'] }),
+      shadowCustomModel: 'custom-sec-v1',
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const bounced = editRoleDraft(editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'balanced'), ['move', 1, 0]), ['move', 0, 1]);
+    const builtBounce = buildDraftApplyPayload(bounced, { role: 'shadow' });
+    assert.equal(builtBounce.ok, true);
+    const appliedBounce = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'shadow', value: builtBounce.payload },
+    }, caller);
+    assert.equal(appliedBounce.kind, 'ok', JSON.stringify(appliedBounce));
+    assert.deepEqual(appliedBounce.impact.displacedChoices, []);
+    const afterBounce = appliedBounce.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(afterBounce.shadowCustomModel, 'custom-sec-v1');
+    assert.deepEqual(afterBounce.entries, ['claude-code', 'codex']);
+  }
+
+  // 5. Reviewer 1 note: moving pinned claude-code row down does NOT report its kept model/level as cleared; removing it DOES
+  {
+    const { fx } = await mkFixture({
+      providerChains: JSON.stringify({ build: ['claude-code', 'codex'] }),
+      rolesPatch: { build: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' } },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const buildRow = snap.rows.find(r => r.key === 'build');
+    const moved = editRoleDraft(buildRoleDraftFromRow('build', buildRow, 'balanced'), ['move', 1, 0]);
+    const builtMove = buildDraftApplyPayload(moved, { role: 'build' });
+    const appliedMove = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'build', value: builtMove.payload },
+    }, caller);
+    assert.equal(appliedMove.kind, 'ok', JSON.stringify(appliedMove));
+    assert.deepEqual(appliedMove.impact.displacedChoices, []);
+
+    const snap2 = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const buildRow2 = snap2.rows.find(r => r.key === 'build');
+    const removed = editRoleDraft(buildRoleDraftFromRow('build', buildRow2, 'balanced'), ['remove', 1]);
+    const builtRm = buildDraftApplyPayload(removed, { role: 'build' });
+    const appliedRm = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap2.revision,
+      change: { kind: 'set', key: 'build', value: builtRm.payload },
+    }, caller);
+    assert.equal(appliedRm.kind, 'ok', JSON.stringify(appliedRm));
+    assert.deepEqual(appliedRm.impact.displacedChoices, ['claude-code/opus reasoning=high']);
+  }
+});
+
+test('SF-13 PR 2 round 8: single-owner Shadow custom ID end-to-end (off clear/active edits, on clear lower ID, no post-pack override)', async t => {
+  const { buildRoleDraftFromRow } = await import('./settings-page-helpers.ts');
+  const { editRoleDraft, buildDraftApplyPayload } = await import('./role-ownership.ts');
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  const mkShadowFx = async (quotaPolicy, entries = ['codex', 'claude-code']) => {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy, providerChains: JSON.stringify({ shadow: entries }), machinePool: '' },
+      providers: {
+        list: async () => ['codex', 'claude-code'].map(id => ({ id, available: true })),
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: providerId === 'codex'
+            ? [{ id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+            : [
+              { id: 'opus', model: 'opus', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+              { id: 'sonnet', model: 'sonnet', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+            ],
+          selectedOnlyModels: [],
+        }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: ['codex', 'claude-code'].map(pid => ({
+              providerId: pid, displayName: pid, status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null,
+            })),
+          }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+            'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+          }),
+        },
+      },
+    });
+    const baseRoles = {
+      lead: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      plan: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      explore: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      build: { providerId: 'codex', model: null, reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review1: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review2: { providerId: 'codex', model: null, reasoningLevel: null },
+      security: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      designreview: { providerId: 'codex', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      comparison: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      risk: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      shadow: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    };
+    await fx.bb.storage.kv.set('agents', { roles: baseRoles, shadowCustomModel: 'custom-sec-v1' });
+    return fx;
+  };
+
+  // Off: clear ID
+  {
+    const fx = await mkShadowFx('off');
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const edited = editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'off'), ['custom', -1, null]);
+    const built = buildDraftApplyPayload(edited, { role: 'shadow' });
+    assert.equal(built.ok, true);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', { scope: { kind: 'defaults' }, revision: snap.revision, change: { kind: 'set', key: 'shadow', value: built.payload } }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const after = applied.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(after.shadowCustomModel, null);
+    assert.deepEqual(after.entries, ['codex', 'claude-code']);
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(now.roles.find(r => r.role === 'shadow').model, 'opus');
+  }
+
+  // Off: replace Runs now provider -> discloses custom ID and retains old row as object
+  {
+    const fx = await mkShadowFx('off');
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const edited = editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'off'), ['provider', -1, 'codex']);
+    const built = buildDraftApplyPayload(edited, { role: 'shadow' });
+    assert.equal(built.ok, true);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', { scope: { kind: 'defaults' }, revision: snap.revision, change: { kind: 'set', key: 'shadow', value: built.payload } }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    assert.deepEqual(applied.impact.displacedChoices, ['claude-code/custom-sec-v1 (custom shadow model)']);
+    const after = applied.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(after.providerId, 'codex');
+    assert.equal(after.shadowCustomModel, null);
+    assert.deepEqual(after.entries, ['codex', { provider: 'claude-code', model: 'opus', reasoningLevel: 'high' }]);
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(now.roles.find(r => r.role === 'shadow').providerId, 'codex');
+  }
+
+  // Off: change Runs now model & level -> keeps custom ID and bare ref follows
+  for (const [op, expModel, expLevel] of [[['model', -1, 'sonnet'], 'sonnet', 'high'], [['reasoningLevel', -1, 'low'], 'opus', 'low']]) {
+    const fx = await mkShadowFx('off');
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const edited = editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'off'), op);
+    const built = buildDraftApplyPayload(edited, { role: 'shadow' });
+    assert.equal(built.ok, true);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', { scope: { kind: 'defaults' }, revision: snap.revision, change: { kind: 'set', key: 'shadow', value: built.payload } }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const after = applied.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(after.model, expModel);
+    assert.equal(after.reasoningLevel, expLevel);
+    assert.equal(after.shadowCustomModel, 'custom-sec-v1');
+    assert.deepEqual(after.entries, ['codex', 'claude-code']);
+  }
+
+  // On: clear lower ID saves null; mismatched shadowCustomModel is rejected instead of overriding post-pack
+  {
+    const fx = await mkShadowFx('balanced');
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const edited = editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'balanced'), ['custom', -1, null]);
+    const built = buildDraftApplyPayload(edited, { role: 'shadow' });
+    assert.equal(built.ok, true);
+    const mismatch = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'shadow', value: { ...built.payload, shadowCustomModel: 'custom-sec-v1' } },
+    }, caller);
+    assert.equal(mismatch.kind, 'invalid', JSON.stringify(mismatch));
+    const applied = await fx.harness.behavior.callRpc('settings_apply', { scope: { kind: 'defaults' }, revision: snap.revision, change: { kind: 'set', key: 'shadow', value: built.payload } }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const after = applied.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(after.shadowCustomModel, null);
+    assert.deepEqual(after.entries, ['codex', 'claude-code']);
+  }
+});
+
+test('SF-13 QA F1 & F2: shared provider readiness and machine_check eligibility match real starts', async t => {
+  // F1: providers.list reports available:true while providerStates says not_installed / unsupported_version.
+  {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy: 'balanced', providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }), machinePool: '' },
+      hostRpc: async ({ method }) => {
+        if (method === 'inspect_repo') {
+          return { exists: true, isGitRepo: true, commitCount: 1, sourceDirs: [], detectedMode: 'brownfield', files: { agentsMd: null, constitution: null, specs: null, roadmap: null }, existingDocs: [], xcodeDirs: [] };
+        }
+        if (method === 'machine_check') return { platform: 'linux', problems: [] };
+        return undefined;
+      },
+      providers: {
+        list: async () => [
+          { id: 'codex', available: true },
+          { id: 'claude-code', available: true },
+        ],
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'codex', displayName: 'Codex', status: 'not_installed', canInstall: true, canUpdate: false, installedVersion: null, loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              { providerId: 'claude-code', displayName: 'Claude Code', status: 'unsupported_version', canInstall: false, canUpdate: true, installedVersion: '0.1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: '1.0' },
+            ],
+          }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', windows: [] },
+            'claude-code': { status: 'ok', windows: [] },
+          }),
+        },
+      },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+    assert.equal(snap.catalog.providers.find(p => p.id === 'codex').status, 'not_installed');
+    assert.equal(snap.catalog.providers.find(p => p.id === 'claude-code').status, 'unsupported_version');
+    assert.ok(snap.warnings.some(w => /Codex is not installed/i.test(w)));
+    assert.ok(snap.warnings.some(w => /Claude Code is outdated/i.test(w)));
+
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const qCodex = now.providers.find(p => p.providerId === 'codex');
+    const qClaude = now.providers.find(p => p.providerId === 'claude-code');
+    assert.equal(qCodex.status, 'unavailable');
+    assert.match(qCodex.note, /Not installed/i);
+    assert.equal(qClaude.status, 'unavailable');
+    assert.match(qClaude.note, /Outdated version/i);
+    assert.equal(now.roles.find(r => r.role === 'build').outcome, 'cannot_start');
+    await assert.rejects(assignBuild(fx.harness), /No eligible/i);
+    assert.equal(fx.spawns.length, 0);
+  }
+
+  // F2: platform & machine_check eligibility match real starts identically.
+  const mkTwoHost = async ({ platforms, problems = {} }) => {
+    const pf = poolFixture({
+      settings: { quotaPolicy: 'balanced', machinePool: '', providerChains: JSON.stringify({ build: ['codex'] }) },
+      platforms,
+      problems,
+      usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    });
+    return fixture(t, false, { agents: [], platform: 'mac' }, {
+      ...pf.overrides,
+      projects: {
+        get: async () => ({
+          gitRemoteUrl: 'https://github.com/org/repo.git',
+          sources: [
+            { hostId: 'b', isDefault: true, path: '/r' },
+            { hostId: 'a', path: '/r' },
+          ],
+        }),
+      },
+      routingSdk: {
+        ...pf.overrides.routingSdk,
+        hosts: {
+          list: async () => [
+            { id: 'b', name: 'Spare laptop', status: 'connected', lifecycle: { phase: 'active' } },
+            { id: 'a', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } },
+          ],
+        },
+      },
+    });
+  };
+
+  // Case 1: neither machine is a Mac -> preview and real start return the exact same error.
+  {
+    const fx = await mkTwoHost({ platforms: { a: 'linux', b: 'linux' } });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find(r => r.role === 'build');
+    assert.equal(build.outcome, 'cannot_start');
+    assert.equal(build.reason, 'No eligible mac machine for Builder (Spare laptop: runs linux, needs mac; Build box: runs linux, needs mac).');
+    await assert.rejects(assignBuild(fx.harness), (err) => {
+      assert.equal(err.message, build.reason);
+      return true;
+    });
+    assert.equal(fx.spawns.length, 0);
+  }
+
+  // Case 2: only Build box ('a') is a Mac, even though Spare laptop ('b') is listed first.
+  {
+    const fx = await mkTwoHost({ platforms: { a: 'mac', b: 'linux' } });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find(r => r.role === 'build');
+    assert.equal(build.outcome, 'start');
+    assert.equal(build.hostId, 'a');
+    assert.equal(build.hostName, 'Build box');
+    await assignBuild(fx.harness);
+    assert.equal(fx.spawns[0].environment.hostId, 'a');
+  }
+
+  // Case 3: machine_check problems (gh_auth / no_checkout) block preview identically to real start.
+  {
+    const fx = await mkTwoHost({ platforms: { a: 'mac', b: 'mac' }, problems: { a: ['gh_auth'], b: ['no_checkout'] } });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find(r => r.role === 'build');
+    assert.equal(build.outcome, 'cannot_start');
+    await assert.rejects(assignBuild(fx.harness), (err) => {
+      assert.equal(err.message, build.reason);
+      return true;
+    });
+    assert.equal(fx.spawns.length, 0);
+  }
+});
+
+test('SF-13 QA F5, F7 & small fixes: untouched unverified reasoning saves, preset preview lists before/after, providerStates failure & deduped skippedNotes, custom model error', async t => {
+  const { buildRoleDraftFromRow } = await import('./settings-page-helpers.ts');
+  const { editRoleDraft, buildDraftApplyPayload } = await import('./role-ownership.ts');
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  // F5: untouched row with unverified reasoning level saves when adding another provider; changing it refuses naming row and fix.
+  {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: {
+        quotaPolicy: 'balanced',
+        providerChains: JSON.stringify({ build: [{ provider: 'acp-alpha', model: 'alpha-m2', reasoningLevel: 'high' }] }),
+      },
+      providers: {
+        list: async () => [{ id: 'acp-alpha', available: true }, { id: 'acp-beta', available: true }],
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: providerId === 'acp-alpha'
+            ? [{ id: 'alpha-m2', model: 'alpha-m2', isDefault: true, defaultReasoningEffort: '', supportedReasoningEfforts: [] }]
+            : [{ id: 'beta-m1', model: 'beta-m1', isDefault: true, defaultReasoningEffort: '', supportedReasoningEfforts: [] }],
+          selectedOnlyModels: [],
+        }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'acp-alpha', displayName: 'Alpha Agent', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null }, { providerId: 'acp-beta', displayName: 'Beta Agent', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null }] }),
+          usageLimits: async () => ({ 'acp-alpha': { status: 'ok', windows: [] }, 'acp-beta': { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    await fx.bb.storage.kv.set('agents', { roles: { build: { providerId: 'acp-alpha', model: 'alpha-m2', reasoningLevel: 'high' } }, shadowCustomModel: null });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const buildRow = snap.rows.find(r => r.key === 'build');
+    const added = editRoleDraft(buildRoleDraftFromRow('build', buildRow, 'balanced'), ['add', 1, 'acp-beta']);
+    const builtOk = buildDraftApplyPayload(added, { role: 'build' });
+    assert.equal(builtOk.ok, true);
+    const saved = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' }, revision: snap.revision, change: { kind: 'set', key: 'build', value: builtOk.payload },
+    }, caller);
+    assert.equal(saved.kind, 'ok', JSON.stringify(saved));
+    assert.equal(saved.snapshot.rows.find(r => r.key === 'build').effective.entries.length, 2);
+
+    // Changing the reasoning level on row 1 refuses clearly naming Row 1 and "Default reasoning".
+    const snap2 = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const bad = editRoleDraft(buildRoleDraftFromRow('build', snap2.rows.find(r => r.key === 'build'), 'balanced'), ['reasoningLevel', 0, 'low']);
+    const builtBad = buildDraftApplyPayload(bad, { role: 'build' });
+    assert.equal(builtBad.ok, true);
+    const refused = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' }, revision: snap2.revision, change: { kind: 'set', key: 'build', value: builtBad.payload },
+    }, caller);
+    assert.equal(refused.kind, 'invalid');
+    assert.match(refused.errors[0].message, /Row 1:.*Pick "Default reasoning"/);
+
+    // Small: over-long shadowCustomModel returns a plain message instead of raw zod text.
+    const longRes = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' }, revision: snap2.revision, change: { kind: 'set', key: 'shadow', value: { shadowCustomModel: 'x'.repeat(201) } },
+    }, caller);
+    assert.equal(longRes.kind, 'invalid');
+    assert.equal(longRes.errors[0].message, 'Custom model ID must be 200 characters or fewer.');
+  }
+
+  // F7: settings_preset_preview returns listBefore and listAfter when moving provider to front.
+  {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: {
+        quotaPolicy: 'save_quota',
+        providerChains: JSON.stringify({ plan: ['acp-beta', 'acp-gamma'] }),
+      },
+      providers: {
+        list: async () => [{ id: 'claude-code', available: true }, { id: 'acp-beta', available: true }, { id: 'acp-gamma', available: true }],
+        models: async () => ({
+          modelLoadError: null,
+          models: [{ id: 'claude-opus-4-6', model: 'claude-opus-4-6', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] }],
+          selectedOnlyModels: [],
+        }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null }] }),
+        },
+      },
+    });
+    await fx.bb.storage.kv.set('agents', { roles: { plan: { providerId: 'claude-code', model: 'claude-opus-4-6', reasoningLevel: 'low' } }, shadowCustomModel: null });
+    const preview = await fx.harness.behavior.callRpc('settings_preset_preview', { scope: { kind: 'defaults' }, preset: 'max-depth' });
+    const planSeat = preview.seats.find(s => s.key === 'plan');
+    assert.equal(planSeat.changed, true);
+    assert.deepEqual(planSeat.listBefore, ['acp-beta', 'acp-gamma']);
+    assert.equal(typeof planSeat.listAfter[0], 'object');
+    assert.equal(planSeat.listAfter[0].provider, 'claude-code');
+    assert.equal(planSeat.listAfter[0].reasoningLevel, 'high');
+    assert.deepEqual(planSeat.listAfter.slice(1), ['acp-beta', 'acp-gamma']);
+  }
+
+  // Small: providerStates failure prints plain status-check error (not "sign in, or wait for quota to reset").
+  {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy: 'balanced', providerChains: JSON.stringify({ build: ['codex'] }) },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => { throw new Error('boom'); },
+          usageLimits: async () => ({ codex: { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find(r => r.role === 'build');
+    assert.equal(build.outcome, 'cannot_start');
+    assert.match(build.reason, /Couldn't check provider status on Build box/);
+    assert.doesNotMatch(build.remedy, /sign in|quota/i);
+  }
+});
+
+test('SF-13 QA F3: shared Next 3 refuses non-count trial edits with actionable guidance; pinning 3 isolates private and shared counts', async t => {
+  const caller = { experimental_caller: { kind: 'client' } };
+  const fx = await fixture(t, false, { agents: [] }, {
+    settings: { shadowMode: 'next', shadowPrs: 3, shadowBlocks: false, quotaPolicy: 'balanced' },
+    providers: {
+      list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+      models: async () => ({
+        modelLoadError: null,
+        models: [{ id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+        selectedOnlyModels: [],
+      }),
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+      },
+    },
+  });
+  await fx.bb.storage.kv.set('agents', {
+    roles: {
+      shadow: { providerId: 'codex', model: null, reasoningLevel: null },
+      comparison: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    },
+    shadowCustomModel: null,
+  });
+
+  const expectedMsg = 'This project shares 3 reviews. To start a separate trial, first set Pull requests left for this project to 3 or more. That adds project reviews and leaves the shared 3 available. Or wait for the shared count to reach zero.';
+  const snap0 = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  const changes = [
+    { kind: 'set', key: 'comparison', value: { providerId: 'codex', model: 'gpt-5', reasoningLevel: null, entries: null } },
+    { kind: 'set', key: 'shadow', value: { providerId: 'codex', model: 'gpt-5', reasoningLevel: null, entries: null } },
+    { kind: 'set', key: 'shadowBlocks', value: true },
+    { kind: 'set', key: 'shadowMode', value: 'sensitive' },
+  ];
+  for (const change of changes) {
+    const res = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'project', prefix: 'TEST' },
+      revision: snap0.revision,
+      change,
+    }, caller);
+    assert.equal(res.kind, 'invalid', JSON.stringify(change));
+    assert.equal(res.errors[0].message, expectedMsg);
+    assert.equal(res.errors[0].command, undefined, 'must not show a fictitious command');
+  }
+
+  // Scope and shared count unchanged after all four refusals.
+  const reread0 = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  assert.equal(reread0.trialSummary.scope, 'shared');
+  assert.equal(reread0.rows.find(r => r.key === 'shadowPrs').effective, 3);
+
+  // Pin project Pull requests left to 3 -> all four edits now succeed with private=3 and shared=3 independently.
+  const pinRes = await fx.harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: reread0.revision,
+    change: { kind: 'set', key: 'shadowPrs', value: 3 },
+  }, caller);
+  assert.equal(pinRes.kind, 'ok');
+  assert.equal(pinRes.snapshot.trialSummary.scope, 'private');
+  assert.equal(pinRes.snapshot.rows.find(r => r.key === 'shadowPrs').effective, 3);
+  // While still in Next mode, protected reduction (3 -> 1) fails.
+  const redRes = await fx.harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: pinRes.snapshot.revision,
+    change: { kind: 'set', key: 'shadowPrs', value: 1 },
+  }, caller);
+  assert.equal(redRes.kind, 'invalid');
+  assert.equal(redRes.errors[0].code, 'terminal_only');
+
+  let rev = pinRes.snapshot.revision;
+  for (const change of changes) {
+    const res = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'project', prefix: 'TEST' },
+      revision: rev,
+      change,
+    }, caller);
+    assert.equal(res.kind, 'ok', JSON.stringify(res));
+    rev = res.snapshot.revision;
+  }
+  const defSnap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  assert.equal(defSnap.rows.find(r => r.key === 'shadowPrs').effective, 3, 'shared count stays 3');
+
+  // Weakening reset (sensitive -> next) still fails.
+  const weakenRes = await fx.harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: rev,
+    change: { kind: 'set', key: 'shadowMode', value: 'next' },
+  }, caller);
+  assert.equal(weakenRes.kind, 'invalid');
+  assert.equal(weakenRes.errors[0].code, 'terminal_only');
+
+  // From shared zero, a non-count edit succeeds directly into private zero.
+  const fx0 = await fixture(t, false, { agents: [] }, {
+    settings: { shadowMode: 'next', shadowPrs: 0, shadowBlocks: false, quotaPolicy: 'balanced' },
+    providers: {
+      list: async () => [{ id: 'codex', available: true }],
+      models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: { providerStates: async () => ({ providers: [{ providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null }] }) },
+    },
+  });
+  const s0 = await fx0.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  const ok0 = await fx0.harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: s0.revision,
+    change: { kind: 'set', key: 'shadowBlocks', value: true },
+  }, caller);
+  assert.equal(ok0.kind, 'ok');
+  assert.equal(ok0.snapshot.trialSummary.scope, 'private');
+  assert.equal(ok0.snapshot.rows.find(r => r.key === 'shadowPrs').effective, 0);
+});
+
+test('SF-13 QA F8: permission-mode compatibility is shared across save, warning, preview, and start without escalating permissions', async t => {
+  const { checkProviderPermissionMode } = await import('./settings-page-helpers.ts');
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  // Unit assertions for Cursor exception & missing metadata.
+  assert.equal(checkProviderPermissionMode('acp-cursor', 'auto', ['accept-edits', 'full'], 'Cursor').state, 'ok');
+  assert.equal(checkProviderPermissionMode('acp-gamma', 'auto', undefined, 'Gamma Agent').state, 'unknown');
+  assert.match(checkProviderPermissionMode('acp-gamma', 'auto', null, 'Gamma Agent').message, /permission support unknown/i);
+
+  const mkPermFx = async ({ quotaPolicy = 'balanced', agentPermissions = 'auto', chain = ['acp-gamma', 'codex'], hostModes, machinePool = '' }) => {
+    const defaultModes = {
+      'acp-gamma': ['accept-edits', 'full'],
+      codex: ['auto', 'accept-edits', 'full'],
+      'acp-cursor': ['accept-edits', 'full'],
+    };
+    const hosts = hostModes
+      ? Object.keys(hostModes).map((id) => ({ id, name: id.toUpperCase(), status: 'connected', lifecycle: { phase: 'active' } }))
+      : [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }];
+    return fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy, agentPermissions, machinePool, providerChains: JSON.stringify({ build: chain }) },
+      hostRpc: async ({ method }) => {
+        if (method === 'inspect_repo') {
+          return { exists: true, isGitRepo: true, commitCount: 1, sourceDirs: [], detectedMode: 'brownfield', files: { agentsMd: null, constitution: null, specs: null, roadmap: null }, existingDocs: [], xcodeDirs: [] };
+        }
+        if (method === 'machine_check') return { platform: 'linux', problems: [] };
+        return undefined;
+      },
+      providers: {
+        list: async (input) => {
+          const modesMap = (hostModes && input?.hostId ? hostModes[input.hostId] : null) ?? defaultModes;
+          return Object.entries(modesMap).map(([id, modes]) => ({
+            id,
+            available: true,
+            ...(modes === undefined ? {} : { capabilities: { permissionModes: modes } }),
+          }));
+        },
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: hosts.map((h, i) => ({ hostId: h.id, ...(i === 0 ? { isDefault: true } : {}), path: '/r' })) }) },
+      routingSdk: {
+        hosts: { list: async () => hosts },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'acp-gamma', displayName: 'Gamma Agent', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              { providerId: 'acp-cursor', displayName: 'Cursor', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            ],
+          }),
+          usageLimits: async () => ({
+            'acp-gamma': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+            codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: null }] },
+            'acp-cursor': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: null }] },
+          }),
+        },
+      },
+    });
+  };
+
+  // 1. Fallback on, Ask first, Gamma (accept-edits/full) then Codex (auto) -> warns, skips Gamma, spawns Codex at auto.
+  {
+    const fx = await mkPermFx({});
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+    assert.ok(snap.warnings.some((w) => /Gamma Agent does not support "Ask first"/.test(w)));
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find((r) => r.role === 'build');
+    assert.equal(build.outcome, 'start');
+    assert.equal(build.providerId, 'codex');
+    assert.match(build.reason, /Gamma Agent does not support "Ask first"/);
+    assert.equal(fx.spawns.length, 0);
+    await assignBuild(fx.harness);
+    assert.equal(fx.spawns[0].providerId, 'codex');
+    assert.equal(fx.spawns[0].permissionMode, 'auto');
+  }
+
+  // 2. Fallback off, Gamma only -> cannot_start and real start fails without escalating permission.
+  {
+    const fx = await mkPermFx({ quotaPolicy: 'off', chain: ['acp-gamma'] });
+    await fx.bb.storage.kv.set('agents', { roles: { build: { providerId: 'acp-gamma', model: null, reasoningLevel: null } }, shadowCustomModel: null });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find((r) => r.role === 'build');
+    assert.equal(build.outcome, 'cannot_start');
+    assert.match(build.reason, /does not support "Ask first"/);
+    await assert.rejects(assignBuild(fx.harness), /does not support "Ask first"/);
+    assert.equal(fx.spawns.length, 0);
+  }
+
+  // 3. Save rejects newly chosen all-incompatible provider list; tightening permissions preserves existing list and flags role.
+  {
+    const fx = await mkPermFx({ agentPermissions: 'auto', chain: ['codex'] });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const bad = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'build', value: { providerId: 'acp-gamma', model: null, reasoningLevel: null, entries: ['acp-gamma'] } },
+    }, caller);
+    assert.equal(bad.kind, 'invalid');
+    assert.equal(bad.errors[0].code, 'incompatible_permission_mode');
+
+    const fxFull = await mkPermFx({ agentPermissions: 'full', chain: ['acp-gamma'] });
+    const snapFull = await fxFull.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const tightened = await fxFull.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snapFull.revision,
+      change: { kind: 'set', key: 'agentPermissions', value: 'auto' },
+    }, caller);
+    assert.equal(tightened.kind, 'ok');
+    assert.deepEqual(tightened.snapshot.rows.find((r) => r.key === 'build').effective.entries, ['acp-gamma']);
+    assert.ok(tightened.snapshot.warnings.some((w) => /acp-gamma|Gamma/i.test(w) && /Ask first/.test(w)));
+  }
+
+  // 4. Host-specific support: Gamma supports auto only on h2, not h1 -> preview and spawn both pick h2.
+  {
+    const fx = await mkPermFx({
+      chain: ['acp-gamma'],
+      machinePool: 'h1,h2',
+      hostModes: {
+        h1: { 'acp-gamma': ['accept-edits', 'full'] },
+        h2: { 'acp-gamma': ['auto', 'accept-edits', 'full'] },
+      },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find((r) => r.role === 'build');
+    assert.equal(build.outcome, 'start');
+    assert.equal(build.hostId, 'h2');
+    await assignBuild(fx.harness);
+    assert.equal(fx.spawns[0].environment.hostId, 'h2');
+  }
+
+  // 5. Missing metadata proceeds normally (no false block).
+  {
+    const fx = await mkPermFx({
+      chain: ['acp-gamma'],
+      hostModes: { h1: { 'acp-gamma': undefined } },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(now.roles.find((r) => r.role === 'build').outcome, 'start');
+    await assignBuild(fx.harness);
+    assert.equal(fx.spawns[0].providerId, 'acp-gamma');
+  }
+});
+
+test('SF-13 PR 2 round 8: permission-mode parity across direct aux seats, unchanged fallback edits, multi-host, Risk, quotaSource, and affinity', async t => {
+  const { buildRoleDraftFromRow } = await import('./settings-page-helpers.ts');
+  const { editRoleDraft, buildDraftApplyPayload } = await import('./role-ownership.ts');
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  const mkFx = async ({
+    quotaPolicy = 'off',
+    agentPermissions = 'auto',
+    providerChains = {},
+    rolesPatch = {},
+    hostModes,
+    machinePool = '',
+    holdoutsEnabled = false,
+  }) => {
+    const defaultModes = {
+      'acp-gamma': ['accept-edits', 'full'],
+      codex: ['auto', 'accept-edits', 'full'],
+      'claude-code': ['auto', 'accept-edits', 'full'],
+      'acp-cursor': ['accept-edits', 'full'],
+    };
+    const hosts = hostModes
+      ? Object.keys(hostModes).map((id) => ({ id, name: id.toUpperCase(), status: 'connected', lifecycle: { phase: 'active' } }))
+      : [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }];
+    const fx = await fixture(t, false, { agents: [], holdoutsEnabled }, {
+      settings: { quotaPolicy, agentPermissions, machinePool, providerChains: JSON.stringify(providerChains) },
+      hostRpc: async ({ method }) => {
+        if (method === 'inspect_repo') {
+          return { exists: true, isGitRepo: true, commitCount: 1, sourceDirs: [], detectedMode: 'brownfield', files: { agentsMd: null, constitution: null, specs: null, roadmap: null }, existingDocs: [], xcodeDirs: [] };
+        }
+        if (method === 'machine_check') return { platform: 'linux', problems: [] };
+        return undefined;
+      },
+      providers: {
+        list: async (input) => {
+          const modesMap = (hostModes && input?.hostId ? hostModes[input.hostId] : null) ?? defaultModes;
+          return Object.entries(modesMap).map(([id, modes]) => ({
+            id,
+            available: true,
+            ...(modes === undefined ? {} : { capabilities: { permissionModes: modes } }),
+          }));
+        },
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: providerId === 'acp-gamma'
+            ? [{ id: 'gamma-1', model: 'gamma-1', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] }]
+            : [{ id: 'default-m', model: 'default-m', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] }],
+          selectedOnlyModels: [],
+        }),
+      },
+      projects: { get: async () => ({ sources: hosts.map((h, i) => ({ hostId: h.id, ...(i === 0 ? { isDefault: true } : {}), path: '/r' })) }) },
+      routingSdk: {
+        hosts: { list: async () => hosts },
+        system: {
+          providerStates: async () => ({
+            providers: Object.keys(defaultModes).map((pid) => ({
+              providerId: pid, displayName: pid, status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null,
+            })),
+          }),
+          usageLimits: async () => Object.fromEntries(
+            Object.keys(defaultModes).map((pid) => [pid, { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] }]),
+          ),
+        },
+      },
+    });
+    const baseRoles = {
+      lead: { providerId: 'codex', model: null, reasoningLevel: null },
+      plan: { providerId: 'codex', model: null, reasoningLevel: null },
+      explore: { providerId: 'codex', model: null, reasoningLevel: null },
+      build: { providerId: 'codex', model: null, reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'codex', model: null, reasoningLevel: null },
+      review1: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review2: { providerId: 'codex', model: null, reasoningLevel: null },
+      security: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      shadow: { providerId: 'acp-cursor', model: null, reasoningLevel: null },
+      designreview: { providerId: 'codex', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'codex', model: null, reasoningLevel: null },
+      comparison: { providerId: 'codex', model: null, reasoningLevel: null },
+      risk: { providerId: 'codex', model: null, reasoningLevel: null },
+      ...rolesPatch,
+    };
+    await fx.bb.storage.kv.set('agents', { roles: baseRoles, shadowCustomModel: null });
+    return fx;
+  };
+
+  // R8-1a: Scenario writer falls back to QA (codex) on incompatible permission mode in BOTH preview and real start.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'off',
+      holdoutsEnabled: true,
+      rolesPatch: {
+        scenarios: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+        qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const sc = now.roles.find((r) => r.role === 'scenarios');
+    assert.equal(sc.outcome, 'direct');
+    assert.equal(sc.providerId, 'codex');
+    assert.match(sc.reason, /does not support "Ask first"/);
+    assert.match(sc.reason, /Falls back to QA's seat/);
+    assert.equal(fx.spawns.length, 0);
+
+    await assignBuild(fx.harness);
+    const qaRes = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+    assert.equal(qaRes.exitCode, 0, qaRes.stderr);
+    const writerSpawn = fx.spawns.find((s) => s.pluginMetadata?.role === 'scenarios');
+    assert.ok(writerSpawn, 'expected scenario writer spawn');
+    assert.equal(writerSpawn.providerId, 'codex');
+    assert.equal(writerSpawn.permissionMode, 'auto');
+  }
+
+  // R8-1b: When BOTH Scenario writer and QA are incompatible, preview says cannot_start and writer does NOT spawn on acp-gamma.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'off',
+      holdoutsEnabled: true,
+      rolesPatch: {
+        scenarios: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+        qa: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+      },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(now.roles.find((r) => r.role === 'scenarios').outcome, 'cannot_start');
+    assert.equal(now.roles.find((r) => r.role === 'comparison').outcome, 'direct');
+    await assignBuild(fx.harness);
+    const qaRes = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+    assert.notEqual(qaRes.exitCode, 0);
+    assert.equal(fx.spawns.filter((s) => s.pluginMetadata?.role === 'scenarios').length, 0);
+  }
+
+  // R8-1c: Design reviewer falls back to Planner (codex) on incompatible permission mode in preview; both incompatible stops; comparison has no alternate.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'off',
+      rolesPatch: {
+        designreview: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+        plan: { providerId: 'codex', model: null, reasoningLevel: null },
+        comparison: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+      },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const dr = now.roles.find((r) => r.role === 'designreview');
+    assert.equal(dr.outcome, 'direct');
+    assert.equal(dr.providerId, 'codex');
+    assert.match(dr.reason, /Planner's seat/);
+    assert.equal(now.roles.find((r) => r.role === 'comparison').outcome, 'cannot_start');
+    assert.equal(fx.spawns.length, 0);
+  }
+
+  // R8-2a: Editing Gamma's reasoning level on unchanged ["acp-gamma", "codex"] MUST succeed with warning (not incompatible_permission_mode).
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'balanced',
+      agentPermissions: 'auto',
+      providerChains: { build: ['acp-gamma', 'codex'] },
+      rolesPatch: { build: { providerId: 'acp-gamma', model: 'gamma-1', reasoningLevel: 'medium' } },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const buildRow = snap.rows.find((r) => r.key === 'build');
+    const edited = editRoleDraft(buildRoleDraftFromRow('build', buildRow, 'balanced'), ['reasoningLevel', 0, 'low']);
+    const built = buildDraftApplyPayload(edited, { role: 'build' });
+    assert.equal(built.ok, true);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'build', value: built.payload },
+    }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    assert.deepEqual(applied.snapshot.rows.find((r) => r.key === 'build').effective.entries, ['acp-gamma', 'codex']);
+    assert.ok(applied.impact.warnings.some((w) => /acp-gamma|Gamma/i.test(w) && /Ask first/.test(w)));
+  }
+
+  // R8-2b: Multi-host catalog cannot prove all machines incompatible -> warns instead of rejecting.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'balanced',
+      agentPermissions: 'auto',
+      providerChains: { build: ['codex'] },
+      machinePool: 'h1,h2',
+      hostModes: {
+        h1: { 'acp-gamma': ['accept-edits', 'full'], codex: ['auto', 'accept-edits', 'full'], 'claude-code': ['auto'], 'acp-cursor': ['accept-edits', 'full'] },
+        h2: { 'acp-gamma': ['auto', 'accept-edits', 'full'], codex: ['auto', 'accept-edits', 'full'], 'claude-code': ['auto'], 'acp-cursor': ['accept-edits', 'full'] },
+      },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'build', value: { providerId: 'acp-gamma', model: null, reasoningLevel: null, entries: ['acp-gamma'] } },
+    }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    assert.ok(applied.impact.warnings.some((w) => /other machines may differ/i.test(w)));
+  }
+
+  // R8 table row 6: Risk warnings are included in settings_read AND tightening flags Risk.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'off',
+      agentPermissions: 'full',
+      rolesPatch: { risk: { providerId: 'acp-gamma', model: null, reasoningLevel: null } },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const tightened = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'agentPermissions', value: 'auto' },
+    }, caller);
+    assert.equal(tightened.kind, 'ok', JSON.stringify(tightened));
+    assert.ok(tightened.impact.warnings.some((w) => /Risk/i.test(w) && /Ask first/.test(w)));
+    assert.ok(tightened.snapshot.warnings.some((w) => /Risk/i.test(w) && /Ask first/.test(w)));
+  }
+
+  // R8 table row 1: separate quotaSource is NOT checked instead of executor.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'balanced',
+      agentPermissions: 'auto',
+      providerChains: { build: [{ provider: 'codex', model: 'default-m', quotaSource: 'acp-gamma' }] },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find((r) => r.role === 'build');
+    assert.equal(build.outcome, 'start');
+    assert.equal(build.providerId, 'codex');
+    assert.equal(build.quotaSource, 'acp-gamma');
+  }
+
+  // R8-1d: Real designreview spawn via plan-ready falls back from incompatible acp-gamma to Planner's codex at auto.
+  {
+    const fx = await fixture(t, false, { agents: [], designReviewEnabled: true }, {
+      settings: { quotaPolicy: 'off', agentPermissions: 'auto', machinePool: '' },
+      providers: {
+        list: async () => [
+          { id: 'acp-gamma', available: true, capabilities: { permissionModes: ['accept-edits', 'full'] } },
+          { id: 'codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'acp-gamma', displayName: 'Gamma Agent', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            ],
+          }),
+          usageLimits: async () => ({ 'acp-gamma': { status: 'ok', windows: [] }, codex: { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    const baseRoles = {
+      lead: { providerId: 'codex', model: null, reasoningLevel: null },
+      plan: { providerId: 'codex', model: null, reasoningLevel: null },
+      explore: { providerId: 'codex', model: null, reasoningLevel: null },
+      build: { providerId: 'codex', model: null, reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'codex', model: null, reasoningLevel: null },
+      review1: { providerId: 'codex', model: null, reasoningLevel: null },
+      review2: { providerId: 'codex', model: null, reasoningLevel: null },
+      security: { providerId: 'codex', model: null, reasoningLevel: null },
+      shadow: { providerId: 'codex', model: null, reasoningLevel: null },
+      designreview: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'codex', model: null, reasoningLevel: null },
+      comparison: { providerId: 'codex', model: null, reasoningLevel: null },
+      risk: { providerId: 'codex', model: null, reasoningLevel: null },
+    };
+    await fx.bb.storage.kv.set('agents', { roles: baseRoles, shadowCustomModel: null });
+    await fx.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'plan', instructions: null });
+    fx.comments.push({
+      ...planningDocument,
+      threadId: 'thr_spawned_1',
+      body: `${planningDocument.body}\n## Success checks\nTests pass.`,
+    });
+    const ready = await fx.harness.behavior.runCli(['plan-ready', 'TEST-1', '--comment', 'plan_comment'], { threadId: 'thr_spawned_1' });
+    assert.equal(ready.exitCode, 0, JSON.stringify(ready));
+    const drSpawns = fx.spawns.filter((s) => s.pluginMetadata?.role === 'designreview');
+    assert.ok(drSpawns.length > 0, 'expected designreview lens spawns');
+    assert.ok(drSpawns.every((s) => s.providerId === 'codex' && s.permissionMode === 'auto'));
+  }
+
+  // R8-2c: Project role reset back to an incompatible default succeeds with warning instead of refusing reset.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'off',
+      agentPermissions: 'auto',
+      rolesPatch: { build: { providerId: 'acp-gamma', model: null, reasoningLevel: null } },
+    });
+    const pSnap1 = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+    const setOverride = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'project', prefix: 'TEST' },
+      revision: pSnap1.revision,
+      change: { kind: 'set', key: 'build', value: { providerId: 'codex', model: null, reasoningLevel: null, entries: null } },
+    }, caller);
+    assert.equal(setOverride.kind, 'ok', JSON.stringify(setOverride));
+    const resetRes = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'project', prefix: 'TEST' },
+      revision: setOverride.snapshot.revision,
+      change: { kind: 'reset', key: 'build' },
+    }, caller);
+    assert.equal(resetRes.kind, 'ok', JSON.stringify(resetRes));
+    assert.ok(resetRes.impact.warnings.some((w) => /acp-gamma|Gamma/i.test(w) && /Ask first/.test(w)));
+  }
+
+  // QA F8 preview fixes: all-unsupported enabled list gives permission remedy with no double period; unknown metadata states it.
+  {
+    const fxAllBad = await mkFx({
+      quotaPolicy: 'balanced',
+      agentPermissions: 'auto',
+      providerChains: { build: ['acp-gamma'] },
+      rolesPatch: { build: { providerId: 'acp-gamma', model: null, reasoningLevel: null } },
+    });
+    const nowBad = await fxAllBad.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const bBad = nowBad.roles.find((r) => r.role === 'build');
+    assert.equal(bBad.outcome, 'cannot_start');
+    assert.ok(!bBad.reason.includes('..'), `double period in reason: ${bBad.reason}`);
+    assert.equal(bBad.remedy, 'Pick a different provider, or change permissions in Machines and permissions.');
+
+    const fxUnknown = await mkFx({
+      quotaPolicy: 'off',
+      agentPermissions: 'auto',
+      hostModes: { h1: { 'acp-gamma': undefined, codex: undefined, 'claude-code': undefined, 'acp-cursor': undefined } },
+      rolesPatch: { build: { providerId: 'acp-gamma', model: null, reasoningLevel: null } },
+    });
+    const nowUnk = await fxUnknown.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.match(nowUnk.roles.find((r) => r.role === 'build').reason, /permission support unknown\. Start may fail\./i);
+  }
+
+  // Round 9 (Security note): "Factory agents changed" notice uses first effectiveChain entry when fallback is on.
+  {
+    const notices = [];
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy: 'balanced', agentPermissions: 'auto', providerChains: JSON.stringify({ build: ['codex'] }) },
+      providers: {
+        list: async () => [
+          { id: 'codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+          { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+      },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'project', prefix: 'TEST' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'build', value: { providerId: 'claude-code', model: null, reasoningLevel: null, entries: ['codex'] } },
+    }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const agentNotice = notices.find((n) => n.title === 'Factory agents changed');
+    assert.ok(agentNotice, 'expected Factory agents changed notice');
+    assert.match(agentNotice.body, /now runs on codex\b/i);
+    assert.doesNotMatch(agentNotice.body, /claude-code/i);
+  }
+
+  // Round 9 (Reviewer 2 small note): refused direct aux start names machine by display name, not raw host ID.
+  {
+    const baseRoles = {
+      lead: { providerId: 'codex', model: null, reasoningLevel: null },
+      plan: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+      explore: { providerId: 'codex', model: null, reasoningLevel: null },
+      build: { providerId: 'codex', model: null, reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'codex', model: null, reasoningLevel: null },
+      review1: { providerId: 'codex', model: null, reasoningLevel: null },
+      review2: { providerId: 'codex', model: null, reasoningLevel: null },
+      security: { providerId: 'codex', model: null, reasoningLevel: null },
+      shadow: { providerId: 'codex', model: null, reasoningLevel: null },
+      designreview: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'codex', model: null, reasoningLevel: null },
+      comparison: { providerId: 'codex', model: null, reasoningLevel: null },
+      risk: { providerId: 'codex', model: null, reasoningLevel: null },
+    };
+    const fx2 = await fixture(t, false, {
+      designReviewEnabled: true,
+      plans: [{ taskKey: 'TEST-1', threadId: 'thr_planner', commentId: null, roundNotStarted: null }],
+      agents: [{ threadId: 'thr_planner', role: 'plan', taskKey: 'TEST-1', providerId: 'acp-gamma', createdAt: '', pr: null }],
+    }, {
+      settings: { quotaPolicy: 'off', agentPermissions: 'auto', machinePool: '' },
+      providers: {
+        list: async () => [{ id: 'acp-gamma', available: true, capabilities: { permissionModes: ['accept-edits', 'full'] } }],
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [{ providerId: 'acp-gamma', displayName: 'Gamma Agent', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null }],
+          }),
+          usageLimits: async () => ({ 'acp-gamma': { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    const sent2 = [];
+    fx2.harness.sdk.stub('threads.send', async (args) => { sent2.push(args); return {}; });
+    await fx2.bb.storage.kv.set('agents', { roles: baseRoles, shadowCustomModel: null });
+    fx2.comments.push({
+      ...planningDocument,
+      threadId: 'thr_planner',
+      body: `${planningDocument.body}\n## Success checks\nTests pass.`,
+    });
+    const res = await fx2.harness.behavior.runCli(['plan-ready', 'TEST-1', '--comment', 'plan_comment'], { threadId: 'thr_planner' });
+    assert.equal(res.exitCode, 0, res.stderr);
+    const errText = JSON.stringify(sent2);
+    assert.match(errText, /not ready on Build box/);
+    assert.doesNotMatch(errText, /not ready on h1\b/);
+  }
+});
+
+test('SF-13 PR 2 round 10: Factory agents changed notice matches real start across plain/own/other/explicit/no-list/removed-fallback/shadow-custom (off and on)', async t => {
+  const caller = { experimental_caller: { kind: 'client' } };
+  const modelsCatalog = {
+    codex: [
+      { id: 'm1', model: 'm1', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+      { id: 'm2', model: 'm2', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+    ],
+    'claude-code': [
+      { id: 'opus', model: 'opus', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+      { id: 'sonnet', model: 'sonnet', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+    ],
+  };
+
+  const mkNoticeFx = async ({ quotaPolicy, providerChains = {}, rolesPatch = {}, shadowCustomModel = null }) => {
+    const notices = [];
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy, agentPermissions: 'auto', machinePool: '', providerChains: JSON.stringify(providerChains) },
+      hostRpc: async ({ method }) => {
+        if (method === 'inspect_repo') {
+          return { exists: true, isGitRepo: true, commitCount: 1, sourceDirs: [], detectedMode: 'brownfield', files: { agentsMd: null, constitution: null, specs: null, roadmap: null }, existingDocs: [], xcodeDirs: [] };
+        }
+        if (method === 'machine_check') return { platform: 'linux', problems: [] };
+        return undefined;
+      },
+      providers: {
+        list: async () => [
+          { id: 'codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+          { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: modelsCatalog[providerId] ?? [],
+          selectedOnlyModels: [],
+        }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            ],
+          }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+            'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+          }),
+        },
+      },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const baseRoles = {
+      lead: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      plan: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      explore: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      build: { providerId: 'codex', model: 'm1', reasoningLevel: 'low' },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review1: { providerId: 'acp-antigravity', model: null, reasoningLevel: null },
+      review2: { providerId: 'codex', model: null, reasoningLevel: null },
+      security: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      shadow: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+      designreview: { providerId: 'codex', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      comparison: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      risk: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      ...rolesPatch,
+    };
+    await fx.bb.storage.kv.set('agents', { roles: baseRoles, shadowCustomModel });
+    return { fx, notices };
+  };
+
+  const cases = [
+    {
+      name: 'plain entry for role own provider',
+      role: 'build',
+      providerChains: { build: ['codex'] },
+      value: { providerId: 'codex', model: 'm2', reasoningLevel: 'high', entries: null },
+      expectByPolicy: {
+        off: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+        balanced: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+      },
+    },
+    {
+      name: 'plain entry for role own provider (explicit bare list)',
+      role: 'build',
+      providerChains: { build: ['codex'] },
+      rolesPatch: { build: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+      value: { providerId: 'codex', model: 'm2', reasoningLevel: 'high', entries: ['codex'] },
+      expectByPolicy: {
+        off: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+        balanced: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+      },
+    },
+    {
+      name: 'plain entry for another provider',
+      role: 'build',
+      providerChains: { build: ['claude-code'] },
+      value: { providerId: 'claude-code', model: null, reasoningLevel: null, entries: ['claude-code'] },
+      expectByPolicy: {
+        // Legacy shorthand preserves current role exec (codex/m1/low) when fallback is off; balanced runs list entry (claude-code).
+        off: { text: 'codex · m1 · low', spawn: { providerId: 'codex', model: 'm1', reasoningLevel: 'low' } },
+        balanced: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' } },
+      },
+    },
+    {
+      name: 'plain entry for another provider via draftRows (role disagrees with list)',
+      role: 'build',
+      providerChains: { build: ['claude-code', 'codex'] },
+      rolesPatch: { build: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+      value: {
+        providerId: 'codex',
+        model: 'm2',
+        reasoningLevel: 'high',
+        entries: ['claude-code', 'codex'],
+        explicitList: true,
+        draftRows: [
+          { provider: 'claude-code', model: null, reasoningLevel: null, quotaSource: null, custom: null, preferObject: false, originIndex: 0 },
+          { provider: 'codex', model: 'm2', reasoningLevel: 'high', quotaSource: null, custom: null, preferObject: false, originIndex: 1 },
+        ],
+        draftActive: null,
+      },
+      expectByPolicy: {
+        off: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' } },
+        balanced: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' } },
+      },
+    },
+    {
+      name: 'entry with its own model and level',
+      role: 'build',
+      providerChains: { build: ['codex'] },
+      value: { providerId: 'codex', model: 'm1', reasoningLevel: 'low', entries: [{ provider: 'claude-code', model: 'sonnet', reasoningLevel: 'high' }] },
+      expectByPolicy: {
+        off: { text: 'claude-code · sonnet · high', spawn: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'high' } },
+        balanced: { text: 'claude-code · sonnet · high', spawn: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'high' } },
+      },
+    },
+    {
+      name: 'role with no list (designreview)',
+      role: 'designreview',
+      providerChains: {},
+      value: { providerId: 'codex', model: 'm2', reasoningLevel: 'high', entries: null },
+      expectByPolicy: {
+        off: { text: 'codex · m2 · high', spawn: null },
+        balanced: { text: 'codex · m2 · high', spawn: null },
+      },
+    },
+    {
+      name: 'last fallback removed',
+      role: 'build',
+      providerChains: { build: ['codex', 'claude-code'] },
+      rolesPatch: { build: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+      value: { providerId: 'codex', model: 'm2', reasoningLevel: 'high', entries: ['codex'] },
+      expectByPolicy: {
+        off: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+        balanced: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+      },
+    },
+    {
+      name: 'shadow security with custom model (plain own)',
+      role: 'shadow',
+      providerChains: { shadow: ['claude-code'] },
+      shadowCustomModel: 'custom-sec-v1',
+      value: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', entries: ['claude-code'], shadowCustomModel: 'custom-sec-v1' },
+      expectByPolicy: {
+        off: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null },
+        balanced: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null },
+      },
+    },
+    {
+      name: 'shadow security with custom model (plain other)',
+      role: 'shadow',
+      providerChains: { shadow: ['codex'] },
+      shadowCustomModel: 'custom-sec-v1',
+      value: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', entries: ['codex'], shadowCustomModel: 'custom-sec-v1' },
+      expectByPolicy: {
+        off: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null },
+        balanced: { text: 'codex · default model · default reasoning', spawn: null },
+      },
+    },
+    {
+      name: 'shadow security with custom model (explicit object)',
+      role: 'shadow',
+      providerChains: { shadow: ['claude-code'] },
+      shadowCustomModel: 'custom-sec-v1',
+      value: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', entries: [{ provider: 'claude-code', model: 'sonnet', reasoningLevel: 'low' }], shadowCustomModel: 'custom-sec-v1' },
+      expectByPolicy: {
+        off: { text: 'claude-code · sonnet · low (custom model custom-sec-v1)', spawn: null },
+        balanced: { text: 'claude-code · sonnet · low', spawn: null },
+      },
+    },
+  ];
+
+  for (const quotaPolicy of ['off', 'balanced']) {
+    for (const c of cases) {
+      const { fx, notices } = await mkNoticeFx({ quotaPolicy, providerChains: c.providerChains, rolesPatch: c.rolesPatch, shadowCustomModel: c.shadowCustomModel ?? null });
+      const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+      let applied = await fx.harness.behavior.callRpc('settings_apply', {
+        scope: { kind: 'defaults' },
+        revision: snap.revision,
+        change: { kind: 'set', key: c.role, value: c.value },
+      }, caller);
+      if (applied.kind === 'preview' && applied.challenge) {
+        applied = await fx.harness.behavior.callRpc('settings_apply', {
+          scope: { kind: 'defaults' },
+          revision: snap.revision,
+          change: { kind: 'set', key: c.role, value: c.value },
+          confirm: applied.challenge.token,
+        }, caller);
+      }
+      assert.equal(applied.kind, 'ok', `${c.name} (${quotaPolicy}): ${JSON.stringify(applied)}`);
+      const notice = notices.find((n) => n.title === 'Factory agents changed');
+      assert.ok(notice, `${c.name} (${quotaPolicy}): missing notice`);
+      const exp = c.expectByPolicy[quotaPolicy];
+      assert.ok(
+        notice.body.includes(`now runs on ${exp.text}, set on the Factory settings page.`),
+        `${c.name} (${quotaPolicy}): expected "${exp.text}" in "${notice.body}"`,
+      );
+      if (exp.spawn) {
+        await assignBuild(fx.harness);
+        assert.equal(fx.spawns[0].providerId, exp.spawn.providerId, `${c.name} (${quotaPolicy}) spawn provider`);
+        assert.equal(fx.spawns[0].model, exp.spawn.model, `${c.name} (${quotaPolicy}) spawn model`);
+        assert.equal(fx.spawns[0].reasoningLevel, exp.spawn.reasoningLevel, `${c.name} (${quotaPolicy}) spawn level`);
+      }
+      // Also check preview parity for non-spawned roles (designreview / shadow).
+      if (!exp.spawn) {
+        const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+        const preview = now.roles.find((r) => r.role === c.role);
+        assert.ok(preview, `${c.name} (${quotaPolicy}) missing preview`);
+        assert.equal(preview.providerId, exp.text.split(' · ')[0], `${c.name} (${quotaPolicy}) preview provider`);
+        if (c.role === 'shadow' && exp.text.includes('custom model custom-sec-v1')) {
+          assert.equal(preview.model, 'custom-sec-v1', `${c.name} (${quotaPolicy}) preview shadow custom model`);
+        }
+      }
+    }
+  }
+
+  // Also verify agent_set (Agents panel) and `bb factory agents set` CLI use the exact same resolved description.
+  {
+    const { fx, notices } = await mkNoticeFx({
+      quotaPolicy: 'balanced',
+      providerChains: { build: [{ provider: 'claude-code', model: 'sonnet', reasoningLevel: 'high' }] },
+    });
+    await fx.harness.behavior.callRpc('agent_set', {
+      kind: 'exec',
+      key: 'build',
+      exec: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' },
+    });
+    assert.match(notices.at(-1).body, /^Builder now runs on claude-code · sonnet · high, set on the settings page\./);
+    const cli = await fx.harness.behavior.runCli(['agents', 'set', 'build', '--provider', 'codex', '--model', 'm2', '--reasoning', 'high']);
+    assert.equal(cli.exitCode, 0, cli.stderr);
+    assert.equal(cli.stdout.trim(), 'Builder now runs on claude-code · sonnet · high.');
+  }
+});
+
+test('SF-13 PR 2 R1-7: missing provider falls back on direct seats (start & preview), unreadable list stays neutral, Runs now label, and agent_set post-save read failure keeps notice', async t => {
+  const mkRoles = (patch = {}) => ({
+    lead: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    plan: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    explore: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    build: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    qa: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    design: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    review1: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    review2: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    security: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    shadow: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    designreview: { providerId: 'codex', model: null, reasoningLevel: null },
+    scenarios: { providerId: 'codex', model: null, reasoningLevel: null },
+    comparison: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    risk: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    ...patch,
+  });
+
+  // 1a. Provider absent from BOTH providers.list AND providerStates -> falls back to Planner / QA in preview and real start.
+  {
+    const fx = await fixture(t, false, { agents: [], designReviewEnabled: true, holdoutsEnabled: true }, {
+      settings: { quotaPolicy: 'off', agentPermissions: 'auto', machinePool: '' },
+      providers: {
+        list: async () => [
+          { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            ],
+          }),
+          usageLimits: async () => ({ 'claude-code': { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    await fx.bb.storage.kv.set('agents', { roles: mkRoles(), shadowCustomModel: null });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const drNow = now.roles.find((r) => r.role === 'designreview');
+    const scNow = now.roles.find((r) => r.role === 'scenarios');
+    assert.equal(drNow.outcome, 'direct');
+    assert.equal(drNow.providerId, 'claude-code');
+    assert.match(drNow.reason, /falls back to Planner's seat/i);
+    assert.equal(scNow.outcome, 'direct');
+    assert.equal(scNow.providerId, 'claude-code');
+    assert.match(scNow.reason, /falls back to QA's seat/i);
+
+    await fx.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'plan', instructions: null });
+    fx.comments.push({
+      ...planningDocument,
+      threadId: 'thr_spawned_1',
+      body: `${planningDocument.body}\n## Success checks\nTests pass.`,
+    });
+    const ready = await fx.harness.behavior.runCli(['plan-ready', 'TEST-1', '--comment', 'plan_comment'], { threadId: 'thr_spawned_1' });
+    assert.equal(ready.exitCode, 0, JSON.stringify(ready));
+    const drSpawns = fx.spawns.filter((s) => s.pluginMetadata?.role === 'designreview');
+    assert.ok(drSpawns.length > 0, 'expected designreview lens spawns');
+    assert.ok(drSpawns.every((s) => s.providerId === 'claude-code'), `expected designreview fallback to claude-code, got ${drSpawns.map((s) => s.providerId)}`);
+  }
+
+  // 1a (scenarios real start): separate fixture with designReview disabled so Builder & QA can start.
+  {
+    const fx = await fixture(t, false, { agents: [], holdoutsEnabled: true }, {
+      settings: { quotaPolicy: 'off', agentPermissions: 'auto', machinePool: '' },
+      hostRpc: async ({ method }) => {
+        if (method === 'inspect_repo') {
+          return { exists: true, isGitRepo: true, commitCount: 1, sourceDirs: [], detectedMode: 'brownfield', files: { agentsMd: null, constitution: null, specs: null, roadmap: null }, existingDocs: [], xcodeDirs: [] };
+        }
+        if (method === 'machine_check') return { platform: 'linux', problems: [] };
+        return undefined;
+      },
+      providers: {
+        list: async () => [
+          { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            ],
+          }),
+          usageLimits: async () => ({ 'claude-code': { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    await fx.bb.storage.kv.set('agents', { roles: mkRoles(), shadowCustomModel: null });
+    await assignBuild(fx.harness);
+    const qaRes = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+    assert.equal(qaRes.exitCode, 0, qaRes.stderr);
+    const scSpawns = fx.spawns.filter((s) => s.pluginMetadata?.role === 'scenarios');
+    assert.ok(scSpawns.length > 0, 'expected scenarios writer spawn');
+    assert.ok(scSpawns.every((s) => s.providerId === 'claude-code'), `expected scenarios fallback to claude-code, got ${scSpawns.map((s) => s.providerId)}`);
+  }
+
+  // 1b. When providers.list throws (unreadable) and providerStates omits codex, stay neutral (keep direct seat).
+  {
+    const fx = await fixture(t, false, { agents: [], designReviewEnabled: true, holdoutsEnabled: true }, {
+      settings: { quotaPolicy: 'off', agentPermissions: 'auto', machinePool: '' },
+      providers: {
+        list: async () => { throw new Error('providers unavailable'); },
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            ],
+          }),
+          usageLimits: async () => ({ 'claude-code': { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    await fx.bb.storage.kv.set('agents', { roles: mkRoles(), shadowCustomModel: null });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(now.roles.find((r) => r.role === 'designreview').providerId, 'codex');
+    assert.equal(now.roles.find((r) => r.role === 'scenarios').providerId, 'codex');
+  }
+
+  // 2. Catalog error on a separate "Runs now" choice (fallback off) is labelled "Runs now:", not "Row 1:".
+  {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy: 'off', providerChains: JSON.stringify({ qa: ['codex'] }) },
+      providers: {
+        list: async () => [
+          { id: 'codex', name: 'Codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+          { id: 'claude-code', name: 'Claude Code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+          { id: 'acp-antigravity', name: 'Antigravity', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async (req) => ({
+          modelLoadError: null,
+          models: req?.providerId === 'codex'
+            ? [{ id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+            : [{ id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+          selectedOnlyModels: [],
+        }),
+      },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const refused = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: {
+        kind: 'set',
+        key: 'qa',
+        value: {
+          providerId: 'claude-code',
+          model: 'nonexistent-model',
+          reasoningLevel: null,
+          entries: ['codex', 'acp-antigravity'],
+          explicitList: true,
+          draftRows: [
+            { provider: 'codex', model: null, reasoningLevel: null, quotaSource: null, custom: null, originIndex: 0, preferObject: false },
+            { provider: 'acp-antigravity', model: null, reasoningLevel: null, quotaSource: null, custom: null, preferObject: false },
+          ],
+          draftActive: { provider: 'claude-code', model: 'nonexistent-model', reasoningLevel: null, quotaSource: null, custom: null },
+        },
+      },
+    });
+    assert.equal(refused.kind, 'invalid', JSON.stringify(refused));
+    assert.match(refused.errors[0].message, /^Runs now:/);
+    assert.doesNotMatch(refused.errors[0].message, /^Row 1:/);
+  }
+
+  // 3. agent_set: a failed agents read right after save still sends the notice using the input fallback.
+  {
+    const notices = [];
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy: 'off', providerChains: '{}' },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+      providers: {
+        list: async () => [
+          { id: 'codex', name: 'Codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+          { id: 'claude-code', name: 'Claude Code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async () => ({
+          modelLoadError: null,
+          models: [{ id: 'm2', model: 'm2', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+          selectedOnlyModels: [],
+        }),
+      },
+    });
+    const origGet = fx.bb.storage.kv.get.bind(fx.bb.storage.kv);
+    const origSet = fx.bb.storage.kv.set.bind(fx.bb.storage.kv);
+    // Skip writeRoster's immediate readback, then fail the post-save effectiveDefaults() read.
+    let readsAfterSet = -1;
+    let injectedFailure = false;
+    fx.bb.storage.kv.set = async (k, v) => {
+      const r = await origSet(k, v);
+      if (k === 'agents') readsAfterSet = 0;
+      return r;
+    };
+    fx.bb.storage.kv.get = async (k) => {
+      if (k === 'agents' && readsAfterSet >= 0) {
+        readsAfterSet += 1;
+        if (readsAfterSet === 3) {
+          injectedFailure = true;
+          throw new Error('transient post-save read failure');
+        }
+      }
+      return origGet(k);
+    };
+    await fx.harness.behavior.callRpc('agent_set', {
+      kind: 'exec',
+      key: 'qa',
+      exec: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' },
+    });
+    assert.equal(injectedFailure, true, 'expected to inject a failure on the post-save effectiveDefaults() read');
+    assert.ok(notices.length > 0, 'expected notice despite post-save agents read failure');
+    assert.match(notices.at(-1).body, /^QA now runs on codex · m2 · high, set on the settings page\./);
+  }
+});
+
+test('SF-13 PR 2 round 3 (R1-3): settings_now placement parity matrix across pool/platform/fresh/policy/load', async t => {
+  // Exact R1-3 failing case: platform linux, no pool, both hosts paused -> both off and balanced say cannot_start
+  for (const policy of ['off', 'balanced']) {
+    const pf = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: '' },
+      platforms: { a: 'linux', b: 'linux' },
+      limits: [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 0 }],
+      usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    });
+    const fx = await fixture(t, false, { agents: [], platform: 'linux' }, pf.overrides);
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const buildPreview = now.roles.find(r => r.role === 'build');
+    assert.equal(buildPreview.outcome, 'cannot_start', `${policy}: both paused under platform linux`);
+    assert.match(buildPreview.reason, /paused: its thread limit is 0/i);
+    // Non-fresh role (qa) is NOT blocked by platform/paused pool
+    assert.equal(now.roles.find(r => r.role === 'qa').outcome, 'start', `${policy}: qa ignores platform load gate`);
+    await assert.rejects(assignBuild(fx.harness), /paused: its thread limit is 0/i);
+    assert.equal(fx.spawns.length, 0);
+  }
+
+  // Matrix: pool (absent/present) × platform (null/any/linux) × policy (off/balanced) × load (pausedA/fullA/free)
+  for (const hasPool of [false, true]) {
+    for (const platform of [null, 'any', 'linux']) {
+      for (const policy of ['off', 'balanced']) {
+        for (const loadCase of ['pausedA', 'fullA', 'free']) {
+          const limits = loadCase === 'pausedA'
+            ? [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 4 }]
+            : loadCase === 'fullA'
+              ? [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 4 }]
+              : [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }];
+          const running = loadCase === 'fullA' ? makeRunning({ a: 1, b: 0 }) : [];
+          const pf = poolFixture({
+            settings: { quotaPolicy: policy, machinePool: hasPool ? 'a,b' : '' },
+            platforms: { a: 'linux', b: 'linux' },
+            limits,
+            running,
+            usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+          });
+          const fx = await fixture(t, false, { agents: [], platform }, pf.overrides);
+          const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+          const buildPreview = now.roles.find(r => r.role === 'build');
+          const multiHost = hasPool || platform === 'linux';
+          const expectedHost = multiHost && (loadCase === 'pausedA' || loadCase === 'fullA') ? 'b' : 'a';
+          assert.equal(buildPreview.outcome, 'start', `${hasPool}/${platform}/${policy}/${loadCase}`);
+          assert.equal(buildPreview.hostId, expectedHost, `${hasPool}/${platform}/${policy}/${loadCase} preview`);
+          assert.equal(fx.spawns.length, 0, 'preview must not spawn');
+          await assignBuild(fx.harness);
+          assert.equal(fx.spawns[0].environment.hostId, expectedHost, `${hasPool}/${platform}/${policy}/${loadCase} assign`);
+        }
+      }
+    }
+  }
 });
 
 // ----- SF-41: Hold merge on base-branch change and save full QA commit hash -----
