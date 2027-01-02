@@ -215,6 +215,35 @@ are not atomic: after a crash or dispatch error check the thread queue, Factory
 board and worktree before retrying manually. Use `bb factory recover-agent`
 for an unregistered successor. The routing log shows provider and host choices.
 
+### Provider startup and connection errors
+
+A provider can fail to start a turn while bb still marks the turn **completed**.
+When an agent goes idle, the factory checks whether its last turn did no work
+and its whole reply is one line of at most 500 characters.
+
+- **Listed connection errors are retried.** The list is `RETRY_ERROR_RE` in
+  `server.ts`. The reply is split at each `: `, and every part must be a listed
+  error or a known wrapper such as `failed to construct executor`. The same
+  message is sent again after 15 seconds, then after 30 seconds, at most twice.
+- **Any other reply is an ordinary result**, whatever it says. Billing, sign-in,
+  permission and policy errors are never retried. An agent that stops without
+  what it was asked for is noticed by the missing result: the Lead gets its final
+  reply from bb, or an alert from the factory for silent reviewers, Explorers
+  and Scenario writers.
+
+Before each resend the factory checks that the agent is still assigned, its
+thread is idle with nothing queued or pending, and no newer message arrived. A
+restart neither loses nor repeats a retry. A retry that did work gets one
+`Automatic recovery` note on the task and no Lead message. If the resent turn
+did no work, the Lead is told once, with the first error and the number of
+retries, and the task isn't marked Blocked. If both retries fail, the factory
+uses the provider handoff where the role and quota settings allow it. Otherwise
+it marks the task Blocked and tells the Lead once. Scenario writers, Risk
+reviewers and Shadow reviewers never block the task.
+
+Notes and messages name the listed error and never copy the reply, which could
+hold a key.
+
 ## Settings
 
 Settings → Plugins → Factory, or `bb plugin config desvio-factory`:
@@ -461,7 +490,7 @@ separately, from the original request, that the Builder never sees.
   copying the scenario.
 - **The gate:** `bb factory qa --verdict pass` is refused while a scenario has failed or
   hasn't been run at that commit, and while the writer is still at work. A fail is never
-  held. A task whose writer ended without saving any passes QA as before, and assigning
+  held. If a writer ends without saving any, the Lead is told once, and assigning
   QA again starts a new writer. A writer whose thread can't be read 30 minutes after it
   started counts as gone, so it can't hold QA for good.
 - **Changing them:** edit them on the task on the Factory page, or save new ones with
@@ -476,10 +505,10 @@ Holdouts are on for new factories. Existing factories turn them on with
 `bb factory holdouts APP on`, or from **Settings** on the Factory page; turning them off
 is from your own terminal only. The Scenario writer seat in Agents defaults to QA's
 provider, Codex; if its provider isn't available, the writer runs on QA's and the task
-says so. If a writer fails, the task isn't blocked: the Lead hears, and QA can still
-pass without scenarios — except when quota routing is on and a `scenarios` list
-is set in **Provider chains by role**, in which case the failed start is
-recorded so QA can't pass until a writer runs or the person runs
+says so. If a writer fails or saves nothing, the task isn't blocked: the Lead hears, and QA
+can still pass, with "Holdouts: none written" in its comment. The exception is when quota
+routing is on and a `scenarios` list is set in **Provider chains by role**: then QA can't
+pass until a writer saves some or the person runs
 `bb factory holdouts-waive <TASK> --reason "<why>"`.
 
 How they're kept from agents:
