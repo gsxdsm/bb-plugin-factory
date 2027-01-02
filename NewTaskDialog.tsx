@@ -159,6 +159,9 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const inFlightRef = useRef(false);
   const composingRef = useRef(false);
+  // Track real hardware Shift presses: iOS Safari reports shiftKey=true on Enter
+  // whenever auto-capitalization lights the on-screen Shift key (e.g. after ". ").
+  const shiftKeyDownRef = useRef(false);
   const shiftEnterRef = useRef(false);
   const suppressBreakRef = useRef(false);
   const submitRef = useRef<() => Promise<void>>(async () => {});
@@ -227,12 +230,16 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Shift") {
+      shiftKeyDownRef.current = true;
+      return;
+    }
     if (event.key !== "Enter") {
-      shiftEnterRef.current = event.shiftKey;
+      shiftEnterRef.current = false;
       suppressBreakRef.current = false;
       return;
     }
-    if (event.shiftKey) {
+    if (event.shiftKey && shiftKeyDownRef.current) {
       shiftEnterRef.current = true;
       suppressBreakRef.current = false;
       return;
@@ -246,10 +253,21 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   };
 
   const handleKeyUp = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Shift") {
+      shiftKeyDownRef.current = false;
+      shiftEnterRef.current = false;
+      return;
+    }
     if (event.key === "Enter") {
       suppressBreakRef.current = false;
       shiftEnterRef.current = false;
     }
+  };
+
+  const handleBlur = () => {
+    shiftKeyDownRef.current = false;
+    shiftEnterRef.current = false;
+    suppressBreakRef.current = false;
   };
 
   const handleCompositionStart = (_event: CompositionEvent<HTMLTextAreaElement>) => {
@@ -273,6 +291,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           }}
           onKeyDown={handleKeyDown}
           onKeyUp={handleKeyUp}
+          onBlur={handleBlur}
           onCompositionStart={handleCompositionStart}
           onCompositionEnd={handleCompositionEnd}
           placeholder="+ Add a task"

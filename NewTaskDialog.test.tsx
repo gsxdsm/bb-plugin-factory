@@ -267,11 +267,54 @@ describe("QuickAdd", () => {
     expect(onCreated).toHaveBeenCalledTimes(1);
   });
 
-  it("does not submit on Shift+Enter beforeinput or multi-line paste beforeinput", () => {
+  it("submits on iOS auto-caps Enter (shiftKey=true without hardware Shift keydown)", async () => {
+    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "fix this." }));
+    render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    fireEvent.change(input, { target: { value: "fix this. " } });
+    const enterEvent = new KeyboardEvent("keydown", {
+      key: "Enter",
+      keyCode: 13,
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(enterEvent);
+    expect(enterEvent.defaultPrevented).toBe(true);
+    const followUp = new InputEvent("beforeinput", {
+      inputType: "insertLineBreak",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(followUp);
+    expect(followUp.defaultPrevented).toBe(true);
+
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(1));
+    expect(rpcCallMock).toHaveBeenCalledWith("task_create", { prefix: "DEMO", title: "fix this." });
+    await waitFor(() => expect(input).toHaveValue(""));
+
+    // Also handles keyCode 229 with shiftKey=true followed by insertLineBreak.
+    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "Next sentence." }));
+    fireEvent.change(input, { target: { value: "Next sentence. " } });
+    fireEvent.keyDown(input, { key: "Unidentified", keyCode: 229, shiftKey: true });
+    const androidBreak = new InputEvent("beforeinput", {
+      inputType: "insertLineBreak",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(androidBreak);
+    expect(androidBreak.defaultPrevented).toBe(true);
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(2));
+  });
+
+  it("does not submit on real hardware Shift+Enter beforeinput or multi-line paste beforeinput", async () => {
     render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
     const input = screen.getByRole("textbox", { name: "New task title" });
     fireEvent.change(input, { target: { value: "Line 1" } });
 
+    // Hardware Shift key held down -> Shift+Enter inserts a newline.
+    fireEvent.keyDown(input, { key: "Shift", shiftKey: true });
     fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
     const shiftBreak = new InputEvent("beforeinput", {
       inputType: "insertLineBreak",
@@ -281,6 +324,7 @@ describe("QuickAdd", () => {
     input.dispatchEvent(shiftBreak);
     expect(shiftBreak.defaultPrevented).toBe(false);
     expect(rpcCallMock).not.toHaveBeenCalled();
+    fireEvent.keyUp(input, { key: "Shift", shiftKey: false });
 
     const paste = new InputEvent("beforeinput", {
       inputType: "insertFromPaste",
@@ -291,6 +335,13 @@ describe("QuickAdd", () => {
     input.dispatchEvent(paste);
     expect(paste.defaultPrevented).toBe(false);
     expect(rpcCallMock).not.toHaveBeenCalled();
+
+    // Blur clears a stuck Shift state so the next Enter with shiftKey=true submits.
+    fireEvent.keyDown(input, { key: "Shift", shiftKey: true });
+    fireEvent.blur(input);
+    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "Line 1" }));
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(1));
   });
 
   it("ignores whitespace-only submissions", () => {
