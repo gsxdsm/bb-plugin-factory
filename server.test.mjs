@@ -12264,33 +12264,55 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled', `${race}: must cancel`);
   });
 
-  // 3b. Platform set: race occurring during machine_check must not spawn a handoff successor.
-  for (const race of ['newer-request', 'queued', 'replaced-agent']) await t.test(`3b: handoff race during machine_check (${race}) spawns no successor`, async () => {
+  // 3b. Platform set: race occurring during machine_check (or routing wait) must not spawn a handoff successor.
+  for (const [waitAt, race] of [
+    ['machine_check', 'newer-request'],
+    ['machine_check', 'queued'],
+    ['machine_check', 'replaced-agent'],
+    ['machine_check', 'active'],
+    ['routing', 'active'],
+  ]) await t.test(`3b: handoff race during ${waitAt} (${race}) spawns no successor`, async () => {
     const sent = [];
     const blocked = [];
     const eventsByThread = new Map();
     let queue = [];
+    let threadStatus = 'idle';
     let machineChecked = false;
     let raced = false;
     let current = null;
+    const triggerRace = async () => {
+      if (raced) return;
+      raced = true;
+      if (race === 'newer-request') {
+        eventsByThread.set('thr_builder', idleTurnEvents('req_mc_newer', 'Moved on'));
+      } else if (race === 'queued') {
+        queue = [{ id: 'q_mc', state: 'queued', payload: { kind: 'inline' } }];
+      } else if (race === 'active') {
+        threadStatus = 'active';
+      } else {
+        await current.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+      }
+    };
     const fx = await fixture(t, false, {
       taskPlatforms: { 'TEST-1': { platform: 'linux', by: 'person', at: '2027-01-01T00:00:00.000Z' } },
     }, routed({
       extra: {
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'b' }) },
+          hosts: { list: async () => ['a', 'b', 'offline'].map(id => ({ id, status: id === 'offline' ? 'disconnected' : 'connected', lifecycle: { phase: 'active' } })) },
+          system: {
+            providerStates: async () => {
+              if (waitAt === 'routing') await triggerRace();
+              return { providers: ['codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' })) };
+            },
+            usageLimits: async () => ({}),
+          },
+        },
         hostRpc: async ({ method }) => {
           if (method === 'inspect_repo') return { isGit: true, branch: 'feat', dirty: false, xcodeDirs: [] };
           if (method === 'machine_check') {
             machineChecked = true;
-            if (!raced) {
-              raced = true;
-              if (race === 'newer-request') {
-                eventsByThread.set('thr_builder', idleTurnEvents('req_mc_newer', 'Moved on'));
-              } else if (race === 'queued') {
-                queue = [{ id: 'q_mc', state: 'queued', payload: { kind: 'inline' } }];
-              } else {
-                await current.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
-              }
-            }
+            if (waitAt === 'machine_check') await triggerRace();
             return { platform: 'linux', problems: [] };
           }
           return undefined;
@@ -12302,7 +12324,7 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
           return undefined;
         },
         threads: {
-          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' }),
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadStatus, environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' }),
           events: { list: mockEventsList(id => eventsByThread.get(id)) },
           queuedMessages: { list: async () => queue },
           send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
@@ -12321,12 +12343,13 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
       thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
       lastAssistantText: SF25_STARTUP_ERROR,
     });
-    assert.equal(machineChecked, true, `${race}: machine_check must run`);
-    assert.equal(fx.spawns.length, race === 'replaced-agent' ? 1 : 0, `${race}: must not spawn a handoff successor`);
-    assert.equal(blocked.length, 0, `${race}: must not block task`);
-    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0, `${race}: must not alert Lead`);
-    const expectedStatus = race === 'queued' ? 'escalated' : 'cancelled';
-    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, expectedStatus, `${race}: expected ${expectedStatus}`);
+    assert.equal(raced, true, `${waitAt}/${race}: race hook must fire`);
+    assert.equal(machineChecked, true, `${waitAt}/${race}: machine_check must run`);
+    assert.equal(fx.spawns.length, race === 'replaced-agent' ? 1 : 0, `${waitAt}/${race}: must not spawn a handoff successor`);
+    assert.equal(blocked.length, 0, `${waitAt}/${race}: must not block task`);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0, `${waitAt}/${race}: must not alert Lead`);
+    const expectedStatus = race === 'queued' || race === 'active' ? 'escalated' : 'cancelled';
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, expectedStatus, `${waitAt}/${race}: expected ${expectedStatus}`);
   });
 
   // 4. Lead unreachable, then agent completes a newer turn:

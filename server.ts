@@ -9487,12 +9487,24 @@ ${findings}`;
     const queue = await bb.sdk.threads.queuedMessages.list({ threadId });
     if (queue.length > 0) return { ok: false, reason: "thread has queued messages" };
     if (await hasProviderRetryDecision(threadId, record.requestId)) return { ok: false, reason: "BB retry pending" };
-    const [latest] = await bb.sdk.threads.events.list({ threadId, types: ["client/turn/requested"], order: "desc", limit: "1" });
-    if (z.object({ requestId: z.string() }).safeParse(latest?.data).data?.requestId !== record.requestId) {
+    const latestEvents = await bb.sdk.threads.events.list({ threadId, types: ["client/turn/requested", "turn/started"], order: "desc", limit: "3" });
+    const reqIndex = latestEvents.findIndex((event) => event.type === "client/turn/requested");
+    const startedAbove = (reqIndex === -1 ? latestEvents : latestEvents.slice(0, reqIndex)).filter((event) => event.type === "turn/started").length;
+    if (z.object({ requestId: z.string() }).safeParse(reqIndex === -1 ? undefined : latestEvents[reqIndex]?.data).data?.requestId !== record.requestId || startedAbove > 1) {
       return { ok: false, reason: "thread moved on to a newer request" };
     }
     const current = await findFactory(factory.prefix);
+    if (await held(current.prefix)) return { ok: false, reason: "factory is held" };
     if (!currentAssignment(current, agent)) return { ok: false, reason: "assignment changed" };
+    if ((await settings.get()).quotaPolicy === "off") return { ok: false, reason: "handoff off (quotaPolicy=off)" };
+    if (await bb.storage.kv.get("handoff:" + threadId) === record.requestId) {
+      return { ok: false, reason: "handoff already attempted for this turn" };
+    }
+    const check = await bb.sdk.threads.get({ threadId });
+    if (check.status !== "idle" || check.archivedAt !== null || check.deletedAt !== null || check.activeBackgroundAgentCount ||
+        check.providerId !== agent.providerId || check.environmentId !== old.environmentId) {
+      return { ok: false, reason: "thread not eligible for handoff" };
+    }
     await bb.storage.kv.set("handoff:" + threadId, record.requestId);
     const shortError = record.errorText;
     const spawned = await spawnHandoffSuccessor({
