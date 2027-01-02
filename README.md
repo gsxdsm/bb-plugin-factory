@@ -229,8 +229,10 @@ Settings → Plugins → Factory, or `bb plugin config desvio-factory`:
   doesn't list, such as Codex's `gpt-daybreak-blue-latest`. From the command
   line: `bb factory agents` shows them, with a warning if the Builder, Reviewer 1
   and Security share a provider or a seat's provider isn't available, and `bb factory agents set <agent>
-  --provider … --model … --reasoning …` changes one (`--custom-model` for the
-  shadow). Upgrading from 0.1.2 copies the old per-role provider settings and
+  --provider … --model … --reasoning … [--confirm <token>]` changes one (`--custom-model` for the
+  shadow). It is refused from an agent thread. If changing Builder or Reviewer 1 creates or widens a
+  provider overlap, the command prints a confirmation token and only saves when re-run with
+  `--confirm <token>`. Upgrading from 0.1.2 copies the old per-role provider settings and
   the shadow model into Agents once.
 - **Presets**: above the agents, **Balanced**, **Lower cost** and **Maximum
   depth** each propose a provider and reasoning level for every seat, with why,
@@ -255,7 +257,8 @@ Settings → Plugins → Factory, or `bb plugin config desvio-factory`:
   - **From the command line:** `bb factory agents preset balanced|lower-cost|max-depth`
     previews, and `--apply` applies the ticked seats, or only those named with
     `--seats review1,plan`. Applying is refused from an agent thread, and when
-    the roster or the providers changed since the preview.
+    the roster or the providers changed since the preview. If it creates or widens
+    a Builder/Reviewer 1 provider overlap, pass the returned `--confirm <token>` to apply.
 - **Agent permissions**: `auto` (default) asks you before commands outside the
   sandbox. `full` removes all approvals.
 - **Review factory pull requests automatically**, and the changed-line threshold

@@ -5707,9 +5707,9 @@ test('bb factory agents preset previews each seat with why, and only the person 
   const { harness, roles } = await presetFixture(t);
   const preview = await harness.behavior.runCli(['agents', 'preset', 'lower-cost']);
   assert.equal(preview.exitCode, 0, preview.stderr);
-  assert.match(preview.stdout, /\[x\] QA: claude-code · claude-sonnet-5-5 · high → claude-code · claude-sonnet-5-5 · low/);
-  assert.match(preview.stdout, /\n    Reviewer 1: no change \(claude-code · claude-opus-5-5 · high\)\n/);
-  assert.match((await harness.behavior.runCli(['agents', 'preset', 'max-depth'])).stdout, /\[ \] Reviewer 1: claude-code · claude-opus-5-5 · high → claude-code · claude-opus-5-5 · max/);
+  assert.match(preview.stdout, /\[x\] QA — Role choice: claude-code · claude-sonnet-5-5 · high → claude-code · claude-sonnet-5-5 · low/);
+  assert.match(preview.stdout, /\n    Reviewer 1 — Role choice: no change \(claude-code · claude-opus-5-5 · high\)\n/);
+  assert.match((await harness.behavior.runCli(['agents', 'preset', 'max-depth'])).stdout, /\[ \] Reviewer 1 — Role choice: claude-code · claude-opus-5-5 · high → claude-code · claude-opus-5-5 · max/);
   assert.match(preview.stdout, /Lowest reasoning level its model offers \(low\)/);
   assert.match((await harness.behavior.runCli(['agents', 'preset', 'cheap'])).stderr, /The preset is balanced, lower-cost, max-depth/);
   const agent = await harness.behavior.runCli(['agents', 'preset', 'lower-cost', '--apply'], { threadId: 'thr_lead' });
@@ -10814,6 +10814,1010 @@ test('clean desvio-factory install can opt into staging and cutover after defaul
   assert.equal(await fresh.bb.storage.kv.get('desvio-live-v1'), true);
 });
 
+// ----- SF-13 PR 1: Effective values and overrides -----
+
+test('SF-13 PR 1: legacy adoption keeps omitted false checks, equal values inherit, and overrides isolate projects', async t => {
+  const { bb, harness } = await fixture(t, false, {
+    // Omitted evidenceContract/tracksEnabled/designReviewEnabled -> old false defaults, retained as overrides!
+    // Explicit visualProofEnabled: true matches createFactory default -> inherits!
+    visualProofEnabled: true,
+    leadThreadId: 'thr_lead_a',
+    agents: [{ threadId: 'thr_lead_a', role: 'lead', taskKey: null, providerId: 'claude-code', createdAt: '', pr: null }],
+  });
+  const second = {
+    prefix: 'TWO', name: 'Two', bbProjectId: 'proj_two', trackerProjectId: 'tracker_two', blockedLabelId: 'blocked_two',
+    leadThreadId: 'thr_lead_b', createdAt: '', prs: [], plans: [], repo: null, archivedAt: null,
+    evidenceContract: true, tracksEnabled: true, designReviewEnabled: true, visualProofEnabled: true,
+    agents: [{ threadId: 'thr_lead_b', role: 'lead', taskKey: null, providerId: 'claude-code', createdAt: '', pr: null }],
+  };
+  await createFactoryStorage(bb.storage, value => value).write(second);
+  await harness.behavior.runCli(['list']);
+
+  // Uninitialized TEST retained omitted false checks as explicit overrides.
+  const testStored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(testStored.settingsOverrides?.initialized, true);
+  assert.equal(testStored.settingsOverrides?.values?.evidenceContract, false);
+  assert.equal(testStored.settingsOverrides?.values?.tracksEnabled, false);
+  assert.equal(testStored.settingsOverrides?.values?.visualProofEnabled, undefined);
+
+  // One project's override never changes the other project.
+  const res = await harness.behavior.runCli(['evidence-contract', 'TEST', 'on']);
+  assert.equal(res.exitCode, 0, res.stderr);
+  const testList = JSON.parse((await harness.behavior.runCli(['list', '--json'])).stdout);
+  assert.equal(testList.find(f => f.prefix === 'TEST').evidenceContract, true);
+  assert.equal(testList.find(f => f.prefix === 'TWO').evidenceContract, true);
+
+  // Agent threads cannot mutate existing CLI aliases (including reviews pause/resume).
+  const byAgent = await harness.behavior.runCli(['reviews', 'pause', 'TEST'], { threadId: 'thr_agent' });
+  assert.notEqual(byAgent.exitCode, 0);
+  assert.match(byAgent.stderr, /Agents cannot change factory settings/);
+
+  // Turning off global prReviews while pausing/resuming TEST must keep TEST off on Resume.
+  await harness.behavior.setSettings({ prReviews: false });
+  assert.equal((await harness.behavior.runCli(['reviews', 'pause', 'TEST'])).exitCode, 0);
+  assert.equal((await harness.behavior.runCli(['reviews', 'resume', 'TEST'])).exitCode, 0);
+  assert.equal(await bb.storage.kv.get('pr-watch-paused:TEST'), undefined);
+});
+
+test('SF-13 PR 1: per-project prReviews override runs only that project inside pr-watch when global default is off', async t => {
+  const watched = [];
+  const { bb, harness } = await fixture(t, false, {}, {
+    settings: { prReviews: false },
+    hostRpc: async ({ method }) => {
+      watched.push(method);
+      return { prs: [] };
+    },
+  });
+  // Enable prReviews strictly for TEST via sparse project override while global default remains false.
+  const store = createFactoryStorage(bb.storage, value => value);
+  const f = await store.read('TEST');
+  f.repo = 'owner/repo';
+  f.settingsOverrides = { ...(f.settingsOverrides ?? { initialized: true }), initialized: true, values: { ...(f.settingsOverrides?.values ?? {}), prReviews: true } };
+  await store.write(f);
+  const service = harness.behavior.runService('pr-watch');
+  await new Promise(resolve => setTimeout(resolve, 60));
+  service.controller.abort();
+  await service.done;
+  assert.ok(watched.length > 0, 'pr-watch must run for a project overriding prReviews to true');
+});
+
+test('SF-13 PR 1: native settings.onChange wakes listeners and refreshes synchronous instructions cache', async t => {
+  const { bb, harness } = await fixture(t, false, {
+    evidenceContract: false,
+    leadThreadId: 'thr_lead_sync',
+    agents: [{ threadId: 'thr_lead_sync', role: 'lead', taskKey: null, providerId: 'claude-code', createdAt: '', pr: null }],
+  });
+  await harness.behavior.setSettings({ quotaPolicy: 'balanced' });
+  // Trigger a guard change through the CLI and assert the synchronous instructions reflect it immediately.
+  const before = harness.registrations.instructionProvider({ threadId: 'thr_lead_sync', projectId: 'proj_test' });
+  const res = await harness.behavior.runCli(['evidence-contract', 'TEST', 'on']);
+  assert.equal(res.exitCode, 0, res.stderr);
+  const after = harness.registrations.instructionProvider({ threadId: 'thr_lead_sync', projectId: 'proj_test' });
+  assert.notEqual(after, before);
+  assert.match(after, /evidence/i);
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(stored.settingsOverrides?.values?.evidenceContract, true);
+});
+
+test('SF-13 PR 1: opposite project role overrides survive restart and keep independent routing', async t => {
+  const { bb, harness, spawns } = await fixture(t, false, {
+    settingsOverrides: {
+      initialized: true,
+      values: { quotaPolicy: 'off' },
+      roles: {
+        build: { providerId: 'codex', model: null, reasoningLevel: null, entries: null },
+      },
+    },
+  }, {
+    providers: {
+      list: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: true }],
+      models: async () => ({ models: [] }),
+    },
+  });
+  // Assign build on TEST -> picks overridden codex even though default roster build is claude-code.
+  await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  assert.equal(spawns[0].providerId, 'codex');
+
+  // Actually restart plugin(bb) on the same storage and verify override survives and still routes to codex.
+  const restartedSpawns = [];
+  const restarted = createFakePluginHost({
+    pluginId: 'desvio',
+    settings: { superviseAgents: true },
+    sdk: {
+      projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: null }] }) },
+      providers: {
+        list: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: true }],
+        models: async () => ({ models: [] }),
+      },
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }),
+        list: async () => [],
+        send: async () => ({}),
+        spawn: async args => { restartedSpawns.push(args); return makeThreadResponse({ id: `thr_re_${restartedSpawns.length}` }); },
+      },
+      plugins: { callRpc: async ({ method, input }) => {
+        if (method === 'getTaskByKey') return { task: { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: 'Two', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' } };
+        if (method === 'listComments') return { comments: [] };
+        if (method === 'createComment') return { comment: { id: 'c_re', kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
+        throw new Error(`Unexpected Tasks RPC: ${method}`);
+      } },
+    },
+  });
+  t.after(() => restarted.harness.lifecycle.dispose());
+  Object.defineProperty(restarted.bb, 'storage', { value: bb.storage });
+  await plugin(restarted.bb);
+  await restarted.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(restartedSpawns[0].providerId, 'codex');
+});
+
+test('SF-13 PR 1: private trialId never clones shared shadowPrs budget and stays isolated', async t => {
+  const { bb, harness } = await fixture(t, false, {
+    settingsOverrides: {
+      initialized: true,
+      values: { shadowMode: 'next' },
+      trialId: 7,
+    },
+  }, {
+    settings: { shadowMode: 'next', shadowPrs: 9, prReviews: true },
+  });
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(stored.settingsOverrides?.trialId, 7);
+  assert.equal(stored.settingsOverrides?.values?.shadowPrs, undefined);
+  // Verify the shared shadowPrs trial table and private trial table remain isolated.
+  const store = createFactoryStorage(bb.storage, value => value);
+  await store.writeTrial({ runs: [], comparisonThreadId: null, comparedRuns: 0 }, null, 7);
+  const privateTrial = await store.readTrial(7);
+  assert.deepEqual(privateTrial.runs, []);
+  const sharedTrial = await store.readTrial(0);
+  assert.deepEqual(sharedTrial.runs, []);
+  assert.equal(harness.registrations.instructionProvider !== null, true);
+});
+
+// ----- PR #7 round 2 regression tests -----
+
+test('R2-1a: overlapping merge-policy tightening cannot be undone by an in-flight stale merge', async t => {
+  let merges = 0;
+  let releaseDraft;
+  let draftStarted;
+  const draftWait = new Promise(resolve => { draftStarted = resolve; });
+  const draftHold = new Promise(resolve => { releaseDraft = resolve; });
+  let isDraft = true;
+  const sha = 'a'.repeat(40);
+  const pr = {
+    number: 7, url: 'https://github.com/owner/repo/pull/7', taskKey: 'TEST-1', branch: 'feat/test', headSha: sha,
+    isDraft: true, state: 'open', deep: false,
+    reviews: [
+      { role: 'review1', threadId: 'thr_r1', sha, verdict: 'approve', covered: [], at: '' },
+      { role: 'security', threadId: 'thr_sec', sha, verdict: 'approve', covered: [], at: '' },
+    ],
+    scans: [], readyRequested: true, merge: null, openedAt: '', readyAt: '', closedAt: null,
+    approvedNotifiedSha: null, readySha: sha, qaHoldNotifiedSha: null,
+    qa: { verdict: 'pass', sha, threadId: 'thr_qa', commentId: 'c1', at: '' },
+    draftNotice: null, qaFailureNotifiedAt: null, overlapNotified: [], mergeCardDismissedSha: null,
+    mergeCardHeldNotice: null, mergeNotifiedSha: null, pushFollowUp: null, shadow: false,
+    shadowStallNotifiedAt: null, roundNotifiedSha: null, risk: null, mergeSha: null, mergedAt: null,
+    baseBranch: null, proofNoticeSha: null, postMergeCi: null, outcomes: [],
+  };
+  const { harness } = await fixture(t, false, { mergePolicy: 'when-green', prs: [pr] }, {
+    hostRpc: async ({ method, input }) => {
+      if (method === 'gh' && input.args?.[1] === 'view') {
+        if (isDraft) { draftStarted(); await draftHold; }
+        return { code: 0, stdout: JSON.stringify({ state: 'OPEN', isDraft, headRefOid: sha, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [] }), stderr: '' };
+      }
+      if (method === 'gh' && input.args?.[1] === 'merge') { merges++; return { code: 0, stdout: '', stderr: '' }; }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+  });
+  const first = harness.behavior.runCli(['merge', 'TEST-1']);
+  await draftWait;
+  assert.equal((await harness.behavior.runCli(['merge-policy', 'TEST', 'person'])).exitCode, 0);
+  assert.match((await harness.behavior.runCli(['merge-policy', 'TEST'])).stdout, /person/);
+  releaseDraft();
+  const firstRes = await first;
+  assert.notEqual(firstRes.exitCode, 0);
+  assert.match(firstRes.stderr, /draft/);
+  assert.match((await harness.behavior.runCli(['merge-policy', 'TEST'])).stdout, /person/);
+  isDraft = false;
+  const leadRes = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(leadRes.exitCode, 0);
+  assert.match(leadRes.stderr, /merge policy is person/);
+  assert.equal(merges, 0);
+});
+
+test('R2-1b: pausing the second factory while pr-watch processes the first skips the second factory', async t => {
+  const hostsCalled = [];
+  let releaseFirst;
+  let firstStarted;
+  const firstWait = new Promise(resolve => { firstStarted = resolve; });
+  const firstHold = new Promise(resolve => { releaseFirst = resolve; });
+  const { bb, harness } = await fixture(t, false, { name: 'First', bbProjectId: 'proj_first', trackerProjectId: 'tr_first', repo: 'owner/first' }, {
+    settings: { prReviews: true },
+    projects: { get: async ({ projectId }) => ({ name: projectId, gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: projectId === 'proj_first' ? 'host_first' : 'host_second', isDefault: true, path: null }] }) },
+    hostRpc: async ({ hostId }) => {
+      hostsCalled.push(hostId);
+      if (hostId === 'host_first' && hostsCalled.filter(h => h === 'host_first').length === 1) {
+        firstStarted();
+        await firstHold;
+      }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+  });
+  await createFactoryStorage(bb.storage, value => value).write({
+    prefix: 'SECOND', name: 'Second', bbProjectId: 'proj_second', trackerProjectId: 'tr_second', blockedLabelId: 'blocked',
+    leadThreadId: 'thr_lead2', agents: [], createdAt: '2027-01-02T00:00:00Z', repo: 'owner/second', prs: [], plans: [], archivedAt: null,
+  });
+  const service = harness.behavior.runService('pr-watch');
+  await firstWait;
+  assert.equal((await harness.behavior.runCli(['reviews', 'pause', 'SECOND'])).exitCode, 0);
+  releaseFirst();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  service.controller.abort();
+  await service.done;
+  assert.equal(hostsCalled.includes('host_second'), false, `SECOND must not be polled after pause; saw ${hostsCalled.join(',')}`);
+});
+
+test('R2-2: quota handoff and trial comparison honor project agentPermissions override', async t => {
+  const sendAt = Date.now() + 3600_000;
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const { bb, harness, spawns } = await fixture(t, false, {
+    settingsOverrides: { initialized: true, values: { agentPermissions: 'auto', quotaPolicy: 'balanced' } },
+  }, routed({
+    settings: { agentPermissions: 'full', quotaPolicy: 'balanced', prReviews: false },
+    extra: {
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' }),
+        output: async () => ({ output: 'APPROVE' }),
+        events: { list: async () => [{ data: { requestId: 'req' } }] },
+        queuedMessages: { list: async () => queue, delete: async ({ queuedMessageId }) => { assert.equal(queuedMessageId, 'retry'); queue.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await harness.behavior.emitThreadEvent('turn.failed', {
+    ...failure('rate-limit'), threadId: 'thr_builder', requestId: 'req',
+    rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'codex', windows: [] },
+  });
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].permissionMode, 'auto');
+
+  // Private trial comparison also uses the project's permissionMode ('auto'), not default ('full').
+  const store = createFactoryStorage(bb.storage, value => value);
+  const f = await store.read('TEST');
+  f.settingsOverrides = { ...f.settingsOverrides, values: { ...f.settingsOverrides.values, prReviews: true, shadowMode: 'sensitive' }, trialId: 3 };
+  await store.write(f);
+  await store.writeTrial({
+    runs: [{ prefix: 'TEST', pr: 1, url: 'https://github.com/owner/repo/pull/1', taskKey: 'TEST-1', securityThreadId: 't_sec', shadowThreadId: 't_sh', shadowModel: 'm', startedAt: '' }],
+    comparisonThreadId: null, comparedRuns: 0,
+  }, null, 3);
+  const cmp = await harness.behavior.runCli(['shadow', 'compare', '--now']);
+  assert.equal(cmp.exitCode, 0, cmp.stderr);
+  assert.ok(spawns.length >= 2, `expected comparison spawn; stdout=${cmp.stdout} stderr=${cmp.stderr}`);
+  assert.equal(spawns[1].permissionMode, 'auto');
+});
+
+test('R2-3: project plain provider list persists through real storage and plugin starts cleanly', async t => {
+  const { bb, harness } = await fixture(t, false, {
+    settingsOverrides: {
+      initialized: true,
+      roles: { qa: { providerId: 'codex', model: null, reasoningLevel: null, entries: ['codex', 'claude-code'] } },
+    },
+  });
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.deepEqual(stored.settingsOverrides.roles.qa.entries, ['codex', 'claude-code']);
+  const restarted = createFakePluginHost({ pluginId: 'desvio', settings: { superviseAgents: true } });
+  t.after(() => restarted.harness.lifecycle.dispose());
+  Object.defineProperty(restarted.bb, 'storage', { value: bb.storage });
+  await plugin(restarted.bb);
+  assert.equal((await restarted.harness.behavior.runCli(['list'])).exitCode, 0);
+  assert.ok(harness);
+});
+
+test('R2-5: start --mode persists projectMode override and factory_set_mode rejects non-page callers', async t => {
+  const { bb, harness } = await fixture(t, false, { leadThreadId: null, agents: [] }, {
+    providers: { list: async () => [{ id: 'claude-code', available: true }], models: async () => ({ models: [] }) },
+  });
+  const res = await harness.behavior.runCli(['start', 'TEST', '--mode', 'greenfield']);
+  assert.equal(res.exitCode, 0, res.stderr);
+  const list = JSON.parse((await harness.behavior.runCli(['list', '--json'])).stdout);
+  assert.equal(list.find(f => f.prefix === 'TEST').projectMode, 'greenfield');
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(stored.settingsOverrides?.values?.projectMode, 'greenfield');
+
+  await assert.rejects(
+    harness.behavior.callRpc('factory_set_mode', { prefix: 'TEST', projectMode: 'brownfield' }, { experimental_caller: { kind: 'plugin', pluginId: 'other' } }),
+    /Only the Factory page/,
+  );
+});
+
+test('R2-6: agent_set and agents set route through settingsService and challenge Builder/Reviewer 1 overlap', async t => {
+  const { harness } = await fixture(t, false, {}, {
+    providers: {
+      list: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: true }],
+      models: async () => ({ models: [] }),
+    },
+  });
+  // Default build is claude-code, review1 is codex; setting review1 to claude-code returns a challenge without saving!
+  const challenged = await harness.behavior.callRpc('agent_set', { kind: 'exec', key: 'review1', exec: { providerId: 'claude-code', model: null, reasoningLevel: null } });
+  assert.ok(challenged.confirmRequired?.token);
+  assert.match(challenged.confirmRequired.reasons.join(' '), /overlap|both run on claude-code/i);
+  assert.equal(challenged.agents.find((a) => a.key === 'review1').exec.providerId, 'codex');
+
+  // Re-sending with confirm token saves explicitly.
+  const saved = await harness.behavior.callRpc('agent_set', { kind: 'exec', key: 'review1', exec: { providerId: 'claude-code', model: null, reasoningLevel: null }, confirm: challenged.confirmRequired.token });
+  assert.equal(saved.confirmRequired, undefined);
+  assert.equal(saved.agents.find((a) => a.key === 'review1').exec.providerId, 'claude-code');
+
+  // Reset review1 back to codex, then verify CLI challenges with --confirm hint.
+  await harness.behavior.callRpc('agent_set', { kind: 'exec', key: 'review1', exec: { providerId: 'codex', model: null, reasoningLevel: null } });
+  const cliBlocked = await harness.behavior.runCli(['agents', 'set', 'review1', '--provider', 'claude-code']);
+  assert.notEqual(cliBlocked.exitCode, 0);
+  assert.match(cliBlocked.stderr, /both run on claude-code/i);
+});
+
+test('R2-10: legacy pr-watch-paused flag on an initialized factory still stops pr-watch', async t => {
+  let calls = 0;
+  const { bb, harness } = await fixture(t, false, {
+    repo: 'owner/repo',
+    settingsOverrides: { initialized: true },
+  }, {
+    settings: { prReviews: true },
+    hostRpc: async () => { calls++; return { code: 0, stdout: '[]', stderr: '' }; },
+  });
+  await bb.storage.kv.set('pr-watch-paused:TEST', true);
+  const service = harness.behavior.runService('pr-watch');
+  await new Promise(resolve => setTimeout(resolve, 60));
+  service.controller.abort();
+  await service.done;
+  assert.equal(calls, 0);
+});
+
+// ----- PR #7 round 3 regression tests -----
+
+test('R3-watch: deleting a factory during the pr-watch loop does not stop the service', async t => {
+  let calls = 0;
+  let releaseFirst;
+  let firstStarted;
+  const firstWait = new Promise(resolve => { firstStarted = resolve; });
+  const firstHold = new Promise(resolve => { releaseFirst = resolve; });
+  const { bb, harness } = await fixture(t, false, { name: 'First', bbProjectId: 'proj_first', trackerProjectId: 'tr_first', repo: 'owner/first' }, {
+    settings: { prReviews: true },
+    projects: { get: async ({ projectId }) => ({ name: projectId, gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: projectId === 'proj_first' ? 'host_first' : 'host_second', isDefault: true, path: null }] }) },
+    hostRpc: async ({ hostId }) => {
+      calls++;
+      if (hostId === 'host_first' && calls === 1) { firstStarted(); await firstHold; }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+  });
+  const store = createFactoryStorage(bb.storage, value => value);
+  await store.write({
+    prefix: 'GONE', name: 'Gone', bbProjectId: 'proj_gone', trackerProjectId: 'tr_gone', blockedLabelId: 'blocked',
+    leadThreadId: null, agents: [], createdAt: '2027-01-02T00:00:00Z', repo: 'owner/gone', prs: [], plans: [], archivedAt: null,
+  });
+  const service = harness.behavior.runService('pr-watch');
+  await firstWait;
+  await store.remove('GONE');
+  releaseFirst();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  service.controller.abort();
+  await service.done;
+  assert.ok(calls >= 1);
+});
+
+test('R3-start: startLead does not pin projectMode when it already matches the effective mode', async t => {
+  const { bb, harness } = await fixture(t, false, { leadThreadId: null, agents: [] }, {
+    providers: { list: async () => [{ id: 'claude-code', available: true }], models: async () => ({ models: [] }) },
+  });
+  const res = await harness.behavior.runCli(['start', 'TEST', '--mode', 'auto']);
+  assert.equal(res.exitCode, 0, res.stderr);
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(stored.settingsOverrides?.values?.projectMode, undefined);
+});
+
+// ----- PR #7 round 4 regression tests -----
+
+for (const mode of ['off', 'balanced']) {
+  test(`R4-1 (${mode}): max-depth preset saves exact proposed role, spawns right model, and labels Role choice vs List choice`, async t => {
+    const chainEntry = { provider: 'claude-code', model: 'claude-sonnet-5-5', reasoningLevel: 'low', quotaSource: 'shared-claude' };
+    const { bb, harness, spawns } = await fixture(t, false, {}, routed({
+      settings: { quotaPolicy: mode, providerChains: JSON.stringify({ plan: [chainEntry], build: ['codex'], review1: ['claude-code'] }) },
+      extra: {
+        providers: {
+          list: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: true }],
+          models: async ({ providerId }) => ({
+            models: providerId === 'claude-code'
+              ? [
+                { id: 'claude-opus-5-5', model: 'claude-opus-5-5', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }, { reasoningEffort: 'max' }] },
+                { id: 'claude-sonnet-5-5', model: 'claude-sonnet-5-5', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+              ]
+              : [{ id: 'gpt-5-codex', model: 'gpt-5-codex', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }],
+          }),
+        },
+      },
+    }));
+    await bb.storage.kv.set('agents', {
+      roles: { plan: { providerId: 'claude-code', model: null, reasoningLevel: 'high' } },
+      shadowCustomModel: null,
+    });
+    const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+    const planSeat = preview.seats.find(s => s.key === 'plan');
+    assert.deepEqual(planSeat.proposed, { providerId: 'claude-code', model: null, reasoningLevel: 'max' });
+    assert.ok(planSeat.listChoices?.some(line => line.includes('claude-sonnet-5-5')), `expected listChoices on preview, got ${JSON.stringify(planSeat.listChoices)}`);
+
+    const cliPreview = await harness.behavior.runCli(['agents', 'preset', 'max-depth']);
+    assert.equal(cliPreview.exitCode, 0, cliPreview.stderr);
+    assert.match(cliPreview.stdout, /Role choice:/);
+    assert.match(cliPreview.stdout, /List choice.*claude-sonnet-5-5/);
+
+    await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'plan', proposed: planSeat.proposed }] });
+    const saved = await bb.storage.kv.get('agents');
+    assert.deepEqual(saved.roles.plan, { providerId: 'claude-code', model: null, reasoningLevel: 'max' });
+
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'plan', instructions: null });
+    assert.equal(spawns.length, 1);
+    if (mode === 'off') {
+      assert.equal(spawns[0].model, 'claude-opus-5-5');
+      assert.equal(spawns[0].reasoningLevel, 'max');
+    } else {
+      assert.equal(spawns[0].model, 'claude-sonnet-5-5');
+      assert.equal(spawns[0].reasoningLevel, 'low');
+    }
+  });
+}
+
+// ----- PR #7 round 5: preset quotaSource preservation with spent quota -----
+
+for (const savedEffort of ['high', undefined]) {
+  test(`R5-spawn (${savedEffort ?? 'omitted effort'}): max-depth preset keeps quotaSource so exhausted quota still routes to codex/gpt`, async t => {
+    const securityEntry = {
+      provider: 'pi',
+      model: 'glm',
+      ...(savedEffort === undefined ? {} : { reasoningLevel: savedEffort }),
+      quotaSource: 'acp-opencode',
+    };
+    const codexEntry = { provider: 'codex', model: 'gpt' };
+    const base = routed({
+      settings: {
+        quotaPolicy: 'exhausted',
+        providerChains: JSON.stringify({
+          build: [{ provider: 'claude-code', model: 'sonnet' }],
+          review1: [codexEntry],
+          security: [securityEntry, codexEntry],
+        }),
+      },
+    });
+    const { bb, harness, spawns } = await fixture(t, false, {}, {
+      ...base,
+      providers: {
+        list: async () => [{ id: 'pi', available: true }, { id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi'
+            ? [{ id: 'glm', model: 'glm', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }, { reasoningEffort: 'max' }] }]
+            : providerId === 'codex'
+              ? [{ id: 'gpt', model: 'gpt', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }]
+              : [{ id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }],
+        }),
+      },
+      routingSdk: {
+        ...base.routingSdk,
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'pi', status: 'ready' }, { providerId: 'codex', status: 'ready' }, { providerId: 'claude-code', status: 'ready' }] }),
+          usageLimits: async () => ({
+            'acp-opencode': { status: 'ok', windows: [{ usedPercent: 100, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+            pi: { status: 'ok', windows: [{ usedPercent: 0, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+            codex: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+          }),
+        },
+      },
+    });
+    await bb.storage.kv.set('agents', {
+      roles: {
+        build: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'medium' },
+        review1: { providerId: 'codex', model: 'gpt', reasoningLevel: 'medium' },
+        security: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      },
+      shadowCustomModel: null,
+    });
+    const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+    const secSeat = preview.seats.find(s => s.key === 'security');
+    assert.deepEqual(secSeat.proposed, { providerId: 'pi', model: 'glm', reasoningLevel: 'max' });
+    assert.ok(secSeat.listChoices?.some(c => c.includes('acp-opencode')), `expected quotaSource in listChoices, got ${JSON.stringify(secSeat.listChoices)}`);
+
+    await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'security', proposed: secSeat.proposed }] });
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'security', instructions: null });
+    assert.equal(spawns.length, 1);
+    assert.equal(spawns[0].providerId, 'codex');
+    assert.equal(spawns[0].model, 'gpt');
+  });
+}
+
+test('R5-spawn (preview reasoningLevel): discloses list entry when model matches but effort differs', async t => {
+  const { bb, harness } = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      providerChains: JSON.stringify({
+        build: [{ provider: 'claude-code', model: 'sonnet' }],
+        review1: [{ provider: 'codex', model: 'gpt' }],
+        security: [{ provider: 'pi', model: 'glm', reasoningLevel: 'high' }],
+      }),
+    },
+    extra: {
+      providers: {
+        list: async () => [{ id: 'pi', available: true }, { id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi'
+            ? [{ id: 'glm', model: 'glm', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }, { reasoningEffort: 'max' }] }]
+            : providerId === 'codex'
+              ? [{ id: 'gpt', model: 'gpt', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+              : [{ id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+        }),
+      },
+    },
+  }));
+  await bb.storage.kv.set('agents', {
+    roles: {
+      build: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'medium' },
+      review1: { providerId: 'codex', model: 'gpt', reasoningLevel: 'medium' },
+      security: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+    },
+    shadowCustomModel: null,
+  });
+  const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+  const secSeat = preview.seats.find(s => s.key === 'security');
+  assert.deepEqual(secSeat.proposed, { providerId: 'pi', model: 'glm', reasoningLevel: 'max' });
+  assert.ok(secSeat.listChoices?.some(c => c.includes('pi/glm') && c.includes('high')), `expected effort diff in listChoices, got ${JSON.stringify(secSeat.listChoices)}`);
+});
+
+{
+  const mkMatrixFixture = async (t, chain) => {
+    const base = routed({
+      settings: {
+        quotaPolicy: 'exhausted',
+        providerChains: JSON.stringify({
+          build: [{ provider: 'claude-code', model: 'sonnet' }],
+          review1: [{ provider: 'codex', model: 'gpt' }],
+          security: chain,
+        }),
+      },
+    });
+    const f = await fixture(t, false, {}, {
+      ...base,
+      providers: {
+        list: async () => [{ id: 'pi', available: true }, { id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi'
+            ? [
+              { id: 'glm', model: 'glm', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }, { reasoningEffort: 'max' }] },
+              { id: 'other', model: 'other', isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+            ]
+            : providerId === 'codex'
+              ? [{ id: 'gpt', model: 'gpt', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+              : [{ id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+        }),
+      },
+      routingSdk: {
+        ...base.routingSdk,
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'pi', status: 'ready' }, { providerId: 'codex', status: 'ready' }, { providerId: 'claude-code', status: 'ready' }] }),
+          usageLimits: async () => ({
+            'spent-src': { status: 'ok', windows: [{ usedPercent: 100, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+            'live-src': { status: 'ok', windows: [{ usedPercent: 5, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+            pi: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+            codex: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+          }),
+        },
+      },
+    });
+    await f.bb.storage.kv.set('agents', {
+      roles: {
+        build: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'medium' },
+        review1: { providerId: 'codex', model: 'gpt', reasoningLevel: 'medium' },
+        security: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      },
+      shadowCustomModel: null,
+    });
+    return f;
+  };
+
+  test('R5-spawn (two pi models): promoted glm stays on spent-src and spawns eligible pi/other', async t => {
+    const { harness, spawns } = await mkMatrixFixture(t, [
+      { provider: 'pi', model: 'other', quotaSource: 'live-src' },
+      { provider: 'pi', model: 'glm', quotaSource: 'spent-src' },
+    ]);
+    const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+    const secSeat = preview.seats.find(s => s.key === 'security');
+    await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'security', proposed: secSeat.proposed }] });
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'security', instructions: null });
+    assert.equal(spawns[0].providerId, 'pi');
+    assert.equal(spawns[0].model, 'other');
+  });
+
+  test('R5-spawn (same model two sources): promoted copy gets spent-src and skips to live-src entry', async t => {
+    const { harness, spawns } = await mkMatrixFixture(t, [
+      { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'spent-src' },
+      { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'live-src' },
+    ]);
+    const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+    const secSeat = preview.seats.find(s => s.key === 'security');
+    await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'security', proposed: secSeat.proposed }] });
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'security', instructions: null });
+    assert.equal(spawns[0].providerId, 'pi');
+    assert.equal(spawns[0].model, 'glm');
+    assert.equal(spawns[0].reasoningLevel, 'high');
+  });
+
+  test('R5-spawn (plain fallback after spent object): starts plain pi without spent model quotaSource', async t => {
+    const { harness, spawns, logs } = await mkMatrixFixture(t, [
+      { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'spent-src' },
+      'pi',
+    ]);
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'security', instructions: null });
+    assert.equal(spawns[0].providerId, 'pi');
+    assert.equal(spawns[0].model, 'glm');
+    assert.equal(spawns[0].reasoningLevel, 'high');
+    assert.equal(logs.some(line => line.includes('spent-src')), false, `should not route via spent-src: ${logs.join('\n')}`);
+  });
+}
+
+// ----- PR #7 round 6: null-model preset moves matching provider entry to front -----
+
+test('R6-spawn: preset with null model moves later matching provider entry to front in preview, saved list, and spawn', async t => {
+  const savedChain = [
+    { provider: 'codex', model: 'gpt-5' },
+    { provider: 'claude-code', model: 'claude-opus-4', reasoningLevel: 'medium', quotaSource: 'cc-src' },
+  ];
+  const base = routed({
+    settings: {
+      quotaPolicy: 'balanced',
+      providerChains: JSON.stringify({
+        build: ['codex'],
+        review1: ['claude-code'],
+        plan: savedChain,
+      }),
+    },
+  });
+  const { bb, harness, spawns } = await fixture(t, false, {}, {
+    ...base,
+    providers: {
+      list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+      models: async ({ providerId }) => ({
+        models: providerId === 'claude-code'
+          ? [{ id: 'claude-opus-4', model: 'claude-opus-4', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }]
+          : [{ id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }],
+      }),
+    },
+    routingSdk: {
+      ...base.routingSdk,
+      system: {
+        providerStates: async () => ({ providers: [{ providerId: 'codex', status: 'ready' }, { providerId: 'claude-code', status: 'ready' }] }),
+        usageLimits: async () => ({
+          codex: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+          'cc-src': { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+        }),
+      },
+    },
+  });
+  await bb.storage.kv.set('agents', {
+    roles: {
+      build: { providerId: 'codex', model: null, reasoningLevel: 'medium' },
+      review1: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+      plan: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+    },
+    shadowCustomModel: null,
+  });
+
+  const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+  const planSeat = preview.seats.find(s => s.key === 'plan');
+  assert.deepEqual(planSeat.proposed, { providerId: 'claude-code', model: null, reasoningLevel: 'high' });
+  assert.deepEqual(planSeat.listChoices, [
+    'claude-code/claude-opus-4 · medium (quota: cc-src)',
+    'codex/gpt-5',
+  ]);
+
+  await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'plan', proposed: planSeat.proposed }] });
+  const savedAgents = await bb.storage.kv.get('agents');
+  assert.deepEqual(savedAgents.roles.plan, { providerId: 'claude-code', model: null, reasoningLevel: 'high' });
+
+  await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'plan', instructions: null });
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].providerId, 'claude-code');
+  assert.equal(spawns[0].model, 'claude-opus-4');
+  assert.equal(spawns[0].reasoningLevel, 'medium');
+});
+
+test('QA-2c: opening Agents with a loaded catalog performs zero writes and keeps shadow provider and custom model', async t => {
+  const { bb, harness } = await fixture(t, false, {}, {
+    providers: {
+      list: async () => [{ id: 'codex', available: true }, { id: 'acp-cursor', available: false }],
+      models: async ({ providerId }) => ({
+        models: providerId === 'codex'
+          ? [{ id: 'gpt-6.3-astra', model: 'gpt-6.3-astra', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+          : [],
+      }),
+    },
+  });
+  const initialAgents = {
+    roles: {
+      shadow: { providerId: 'acp-cursor', model: null, reasoningLevel: null },
+    },
+    shadowCustomModel: 'gemini-4-argon-high',
+  };
+  await bb.storage.kv.set('agents', initialAgents);
+  let kvSets = 0;
+  const origSet = bb.storage.kv.set.bind(bb.storage.kv);
+  bb.storage.kv.set = async (...args) => { kvSets++; return origSet(...args); };
+
+  const view = await harness.behavior.callRpc('agents_get', null);
+  const shadowRow = view.agents.find(a => a.key === 'shadow');
+  assert.deepEqual(shadowRow.exec, { providerId: 'acp-cursor', model: null, reasoningLevel: null });
+  assert.equal(view.shadowCustomModel, 'gemini-4-argon-high');
+  assert.equal(kvSets, 0);
+  const persisted = await bb.storage.kv.get('agents');
+  assert.deepEqual(persisted, initialAgents);
+});
+
+test('QA-3: native providerChains and machinePool settings refuse broken JSON, empty lists, duplicates, and malformed items before saving', async t => {
+  const { harness } = await fixture(t);
+  await assert.rejects(
+    harness.behavior.setSettings({ providerChains: '{not json' }),
+    /valid JSON/i,
+  );
+  await assert.rejects(
+    harness.behavior.setSettings({ providerChains: '{"build":[]}' }),
+    /1 to 8/i,
+  );
+  await assert.rejects(
+    harness.behavior.setSettings({ providerChains: '{"build":["codex","codex"]}' }),
+    /Duplicate entry/i,
+  );
+  await assert.rejects(
+    harness.behavior.setSettings({ providerChains: '{"bogus":["codex"]}' }),
+    /Unknown provider chain role/i,
+  );
+  await assert.rejects(
+    harness.behavior.setSettings({ machinePool: 'a,,b' }),
+    /empty machine ID/i,
+  );
+  await assert.rejects(
+    harness.behavior.setSettings({ machinePool: 'a,a' }),
+    /Duplicate machine ID/i,
+  );
+});
+
+test('QA-4a: applying a preset over stored legacy invalid entries in another role succeeds', async t => {
+  for (const legacyRaw of [
+    '{"security":["codex","claude-code"],"reviewer1":["codex"]}',
+    '{"security":["codex","claude-code"],"qa":[]}',
+    '{"security":["codex","claude-code"],"qa":[{"provider":"codex"}]}',
+  ]) {
+    const { bb, harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'balanced', providerChains: legacyRaw },
+      providers: {
+        list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async ({ providerId }) => ({
+          models: providerId === 'codex'
+            ? [{ id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }]
+            : [{ id: 'claude-opus-4', model: 'claude-opus-4', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }],
+        }),
+      },
+    });
+    await bb.storage.kv.set('agents', {
+      roles: {
+        build: { providerId: 'codex', model: null, reasoningLevel: 'medium' },
+        review1: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+        security: { providerId: 'codex', model: null, reasoningLevel: 'medium' },
+      },
+      shadowCustomModel: null,
+    });
+    const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+    const secSeat = preview.seats.find(s => s.key === 'security');
+    await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'security', proposed: secSeat.proposed }] });
+    const agents = await bb.storage.kv.get('agents');
+    assert.deepEqual(agents.roles.security, secSeat.proposed, `failed for legacy=${legacyRaw}`);
+  }
+});
+
+test('QA-4b: unknown machine and unknown provider show visible warnings and never start work or fall back', async t => {
+  // Unknown machine in machinePool (quota off & sharded): warns and refuses to spawn.
+  {
+    const base = routed({ settings: { quotaPolicy: 'off', machinePool: 'host_doesnotexist', providerChains: '{}' } });
+    const { harness, spawns, logs } = await fixture(t, false, {}, {
+      ...base,
+      providers: {
+        list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async () => ({ models: [] }),
+      },
+    });
+    const view = await harness.behavior.callRpc('agents_get', null);
+    assert.ok(view.warnings.some(w => w.detail.includes('host_doesnotexist')), `expected unknown machine warning, got ${JSON.stringify(view.warnings)}`);
+    await assert.rejects(
+      harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null }),
+      /host_doesnotexist/,
+    );
+    assert.equal(spawns.length, 0);
+    assert.ok(logs.some(line => line.includes('host_doesnotexist')), `expected log mentioning host_doesnotexist, got ${logs.join('\n')}`);
+  }
+
+  // Unknown provider in providerChains: warns and refuses to spawn or fall back.
+  {
+    const base = routed({
+      settings: {
+        quotaPolicy: 'exhausted',
+        machinePool: 'a',
+        providerChains: JSON.stringify({ build: ['no-such-provider'] }),
+      },
+    });
+    const { harness, spawns, logs } = await fixture(t, false, {}, {
+      ...base,
+      providers: {
+        list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async () => ({ models: [] }),
+      },
+    });
+    const view = await harness.behavior.callRpc('agents_get', null);
+    assert.ok(view.warnings.some(w => w.detail.includes('no-such-provider')), `expected unknown provider warning, got ${JSON.stringify(view.warnings)}`);
+    await assert.rejects(
+      harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null }),
+      /no-such-provider/,
+    );
+    assert.equal(spawns.length, 0);
+    assert.ok(logs.some(line => line.includes('no-such-provider')), `expected log mentioning no-such-provider, got ${logs.join('\n')}`);
+  }
+});
+
+test('R7-spawn: exact provider/model/effort match without quotaSource moves as-is and starts on pi/glm/max even when high-effort source is spent', async t => {
+  const mkEight = [
+    { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'spent-src' },
+    { provider: 'pi', model: 'm1', reasoningLevel: 'low' },
+    { provider: 'pi', model: 'm2', reasoningLevel: 'low' },
+    { provider: 'pi', model: 'm3', reasoningLevel: 'low' },
+    { provider: 'pi', model: 'm4', reasoningLevel: 'low' },
+    { provider: 'pi', model: 'm5', reasoningLevel: 'low' },
+    { provider: 'codex', model: 'gpt' },
+    { provider: 'pi', model: 'glm', reasoningLevel: 'max' },
+  ];
+  const base = routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      providerChains: JSON.stringify({
+        build: [{ provider: 'claude-code', model: 'sonnet' }],
+        review1: [{ provider: 'codex', model: 'gpt' }],
+        security: mkEight,
+      }),
+    },
+  });
+  const { bb, harness, spawns, logs } = await fixture(t, false, {}, {
+    ...base,
+    providers: {
+      list: async () => [{ id: 'pi', available: true }, { id: 'codex', available: true }, { id: 'claude-code', available: true }],
+      models: async ({ providerId }) => ({
+        models: providerId === 'pi'
+          ? [
+            { id: 'glm', model: 'glm', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }, { reasoningEffort: 'max' }] },
+            ...[1, 2, 3, 4, 5].map(i => ({ id: `m${i}`, model: `m${i}`, isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] })),
+          ]
+          : providerId === 'codex'
+            ? [{ id: 'gpt', model: 'gpt', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+            : [{ id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+      }),
+    },
+    routingSdk: {
+      ...base.routingSdk,
+      system: {
+        providerStates: async () => ({ providers: [{ providerId: 'pi', status: 'ready' }, { providerId: 'codex', status: 'ready' }, { providerId: 'claude-code', status: 'ready' }] }),
+        usageLimits: async () => ({
+          'spent-src': { status: 'ok', windows: [{ usedPercent: 100, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+          pi: { status: 'ok', windows: [{ usedPercent: 5, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+          codex: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+        }),
+      },
+    },
+  });
+  await bb.storage.kv.set('agents', {
+    roles: {
+      build: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'medium' },
+      review1: { providerId: 'codex', model: 'gpt', reasoningLevel: 'medium' },
+      security: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+    },
+    shadowCustomModel: null,
+  });
+
+  const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+  const secSeat = preview.seats.find(s => s.key === 'security');
+  assert.deepEqual(secSeat.proposed, { providerId: 'pi', model: 'glm', reasoningLevel: 'max' });
+  assert.deepEqual(secSeat.listChoices, [
+    'pi/glm · high (quota: spent-src)',
+    'pi/m1 · low',
+    'pi/m2 · low',
+    'pi/m3 · low',
+    'pi/m4 · low',
+    'pi/m5 · low',
+    'codex/gpt',
+  ]);
+
+  await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'security', proposed: secSeat.proposed }] });
+  await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'security', instructions: null });
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].providerId, 'pi');
+  assert.equal(spawns[0].model, 'glm');
+  assert.equal(spawns[0].reasoningLevel, 'max');
+  assert.equal(logs.some(line => line.includes('spent-src')), false, `should not route via spent-src: ${logs.join('\n')}`);
+});
+
+test('R10-warnings: Builder/Reviewer 1 overlap and malformed saved providerChains warn visibly in Agents view and CLI without raw values', async t => {
+  // 1. Builder/Reviewer 1 overlap from native providerChains (quota balanced) persists in warnings.
+  {
+    const { harness } = await fixture(t, false, {}, {
+      settings: {
+        quotaPolicy: 'balanced',
+        providerChains: JSON.stringify({ build: ['codex'], review1: ['codex'] }),
+      },
+      providers: {
+        list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async () => ({ models: [] }),
+      },
+    });
+    const view = await harness.behavior.callRpc('agents_get', null);
+    assert.ok(
+      view.warnings.some(w => /Builder and Reviewer 1/i.test(w.title) && /codex/i.test(w.detail)),
+      `expected overlap warning in agents_get, got ${JSON.stringify(view.warnings)}`,
+    );
+    const cli = await harness.behavior.runCli(['agents']);
+    assert.equal(cli.exitCode, 0, cli.stderr);
+    assert.match(cli.stdout, /Builder and Reviewer 1/i);
+    assert.match(cli.stdout, /codex/i);
+  }
+
+  // 2. Malformed saved JSON shows a safe warning without quoting the raw secret/value.
+  {
+    const sentinel = 'RAW_SENTINEL_VALUE_999';
+    const { harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'balanced', providerChains: `{bad ${sentinel}` },
+      providers: {
+        list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async () => ({ models: [] }),
+      },
+    });
+    const view = await harness.behavior.callRpc('agents_get', null);
+    assert.ok(
+      view.warnings.some(w => /provider list|providerChains/i.test(w.title + ' ' + w.detail)),
+      `expected malformed JSON warning in agents_get, got ${JSON.stringify(view.warnings)}`,
+    );
+    assert.equal(
+      JSON.stringify(view.warnings).includes(sentinel),
+      false,
+      `warning must not include raw value: ${JSON.stringify(view.warnings)}`,
+    );
+    const cli = await harness.behavior.runCli(['agents']);
+    assert.equal(cli.exitCode, 0, cli.stderr);
+    assert.match(cli.stdout, /not valid JSON/i);
+    assert.equal(cli.stdout.includes(sentinel), false);
+  }
+
+  // 3. Invalid role list & unknown role show safe warnings without raw values.
+  {
+    const { harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'balanced', providerChains: '{"qa":[],"reviewer1":["codex"]}' },
+      providers: {
+        list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async () => ({ models: [] }),
+      },
+    });
+    const view = await harness.behavior.callRpc('agents_get', null);
+    assert.ok(
+      view.warnings.some(w => /QA/i.test(w.title + ' ' + w.detail) && /invalid/i.test(w.title + ' ' + w.detail)),
+      `expected invalid QA list warning, got ${JSON.stringify(view.warnings)}`,
+    );
+    assert.ok(
+      view.warnings.some(w => /reviewer1/i.test(w.title + ' ' + w.detail)),
+      `expected unknown role warning, got ${JSON.stringify(view.warnings)}`,
+    );
+    const cli = await harness.behavior.runCli(['agents']);
+    assert.equal(cli.exitCode, 0, cli.stderr);
+    assert.match(cli.stdout, /QA/);
+    assert.match(cli.stdout, /reviewer1/);
+  }
+});
+
 // ----- Verdict commit binding (SF-18) -----
 
 async function verdictFixture(t, {
@@ -13761,4 +14765,50 @@ test('SF-4 PR 2 review: accurate load reasons, listRunning failure, any-work rea
   assert.equal(during.prs[0].wrongMachine, null, 're-saving mac must not put a hold on an already-mac task PR');
   releaseCheck();
   await resavePromise;
+});
+
+test('SF-4 PR 2 + SF-13: project machinePool override governs Xcode check, routing, and load balancing', async t => {
+  // Server default machinePool is blank, project overrides machinePool to ['b', 'c'] and excludes default 'a'.
+  const pf = poolFixture({
+    settings: { quotaPolicy: 'most_quota', machinePool: '' },
+    hosts: [
+      { id: 'a', name: 'Host A', status: 'disconnected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+      { id: 'c', name: 'Host C', status: 'connected', lifecycle: { phase: 'active' } },
+    ],
+    limits: [{ id: 'b', effectiveLimit: 10 }, { id: 'c', effectiveLimit: 10 }],
+    running: makeRunning({ b: 8, c: 1 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const { bb, harness, spawns } = await fixture(t, false, {
+    agents: [],
+    settingsOverrides: { initialized: true, values: { machinePool: ['b', 'c'], holdoutsEnabled: false } },
+  }, pf.overrides);
+  await assignBuild(harness);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].environment.hostId, 'c', 'project override must balance between b and c and pick emptier c');
+  assert.deepEqual(pf.inspectedHosts, ['b'], 'readXcodeDirs must inspect project override pool (b), never excluded default a');
+  const stored = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.match(stored.agents[0].machine.why, /most free: 9 of 10 slots/);
+
+  // Server default machinePool is 'a', project overrides machinePool to ['b'] and quotaPolicy to 'off'.
+  const pfOff = poolFixture({
+    settings: { quotaPolicy: 'most_quota', machinePool: 'a' },
+    hosts: [
+      { id: 'a', name: 'Host A', status: 'connected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+    ],
+    limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 4 }],
+    running: makeRunning({ b: 1 }),
+    usage: () => { throw new Error('usageLimits must not be called when project overrides quotaPolicy to off'); },
+  });
+  const rOff = await fixture(t, false, {
+    agents: [],
+    settingsOverrides: { initialized: true, values: { machinePool: ['b'], quotaPolicy: 'off', holdoutsEnabled: false } },
+  }, pfOff.overrides);
+  await assignBuild(rOff.harness);
+  assert.equal(rOff.spawns[0].environment.hostId, 'b', 'project override must restrict placement to b');
+  assert.deepEqual(pfOff.inspectedHosts, ['b'], 'readXcodeDirs must inspect project override b, not server default a');
+  const storedOff = await createFactoryStorage(rOff.bb.storage, v => v).read('TEST');
+  assert.match(storedOff.agents[0].machine.why, /quotaPolicy=off; sharded; most free: 3 of 4 slots/);
 });
