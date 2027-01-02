@@ -7851,10 +7851,13 @@ test('SF-38: child agent waiting surfaces once and hides again; failed child sta
   assert.deepEqual(updates, []);
   assert.deepEqual(fx.notices, []);
 
-  // Pass 4: Lead archived -> unretried failed child surfaces once; retrying child stays hidden.
+  // Pass 4: Lead archived — bb clears parentThreadId on unarchived children -> unretried failed child surfaces once; retrying child stays hidden.
   failLeadLookup = false;
   leadState = { ...leadState, archivedAt: 999 };
   threads.thr_lead = leadState;
+  threads.thr_child_wait = { ...threads.thr_child_wait, parentThreadId: null };
+  threads.thr_child_err_no_retry = { ...threads.thr_child_err_no_retry, parentThreadId: null };
+  threads.thr_child_err_retry = { ...threads.thr_child_err_retry, parentThreadId: null };
   await pass();
   assert.deepEqual(updates, [{ threadId: 'thr_child_err_no_retry', visibility: 'visible' }]);
   assert.deepEqual(fx.notices.map(n => n.threadId), ['thr_child_err_no_retry']);
@@ -7865,11 +7868,12 @@ test('SF-38: child agent waiting surfaces once and hides again; failed child sta
   queues.thr_child_err_retry = [];
   await pass();
   assert.deepEqual(updates, [{ threadId: 'thr_child_err_retry', visibility: 'visible' }]);
+  assert.equal(fx.notices.length, 1);
   assert.deepEqual(fx.notices.map(n => n.threadId), ['thr_child_err_retry']);
 
-  // No Lead (leadThreadId === null): failed child surfaces once like SF-36.
+  // No Lead (leadThreadId === null): failed agent with cleared parent surfaces once like SF-36.
   const noLeadUpdates = [];
-  const noLeadThread = makeThreadResponse({ id: 'thr_orphan_err', originPluginId: 'desvio', parentThreadId: 'thr_gone_lead', visibility: 'hidden', status: 'error' });
+  const noLeadThread = makeThreadResponse({ id: 'thr_orphan_err', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error' });
   const noLeadFx = await holdoutFixture(t, {
     initial: {
       leadThreadId: null,
@@ -7890,7 +7894,141 @@ test('SF-38: child agent waiting surfaces once and hides again; failed child sta
   assert.equal(noLeadFx.notices[0].threadId, 'thr_orphan_err');
 });
 
-test('SF-38: factory_board includes hidden unarchived agents in liveThreads and excludes archived and scenarios', async t => {
+test('SF-38: released agents (parentThreadId null) and failed child of replaced Lead follow role rules', async t => {
+  const updates = [];
+  const threads = {
+    thr_new_lead: makeThreadResponse({ id: 'thr_new_lead', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', pinnedAt: 100 }),
+    thr_rel_wait: makeThreadResponse({ id: 'thr_rel_wait', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'active', hasPendingInteraction: true }),
+    thr_rel_fail: makeThreadResponse({ id: 'thr_rel_fail', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error' }),
+    thr_rel_fail_visible: makeThreadResponse({ id: 'thr_rel_fail_visible', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'error' }),
+    thr_rel_idle_visible: makeThreadResponse({ id: 'thr_rel_idle_visible', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle' }),
+    thr_rel_active_visible: makeThreadResponse({ id: 'thr_rel_active_visible', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'active' }),
+    thr_rel_pinned: makeThreadResponse({ id: 'thr_rel_pinned', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'idle', pinnedAt: 500 }),
+    thr_rel_meta_fail: makeThreadResponse({ id: 'thr_rel_meta_fail', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error' }),
+    thr_old_lead_child_fail: makeThreadResponse({ id: 'thr_old_lead_child_fail', originPluginId: 'desvio', parentThreadId: 'thr_old_lead', visibility: 'hidden', status: 'error' }),
+    thr_cur_lead_child_fail: makeThreadResponse({ id: 'thr_cur_lead_child_fail', originPluginId: 'desvio', parentThreadId: 'thr_new_lead', visibility: 'hidden', status: 'error' }),
+  };
+  const fx = await holdoutFixture(t, {
+    initial: {
+      leadThreadId: 'thr_new_lead',
+      agents: [
+        { threadId: 'thr_new_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_rel_wait', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_rel_fail', role: 'qa', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_rel_fail_visible', role: 'plan', taskKey: 'TEST-3', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_rel_idle_visible', role: 'design', taskKey: 'TEST-4', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_rel_active_visible', role: 'review1', taskKey: 'TEST-5', providerId: 'codex', createdAt: '', pr: 1 },
+        { threadId: 'thr_rel_pinned', role: 'review2', taskKey: 'TEST-6', providerId: 'codex', createdAt: '', pr: 1 },
+        { threadId: 'thr_old_lead_child_fail', role: 'build', taskKey: 'TEST-7', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_cur_lead_child_fail', role: 'build', taskKey: 'TEST-8', providerId: 'codex', createdAt: '', pr: null },
+      ],
+    },
+    threads: {
+      get: async ({ threadId }) => threads[threadId] ?? makeThreadResponse({ id: threadId }),
+      list: async () => Object.values(threads),
+      getPluginMetadata: async ({ threadId }) => ({
+        metadata: threadId === 'thr_rel_meta_fail' ? { factory: 'TEST', role: 'designreview', taskKey: 'TEST-9' } : {},
+      }),
+      interactions: { list: async ({ threadId }) => threadId === 'thr_rel_wait' ? [{ id: 'q_1' }] : [] },
+      queuedMessages: { list: async () => [] },
+      update: async ({ threadId, visibility }) => {
+        updates.push({ threadId, visibility });
+        threads[threadId] = { ...threads[threadId], visibility };
+        return {};
+      },
+    },
+  });
+  const pass = async () => {
+    const service = fx.harness.behavior.runService('helper-visibility-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    service.controller.abort();
+    await service.done;
+  };
+  await pass();
+  assert.deepEqual(
+    updates.map(u => `${u.threadId}:${u.visibility}`).sort(),
+    [
+      'thr_old_lead_child_fail:visible',
+      'thr_rel_active_visible:hidden',
+      'thr_rel_fail:visible',
+      'thr_rel_idle_visible:hidden',
+      'thr_rel_meta_fail:visible',
+      'thr_rel_wait:visible',
+    ],
+    'released waiting/failed/meta-only and replaced-Lead failed child surface; finished/active visible released agents hide; pinned, pre-existing visible failure and current-Lead failed child stay untouched',
+  );
+  assert.deepEqual(
+    fx.notices.map(n => n.threadId).sort(),
+    ['thr_old_lead_child_fail', 'thr_rel_fail', 'thr_rel_meta_fail', 'thr_rel_wait'],
+  );
+
+  // Answering the released waiting agent hides it again even with parentThreadId null.
+  updates.length = 0;
+  fx.notices.length = 0;
+  threads.thr_rel_wait = { ...threads.thr_rel_wait, hasPendingInteraction: false, status: 'active' };
+  await pass();
+  assert.deepEqual(updates, [{ threadId: 'thr_rel_wait', visibility: 'hidden' }]);
+  assert.deepEqual(fx.notices, []);
+});
+
+test('SF-38: board-changed is published on agent lifecycle events and watch visibility changes (never for scenarios)', async t => {
+  const threads = {
+    thr_lead: makeThreadResponse({ id: 'thr_lead', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', pinnedAt: 100 }),
+    thr_builder: makeThreadResponse({ id: 'thr_builder', originPluginId: 'desvio', parentThreadId: 'thr_lead', visibility: 'hidden', status: 'active', hasPendingInteraction: true }),
+    thr_secret_writer: makeThreadResponse({ id: 'thr_secret_writer', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'active', hasPendingInteraction: true }),
+  };
+  const fx = await holdoutFixture(t, {
+    initial: {
+      leadThreadId: 'thr_lead',
+      agents: [
+        leadAgent,
+        builderAgent,
+        { threadId: 'thr_secret_writer', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      ],
+    },
+    threads: {
+      get: async ({ threadId }) => threads[threadId] ?? makeThreadResponse({ id: threadId }),
+      list: async () => Object.values(threads),
+      interactions: { list: async () => [{ id: 'ask_1' }] },
+      queuedMessages: { list: async () => [] },
+      update: async ({ threadId, visibility }) => { threads[threadId] = { ...threads[threadId], visibility }; return {}; },
+    },
+  });
+  const signals = () => fx.harness.realtimeSignals.filter(s => s.channel === 'board-changed');
+  const before = signals().length;
+
+  await fx.harness.behavior.emitThreadEvent('thread.active', { thread: threads.thr_builder });
+  await fx.harness.behavior.emitThreadEvent('thread.idle', { thread: threads.thr_builder, lastAssistantText: 'done' });
+  await fx.harness.behavior.emitThreadEvent('thread.failed', { thread: threads.thr_builder, error: 'boom' });
+  await fx.harness.behavior.emitThreadEvent('turn.failed', { ...failure('unauthorized'), threadId: 'thr_builder' });
+  await fx.harness.behavior.emitThreadEvent('interaction.pending', { thread: threads.thr_builder, interaction: { id: 'ask_1' } });
+  const afterBuilderEvents = signals().length - before;
+  assert.equal(afterBuilderEvents, 5, 'each listed agent lifecycle event publishes board-changed');
+
+  const beforeScenarios = signals().length;
+  await fx.harness.behavior.emitThreadEvent('thread.active', { thread: threads.thr_secret_writer });
+  await fx.harness.behavior.emitThreadEvent('thread.failed', { thread: threads.thr_secret_writer, error: 'boom' });
+  await fx.harness.behavior.emitThreadEvent('interaction.pending', { thread: threads.thr_secret_writer, interaction: { id: 'ask_1' } });
+  assert.equal(signals().length - beforeScenarios, 0, 'publishAgentBoardChanged never fires for scenario writer');
+
+  const beforeWatch = signals().length;
+  const pass = async () => {
+    const service = fx.harness.behavior.runService('helper-visibility-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    service.controller.abort();
+    await service.done;
+  };
+  await pass();
+  assert.equal(signals().length - beforeWatch, 1, 'watch surfacing hidden agent publishes board-changed once (not for scenarios)');
+  threads.thr_builder = { ...threads.thr_builder, hasPendingInteraction: false, status: 'idle' };
+  const beforeHide = signals().length;
+  await pass();
+  assert.equal(signals().length - beforeHide, 1, 'watch hiding answered agent publishes board-changed once');
+});
+
+test('SF-38: factory_board fetches hidden unarchived agents by threadIds, excludes scenarios, and reports list failures', async t => {
+  let failList = false;
+  const listCalls = [];
   const fx = await holdoutFixture(t, {
     initial: {
       leadThreadId: 'thr_lead',
@@ -7903,9 +8041,13 @@ test('SF-38: factory_board includes hidden unarchived agents in liveThreads and 
       ],
     },
     threads: {
-      list: async ({ includeHidden, archived }) => {
+      list: async ({ threadIds, includeHidden, archived }) => {
+        listCalls.push({ threadIds, includeHidden, archived });
         assert.equal(includeHidden, true, 'factory_board lists hidden agent threads');
         assert.equal(archived, false, 'factory_board lists unarchived agent threads');
+        assert.ok(Array.isArray(threadIds), 'factory_board filters by threadIds');
+        assert.ok(!threadIds.includes('thr_secret_writer'), 'never queries scenario writer thread');
+        if (failList) throw new Error('bb unavailable');
         return [
           makeThreadResponse({ id: 'thr_lead', visibility: 'visible', status: 'idle', title: 'Lead' }),
           makeThreadResponse({ id: 'thr_builder', visibility: 'hidden', status: 'active', title: 'Builder' }),
@@ -7917,10 +8059,16 @@ test('SF-38: factory_board includes hidden unarchived agents in liveThreads and 
     },
   });
   const board = await fx.harness.behavior.callRpc('factory_board', { prefix: 'TEST' });
+  assert.equal(board.liveThreadsError, false);
   const ids = board.liveThreads.map(entry => entry.id).sort();
   assert.deepEqual(ids, ['thr_builder', 'thr_hidden_qa', 'thr_lead']);
   assert.equal(board.liveThreads.find(e => e.id === 'thr_builder').status, 'active');
   assert.equal(board.liveThreads.find(e => e.id === 'thr_hidden_qa').indicator, 'waiting-for-input');
+
+  failList = true;
+  const failed = await fx.harness.behavior.callRpc('factory_board', { prefix: 'TEST' });
+  assert.equal(failed.liveThreadsError, true, 'signals error instead of pretending there are no agents');
+  assert.deepEqual(failed.liveThreads, []);
 });
 
 test('SF-38: every agent instruction and the software-factory skill require hidden throwaway test threads', async () => {

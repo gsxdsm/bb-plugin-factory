@@ -597,7 +597,7 @@ function useFactories() {
   return { factories, error, refetch };
 }
 
-type BoardData = { agents: Agent[]; tasks: BoardTask[]; factory: FactorySummary; liveThreads: LiveThread[] };
+type BoardData = { agents: Agent[]; tasks: BoardTask[]; factory: FactorySummary; liveThreads: LiveThread[]; liveThreadsError?: boolean };
 
 function useBoard(prefix: string) {
   const rpc = useRpc<typeof rpcContract>();
@@ -957,7 +957,7 @@ function FactoryView({ prefix }: { prefix: string }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="space-y-3 px-4 pt-4 md:px-5">
-        <AgentsStrip factory={board.factory} doctor={doctor} live={live} onStarted={refreshAll} />
+        <AgentsStrip factory={board.factory} doctor={doctor} live={live} liveError={board.liveThreadsError === true} onStarted={refreshAll} />
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Metrics tasks={board.tasks} live={live} />
           <div className="flex flex-wrap items-center gap-2">
@@ -1688,11 +1688,13 @@ function AgentsStrip({
   factory,
   doctor,
   live,
+  liveError = false,
   onStarted,
 }: {
   factory: FactorySummary;
   doctor: FactoryDoctorReport | null;
   live: LiveAgent[];
+  liveError?: boolean;
   onStarted: () => void;
 }) {
   const lead = live.find((entry) => entry.agent.threadId === factory.leadThreadId) ?? null;
@@ -1705,7 +1707,11 @@ function AgentsStrip({
       {workers.map((entry) => (
         <AgentCard key={entry.agent.threadId} entry={entry} />
       ))}
-      {workers.length === 0 && lead !== null ? (
+      {workers.length === 0 && liveError ? (
+        <div role="alert" className="flex w-64 shrink-0 items-center rounded-lg border border-destructive/50 bg-destructive/10 px-3 text-xs text-destructive">
+          Could not load live agent status.
+        </div>
+      ) : workers.length === 0 && lead !== null ? (
         <div className="flex w-64 shrink-0 items-center rounded-lg border border-dashed border-border px-3 text-xs text-muted-foreground">
           No specialists yet. Ask the Lead for work, or assign a task from the board.
         </div>
