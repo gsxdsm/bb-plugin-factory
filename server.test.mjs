@@ -22437,6 +22437,235 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
   }
 });
 
+test('SF-13 PR 2 R1-7: missing provider falls back on direct seats (start & preview), unreadable list stays neutral, Runs now label, and agent_set post-save read failure keeps notice', async t => {
+  const mkRoles = (patch = {}) => ({
+    lead: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    plan: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    explore: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    build: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    qa: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    design: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    review1: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    review2: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    security: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    shadow: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    designreview: { providerId: 'codex', model: null, reasoningLevel: null },
+    scenarios: { providerId: 'codex', model: null, reasoningLevel: null },
+    comparison: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    risk: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    ...patch,
+  });
+
+  // 1a. Provider absent from BOTH providers.list AND providerStates -> falls back to Planner / QA in preview and real start.
+  {
+    const fx = await fixture(t, false, { agents: [], designReviewEnabled: true, holdoutsEnabled: true }, {
+      settings: { quotaPolicy: 'off', agentPermissions: 'auto', machinePool: '' },
+      providers: {
+        list: async () => [
+          { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            ],
+          }),
+          usageLimits: async () => ({ 'claude-code': { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    await fx.bb.storage.kv.set('agents', { roles: mkRoles(), shadowCustomModel: null });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const drNow = now.roles.find((r) => r.role === 'designreview');
+    const scNow = now.roles.find((r) => r.role === 'scenarios');
+    assert.equal(drNow.outcome, 'direct');
+    assert.equal(drNow.providerId, 'claude-code');
+    assert.match(drNow.reason, /falls back to Planner's seat/i);
+    assert.equal(scNow.outcome, 'direct');
+    assert.equal(scNow.providerId, 'claude-code');
+    assert.match(scNow.reason, /falls back to QA's seat/i);
+
+    await fx.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'plan', instructions: null });
+    fx.comments.push({
+      ...planningDocument,
+      threadId: 'thr_spawned_1',
+      body: `${planningDocument.body}\n## Success checks\nTests pass.`,
+    });
+    const ready = await fx.harness.behavior.runCli(['plan-ready', 'TEST-1', '--comment', 'plan_comment'], { threadId: 'thr_spawned_1' });
+    assert.equal(ready.exitCode, 0, JSON.stringify(ready));
+    const drSpawns = fx.spawns.filter((s) => s.pluginMetadata?.role === 'designreview');
+    assert.ok(drSpawns.length > 0, 'expected designreview lens spawns');
+    assert.ok(drSpawns.every((s) => s.providerId === 'claude-code'), `expected designreview fallback to claude-code, got ${drSpawns.map((s) => s.providerId)}`);
+  }
+
+  // 1a (scenarios real start): separate fixture with designReview disabled so Builder & QA can start.
+  {
+    const fx = await fixture(t, false, { agents: [], holdoutsEnabled: true }, {
+      settings: { quotaPolicy: 'off', agentPermissions: 'auto', machinePool: '' },
+      hostRpc: async ({ method }) => {
+        if (method === 'inspect_repo') {
+          return { exists: true, isGitRepo: true, commitCount: 1, sourceDirs: [], detectedMode: 'brownfield', files: { agentsMd: null, constitution: null, specs: null, roadmap: null }, existingDocs: [], xcodeDirs: [] };
+        }
+        if (method === 'machine_check') return { platform: 'linux', problems: [] };
+        return undefined;
+      },
+      providers: {
+        list: async () => [
+          { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            ],
+          }),
+          usageLimits: async () => ({ 'claude-code': { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    await fx.bb.storage.kv.set('agents', { roles: mkRoles(), shadowCustomModel: null });
+    await assignBuild(fx.harness);
+    const qaRes = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+    assert.equal(qaRes.exitCode, 0, qaRes.stderr);
+    const scSpawns = fx.spawns.filter((s) => s.pluginMetadata?.role === 'scenarios');
+    assert.ok(scSpawns.length > 0, 'expected scenarios writer spawn');
+    assert.ok(scSpawns.every((s) => s.providerId === 'claude-code'), `expected scenarios fallback to claude-code, got ${scSpawns.map((s) => s.providerId)}`);
+  }
+
+  // 1b. When providers.list throws (unreadable) and providerStates omits codex, stay neutral (keep direct seat).
+  {
+    const fx = await fixture(t, false, { agents: [], designReviewEnabled: true, holdoutsEnabled: true }, {
+      settings: { quotaPolicy: 'off', agentPermissions: 'auto', machinePool: '' },
+      providers: {
+        list: async () => { throw new Error('providers unavailable'); },
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            ],
+          }),
+          usageLimits: async () => ({ 'claude-code': { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    await fx.bb.storage.kv.set('agents', { roles: mkRoles(), shadowCustomModel: null });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(now.roles.find((r) => r.role === 'designreview').providerId, 'codex');
+    assert.equal(now.roles.find((r) => r.role === 'scenarios').providerId, 'codex');
+  }
+
+  // 2. Catalog error on a separate "Runs now" choice (fallback off) is labelled "Runs now:", not "Row 1:".
+  {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy: 'off', providerChains: JSON.stringify({ qa: ['codex'] }) },
+      providers: {
+        list: async () => [
+          { id: 'codex', name: 'Codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+          { id: 'claude-code', name: 'Claude Code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+          { id: 'acp-antigravity', name: 'Antigravity', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async (req) => ({
+          modelLoadError: null,
+          models: req?.providerId === 'codex'
+            ? [{ id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+            : [{ id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+          selectedOnlyModels: [],
+        }),
+      },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const refused = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: {
+        kind: 'set',
+        key: 'qa',
+        value: {
+          providerId: 'claude-code',
+          model: 'nonexistent-model',
+          reasoningLevel: null,
+          entries: ['codex', 'acp-antigravity'],
+          explicitList: true,
+          draftRows: [
+            { provider: 'codex', model: null, reasoningLevel: null, quotaSource: null, custom: null, originIndex: 0, preferObject: false },
+            { provider: 'acp-antigravity', model: null, reasoningLevel: null, quotaSource: null, custom: null, preferObject: false },
+          ],
+          draftActive: { provider: 'claude-code', model: 'nonexistent-model', reasoningLevel: null, quotaSource: null, custom: null },
+        },
+      },
+    });
+    assert.equal(refused.kind, 'invalid', JSON.stringify(refused));
+    assert.match(refused.errors[0].message, /^Runs now:/);
+    assert.doesNotMatch(refused.errors[0].message, /^Row 1:/);
+  }
+
+  // 3. agent_set: a failed agents read right after save still sends the notice using the input fallback.
+  {
+    const notices = [];
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy: 'off', providerChains: '{}' },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+      providers: {
+        list: async () => [
+          { id: 'codex', name: 'Codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+          { id: 'claude-code', name: 'Claude Code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async () => ({
+          modelLoadError: null,
+          models: [{ id: 'm2', model: 'm2', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+          selectedOnlyModels: [],
+        }),
+      },
+    });
+    const origGet = fx.bb.storage.kv.get.bind(fx.bb.storage.kv);
+    const origSet = fx.bb.storage.kv.set.bind(fx.bb.storage.kv);
+    // Skip writeRoster's immediate readback, then fail the post-save effectiveDefaults() read.
+    let readsAfterSet = -1;
+    let injectedFailure = false;
+    fx.bb.storage.kv.set = async (k, v) => {
+      const r = await origSet(k, v);
+      if (k === 'agents') readsAfterSet = 0;
+      return r;
+    };
+    fx.bb.storage.kv.get = async (k) => {
+      if (k === 'agents' && readsAfterSet >= 0) {
+        readsAfterSet += 1;
+        if (readsAfterSet === 3) {
+          injectedFailure = true;
+          throw new Error('transient post-save read failure');
+        }
+      }
+      return origGet(k);
+    };
+    await fx.harness.behavior.callRpc('agent_set', {
+      kind: 'exec',
+      key: 'qa',
+      exec: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' },
+    });
+    assert.equal(injectedFailure, true, 'expected to inject a failure on the post-save effectiveDefaults() read');
+    assert.ok(notices.length > 0, 'expected notice despite post-save agents read failure');
+    assert.match(notices.at(-1).body, /^QA now runs on codex · m2 · high, set on the settings page\./);
+  }
+});
+
 test('SF-13 PR 2 round 3 (R1-3): settings_now placement parity matrix across pool/platform/fresh/policy/load', async t => {
   // Exact R1-3 failing case: platform linux, no pool, both hosts paused -> both off and balanced say cannot_start
   for (const policy of ['off', 'balanced']) {

@@ -3051,12 +3051,16 @@ export default async function plugin(bb: BbPluginApi) {
       return null;
     }
   }
-  async function loadPermissionModesByHost(
+  async function loadProviderMetaByHost(
     hostIds: readonly string[],
     options?: { warn?: boolean },
-  ): Promise<Map<string, Map<string, readonly string[] | null>>> {
+  ): Promise<{
+    permissionModesByHost: Map<string, Map<string, readonly string[] | null>>;
+    availableByHost: Map<string, Map<string, boolean>>;
+  }> {
     const warn = options?.warn !== false;
-    const map = new Map<string, Map<string, readonly string[] | null>>();
+    const permissionModesByHost = new Map<string, Map<string, readonly string[] | null>>();
+    const availableByHost = new Map<string, Map<string, boolean>>();
     await Promise.all(hostIds.map(async (hid) => {
       let list: { id: string; available: boolean; capabilities?: { permissionModes?: readonly string[] } }[] | null = null;
       if (warn) {
@@ -3069,14 +3073,23 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       if (list === null) return;
-      const inner = new Map<string, readonly string[] | null>();
+      const modesMap = new Map<string, readonly string[] | null>();
+      const availMap = new Map<string, boolean>();
       for (const p of list) {
         const modes = p.capabilities?.permissionModes;
-        inner.set(p.id, Array.isArray(modes) ? modes : null);
+        modesMap.set(p.id, Array.isArray(modes) ? modes : null);
+        availMap.set(p.id, p.available);
       }
-      map.set(hid, inner);
+      permissionModesByHost.set(hid, modesMap);
+      availableByHost.set(hid, availMap);
     }));
-    return map;
+    return { permissionModesByHost, availableByHost };
+  }
+  async function loadPermissionModesByHost(
+    hostIds: readonly string[],
+    options?: { warn?: boolean },
+  ): Promise<Map<string, Map<string, readonly string[] | null>>> {
+    return (await loadProviderMetaByHost(hostIds, options)).permissionModesByHost;
   }
   /** Copy the old per-role settings into AGENTS_KV once, then reload so the old fields leave the settings page. */
   async function migrateLegacyAgents(): Promise<void> {
@@ -4352,7 +4365,9 @@ export default async function plugin(bb: BbPluginApi) {
     const checkSeat = (exec: { providerId: string; model: string | null; reasoningLevel: string | null }) => {
       const st = args.stateByProvider?.get(exec.providerId);
       const name = safeProviderLabel(exec.providerId, st?.displayName);
-      const available = args.availableByProvider?.get(exec.providerId);
+      const available = args.availableByProvider === undefined
+        ? undefined
+        : args.availableByProvider.get(exec.providerId) === true;
       const issue = (available === false ? describeProviderReadiness({ available: false }) : null)
         ?? (st ? describeProviderReadiness({ status: st.status }) : null);
       const perm = checkProviderPermissionMode(
@@ -13399,11 +13414,12 @@ ${findings}`;
       ).then((outcome) => ({ target, outcome })),
     );
 
-    const [observations, catalogResults, permissionModesByHost] = await Promise.all([
+    const [observations, catalogResults, providerMeta] = await Promise.all([
       Promise.all(usageProbes),
       Promise.all(catalogProbes),
-      loadPermissionModesByHost(probeHostIds, { warn: false }),
+      loadProviderMetaByHost(probeHostIds, { warn: false }),
     ]);
+    const { permissionModesByHost, availableByHost } = providerMeta;
     const activePermissionMode: PermissionMode = eff.scalars.agentPermissions;
     const nowMs = Date.now();
 
@@ -13586,6 +13602,7 @@ ${findings}`;
           permissionMode: activePermissionMode,
           hostLabel: hostNames.get(hid) ?? hid,
           stateByProvider: stateByHost.get(hid),
+          availableByProvider: availableByHost.get(hid),
           supportedModesByProvider: permissionModesByHost.get(hid),
         });
         const chosenSt = stateByHost.get(hid)?.get(decision.providerId);
@@ -14260,8 +14277,9 @@ ${findings}`;
         const outcome = await runSettingChange({ kind: "defaults" }, change, { kind: "page" }, input.confirm);
         if (outcome.challenge) return { challenge: outcome.challenge, desc: null as string | null };
         const role = input.kind === "exec" ? input.key : "shadow";
-        const defaults = await settingsService.effectiveDefaults();
-        const desc = describeFirstEntryExecution(role, defaults.roles[role], defaults.scalars.quotaPolicy);
+        const desc = await settingsService.effectiveDefaults()
+          .then((defaults) => describeFirstEntryExecution(role, defaults.roles[role], defaults.scalars.quotaPolicy))
+          .catch(() => null);
         return { challenge: undefined, desc };
       }, ({ challenge: pending, desc }) => pending !== undefined ? null : {
         title: "Factory agents changed",

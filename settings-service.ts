@@ -610,14 +610,20 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         existingTuples.add(JSON.stringify([prev.provider, prev.model ?? null, prev.reasoningLevel ?? null]));
       }
     }
+    const firstEntry = entries && entries.length > 0 ? entries[0]! : null;
+    const isSeparateActive = firstEntry !== null && (
+      firstEntry.provider !== exec.providerId
+      || (firstEntry.model ?? null) !== exec.model
+      || (firstEntry.reasoningLevel ?? null) !== exec.reasoningLevel
+    );
     const toCheck = [
-      ...(entries ?? []).map((e, i) => ({ provider: e.provider, model: e.model ?? null, reasoningLevel: e.reasoningLevel ?? null, label: `${role} list entry ${e.provider}${e.model ? `/${e.model}` : ""}`, rowNum: i + 1 })),
-      { provider: exec.providerId, model: exec.model, reasoningLevel: exec.reasoningLevel, label: role, rowNum: entries && entries.length > 0 ? 1 : null as number | null },
+      ...(entries ?? []).map((e, i) => ({ provider: e.provider, model: e.model ?? null, reasoningLevel: e.reasoningLevel ?? null, label: `${role} list entry ${e.provider}${e.model ? `/${e.model}` : ""}`, prefix: `Row ${i + 1}: ` })),
+      { provider: exec.providerId, model: exec.model, reasoningLevel: exec.reasoningLevel, label: role, prefix: isSeparateActive ? "Runs now: " : (firstEntry !== null ? "Row 1: " : "") },
     ];
     const modelCache = new Map<string, Awaited<ReturnType<NonNullable<SettingsServiceDeps["providerModels"]>>>>();
     for (const item of toCheck) {
       if (!providers.some((p) => p.id === item.provider)) {
-        errors.push({ field: role, code: "unknown_provider", message: `${item.rowNum !== null ? `Row ${item.rowNum}: ` : ""}Unknown provider "${item.provider}" for ${item.label}.` });
+        errors.push({ field: role, code: "unknown_provider", message: `${item.prefix}Unknown provider "${item.provider}" for ${item.label}.` });
         continue;
       }
       if (!providers.some((p) => p.id === item.provider && p.available)) {
@@ -628,15 +634,15 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       if (!modelCache.has(item.provider)) modelCache.set(item.provider, await deps.providerModels(item.provider).catch(() => null));
       const models = modelCache.get(item.provider);
       if (models == null) {
-        errors.push({ field: role, code: "catalog_unavailable", message: `${item.rowNum !== null ? `Row ${item.rowNum}: ` : ""}Couldn't read models for ${item.provider}; cannot validate ${item.label} right now.` });
+        errors.push({ field: role, code: "catalog_unavailable", message: `${item.prefix}Couldn't read models for ${item.provider}; cannot validate ${item.label} right now.` });
         continue;
       }
       const entry = item.model === null ? models.find((m) => m.isDefault) : models.find((m) => m.id === item.model || m.model === item.model);
       if (entry === undefined && item.model !== null) {
-        errors.push({ field: role, code: "unknown_model", message: `${item.rowNum !== null ? `Row ${item.rowNum}: ` : ""}${item.provider} has no model "${item.model}".` });
+        errors.push({ field: role, code: "unknown_model", message: `${item.prefix}${item.provider} has no model "${item.model}".` });
       } else if (entry !== undefined && item.reasoningLevel !== null && !entry.supportedReasoningEfforts.some((e) => e.reasoningEffort === item.reasoningLevel)) {
         const isUntouched = existingTuples.has(JSON.stringify([item.provider, item.model, item.reasoningLevel]));
-        const prefix = item.rowNum !== null ? `Row ${item.rowNum}: ` : "";
+        const prefix = item.prefix;
         if (isUntouched) {
           warnings.push(`${prefix}${item.provider}/${entry.id} doesn't advertise reasoning level ${item.reasoningLevel}; kept because this row was unchanged.`);
         } else {
