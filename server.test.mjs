@@ -11793,6 +11793,7 @@ test('SF-4 PR 1 (5b): push+ready, truncated list, mac worktree, person override,
       },
       extra: {
         threads: {
+          list: async () => online.deleted ? [] : [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' })],
           get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: online.deleted ? null : 'env_builder', deletedAt: online.deleted ? 1 : null }),
           send: async (args) => { if (args.threadId === 'thr_lead') leadNotes.push(args.input[0].text); return {}; },
         },
@@ -12232,4 +12233,81 @@ test('SF-4 PR 1 review: reused worktree records actual host (not default) when q
   const st = await harness.behavior.runCli(['status', 'TEST'], {});
   assert.equal(st.exitCode, 0, st.stderr);
   assert.match(st.stdout, /QA thr_spawned_1 @ host-b/);
+
+  // When environments.get fails under quotaPolicy: off, record no machine instead of the default host
+  const broken = await fixture(t, false, {
+    taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
+  }, routed({
+    settings: { quotaPolicy: 'off', machinePool: 'a,b' },
+    extra: {
+      routingSdk: {
+        environments: { get: async () => { throw new Error('env unavailable'); } },
+        hosts: { list: async () => [{ id: 'a', name: 'host-a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers: ['codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' })) }), usageLimits: async () => ({}) },
+      },
+      threads: { get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }) },
+    },
+  }));
+  await broken.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  const brokenQa = (await createFactoryStorage(broken.bb.storage, v => v).read('TEST')).agents.find(a => a.role === 'qa');
+  assert.equal(brokenQa.machine, undefined, 'failed worktree lookup must record no machine');
+});
+
+test('SF-4 PR 1 review: reopened Linux PR stays held and refuses merge even after a newer Builder starts on a Mac', async t => {
+  const mixed = mixedFixture({
+    envHost: { env_b1: 'linux1', env_b2: 'mac1' },
+    settings: { prReviews: true, mergePolicy: 'when-green' },
+    hostRpc: async (req) => {
+      if (req.method === 'gh') {
+        if (req.input.args[1] === 'list') {
+          return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 7, url: 'https://github.com/owner/mixed/pull/7', title: 'Old Linux PR', headRefName: 'feat', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 0, isCrossRepository: false }]) };
+        }
+        if (req.input.args[1] === 'view') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'OPEN', isDraft: false, headRefOid: FULL_A, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }] }) };
+        }
+        if (req.input.args[1] === 'merge') {
+          throw new Error('merge must not be called for reopened Linux PR');
+        }
+        return { code: 0, stderr: '', stdout: '' };
+      }
+      return undefined;
+    },
+    extra: {
+      threads: {
+        list: async () => [
+          makeThreadResponse({ id: 'thr_b1', environmentId: 'env_b1', environmentBranchName: 'feat' }),
+          makeThreadResponse({ id: 'thr_b2', environmentId: 'env_b2', environmentBranchName: 'feat2' }),
+        ],
+      },
+    },
+  });
+  const { bb, harness } = await fixture(t, false, {
+    repo: 'owner/mixed',
+    evidenceContract: false,
+    mergePolicy: 'when-green',
+    taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    agents: [
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'linux1', name: 'Linux', platform: 'linux', why: 'default' } },
+      { threadId: 'thr_b2', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'mac1', name: 'Mac', platform: 'mac', why: 'matched mac' } },
+    ],
+    prs: [{
+      number: 7, url: 'https://github.com/owner/mixed/pull/7', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+      isDraft: false, state: 'closed', deep: false, readyRequested: true, readySha: FULL_A, openedAt: '',
+      wrongMachine: { confirmed: true, notifiedAt: '2027-01-01T00:00:00Z' },
+      reviews: [
+        { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+        { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+      ],
+      scans: [],
+    }],
+  }, mixed.overrides);
+
+  await runPasses(harness, 1);
+  const f = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.equal(f.prs[0].state, 'open');
+  assert.equal(f.prs[0].wrongMachine?.confirmed, true, 'PR #7 on feat (Linux) must stay held despite newer Mac Builder on feat2');
+
+  const mergeRes = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(mergeRes.exitCode, 0, 'Lead merge must be refused');
+  assert.match(mergeRes.stderr, /needs a Mac and isn't confirmed to be built on one/);
 });

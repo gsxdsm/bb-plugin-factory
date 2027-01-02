@@ -3460,37 +3460,42 @@ export default async function plugin(bb: BbPluginApi) {
     );
     return saved.path;
   }
-  /** Checks whether the task's latest Builder is on a Mac, not a Mac (or gone), or unreachable. */
-  async function checkPrBuilderMachine(factory: Factory, taskKey: string): Promise<"mac" | "not_mac" | "unknown"> {
+  /** Checks whether the latest Builder on the PR's branch is on a Mac, not a Mac (or gone), or unreachable. */
+  async function checkPrBuilderMachine(factory: Factory, taskKey: string, branch: string): Promise<"mac" | "not_mac" | "unknown"> {
     const builders = factory.agents.filter((agent) => agent.role === "build" && agent.taskKey === taskKey);
-    const latest = builders.at(-1);
-    if (latest?.machine?.platform === "mac") return "mac";
-    if (latest?.machine?.platform === "linux" || latest?.machine?.platform === "other") return "not_mac";
     if (builders.length === 0) return "not_mac";
-    for (const agent of [...builders].reverse()) {
-      let thread;
-      try {
-        thread = await bb.sdk.threads.get({ threadId: agent.threadId });
-      } catch {
-        return "unknown";
-      }
-      if (thread.deletedAt === null && thread.environmentId !== null) {
-        let env;
-        try {
-          env = await bb.sdk.environments.get({ environmentId: thread.environmentId });
-        } catch {
-          return "unknown";
-        }
-        if (!env.hostId) return "unknown";
-        try {
-          const checked = await host.call("machine_check", { projectPath: null, repo: null, xcode: false }, { hostId: env.hostId, timeoutMs: 30_000 });
-          return checked.platform === "mac" ? "mac" : "not_mac";
-        } catch {
-          return "unknown";
-        }
-      }
+    let listed;
+    try {
+      listed = await factoryThreads(factory);
+    } catch {
+      return "unknown";
     }
-    return "not_mac";
+    const byId = new Map(listed.map((thread) => [thread.id, thread]));
+    const onBranch = builders
+      .map((agent) => ({ agent, thread: byId.get(agent.threadId) }))
+      .filter((entry): entry is { agent: Agent; thread: (typeof listed)[number] } =>
+        entry.thread !== undefined &&
+        entry.thread.deletedAt === null &&
+        entry.thread.environmentId !== null &&
+        entry.thread.environmentBranchName === branch,
+      );
+    const latest = onBranch.at(-1);
+    if (latest === undefined) return "not_mac";
+    if (latest.agent.machine?.platform === "mac") return "mac";
+    if (latest.agent.machine?.platform === "linux" || latest.agent.machine?.platform === "other") return "not_mac";
+    let env;
+    try {
+      env = await bb.sdk.environments.get({ environmentId: latest.thread.environmentId! });
+    } catch {
+      return "unknown";
+    }
+    if (!env.hostId) return "unknown";
+    try {
+      const checked = await host.call("machine_check", { projectPath: null, repo: null, xcode: false }, { hostId: env.hostId, timeoutMs: 30_000 });
+      return checked.platform === "mac" ? "mac" : "not_mac";
+    } catch {
+      return "unknown";
+    }
   }
   function nextWrongMachineState(
     existing: Pr["wrongMachine"],
@@ -3530,6 +3535,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function computePrPlatformUpdate(
     factory: Factory,
     taskKey: string,
+    branch: string,
     files: readonly string[],
     truncated: boolean,
     existingWrongMachine: Pr["wrongMachine"],
@@ -3556,7 +3562,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (effective !== "mac") {
       return { snapshot, nextTaskPlatform, wrongMachine: null, clearQa: false, cleared: existingWrongMachine !== null };
     }
-    const answer = await checkPrBuilderMachine(factory, taskKey);
+    const answer = await checkPrBuilderMachine(factory, taskKey, branch);
     const { next, clearQa, cleared } = nextWrongMachineState(existingWrongMachine, answer);
     return { snapshot, nextTaskPlatform, wrongMachine: next, clearQa, cleared };
   }
@@ -3568,7 +3574,7 @@ export default async function plugin(bb: BbPluginApi) {
       const snapshot = capturePlatformSnapshot(factory, pr.taskKey);
       const effective = snapshot.task?.platform ?? snapshot.project ?? "any";
       const evaluated = effective === "mac"
-        ? nextWrongMachineState(pr.wrongMachine, await checkPrBuilderMachine(factory, pr.taskKey))
+        ? nextWrongMachineState(pr.wrongMachine, await checkPrBuilderMachine(factory, pr.taskKey, pr.branch))
         : { next: null, clearQa: false, cleared: pr.wrongMachine !== null };
       await mutateFactory(prefix, (current) => {
         const target = current.prs.find((candidate) => candidate.number === pr.number);
@@ -5722,7 +5728,9 @@ export default async function plugin(bb: BbPluginApi) {
         chosenHostId = targetHostId;
       }
     }
-    const recordedMachineId = chosenHostId ?? (await projectHost(factory).catch(() => null))?.hostId ?? null;
+    const recordedMachineId = role.environment === "project"
+      ? (await projectHost(factory).catch(() => null))?.hostId ?? null
+      : chosenHostId;
     const recordedMachine = recordedMachineId === null ? null : {
       id: recordedMachineId,
       name: routed.hostName && recordedMachineId === shard ? routed.hostName : await hostDisplayName(recordedMachineId),
@@ -6293,7 +6301,7 @@ ${sections.join("\n\n---\n\n")}`;
   async function trackPr(factory: Factory, hostId: string, repo: string, gp: GhPr, taskKey: string): Promise<{ deep: boolean; sensitive: string[]; wrongMachine: Pr["wrongMachine"] }> {
     const { deep, sensitive, shadow, files, truncated } = await classifyPr(hostId, repo, gp);
     const freshFactory = await findFactory(factory.prefix);
-    const platformUpdate = await computePrPlatformUpdate(freshFactory, taskKey, files, truncated, null);
+    const platformUpdate = await computePrPlatformUpdate(freshFactory, taskKey, gp.headRefName, files, truncated, null);
     await mutateFactory(factory.prefix, (current) => {
       if (!platformSnapshotMatches(current, taskKey, platformUpdate.snapshot)) {
         throw new Error(`Platform changed while tracking PR #${gp.number}; retrying on next pass.`);
@@ -6423,7 +6431,7 @@ ${sections.join("\n\n---\n\n")}`;
     const { deep, sensitive, shadow, files, truncated } = await classifyPr(hostId, repo, gp);
     const freshFactory = await findFactory(factory.prefix);
     const freshPr = freshFactory.prs.find((candidate) => candidate.number === pr.number) ?? pr;
-    const platformUpdate = await computePrPlatformUpdate(freshFactory, pr.taskKey, files, truncated, freshPr.wrongMachine);
+    const platformUpdate = await computePrPlatformUpdate(freshFactory, pr.taskKey, freshPr.branch, files, truncated, freshPr.wrongMachine);
     const lines = gp.additions + gp.deletions;
     // A push can only raise a PR's review depth: a later smaller diff doesn't undo what it touched.
     await mutateFactory(factory.prefix, (current) => {
@@ -7992,7 +8000,7 @@ ${sections.join("\n\n---\n\n")}`;
     const snapshot = capturePlatformSnapshot(freshFactory, pr.taskKey);
     const effective = snapshot.task?.platform ?? snapshot.project ?? "any";
     const evaluated = effective === "mac"
-      ? nextWrongMachineState(freshPr.wrongMachine, await checkPrBuilderMachine(freshFactory, pr.taskKey))
+      ? nextWrongMachineState(freshPr.wrongMachine, await checkPrBuilderMachine(freshFactory, pr.taskKey, freshPr.branch))
       : { next: null, clearQa: false, cleared: false };
     await mutateFactory(factory.prefix, (current) => {
       if (!platformSnapshotMatches(current, pr.taskKey, snapshot)) {
@@ -8106,12 +8114,14 @@ ${sections.join("\n\n---\n\n")}`;
       // behind, and its approvals would vouch for code nobody reviewed.
       if (failed.has(pr.number) || liveHeads.get(pr.number) !== pr.headSha) continue;
       await forPr(pr.number, async () => {
-        let currentPr = pr;
+        factory = await findFactory(prefix);
+        let currentPr = factory.prs.find((candidate) => candidate.number === pr.number);
+        if (currentPr === undefined || currentPr.state !== "open" || liveHeads.get(currentPr.number) !== currentPr.headSha) return;
         if (currentPr.wrongMachine !== null) {
           let staleCheck = false;
           if (!currentPr.wrongMachine.confirmed) {
             const snapshot = capturePlatformSnapshot(factory, currentPr.taskKey);
-            const answer = await checkPrBuilderMachine(factory, currentPr.taskKey);
+            const answer = await checkPrBuilderMachine(factory, currentPr.taskKey, currentPr.branch);
             const evaluated = nextWrongMachineState(currentPr.wrongMachine, answer);
             await mutateFactory(prefix, (current) => {
               const target = current.prs.find((candidate) => candidate.number === pr.number);
