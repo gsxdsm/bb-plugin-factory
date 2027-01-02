@@ -1,0 +1,525 @@
+import React from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import "@testing-library/jest-dom/vitest";
+import {
+  buildSettingsSubPath,
+  decomposeQuotaPolicy,
+  describeQuotaPolicy,
+  parseFactorySubPath,
+  safeReasoningForModel,
+  terminalCommandForReset,
+} from "./settings-page-helpers";
+import type { SettingsNowDto, SettingsPresetPreviewDto, SettingsSnapshotDto } from "./settings-rpc";
+
+const rpcCallMock = vi.fn();
+const realtimeListeners = new Map<string, Array<(payload?: unknown) => void>>();
+
+vi.mock("@get-bb/plugin-sdk/app", () => ({
+  useRpc: () => ({ call: rpcCallMock }),
+  useRealtime: (event: string, cb: (payload?: unknown) => void) => {
+    const list = realtimeListeners.get(event) ?? [];
+    list.push(cb);
+    realtimeListeners.set(event, list);
+  },
+}));
+
+vi.mock("@/components/ui/icon", () => ({
+  Icon: ({ name }: { name: string }) => <span data-testid={`icon-${name}`} aria-hidden="true" />,
+}));
+
+import { SettingsPage } from "./SettingsPage";
+
+const SECRET_SENTINEL = "sk-secret-do-not-render-99999";
+
+function makeSnapshot(overrides: Partial<SettingsSnapshotDto> = {}): SettingsSnapshotDto {
+  const scope = overrides.scope ?? { kind: "defaults" as const };
+  const isProject = scope.kind === "project";
+  const baseRows: SettingsSnapshotDto["rows"] = [
+    { key: "quotaPolicy", section: "quota", label: "When a provider runs low", explanation: "Controls fallback.", effective: "balanced", default: "balanced", source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP"] },
+    { key: "machinePool", section: "machines", label: "Machines for new worktrees", explanation: "Machines allowed.", effective: isProject ? ["h1", "h2"] : ["h1"], default: ["h1"], source: isProject ? "project" : "default", allowedActions: isProject ? ["edit", "reset"] : ["edit"], warning: null, affectedProjects: ["DOCS"] },
+    { key: "agentPermissions", section: "machines", label: "Agent permissions", explanation: "Controls approvals.", effective: "auto", default: "auto", source: "default", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "prReviews", section: "reviews", label: "Run pull request work automatically", explanation: "Starts reviewers.", effective: true, default: true, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "deepReviewLines", section: "reviews", label: "Add Reviewer 2 above N changed lines", explanation: "Threshold.", effective: 300, default: 300, source: "default", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "evidenceContract", section: "reviews", label: "Require QA and full review evidence", explanation: "QA must pass.", effective: true, default: false, source: isProject ? "project" : "default", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "visualProofEnabled", section: "reviews", label: "Screenshots of UI changes", explanation: "QA attaches shots.", effective: true, default: true, source: "default", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "rafterScans", section: "reviews", label: "Scan with Rafter", explanation: "Runs before Security.", effective: true, default: true, source: "default", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "mergePolicy", section: "reviews", label: "Who merges pull requests", explanation: "Who merges.", effective: "person", default: "person", source: "default", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "mergeCards", section: "reviews", label: "Merge card in the Lead's chat", explanation: "Shows merge card.", effective: true, default: true, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "riskSummaryEnabled", section: "reviews", label: "Merge risk summary", explanation: "Rates risk.", effective: true, default: true, source: "default", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "tracksEnabled", section: "planning", label: "Let the Lead pick a route per task", explanation: "Tracks.", effective: true, default: true, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "designReviewEnabled", section: "planning", label: "Review plans before building", explanation: "Design review.", effective: true, default: true, source: "default", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "designFixChecksEnabled", section: "planning", label: "Shorter plan reviews from round 3", explanation: "Fix checks.", effective: false, default: false, source: "default", allowedActions: ["terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "holdoutsEnabled", section: "planning", label: "Hidden checks for QA", explanation: "Holdouts.", effective: true, default: true, source: "default", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "projectMode", section: "planning", label: "Project type", explanation: "Greenfield vs Brownfield.", effective: "auto", default: "auto", source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "superviseAgents", section: "upkeep", label: "Retry a failed agent once", explanation: "Retry.", effective: false, default: false, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "nightlyChecks", section: "upkeep", label: "Nightly check", explanation: "Nightly.", effective: true, default: true, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "outcomesEnabled", section: "upkeep", label: "Watch merged work for 14 days", explanation: "Outcomes.", effective: true, default: true, source: "default", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "taskCleanupEnabled", section: "upkeep", label: "Clean up finished tasks", explanation: "Cleanup.", effective: true, default: true, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "leadCompactAtTokens", section: "upkeep", label: "Shorten the Lead's memory above N tokens", explanation: "Compact.", effective: 300000, default: 300000, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "shadowMode", section: "trial", label: "When it runs", explanation: "Shadow mode.", effective: "off", default: "off", source: "default", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "shadowPrs", section: "trial", label: "Pull requests left", explanation: "Remaining.", effective: 0, default: 0, source: "shared", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "shadowBlocks", section: "trial", label: "Its changes hold the pull request", explanation: "Hold.", effective: false, default: false, source: "default", allowedActions: ["tighten", "terminal"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "rafterApiKey", section: "keys", label: "Rafter key", explanation: "Shared key.", effective: { set: true }, default: { set: true }, source: "shared", allowedActions: ["link"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "rafterGithubToken", section: "keys", label: "GitHub token for Rafter", explanation: "Optional.", effective: { set: false }, default: { set: false }, source: "shared", allowedActions: ["link"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "migrationHold", section: "migration", label: "Pause one factory during migration", explanation: "Hold.", effective: "", default: "", source: "default", allowedActions: ["terminal"], warning: null, affectedProjects: [] },
+    { key: "migrationReview", section: "migration", label: "Let reviewers finish one paused pull request", explanation: "Review.", effective: "", default: "", source: "default", allowedActions: ["terminal"], warning: null, affectedProjects: [] },
+    { key: "allowFactoryStage", section: "migration", label: "Allow copying from the old plugin", explanation: "Stage.", effective: false, default: false, source: "default", allowedActions: ["terminal"], warning: null, affectedProjects: [] },
+    { key: "lead", section: "providers", label: "Lead", explanation: "Lead role.", effective: { providerId: "claude-code", model: "opus", reasoningLevel: "high", entries: [{ provider: "claude-code", model: "opus", reasoningLevel: "high" }, "codex"] }, default: { providerId: "claude-code", model: "opus", reasoningLevel: "high", entries: [{ provider: "claude-code", model: "opus", reasoningLevel: "high" }, "codex"] }, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "plan", section: "providers", label: "Planner", explanation: "Planner role.", effective: { providerId: "claude-code", model: null, reasoningLevel: null, entries: ["claude-code", "codex"] }, default: { providerId: "claude-code", model: null, reasoningLevel: null, entries: ["claude-code", "codex"] }, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "explore", section: "providers", label: "Explorer", explanation: "Explorer role.", effective: { providerId: "acp-antigravity", model: null, reasoningLevel: null, entries: ["acp-antigravity"] }, default: { providerId: "acp-antigravity", model: null, reasoningLevel: null, entries: ["acp-antigravity"] }, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "build", section: "providers", label: "Builder", explanation: "Builder role.", effective: { providerId: "codex", model: null, reasoningLevel: null, entries: ["codex", "acp-antigravity"] }, default: { providerId: "codex", model: null, reasoningLevel: null, entries: ["codex", "acp-antigravity"] }, source: isProject ? "project" : "default", allowedActions: isProject ? ["edit", "reset"] : ["edit"], warning: null, affectedProjects: ["DOCS"] },
+    { key: "qa", section: "providers", label: "QA", explanation: "QA role.", effective: { providerId: "codex", model: null, reasoningLevel: null, entries: ["codex"] }, default: { providerId: "codex", model: null, reasoningLevel: null, entries: ["codex"] }, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "design", section: "providers", label: "Designer", explanation: "Designer role.", effective: { providerId: "claude-code", model: null, reasoningLevel: null, entries: ["claude-code", "codex"] }, default: { providerId: "claude-code", model: null, reasoningLevel: null, entries: ["claude-code", "codex"] }, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "review1", section: "providers", label: "Reviewer 1", explanation: "Reviewer 1 role.", effective: { providerId: "claude-code", model: "sonnet", reasoningLevel: "high", entries: [{ provider: "claude-code", model: "sonnet", reasoningLevel: "high" }, "acp-cursor"] }, default: { providerId: "claude-code", model: "sonnet", reasoningLevel: "high", entries: [{ provider: "claude-code", model: "sonnet", reasoningLevel: "high" }, "acp-cursor"] }, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "review2", section: "providers", label: "Reviewer 2", explanation: "Reviewer 2 role.", effective: { providerId: "acp-antigravity", model: null, reasoningLevel: null, entries: ["acp-antigravity", "claude-code"] }, default: { providerId: "acp-antigravity", model: null, reasoningLevel: null, entries: ["acp-antigravity", "claude-code"] }, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "security", section: "providers", label: "Security", explanation: "Security role.", effective: { providerId: "claude-code", model: null, reasoningLevel: null, entries: ["claude-code"] }, default: { providerId: "claude-code", model: null, reasoningLevel: null, entries: ["claude-code"] }, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "designreview", section: "providers", label: "Design reviewer", explanation: "Design reviewer.", effective: { providerId: "codex", model: null, reasoningLevel: null, entries: null }, default: { providerId: "codex", model: null, reasoningLevel: null, entries: null }, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "scenarios", section: "providers", label: "Scenario writer", explanation: "Scenario writer.", effective: { providerId: "codex", model: null, reasoningLevel: null, entries: null }, default: { providerId: "codex", model: null, reasoningLevel: null, entries: null }, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "shadow", section: "trial", label: "Shadow security reviewer", explanation: "Shadow.", effective: { providerId: "acp-cursor", model: null, reasoningLevel: null, entries: null, shadowCustomModel: "custom-sec-v1" }, default: { providerId: "acp-cursor", model: null, reasoningLevel: null, entries: null, shadowCustomModel: "custom-sec-v1" }, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+    { key: "comparison", section: "trial", label: "Reviewer-trial comparison", explanation: "Comparison.", effective: { providerId: "claude-code", model: null, reasoningLevel: null, entries: null }, default: { providerId: "claude-code", model: null, reasoningLevel: null, entries: null }, source: "default", allowedActions: ["edit"], warning: null, affectedProjects: ["SHOP", "DOCS"] },
+  ];
+
+  return {
+    scope,
+    pluginId: "desvio-factory",
+    revision: "rev_1",
+    rows: baseRows,
+    warnings: [],
+    overlap: { overlaps: false, mode: "enabled", sharedProviders: [], detail: "", suggestion: "" },
+    projectName: isProject ? (scope.prefix === "SHOP" ? "Storefront" : "Docs site") : null,
+    projectHostId: isProject ? "h1" : null,
+    hostId: "h1",
+    catalog: {
+      status: "ok",
+      error: null,
+      providers: [
+        { id: "claude-code", name: "Claude Code", available: true, signedOut: false, status: "ready", modelsStatus: "ok", models: [{ id: "opus", model: "opus", isDefault: true, defaultReasoningEffort: "high", efforts: ["low", "medium", "high"] }, { id: "sonnet", model: "sonnet", isDefault: false, defaultReasoningEffort: "high", efforts: ["low", "medium", "high"] }], error: null },
+        { id: "codex", name: "Codex", available: true, signedOut: false, status: "ready", modelsStatus: "ok", models: [{ id: "gpt-5", model: "gpt-5", isDefault: true, defaultReasoningEffort: "medium", efforts: [] }], error: null },
+        { id: "acp-antigravity", name: "Antigravity", available: true, signedOut: false, status: "ready", modelsStatus: "ok", models: [{ id: "gemini-4", model: "gemini-4", isDefault: true, defaultReasoningEffort: "medium", efforts: ["low", "medium"] }], error: null },
+        { id: "acp-cursor", name: "Cursor", available: false, signedOut: true, status: "unauthenticated", modelsStatus: "ok", models: [], error: null },
+      ],
+    },
+    machines: [
+      { id: "h1", name: "Workshop", status: "connected", connected: true, hasCheckout: true, isProjectHost: isProject },
+      { id: "h2", name: "Build box", status: "connected", connected: true, hasCheckout: true, isProjectHost: false },
+      { id: "h3", name: "Laptop", status: "disconnected", connected: false, hasCheckout: true, isProjectHost: false },
+      { id: "h4", name: "Studio", status: "connected", connected: true, hasCheckout: false, isProjectHost: false },
+    ],
+    trialSummary: { scope: "shared", trialId: 0, runs: 2, comparedRuns: 1 },
+    factories: [
+      { prefix: "SHOP", name: "Storefront", archived: false, overrideCount: 3 },
+      { prefix: "DOCS", name: "Docs site", archived: false, overrideCount: 0 },
+    ],
+    ...overrides,
+  };
+}
+
+function makeNowData(): SettingsNowDto {
+  return {
+    prefix: "SHOP",
+    name: "Storefront",
+    quotaPolicy: "balanced",
+    hostId: "h1",
+    hosts: [{ id: "h1", name: "Workshop", status: "connected" }, { id: "h2", name: "Build box", status: "connected" }],
+    observedAtMs: Date.parse("2027-01-01T12:00:00Z"),
+    providers: [
+      { providerId: "claude-code", providerName: "Claude Code", status: "ok", freshness: "fresh", observedAtMs: Date.parse("2027-01-01T11:58:00Z"), ageMs: 120_000, remainingPercent: 12, windows: [{ label: "Weekly limit", usedPercent: 88, remainingPercent: 12, resetsAtMs: Date.parse("2027-01-02T09:00:00Z"), durationHours: 168, scope: "global", modelScope: null }], reasons: ["ok"], sharedWithHosts: [], note: null },
+      { providerId: "acp-opencode", providerName: "OpenCode", status: "unknown", freshness: "fresh", observedAtMs: Date.parse("2027-01-01T12:00:00Z"), ageMs: 5_000, remainingPercent: null, windows: [], reasons: ["empty_windows"], sharedWithHosts: [], note: "Treated as having enough." },
+      { providerId: "acp-cursor", providerName: "Cursor", status: "signed_out", freshness: "fresh", observedAtMs: Date.parse("2027-01-01T12:00:00Z"), ageMs: 5_000, remainingPercent: null, windows: [], reasons: ["unauthenticated"], sharedWithHosts: [], note: "Signed out on Workshop." },
+      { providerId: "codex", providerName: "Codex", status: "error", freshness: "unavailable", observedAtMs: null, ageMs: null, remainingPercent: null, windows: [], reasons: ["usage_failed"], sharedWithHosts: [], note: "Couldn't check Codex's quota." },
+    ],
+    roles: [
+      { role: "build", label: "Builder", outcome: "start", providerId: "acp-antigravity", providerName: "Antigravity", model: "gemini-4", reasoningLevel: "medium", hostId: "h2", hostName: "Build box", quotaSource: null, reason: "First choice, 55% left.", remedy: null, ageMs: 10_000 },
+      { role: "review1", label: "Reviewer 1", outcome: "cannot_start", providerId: null, providerName: null, model: null, reasoningLevel: null, hostId: null, hostName: null, quotaSource: null, reason: "Claude Code is below 20% spare and Cursor is signed out.", remedy: "Add a provider or wait for reset.", ageMs: null },
+    ],
+    error: null,
+  };
+}
+
+function setCompactViewport(compact: boolean) {
+  Object.defineProperty(window, "matchMedia", {
+    writable: true,
+    value: vi.fn().mockImplementation((query: string) => ({
+      matches: compact && query.includes("max-width: 767px"),
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })),
+  });
+}
+
+describe("settings-page-helpers", () => {
+  it("parses lowercase settings before canonical uppercase prefixes including SETTINGS", () => {
+    expect(parseFactorySubPath("settings")).toEqual({ kind: "settings", scope: { kind: "defaults" }, section: null });
+    expect(parseFactorySubPath("settings/quota")).toEqual({ kind: "settings", scope: { kind: "defaults" }, section: "quota" });
+    expect(parseFactorySubPath("shop/settings/machines")).toEqual({ kind: "settings", scope: { kind: "project", prefix: "SHOP" }, section: "machines" });
+    expect(parseFactorySubPath("SETTINGS")).toEqual({ kind: "board", prefix: "SETTINGS" });
+    expect(parseFactorySubPath("SETTINGS/settings/keys")).toEqual({ kind: "settings", scope: { kind: "project", prefix: "SETTINGS" }, section: "keys" });
+    expect(buildSettingsSubPath({ kind: "defaults" }, "quota")).toBe("settings/quota");
+    expect(buildSettingsSubPath({ kind: "project", prefix: "SHOP" }, "reviews")).toBe("SHOP/settings/reviews");
+  });
+
+  it("maps quota policies cleanly and computes safe reasoning defaults", () => {
+    expect(decomposeQuotaPolicy("off")).toEqual({ mode: "off", spare: "balanced" });
+    expect(decomposeQuotaPolicy("critical_ops")).toEqual({ mode: "ordered", spare: "critical_ops" });
+    expect(decomposeQuotaPolicy("most_quota")).toEqual({ mode: "most_quota", spare: "balanced" });
+    expect(describeQuotaPolicy("save_quota")).toBe("In order, keep 30% spare");
+    expect(safeReasoningForModel({ defaultReasoningEffort: "medium", efforts: [] }, "medium")).toBeNull();
+    expect(safeReasoningForModel({ defaultReasoningEffort: "high", efforts: ["low", "high"] }, null)).toBe("high");
+  });
+
+  it("detects weakening resets back to defaults", () => {
+    const row = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } }).rows.find((r) => r.key === "evidenceContract")!;
+    const blocked = terminalCommandForReset(row, { kind: "project", prefix: "SHOP" });
+    expect(blocked).not.toBeNull();
+    expect(blocked!.command).toContain("bb factory evidence-contract SHOP off");
+  });
+});
+
+describe("SettingsPage UI", () => {
+  beforeEach(() => {
+    rpcCallMock.mockReset();
+    realtimeListeners.clear();
+    setCompactViewport(false);
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("renders all 9 sections, temporary native banner, and no-fallback/signed-out markers", async () => {
+    rpcCallMock.mockResolvedValue(makeSnapshot());
+    render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText(/bb’s plugin settings still edit these same defaults/)).toBeInTheDocument();
+    const nav = screen.getByRole("navigation", { name: "Settings sections" });
+    for (const label of [
+      "Providers and fallback",
+      "Quota",
+      "Machines and permissions",
+      "Reviews and merging",
+      "Planning",
+      "Upkeep",
+      "Security reviewer trial",
+      "Keys",
+      "One-time migration",
+    ]) {
+      expect(within(nav).getByRole("button", { name: new RegExp(label) })).toBeInTheDocument();
+    }
+    expect(screen.getByText(/No fallback\. If Antigravity runs out, Explorer can't start until it resets\./)).toBeInTheDocument();
+    expect(screen.getByText(/signed out on Workshop/)).toBeInTheDocument();
+  });
+
+  it("allows Defaults editing with zero factories", async () => {
+    const onNewFactory = vi.fn();
+    rpcCallMock.mockResolvedValue(makeSnapshot({ factories: [] }));
+    render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="reviews"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={onNewFactory}
+      />,
+    );
+    expect(await screen.findByText("No factories yet")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "New factory" }));
+    expect(onNewFactory).toHaveBeenCalledOnce();
+  });
+
+  it("supports keyboard reordering with focus following the moved row and blocks empty/unknown saves", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    // Add an unknown provider on QA to verify unknown blocking.
+    const qaRow = snap.rows.find((r) => r.key === "qa")!;
+    qaRow.effective = { providerId: "ghost-ai", model: null, reasoningLevel: null, entries: ["ghost-ai", "codex"] };
+    rpcCallMock.mockResolvedValue(snap);
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const builderCard = (await screen.findByText("Builder")).closest(".border-b") as HTMLElement;
+    await user.click(within(builderCard).getByRole("button", { name: "Edit" }));
+    const moveUp = await screen.findByRole("button", { name: "Move Antigravity up" });
+    await user.click(moveUp);
+    // Focus stays on the moved row (Down button, since Up is now disabled at index 0).
+    await waitFor(() => {
+      expect(document.activeElement).toHaveAttribute("aria-label", "Move Antigravity down");
+    });
+    // Remove both providers to test empty-list blocking.
+    await user.click(screen.getByRole("button", { name: "Remove Antigravity" }));
+    await user.click(screen.getByRole("button", { name: "Remove Codex" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Add at least one provider/);
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // Open QA with unknown provider and verify save is blocked.
+    const qaCard = screen.getByText("QA").closest(".border-b") as HTMLElement;
+    await user.click(within(qaCard).getByRole("button", { name: "Edit" }));
+    expect(await screen.findByText("bb has no provider with this name")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Remove ghost-ai before saving/);
+  });
+
+  it("stops Builder/Reviewer 1 overlap with Remove and Save anyway", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    rpcCallMock.mockImplementation(async (name: string, input: any) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_apply") {
+        if (!input.confirm) {
+          return {
+            kind: "preview",
+            impact: {
+              affectedProjects: ["SHOP"],
+              unchangedProjects: ["DOCS"],
+              displacedChoices: [],
+              warnings: [],
+              overlaps: [{ scope: "SHOP", result: { overlaps: true, mode: "enabled", sharedProviders: ["codex"], detail: "Builder and Reviewer 1 share Codex.", suggestion: "Remove codex." } }],
+              trialChange: null,
+            },
+            challenge: { token: "tok_123", reasons: ["the Builder also uses Codex"], suggestions: ["Remove Codex"] },
+          };
+        }
+        return {
+          kind: "ok",
+          snapshot: snap,
+          impact: { affectedProjects: ["SHOP"], unchangedProjects: ["DOCS"], displacedChoices: [], warnings: [], overlaps: [], trialChange: null },
+        };
+      }
+      return snap;
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const revCard = (await screen.findByText("Reviewer 1")).closest(".border-b") as HTMLElement;
+    await user.click(within(revCard).getByRole("button", { name: "Edit" }));
+    await user.click(await screen.findByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("button", { name: "Remove Codex" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save anyway" }));
+    await waitFor(() => {
+      expect(rpcCallMock).toHaveBeenCalledWith("settings_apply", expect.objectContaining({ confirm: "tok_123" }));
+    });
+  });
+
+  it("clears preset challenge on tick change and ignores superseded save results", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot();
+    const presetPreview: SettingsPresetPreviewDto = {
+      scope: { kind: "defaults" },
+      revision: "rev_1",
+      preset: "balanced",
+      shadowOn: false,
+      quotaPolicy: "balanced",
+      providers: [{ id: "codex", available: true }, { id: "claude-code", available: true }],
+      seats: [
+        { key: "build", label: "Builder", reviewer: false, current: { providerId: "codex", model: null, reasoningLevel: null }, proposed: { providerId: "claude-code", model: null, reasoningLevel: null }, changed: true, ticked: true, why: ["Move Builder"] },
+      ],
+    };
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_preset_preview") return presetPreview;
+      if (name === "settings_apply") {
+        return {
+          kind: "preview",
+          impact: { affectedProjects: [], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null },
+          challenge: { token: "tok_preset", reasons: ["Overlap on preset"], suggestions: [] },
+        };
+      }
+      return snap;
+    });
+
+    render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: "Choose" }));
+    await user.click(await screen.findByRole("button", { name: "Balanced" }));
+    await user.click(await screen.findByRole("button", { name: "Apply to 1 seat" }));
+    expect(await screen.findByText("Overlap on preset")).toBeInTheDocument();
+
+    // Ticking/unticking a seat clears the preset challenge.
+    await user.click(screen.getByRole("checkbox", { name: "Apply to Builder" }));
+    expect(screen.queryByText("Overlap on preset")).not.toBeInTheDocument();
+
+    // Re-tick and trigger challenge again, then cancel — reopening must not retain old challenge.
+    await user.click(screen.getByRole("checkbox", { name: "Apply to Builder" }));
+    await user.click(screen.getByRole("button", { name: "Apply to 1 seat" }));
+    expect(await screen.findByText("Overlap on preset")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "Choose" }));
+    expect(screen.queryByText("Overlap on preset")).not.toBeInTheDocument();
+  });
+
+  it("shows plain quota modes, Unknown, stale age, error isolation, and Who would start now", async () => {
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+      if (name === "settings_now") return makeNowData();
+      throw new Error(`unexpected ${name}`);
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText("Always use the first choice")).toBeInTheDocument();
+    expect(screen.getByText("Go in order")).toBeInTheDocument();
+    expect(screen.getByText("Use the most quota left")).toBeInTheDocument();
+    expect(await screen.findByText("Unknown")).toBeInTheDocument();
+    expect(screen.getByText(/Couldn't check Codex's quota/)).toBeInTheDocument();
+    expect(screen.getByText(/Checked 2 min ago/)).toBeInTheDocument();
+    expect(screen.getByText("Can't start")).toBeInTheDocument();
+  });
+
+  it("shows Keys status and link without ever exposing secret values, and disables edits when catalog fails", async () => {
+    const downSnap = makeSnapshot({
+      catalog: { status: "unavailable", error: "Couldn't read the provider list.", providers: [] },
+    });
+    rpcCallMock.mockResolvedValue(downSnap);
+    const { rerender } = render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="keys"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const replaceLink = await screen.findByRole("link", { name: "Replace" });
+    expect(replaceLink).toHaveAttribute("href", "/settings/plugins/desvio-factory");
+    expect(screen.getByRole("link", { name: "Add" })).toHaveAttribute("href", "/settings/plugins/desvio-factory");
+    expect(document.body.textContent).not.toContain(SECRET_SENTINEL);
+
+    rerender(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText(/Your saved lists are shown below and are still in use/)).toBeInTheDocument();
+    const builderCard = screen.getByText("Builder").closest(".border-b") as HTMLElement;
+    expect(within(builderCard).getByRole("button", { name: "Edit" })).toBeDisabled();
+  });
+
+  it("discloses clearing custom shadow model when replacing shadow provider", async () => {
+    const user = userEvent.setup();
+    rpcCallMock.mockResolvedValue(makeSnapshot());
+    render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="trial"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const shadowRow = (await screen.findByText("Trial reviewer model")).closest("div.flex") as HTMLElement;
+    await user.click(within(shadowRow).getByRole("button", { name: "Edit" }));
+    const providerSelect = await screen.findByLabelText(/Provider 1 for Shadow/);
+    await user.selectOptions(providerSelect, "codex");
+    expect(await screen.findByText(/will clear its custom model \(custom-sec-v1\)/)).toBeInTheDocument();
+  });
+
+  it("renders list-then-detail navigation on a 390px phone viewport", async () => {
+    setCompactViewport(true);
+    const onSelectSection = vi.fn();
+    rpcCallMock.mockResolvedValue(makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } }));
+    const { rerender } = render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section={null}
+        onSelectScope={vi.fn()}
+        onSelectSection={onSelectSection}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const quotaBtn = await screen.findByRole("button", { name: /Quota/ });
+    await userEvent.click(quotaBtn);
+    expect(onSelectSection).toHaveBeenCalledWith("quota");
+
+    rerender(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="machines"
+        onSelectScope={vi.fn()}
+        onSelectSection={onSelectSection}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByRole("button", { name: "Factory settings" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Studio" })).toBeDisabled();
+  });
+
+  it("protects guard weakening and loosening permissions with terminal commands", async () => {
+    const user = userEvent.setup();
+    rpcCallMock.mockResolvedValue(makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } }));
+    const { rerender } = render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="reviews"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByRole("switch", { name: "Require QA and full review evidence" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Show the command to use the default" })).toBeInTheDocument();
+
+    rerender(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="machines"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    await user.selectOptions(await screen.findByLabelText("Agent permissions"), "full");
+    expect(await screen.findByText(/bb factory settings set agentPermissions full --factory SHOP/)).toBeInTheDocument();
+  });
+});

@@ -1,0 +1,2694 @@
+// SF-13 Factory settings screen: one clear place for defaults and per-project overrides.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import type { rpcContract } from "./server";
+import type { AgentKey, RosterPreset } from "./roster";
+import { ROSTER_PRESETS, ROSTER_PRESET_LABELS, ROSTER_PRESET_NOTES, showExec } from "./roster";
+import type { QuotaPolicy, SettingsSection } from "./settings";
+import type {
+  SettingsCatalogProvider,
+  SettingsChallengeDto,
+  SettingsErrorDto,
+  SettingsImpactDto,
+  SettingsNowDto,
+  SettingsOutcomeDto,
+  SettingsPageRoleValue,
+  SettingsPresetPreviewDto,
+  SettingsRowDto,
+  SettingsScopeInput,
+  SettingsSnapshotDto,
+} from "./settings-rpc";
+import {
+  HELPER_ROLES,
+  MAIN_AGENT_ROLES,
+  MERGE_POLICY_LABELS,
+  PERMISSION_EXPLANATIONS,
+  PERMISSION_LABELS,
+  PROJECT_MODE_LABELS,
+  QUOTA_SPARE_OPTIONS,
+  SETTINGS_NAV_ITEMS,
+  SHADOW_MODE_LABELS,
+  TRIAL_ROLES,
+  auxiliaryFallbackHint,
+  countSectionOverrides,
+  decomposeQuotaPolicy,
+  describeQuotaPolicy,
+  formatChainSummary,
+  formatQuotaAge,
+  formatResetTime,
+  formatScalarValueForReset,
+  getRow,
+  isSingleProviderChain,
+  normalizeRoleEntries,
+  providerDisplayName,
+  providerInitial,
+  quotaSparePercent,
+  roleDisplayLabel,
+  safeReasoningForModel,
+  sectionSummaryText,
+  terminalCommandForReset,
+  unknownQuotaRuleText,
+  type NormalizedDisplayEntry,
+  type QuotaMode,
+  type QuotaSpare,
+} from "./settings-page-helpers";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Icon } from "@/components/ui/icon";
+import { Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils";
+
+const NATIVE_BANNER_TEXT = "bb\u2019s plugin settings still edit these same defaults. Reload this page to see changes made there.";
+
+export type SettingsPageProps = {
+  scope: SettingsScopeInput;
+  section: SettingsSection | null;
+  onSelectScope: (scope: SettingsScopeInput) => void;
+  onSelectSection: (section: SettingsSection | null) => void;
+  onBackToBoard: (prefix: string) => void;
+  onNewFactory: () => void;
+};
+
+type SaveResult =
+  | { ok: true; impact: SettingsImpactDto }
+  | { ok: false; kind: "preview"; impact: SettingsImpactDto; challenge?: SettingsChallengeDto }
+  | { ok: false; kind: "invalid"; errors: SettingsErrorDto[] }
+  | { ok: false; kind: "conflict"; latest: SettingsSnapshotDto }
+  | { ok: false; kind: "error"; message: string };
+
+type ChangePayload =
+  | { kind: "set"; key: string; value: unknown }
+  | { kind: "reset"; key: string }
+  | { kind: "preset"; preset: RosterPreset; seats: Array<{ key: AgentKey; proposed: { providerId: string; model: string | null; reasoningLevel: string | null } }> };
+
+function scopeKey(scope: SettingsScopeInput): string {
+  return scope.kind === "defaults" ? "defaults" : `project:${scope.prefix}`;
+}
+
+function formatError(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+function formatImpactNotice(impact: SettingsImpactDto, projectNames: Map<string, string>): string | null {
+  const parts: string[] = [];
+  const nameOf = (p: string) => projectNames.get(p) ?? p;
+  if (impact.affectedProjects.length > 0) {
+    parts.push(`Saved for ${impact.affectedProjects.map(nameOf).join(", ")}.`);
+  }
+  if (impact.unchangedProjects.length > 0 && impact.affectedProjects.length > 0) {
+    parts.push(`${impact.unchangedProjects.map(nameOf).join(", ")} keep${impact.unchangedProjects.length === 1 ? "s" : ""} ${impact.unchangedProjects.length === 1 ? "its" : "their"} own.`);
+  }
+  if (impact.displacedChoices.length > 0) {
+    parts.push(`Cleared previous choice${impact.displacedChoices.length === 1 ? "" : "s"}: ${impact.displacedChoices.join(", ")}.`);
+  }
+  if (impact.trialChange) parts.push(impact.trialChange);
+  return parts.length > 0 ? parts.join(" ") : null;
+}
+
+function useCompactSettings(): boolean {
+  const [compact, setCompact] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 767px)").matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(max-width: 767px)");
+    const listener = (event: MediaQueryListEvent) => setCompact(event.matches);
+    setCompact(mql.matches);
+    mql.addEventListener?.("change", listener);
+    return () => mql.removeEventListener?.("change", listener);
+  }, []);
+  return compact;
+}
+
+function SourceBadge({ scope, source, projectName }: { scope: SettingsScopeInput; source: SettingsRowDto["source"]; projectName: string | null }) {
+  if (source === "shared") {
+    return <span className="inline-flex items-center rounded-md border border-border px-2 py-0.5 text-xs text-muted-foreground">Shared</span>;
+  }
+  if (scope.kind === "defaults") return null;
+  if (source === "project") {
+    return (
+      <span className="inline-flex items-center rounded-md border border-foreground/25 bg-muted px-2 py-0.5 text-xs font-medium text-foreground">
+        Set for {projectName ?? scope.prefix}
+      </span>
+    );
+  }
+  return <span className="text-xs text-muted-foreground">Default</span>;
+}
+
+function CommandBox({ command, reason }: { command: string; reason: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    void navigator.clipboard?.writeText(command).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }, () => {});
+  };
+  return (
+    <div className="mt-2 space-y-1.5">
+      <p className="text-xs text-muted-foreground">{reason}</p>
+      <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5">
+        <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-xs">{command}</code>
+        <Button type="button" size="sm" variant="outline" className="min-h-10 shrink-0 px-3 text-xs" onClick={copy}>
+          {copied ? "Copied" : "Copy"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function CollapsibleCommand({ label, command, reason }: { label: string; command: string; reason: string }) {
+  const [open, setOpen] = useState(false);
+  if (open) return <CommandBox command={command} reason={reason} />;
+  return (
+    <button
+      type="button"
+      className="mt-1.5 min-h-10 text-left text-xs text-muted-foreground underline underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      onClick={() => setOpen(true)}
+    >
+      {label}
+    </button>
+  );
+}
+
+function ToggleSwitch({
+  checked,
+  disabled,
+  label,
+  onChange,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  label: string;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={cn(
+        "relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+        "min-h-[40px] bg-transparent p-0",
+      )}
+    >
+      <span
+        className={cn(
+          "relative inline-flex h-6 w-11 items-center rounded-full transition-colors",
+          checked ? "bg-foreground" : "bg-muted-foreground/30",
+        )}
+      >
+        <span
+          className={cn(
+            "inline-block size-5 transform rounded-full bg-background shadow transition-transform",
+            checked ? "translate-x-5" : "translate-x-0.5",
+          )}
+        />
+      </span>
+    </button>
+  );
+}
+
+function ResetRowControl({
+  row,
+  scope,
+  snapshot,
+  busy,
+  onReset,
+}: {
+  row: SettingsRowDto;
+  scope: SettingsScopeInput;
+  snapshot: SettingsSnapshotDto;
+  busy: boolean;
+  onReset: (key: string) => void;
+}) {
+  if (scope.kind !== "project" || row.source !== "project") return null;
+  const blocked = terminalCommandForReset(row, scope);
+  if (blocked !== null) {
+    return (
+      <CollapsibleCommand
+        label="Show the command to use the default"
+        command={blocked.command}
+        reason={blocked.reason}
+      />
+    );
+  }
+  const defaultText = formatScalarValueForReset(row.key, row.default, snapshot.machines);
+  return (
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      className="min-h-10 text-xs"
+      disabled={busy}
+      onClick={() => onReset(row.key)}
+    >
+      Use default: {defaultText}
+    </Button>
+  );
+}
+
+function InheritorHint({ row, scope, projectNames }: { row: SettingsRowDto; scope: SettingsScopeInput; projectNames: Map<string, string> }) {
+  if (scope.kind !== "defaults") return null;
+  const own = row.affectedProjects;
+  // Show projects that have their own value (all active projects minus inheritors).
+  const activePrefixes = [...projectNames.keys()];
+  const overrides = activePrefixes.filter((p) => !own.includes(p));
+  if (overrides.length === 0) return null;
+  const names = overrides.map((p) => projectNames.get(p) ?? p);
+  return (
+    <p className="mt-1 text-xs text-muted-foreground">
+      {names.join(", ")} {names.length === 1 ? "has its" : "have their"} own value.
+    </p>
+  );
+}
+
+export function SettingsPage({
+  scope,
+  section,
+  onSelectScope,
+  onSelectSection,
+  onBackToBoard,
+  onNewFactory,
+}: SettingsPageProps) {
+  const rpc = useRpc<typeof rpcContract>();
+  const isCompact = useCompactSettings();
+  const activeSection: SettingsSection | null = isCompact ? section : (section ?? "providers");
+
+  const [snapshot, setSnapshot] = useState<SettingsSnapshotDto | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [pendingChallenge, setPendingChallenge] = useState<{
+    change: ChangePayload;
+    challenge: SettingsChallengeDto;
+    impact: SettingsImpactDto;
+  } | null>(null);
+  const [nowData, setNowData] = useState<SettingsNowDto | null>(null);
+  const [nowLoading, setNowLoading] = useState(false);
+  const [nowHostId, setNowHostId] = useState<string | undefined>(undefined);
+  const [nowError, setNowError] = useState<string | null>(null);
+
+  const errorBannerRef = useRef<HTMLDivElement | null>(null);
+  const readReqRef = useRef(0);
+  const nowReqRef = useRef(0);
+  const saveReqRef = useRef(0);
+  const currentScopeKey = scopeKey(scope);
+  const scopeKeyRef = useRef(currentScopeKey);
+  scopeKeyRef.current = currentScopeKey;
+
+  const focusError = useCallback(() => {
+    setTimeout(() => errorBannerRef.current?.focus(), 0);
+  }, []);
+
+  const loadSnapshot = useCallback(async (targetScope: SettingsScopeInput) => {
+    const reqId = ++readReqRef.current;
+    const targetKey = scopeKey(targetScope);
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const next = await rpc.call("settings_read", { scope: targetScope });
+      if (readReqRef.current !== reqId || scopeKeyRef.current !== targetKey) return;
+      setSnapshot(next);
+      setLoadError(null);
+    } catch (cause) {
+      if (readReqRef.current !== reqId || scopeKeyRef.current !== targetKey) return;
+      setLoadError(formatError(cause));
+    } finally {
+      if (readReqRef.current === reqId && scopeKeyRef.current === targetKey) {
+        setLoading(false);
+      }
+    }
+  }, [rpc]);
+
+  const loadNow = useCallback(async (prefix: string, hostId?: string) => {
+    const reqId = ++nowReqRef.current;
+    setNowLoading(true);
+    setNowError(null);
+    try {
+      const res = await rpc.call("settings_now", { prefix, ...(hostId ? { hostId } : {}) });
+      if (nowReqRef.current !== reqId) return;
+      setNowData(res);
+      setNowError(res.error);
+    } catch (cause) {
+      if (nowReqRef.current !== reqId) return;
+      setNowError(formatError(cause));
+    } finally {
+      if (nowReqRef.current === reqId) setNowLoading(false);
+    }
+  }, [rpc]);
+
+  useEffect(() => {
+    setActionError(null);
+    setNotice(null);
+    setPendingChallenge(null);
+    setNowData(null);
+    setNowError(null);
+    setNowHostId(undefined);
+    void loadSnapshot(scope);
+  }, [currentScopeKey, loadSnapshot]);
+
+  useRealtime("board-changed", () => {
+    void loadSnapshot(scope);
+  });
+  useRealtime("agents-changed", () => {
+    void loadSnapshot(scope);
+  });
+
+  useEffect(() => {
+    if (activeSection !== "quota" || scope.kind !== "project") return;
+    void loadNow(scope.prefix, nowHostId);
+  }, [activeSection, scope.kind, scope.kind === "project" ? scope.prefix : "", nowHostId, loadNow]);
+
+  const projectNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of snapshot?.factories ?? []) {
+      if (!f.archived) map.set(f.prefix, f.name);
+    }
+    return map;
+  }, [snapshot]);
+
+  const activeFactories = useMemo(
+    () => (snapshot?.factories ?? []).filter((f) => !f.archived),
+    [snapshot],
+  );
+
+  const applyChange = useCallback(async (
+    change: ChangePayload,
+    options?: { confirm?: string; revision?: string },
+  ): Promise<SaveResult> => {
+    if (!snapshot) return { ok: false, kind: "error", message: "Settings are still loading." };
+    const reqId = ++saveReqRef.current;
+    const targetScopeKey = scopeKey(scope);
+    const keyLabel = change.kind === "preset" ? "preset" : change.key;
+    setBusyKey(keyLabel);
+    setActionError(null);
+    setNotice(null);
+    try {
+      const outcome: SettingsOutcomeDto = await rpc.call("settings_apply", {
+        scope,
+        revision: options?.revision ?? snapshot.revision,
+        change,
+        ...(options?.confirm ? { confirm: options.confirm } : {}),
+      });
+      // Ignore results from superseded saves or scope changes so old challenges never reappear.
+      if (saveReqRef.current !== reqId || scopeKeyRef.current !== targetScopeKey) {
+        return { ok: false, kind: "error", message: "Superseded by a newer change." };
+      }
+      if (outcome.kind === "ok") {
+        setSnapshot(outcome.snapshot);
+        setPendingChallenge(null);
+        const msg = formatImpactNotice(outcome.impact, projectNames);
+        if (msg) setNotice(msg);
+        if (activeSection === "quota" && scope.kind === "project") {
+          void loadNow(scope.prefix, nowHostId);
+        }
+        return { ok: true, impact: outcome.impact };
+      }
+      if (outcome.kind === "preview") {
+        if (outcome.challenge) {
+          setPendingChallenge({ change, challenge: outcome.challenge, impact: outcome.impact });
+        }
+        return { ok: false, kind: "preview", impact: outcome.impact, challenge: outcome.challenge };
+      }
+      if (outcome.kind === "invalid") {
+        setPendingChallenge(null);
+        const msg = outcome.errors.map((e) => e.message).join(" ");
+        setActionError(msg);
+        focusError();
+        return { ok: false, kind: "invalid", errors: outcome.errors };
+      }
+      // Conflict: retain draft in callers and show fresh snapshot.
+      setSnapshot(outcome.latest);
+      setPendingChallenge(null);
+      setActionError("Settings changed elsewhere while you were editing. Your draft was kept; check the updated values and save again.");
+      focusError();
+      return { ok: false, kind: "conflict", latest: outcome.latest };
+    } catch (cause) {
+      if (saveReqRef.current !== reqId || scopeKeyRef.current !== targetScopeKey) {
+        return { ok: false, kind: "error", message: "Superseded by a newer change." };
+      }
+      const message = formatError(cause);
+      setActionError(message);
+      focusError();
+      return { ok: false, kind: "error", message };
+    } finally {
+      if (saveReqRef.current === reqId) setBusyKey(null);
+    }
+  }, [rpc, snapshot, scope, projectNames, activeSection, loadNow, nowHostId, focusError]);
+
+  const handleScalarChange = useCallback(async (key: string, value: unknown) => {
+    await applyChange({ kind: "set", key, value });
+  }, [applyChange]);
+
+  const handleResetKey = useCallback(async (key: string) => {
+    await applyChange({ kind: "reset", key });
+  }, [applyChange]);
+
+  const projectDisplayName = scope.kind === "project"
+    ? (snapshot?.projectName ?? projectNames.get(scope.prefix) ?? scope.prefix)
+    : null;
+
+  const scopeSelector = (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-sm text-muted-foreground">Settings for</span>
+      {isCompact ? (
+        <select
+          aria-label="Settings for"
+          value={scope.kind === "defaults" ? "__defaults__" : scope.prefix}
+          onChange={(e) => {
+            const val = e.target.value;
+            onSelectScope(val === "__defaults__" ? { kind: "defaults" } : { kind: "project", prefix: val });
+          }}
+          className="min-h-10 rounded-md border border-input bg-background px-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <option value="__defaults__">Defaults (all projects)</option>
+          {activeFactories.map((f) => (
+            <option key={f.prefix} value={f.prefix}>
+              {f.name}{f.overrideCount > 0 ? ` (${f.overrideCount} own)` : ""}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Settings scope">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope.kind === "defaults"}
+            onClick={() => onSelectScope({ kind: "defaults" })}
+            className={cn(
+              "inline-flex min-h-10 items-center gap-1.5 rounded-full border px-3.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              scope.kind === "defaults"
+                ? "border-foreground bg-foreground text-background font-medium"
+                : "border-border bg-background text-foreground hover:bg-muted",
+            )}
+          >
+            <span>Defaults</span>
+            <span className={cn("text-xs", scope.kind === "defaults" ? "text-background/80" : "text-muted-foreground")}>all projects</span>
+          </button>
+          {activeFactories.map((f) => {
+            const active = scope.kind === "project" && scope.prefix === f.prefix;
+            return (
+              <button
+                key={f.prefix}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => onSelectScope({ kind: "project", prefix: f.prefix })}
+                className={cn(
+                  "inline-flex min-h-10 items-center gap-1.5 rounded-full border px-3.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  active
+                    ? "border-foreground bg-foreground text-background font-medium"
+                    : "border-border bg-background text-foreground hover:bg-muted",
+                )}
+              >
+                <span>{f.name}</span>
+                {f.overrideCount > 0 ? (
+                  <span className={cn("text-xs", active ? "text-background/80" : "text-muted-foreground")}>
+                    {f.overrideCount} own
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+
+  const navList = (
+    <nav aria-label="Settings sections" className={cn("space-y-0.5", isCompact ? "w-full" : "w-64 shrink-0")}>
+      {SETTINGS_NAV_ITEMS.filter((item) => item.group === "everyday").map((item) => {
+        const selected = !isCompact && activeSection === item.slug;
+        const ownCount = countSectionOverrides(snapshot, item.slug);
+        return (
+          <button
+            key={item.slug}
+            type="button"
+            aria-current={selected ? "page" : undefined}
+            onClick={() => onSelectSection(item.slug)}
+            className={cn(
+              "flex min-h-10 w-full items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              selected ? "bg-muted text-foreground" : "text-foreground hover:bg-muted/60",
+              isCompact ? "border-b border-border rounded-none px-1 py-3" : "",
+            )}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span className={cn("text-sm", selected ? "font-semibold" : "font-medium")}>{item.label}</span>
+                {ownCount > 0 ? (
+                  <span className="inline-flex shrink-0 items-center rounded-md border border-border bg-background px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                    {ownCount} own
+                  </span>
+                ) : null}
+              </div>
+              <div className="mt-0.5 truncate text-xs text-muted-foreground">
+                {sectionSummaryText(snapshot, item.slug)}
+              </div>
+            </div>
+            {isCompact ? <Icon name="ChevronRight" className="size-4 shrink-0 text-muted-foreground" /> : null}
+          </button>
+        );
+      })}
+      <div className="px-3 pb-1 pt-4 text-xs font-medium text-muted-foreground">Advanced</div>
+      {SETTINGS_NAV_ITEMS.filter((item) => item.group === "advanced").map((item) => {
+        const selected = !isCompact && activeSection === item.slug;
+        const ownCount = countSectionOverrides(snapshot, item.slug);
+        return (
+          <button
+            key={item.slug}
+            type="button"
+            aria-current={selected ? "page" : undefined}
+            onClick={() => onSelectSection(item.slug)}
+            className={cn(
+              "flex min-h-10 w-full items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              selected ? "bg-muted text-foreground" : "text-foreground hover:bg-muted/60",
+              isCompact ? "border-b border-border rounded-none px-1 py-3" : "",
+            )}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span className={cn("text-sm", selected ? "font-semibold" : "font-medium")}>{item.label}</span>
+                {ownCount > 0 ? (
+                  <span className="inline-flex shrink-0 items-center rounded-md border border-border bg-background px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                    {ownCount} own
+                  </span>
+                ) : null}
+              </div>
+              <div className="mt-0.5 truncate text-xs text-muted-foreground">
+                {sectionSummaryText(snapshot, item.slug)}
+              </div>
+            </div>
+            {isCompact ? <Icon name="ChevronRight" className="size-4 shrink-0 text-muted-foreground" /> : null}
+          </button>
+        );
+      })}
+    </nav>
+  );
+
+  const renderSectionContent = () => {
+    if (loadError !== null && snapshot === null) {
+      return (
+        <div role="alert" className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm">
+          <div className="font-medium text-destructive">Couldn&apos;t load settings</div>
+          <p className="text-xs text-muted-foreground">{loadError}</p>
+          <Button size="sm" variant="outline" className="min-h-10" onClick={() => void loadSnapshot(scope)}>
+            Try again
+          </Button>
+        </div>
+      );
+    }
+    if (snapshot === null) {
+      return (
+        <div className="space-y-3" aria-busy="true" aria-label="Loading settings">
+          {[1, 2, 3].map((i) => (
+            <div key={i} className="space-y-2 rounded-lg border border-border p-4">
+              <div className="h-4 w-32 animate-pulse rounded bg-muted" />
+              <div className="h-3 w-64 animate-pulse rounded bg-muted" />
+            </div>
+          ))}
+          <p className="text-xs text-muted-foreground">Loading providers… The names of the roles and settings show at once.</p>
+        </div>
+      );
+    }
+
+    switch (activeSection) {
+      case "providers":
+        return (
+          <ProvidersSection
+            snapshot={snapshot}
+            scope={scope}
+            projectName={projectDisplayName}
+            projectNames={projectNames}
+            busy={busyKey !== null}
+            onApply={applyChange}
+            onReset={handleResetKey}
+            onRetryCatalog={() => void loadSnapshot(scope)}
+            onGoQuota={() => onSelectSection("quota")}
+          />
+        );
+      case "quota":
+        return (
+          <QuotaSection
+            snapshot={snapshot}
+            scope={scope}
+            projectName={projectDisplayName}
+            activeFactories={activeFactories}
+            busy={busyKey !== null}
+            nowData={nowData}
+            nowLoading={nowLoading}
+            nowError={nowError}
+            selectedHostId={nowHostId ?? nowData?.hostId ?? undefined}
+            onSelectHost={(hid) => setNowHostId(hid)}
+            onRefreshNow={() => scope.kind === "project" ? void loadNow(scope.prefix, nowHostId) : undefined}
+            onApply={applyChange}
+            onReset={handleResetKey}
+            onSelectProject={(prefix) => onSelectScope({ kind: "project", prefix })}
+          />
+        );
+      case "machines":
+        return (
+          <MachinesSection
+            snapshot={snapshot}
+            scope={scope}
+            projectName={projectDisplayName}
+            projectNames={projectNames}
+            busy={busyKey !== null}
+            onSet={handleScalarChange}
+            onReset={handleResetKey}
+          />
+        );
+      case "reviews":
+        return (
+          <ReviewsSection
+            snapshot={snapshot}
+            scope={scope}
+            projectName={projectDisplayName}
+            projectNames={projectNames}
+            busy={busyKey !== null}
+            onSet={handleScalarChange}
+            onReset={handleResetKey}
+          />
+        );
+      case "planning":
+        return (
+          <PlanningSection
+            snapshot={snapshot}
+            scope={scope}
+            projectName={projectDisplayName}
+            projectNames={projectNames}
+            busy={busyKey !== null}
+            onSet={handleScalarChange}
+            onReset={handleResetKey}
+          />
+        );
+      case "upkeep":
+        return (
+          <UpkeepSection
+            snapshot={snapshot}
+            scope={scope}
+            projectName={projectDisplayName}
+            projectNames={projectNames}
+            busy={busyKey !== null}
+            onSet={handleScalarChange}
+            onReset={handleResetKey}
+          />
+        );
+      case "trial":
+        return (
+          <TrialSection
+            snapshot={snapshot}
+            scope={scope}
+            projectName={projectDisplayName}
+            projectNames={projectNames}
+            busy={busyKey !== null}
+            onApply={applyChange}
+            onSet={handleScalarChange}
+            onReset={handleResetKey}
+          />
+        );
+      case "keys":
+        return <KeysSection snapshot={snapshot} />;
+      case "migration":
+        return <MigrationSection snapshot={snapshot} />;
+      default:
+        return null;
+    }
+  };
+
+  const resetAllSafeOverrides = useCallback(async () => {
+    if (!snapshot || scope.kind !== "project") return;
+    const resettable = snapshot.rows.filter((row) =>
+      row.source === "project" && terminalCommandForReset(row, scope) === null,
+    );
+    const blocked = snapshot.rows.filter((row) =>
+      row.source === "project" && terminalCommandForReset(row, scope) !== null,
+    );
+    let rev = snapshot.revision;
+    let count = 0;
+    for (const row of resettable) {
+      const res = await applyChange({ kind: "reset", key: row.key }, { revision: rev });
+      if (!res.ok) break;
+      count += 1;
+      // Refresh revision from RPC before next sequential reset.
+      const next = await rpc.call("settings_read", { scope });
+      rev = next.revision;
+      setSnapshot(next);
+    }
+    if (blocked.length > 0) {
+      setNotice(`Reset ${count} setting${count === 1 ? "" : "s"}. ${blocked.length} protected override${blocked.length === 1 ? "" : "s"} must be reset from your own terminal.`);
+    } else if (count > 0) {
+      setNotice(`All ${count} setting${count === 1 ? "" : "s"} now use the defaults.`);
+    }
+  }, [snapshot, scope, applyChange, rpc]);
+
+  const showPhoneList = isCompact && section === null;
+  const activeNavMeta = SETTINGS_NAV_ITEMS.find((item) => item.slug === activeSection);
+  const hasProjectOverrides = scope.kind === "project" && (snapshot?.rows.some((r) => r.source === "project") ?? false);
+
+  return (
+    <div className="mx-auto w-full max-w-6xl space-y-4 px-4 py-4 md:px-6 md:py-5 overflow-x-hidden">
+      {/* Back navigation */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {isCompact && !showPhoneList ? (
+          <button
+            type="button"
+            className="inline-flex min-h-10 items-center gap-1 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => onSelectSection(null)}
+          >
+            <Icon name="ChevronLeft" className="size-4" />
+            Factory settings
+          </button>
+        ) : scope.kind === "project" ? (
+          <button
+            type="button"
+            className="inline-flex min-h-10 items-center gap-1 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => onBackToBoard(scope.prefix)}
+          >
+            <Icon name="ChevronLeft" className="size-4" />
+            {projectDisplayName} board
+          </button>
+        ) : activeFactories.length > 0 ? (
+          <button
+            type="button"
+            className="inline-flex min-h-10 items-center gap-1 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => onBackToBoard(activeFactories[0]!.prefix)}
+          >
+            <Icon name="ChevronLeft" className="size-4" />
+            Back to board
+          </button>
+        ) : <span />}
+        {loading && snapshot !== null ? (
+          <span className="text-xs text-muted-foreground">Refreshing…</span>
+        ) : null}
+      </div>
+
+      {/* Heading & Scope Switcher */}
+      <div className="space-y-2.5">
+        <h1 className="text-xl font-semibold tracking-tight">
+          {isCompact && !showPhoneList && activeNavMeta ? activeNavMeta.label : "Factory settings"}
+        </h1>
+        {scopeSelector}
+        <p className="text-xs text-muted-foreground">
+          {scope.kind === "defaults"
+            ? "Every project uses these unless it has its own value."
+            : `${projectDisplayName} uses the defaults, except where a setting is marked \u201cSet for ${projectDisplayName}\u201d.`}
+        </p>
+      </div>
+
+      {/* Temporary PR 2-3 native plugin settings banner */}
+      <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+        {NATIVE_BANNER_TEXT}
+      </div>
+
+      {/* Empty factories banner when editing Defaults */}
+      {snapshot !== null && activeFactories.length === 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed border-border p-4 text-sm">
+          <div>
+            <div className="font-medium">No factories yet</div>
+            <div className="text-xs text-muted-foreground">You can set the defaults now. New factories will use them.</div>
+          </div>
+          <Button type="button" size="sm" className="min-h-10" onClick={onNewFactory}>
+            New factory
+          </Button>
+        </div>
+      ) : null}
+
+      {/* Feedback banners */}
+      {actionError === null ? null : (
+        <div
+          ref={errorBannerRef}
+          role="alert"
+          tabIndex={-1}
+          className="rounded-lg border border-destructive/40 bg-destructive/5 px-3.5 py-2.5 text-sm text-destructive focus:outline-none focus:ring-2 focus:ring-destructive"
+        >
+          {actionError}
+        </div>
+      )}
+      {notice === null ? null : (
+        <div role="status" className="rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-sm">
+          {notice}
+        </div>
+      )}
+      {pendingChallenge === null ? null : (
+        <div role="alert" className="space-y-2 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3.5 text-sm">
+          <div className="font-medium">{pendingChallenge.challenge.reasons.join(" ")}</div>
+          {pendingChallenge.challenge.suggestions.length > 0 ? (
+            <p className="text-xs text-muted-foreground">{pendingChallenge.challenge.suggestions.join(" ")}</p>
+          ) : null}
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              size="sm"
+              className="min-h-10"
+              disabled={busyKey !== null}
+              onClick={() => void applyChange(pendingChallenge.change, { confirm: pendingChallenge.challenge.token })}
+            >
+              Save anyway
+            </Button>
+            <Button type="button" size="sm" variant="outline" className="min-h-10" onClick={() => setPendingChallenge(null)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Main layout: desktop split, phone list OR detail */}
+      {showPhoneList ? (
+        navList
+      ) : (
+        <div className="flex flex-col gap-6 md:flex-row md:items-start">
+          {isCompact ? null : navList}
+          <div className="min-w-0 flex-1 space-y-5">
+            {renderSectionContent()}
+            {scope.kind === "project" && hasProjectOverrides && activeSection === "providers" ? (
+              <div className="pt-2">
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => void resetAllSafeOverrides()}
+                  className="min-h-10 text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                >
+                  Use the defaults for everything here
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- Providers and fallback ----------
+
+function ProvidersSection({
+  snapshot,
+  scope,
+  projectName,
+  projectNames,
+  busy,
+  onApply,
+  onReset,
+  onRetryCatalog,
+  onGoQuota,
+}: {
+  snapshot: SettingsSnapshotDto;
+  scope: SettingsScopeInput;
+  projectName: string | null;
+  projectNames: Map<string, string>;
+  busy: boolean;
+  onApply: (change: ChangePayload, options?: { confirm?: string }) => Promise<SaveResult>;
+  onReset: (key: string) => void;
+  onRetryCatalog: () => void;
+  onGoQuota: () => void;
+}) {
+  const quotaPolicy = (getRow(snapshot, "quotaPolicy")?.effective as QuotaPolicy | undefined) ?? "off";
+  const spare = quotaSparePercent(quotaPolicy);
+  const catalogDown = snapshot.catalog.status === "unavailable";
+  const [editingRole, setEditingRole] = useState<AgentKey | null>(null);
+  const [presetOpen, setPresetOpen] = useState(false);
+  const editButtonRefs = useRef<Partial<Record<AgentKey, HTMLButtonElement | null>>>({});
+
+  const closeRoleEditor = useCallback(() => {
+    const role = editingRole;
+    setEditingRole(null);
+    if (role) setTimeout(() => editButtonRefs.current[role]?.focus(), 0);
+  }, [editingRole]);
+
+  const renderRoleCard = (role: AgentKey, isHelper = false) => {
+    const row = getRow(snapshot, role);
+    if (!row) return null;
+    const value = row.effective as SettingsPageRoleValue;
+    const defaultValue = row.default as SettingsPageRoleValue;
+    const entries = quotaPolicy === "off"
+      ? [{ provider: value.providerId, model: value.model, reasoningLevel: value.reasoningLevel, quotaSource: null }]
+      : normalizeRoleEntries(value);
+    const singleProvider = isSingleProviderChain(value, quotaPolicy);
+    const overlapFlag = (role === "build" || role === "review1") && snapshot.overlap.overlaps;
+    const defaultSummary = formatChainSummary(defaultValue, snapshot.catalog.providers, { quotaPolicy });
+    const otherRole = role === "build" ? "Reviewer 1" : "Builder";
+    const hostName = snapshot.machines.find((m) => m.id === snapshot.hostId)?.name ?? snapshot.hostId ?? "this machine";
+
+    return (
+      <div key={role} className="border-b border-border p-4 last:border-b-0">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-2">
+            <div className="font-medium text-sm">{roleDisplayLabel(role)}</div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {entries.map((entry, idx) => {
+                const pName = providerDisplayName(entry.provider, snapshot.catalog.providers);
+                const prov = snapshot.catalog.providers.find((p) => p.id === entry.provider);
+                const isUnknown = !catalogDown && snapshot.catalog.providers.length > 0 && !prov;
+                const isSignedOut = prov?.signedOut === true;
+                const isUnavailable = prov !== undefined && !prov.available && !prov.signedOut;
+                const modelText = entry.model
+                  ? `${entry.model}${entry.reasoningLevel ? `, ${entry.reasoningLevel}` : ""}`
+                  : idx === 0 && value.providerId === entry.provider && value.model
+                    ? `${value.model}${value.reasoningLevel ? `, ${value.reasoningLevel}` : ""}`
+                    : "its default model";
+                return (
+                  <span key={`${entry.provider}-${idx}`} className="inline-flex flex-wrap items-center gap-1.5">
+                    {idx > 0 ? <span className="text-xs text-muted-foreground">then</span> : null}
+                    <span
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs",
+                        isUnknown
+                          ? "border-destructive/60 bg-destructive/5 text-destructive"
+                          : isSignedOut || isUnavailable
+                            ? "border-dashed border-amber-500/70 bg-amber-500/5"
+                            : "border-border bg-muted/30",
+                      )}
+                    >
+                      <span className="inline-flex size-4 shrink-0 items-center justify-center rounded bg-muted text-[10px] font-semibold">
+                        {providerInitial(pName)}
+                      </span>
+                      <span className="font-medium">{pName}</span>
+                      {isUnknown ? (
+                        <span className="text-destructive">unknown</span>
+                      ) : isSignedOut ? (
+                        <span className="text-amber-700 dark:text-amber-400">signed out on {hostName}</span>
+                      ) : isUnavailable ? (
+                        <span className="text-amber-700 dark:text-amber-400">unavailable</span>
+                      ) : (
+                        <span className="text-muted-foreground">{modelText}</span>
+                      )}
+                      {entry.quotaSource && entry.quotaSource !== entry.provider ? (
+                        <span className="text-muted-foreground">(quota: {providerDisplayName(entry.quotaSource, snapshot.catalog.providers)})</span>
+                      ) : null}
+                    </span>
+                  </span>
+                );
+              })}
+              {isHelper && !value.entries?.length ? (
+                <span className="text-xs text-muted-foreground">{auxiliaryFallbackHint(role)}</span>
+              ) : null}
+            </div>
+
+            {singleProvider && !isHelper ? (
+              <p className="text-xs text-amber-700 dark:text-amber-400">
+                No fallback. If {providerDisplayName(entries[0]!.provider, snapshot.catalog.providers)} runs out, {roleDisplayLabel(role)} can&apos;t start until it resets.
+              </p>
+            ) : null}
+
+            {overlapFlag ? (
+              <p className="text-xs text-amber-700 dark:text-amber-400">
+                Shares {snapshot.overlap.sharedProviders.map((id) => providerDisplayName(id, snapshot.catalog.providers)).join(", ")} with {otherRole}.
+              </p>
+            ) : null}
+
+            {row.warning ? (
+              <p className="text-xs text-amber-700 dark:text-amber-400">{row.warning}</p>
+            ) : null}
+
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <SourceBadge scope={scope} source={row.source} projectName={projectName} />
+              {scope.kind === "project" && row.source === "project" ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="min-h-10 text-xs"
+                  disabled={busy}
+                  onClick={() => onReset(role)}
+                >
+                  Use default: {defaultSummary}
+                </Button>
+              ) : null}
+            </div>
+            <InheritorHint row={row} scope={scope} projectNames={projectNames} />
+          </div>
+          <Button
+            ref={(el) => { editButtonRefs.current[role] = el; }}
+            type="button"
+            size="sm"
+            variant="outline"
+            className="min-h-10 shrink-0 px-3"
+            disabled={busy || catalogDown}
+            onClick={() => setEditingRole(role)}
+          >
+            Edit
+          </Button>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Quota summary bar */}
+      <div className="rounded-lg border border-border bg-muted/20 px-4 py-3 text-sm">
+        <span className="font-medium">Now: {describeQuotaPolicy(quotaPolicy)}.</span>{" "}
+        <span className="text-muted-foreground">
+          {quotaPolicy === "off"
+            ? "Every role uses only its first choice, so fallbacks in these lists aren\u2019t used."
+            : quotaPolicy === "most_quota"
+              ? "A role picks the signed-in provider with the most quota left."
+              : `A role gets the first provider in its list that is signed in${spare ? ` and has at least ${spare}% left` : ""}.`}
+        </span>{" "}
+        <button type="button" className="underline underline-offset-4 hover:text-foreground" onClick={onGoQuota}>
+          Change in Quota
+        </button>
+      </div>
+
+      {/* Catalog unavailable error */}
+      {catalogDown ? (
+        <div role="alert" className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm">
+          <div className="font-medium text-destructive">Couldn&apos;t read the providers on {snapshot.machines.find((m) => m.id === snapshot.hostId)?.name ?? "this machine"}</div>
+          <p className="text-xs text-muted-foreground">
+            Your saved lists are shown below and are still in use. Editing is off until this works.
+          </p>
+          <Button type="button" size="sm" variant="outline" className="min-h-10" onClick={onRetryCatalog}>
+            Try again
+          </Button>
+        </div>
+      ) : null}
+
+      {/* Presets card */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-4">
+        <div>
+          <div className="text-sm font-medium">Start from a preset</div>
+          <div className="text-xs text-muted-foreground">Balanced, Lower cost or Maximum depth. You see every change before it is applied.</div>
+        </div>
+        <Button type="button" size="sm" variant="outline" className="min-h-10" disabled={busy || catalogDown} onClick={() => setPresetOpen(true)}>
+          Choose
+        </Button>
+      </div>
+
+      {/* Main agents */}
+      <div className="space-y-2">
+        <div>
+          <h2 className="text-base font-semibold">Main agents</h2>
+          <p className="text-xs text-muted-foreground">
+            {scope.kind === "defaults"
+              ? "Who does each job, and who takes over."
+              : `Editing a list here changes ${projectName} only.`}
+          </p>
+        </div>
+        <div className="rounded-lg border border-border bg-card">
+          {MAIN_AGENT_ROLES.map((role) => renderRoleCard(role, false))}
+        </div>
+      </div>
+
+      {/* Helpers */}
+      <div className="space-y-2">
+        <div>
+          <h2 className="text-base font-semibold">Helpers</h2>
+          <p className="text-xs text-muted-foreground">
+            These don&apos;t use quota rules unless you give them a list. If the provider isn&apos;t available, they run on the role named here.
+          </p>
+        </div>
+        <div className="rounded-lg border border-border bg-card">
+          {HELPER_ROLES.map((role) => renderRoleCard(role, true))}
+        </div>
+      </div>
+
+      {editingRole !== null ? (
+        <RoleEditDialog
+          open={true}
+          role={editingRole}
+          scope={scope}
+          projectName={projectName}
+          snapshot={snapshot}
+          onClose={closeRoleEditor}
+          onApply={onApply}
+          onReset={onReset}
+        />
+      ) : null}
+
+      <PresetDialog
+        open={presetOpen}
+        scope={scope}
+        projectName={projectName}
+        snapshot={snapshot}
+        onClose={() => setPresetOpen(false)}
+        onApply={onApply}
+      />
+    </div>
+  );
+}
+
+// ---------- Role Edit Dialog / Bottom Sheet ----------
+
+function RoleEditDialog({
+  open,
+  role,
+  scope,
+  projectName,
+  snapshot,
+  onClose,
+  onApply,
+  onReset,
+}: {
+  open: boolean;
+  role: AgentKey;
+  scope: SettingsScopeInput;
+  projectName: string | null;
+  snapshot: SettingsSnapshotDto;
+  onClose: () => void;
+  onApply: (change: ChangePayload, options?: { confirm?: string; revision?: string }) => Promise<SaveResult>;
+  onReset: (key: string) => void;
+}) {
+  const row = getRow(snapshot, role)!;
+  const initialValue = row.effective as SettingsPageRoleValue;
+  const initialEntries = useMemo(
+    () => normalizeRoleEntries(initialValue),
+    [initialValue],
+  );
+  const [entries, setEntries] = useState<NormalizedDisplayEntry[]>(initialEntries);
+  const [customModel, setCustomModel] = useState<string>(initialValue.shadowCustomModel ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [challenge, setChallenge] = useState<{ token: string; reasons: string[]; suggestions: string[]; sharedProvider: string | null } | null>(null);
+  const [conflictLatest, setConflictLatest] = useState<SettingsSnapshotDto | null>(null);
+  const errorRef = useRef<HTMLDivElement | null>(null);
+  const upRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const downRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const firstProviderChanged = role === "shadow"
+    && (initialValue.shadowCustomModel ?? null) !== null
+    && entries.length > 0
+    && entries[0]!.provider !== initialValue.providerId;
+
+  const focusErr = () => setTimeout(() => errorRef.current?.focus(), 0);
+
+  const moveEntry = (idx: number, delta: -1 | 1) => {
+    const nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= entries.length) return;
+    const total = entries.length;
+    setEntries((prev) => {
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(nextIdx, 0, item!);
+      return copy;
+    });
+    setChallenge(null);
+    setError(null);
+    // Keep focus on the moved row; never focus a newly disabled button at an end of the list.
+    setTimeout(() => {
+      if (delta === -1) {
+        (nextIdx > 0 ? upRefs.current[nextIdx] : downRefs.current[nextIdx])?.focus();
+      } else {
+        (nextIdx < total - 1 ? downRefs.current[nextIdx] : upRefs.current[nextIdx])?.focus();
+      }
+    }, 0);
+  };
+
+  const removeEntry = (idx: number) => {
+    setEntries((prev) => prev.filter((_, i) => i !== idx));
+    setChallenge(null);
+    setError(null);
+  };
+
+  const addProvider = () => {
+    const used = new Set(entries.map((e) => e.provider));
+    const candidate = snapshot.catalog.providers.find((p) => p.available && !used.has(p.id))
+      ?? snapshot.catalog.providers.find((p) => p.available)
+      ?? snapshot.catalog.providers[0];
+    if (!candidate) return;
+    setEntries((prev) => [...prev, { provider: candidate.id, model: null, reasoningLevel: null, quotaSource: null }]);
+    setChallenge(null);
+    setError(null);
+  };
+
+  const updateEntry = (idx: number, patch: Partial<NormalizedDisplayEntry>) => {
+    setEntries((prev) => prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
+    setChallenge(null);
+    setError(null);
+  };
+
+  const buildRolePayload = (list: NormalizedDisplayEntry[]) => {
+    const first = list[0]!;
+    const wireEntries = list.map((e) =>
+      e.model !== null && e.model.trim() !== ""
+        ? {
+          provider: e.provider,
+          model: e.model.trim(),
+          ...(e.reasoningLevel ? { reasoningLevel: e.reasoningLevel } : {}),
+          ...(e.quotaSource && e.quotaSource !== e.provider ? { quotaSource: e.quotaSource } : {}),
+        }
+        : e.provider,
+    );
+    return {
+      providerId: first.provider,
+      model: first.model && first.model.trim() !== "" ? first.model.trim() : null,
+      reasoningLevel: first.reasoningLevel ?? null,
+      entries: wireEntries,
+      ...(role === "shadow"
+        ? { shadowCustomModel: firstProviderChanged ? null : (customModel.trim() || null) }
+        : {}),
+    };
+  };
+
+  const save = async (list: NormalizedDisplayEntry[] = entries, confirm?: string, revision?: string) => {
+    setError(null);
+    if (list.length === 0) {
+      setError(`Add at least one provider. ${roleDisplayLabel(role)} can\u2019t start without one. To go back to the default list, choose Use default.`);
+      focusErr();
+      return;
+    }
+    const unknown = list.find((e) => !snapshot.catalog.providers.some((p) => p.id === e.provider));
+    if (unknown) {
+      setError(`Remove ${unknown.provider} before saving. It was saved earlier and is no longer installed.`);
+      focusErr();
+      return;
+    }
+    setSaving(true);
+    try {
+      const result = await onApply(
+        { kind: "set", key: role, value: buildRolePayload(list) },
+        { ...(confirm ? { confirm } : {}), ...(revision ? { revision } : {}) },
+      );
+      if (result.ok) {
+        onClose();
+        return;
+      }
+      if (result.kind === "preview" && result.challenge) {
+        const sharedProvider = result.impact.overlaps[0]?.result.sharedProviders[0] ?? null;
+        setChallenge({
+          token: result.challenge.token,
+          reasons: result.challenge.reasons,
+          suggestions: result.challenge.suggestions,
+          sharedProvider,
+        });
+        focusErr();
+        return;
+      }
+      if (result.kind === "conflict") {
+        setConflictLatest(result.latest);
+        setError("Settings changed while you were editing. Your list is kept here.");
+        focusErr();
+        return;
+      }
+      if (result.kind === "invalid") {
+        setError(result.errors.map((e) => e.message).join(" "));
+        focusErr();
+        return;
+      }
+      if (result.kind === "error") {
+        setError(result.message);
+        focusErr();
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeSharedProviderAndSave = () => {
+    if (!challenge?.sharedProvider) return;
+    const filtered = entries.filter((e) => e.provider !== challenge.sharedProvider);
+    setEntries(filtered);
+    setChallenge(null);
+    void save(filtered);
+  };
+
+  const scopeTitle = scope.kind === "defaults" ? `${roleDisplayLabel(role)} default` : `${roleDisplayLabel(role)} in ${projectName ?? scope.prefix}`;
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg max-sm:fixed max-sm:bottom-0 max-sm:top-auto max-sm:left-0 max-sm:right-0 max-sm:translate-x-0 max-sm:translate-y-0 max-sm:max-w-none max-sm:rounded-b-none max-sm:rounded-t-2xl">
+        <DialogHeader>
+          <DialogTitle>{scopeTitle}</DialogTitle>
+          <DialogDescription>Tried from top to bottom. Nothing is saved until you click Save.</DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-3">
+          {entries.length === 0 ? (
+            <div className="rounded-lg border border-border p-4 text-sm text-muted-foreground">No providers</div>
+          ) : (
+            <div className="divide-y divide-border rounded-lg border border-border">
+              {entries.map((entry, idx) => {
+                const prov = snapshot.catalog.providers.find((p) => p.id === entry.provider);
+                const isUnknown = !prov;
+                const pName = providerDisplayName(entry.provider, snapshot.catalog.providers);
+                const models = prov?.models ?? [];
+                const selectedModel = models.find((m) => m.id === entry.model || m.model === entry.model);
+                const efforts = selectedModel?.efforts ?? [];
+
+                return (
+                  <div key={`${entry.provider}-${idx}`} className="space-y-2 p-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                        <span className="mt-1 w-4 shrink-0 text-xs font-medium text-muted-foreground">{idx + 1}</span>
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          {isUnknown ? (
+                            <div>
+                              <div className="text-sm font-medium">{entry.provider}</div>
+                              <div className="text-xs text-destructive">bb has no provider with this name</div>
+                            </div>
+                          ) : (
+                            <select
+                              aria-label={`Provider ${idx + 1} for ${roleDisplayLabel(role)}`}
+                              value={entry.provider}
+                              onChange={(e) => {
+                                const nextProvId = e.target.value;
+                                updateEntry(idx, { provider: nextProvId, model: null, reasoningLevel: null });
+                              }}
+                              className="min-h-10 w-full rounded-md border border-input bg-background px-2.5 text-sm font-medium"
+                            >
+                              {snapshot.catalog.providers.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}{p.signedOut ? " (signed out)" : !p.available ? " (unavailable)" : ""}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+
+                          {!isUnknown && models.length > 0 ? (
+                            <div className="grid gap-1.5 sm:grid-cols-2">
+                              <select
+                                aria-label={`Model for ${pName}`}
+                                value={entry.model ?? ""}
+                                onChange={(e) => {
+                                  const nextModelId = e.target.value || null;
+                                  const modelMeta = models.find((m) => m.id === nextModelId || m.model === nextModelId);
+                                  updateEntry(idx, {
+                                    model: nextModelId,
+                                    reasoningLevel: nextModelId === null ? null : safeReasoningForModel(modelMeta, entry.reasoningLevel),
+                                  });
+                                }}
+                                className="min-h-10 w-full rounded-md border border-input bg-background px-2 text-xs"
+                              >
+                                <option value="">Its default model</option>
+                                {models.map((m) => (
+                                  <option key={m.id} value={m.id}>{m.id}</option>
+                                ))}
+                              </select>
+                              {entry.model !== null && efforts.length > 0 ? (
+                                <select
+                                  aria-label={`Reasoning level for ${pName}`}
+                                  value={entry.reasoningLevel ?? selectedModel?.defaultReasoningEffort ?? ""}
+                                  onChange={(e) => updateEntry(idx, { reasoningLevel: e.target.value || null })}
+                                  className="min-h-10 w-full rounded-md border border-input bg-background px-2 text-xs"
+                                >
+                                  {efforts.map((effort) => (
+                                    <option key={effort} value={effort}>{effort}</option>
+                                  ))}
+                                </select>
+                              ) : null}
+                            </div>
+                          ) : !isUnknown && prov?.modelsStatus === "unavailable" ? (
+                            <p className="text-xs text-amber-700 dark:text-amber-400">Couldn&apos;t load models for {pName}.</p>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Button
+                          ref={(el) => { upRefs.current[idx] = el; }}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="size-10 p-0"
+                          aria-label={`Move ${pName} up`}
+                          disabled={idx === 0 || saving}
+                          onClick={() => moveEntry(idx, -1)}
+                        >
+                          ↑
+                        </Button>
+                        <Button
+                          ref={(el) => { downRefs.current[idx] = el; }}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="size-10 p-0"
+                          aria-label={`Move ${pName} down`}
+                          disabled={idx === entries.length - 1 || saving}
+                          onClick={() => moveEntry(idx, 1)}
+                        >
+                          ↓
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="size-10 p-0"
+                          aria-label={`Remove ${pName}`}
+                          disabled={saving}
+                          onClick={() => removeEntry(idx)}
+                        >
+                          ×
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="min-h-10"
+              disabled={saving || entries.length >= 8 || snapshot.catalog.providers.length === 0}
+              onClick={addProvider}
+            >
+              + Add provider
+            </Button>
+          </div>
+
+          {role === "shadow" ? (
+            <div className="space-y-1.5 rounded-lg border border-border bg-muted/20 p-3">
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium">Custom model ID (optional)</span>
+                <Input
+                  value={customModel}
+                  onChange={(e) => setCustomModel(e.target.value)}
+                  placeholder="Overrides the ordinary model for the trial reviewer only"
+                  disabled={saving || firstProviderChanged}
+                  className="min-h-10 text-xs"
+                />
+              </label>
+              {firstProviderChanged ? (
+                <p className="text-xs text-amber-700 dark:text-amber-400">
+                  Replacing {providerDisplayName(initialValue.providerId, snapshot.catalog.providers)} will clear its custom model ({initialValue.shadowCustomModel}).
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
+          {error === null ? null : (
+            <div
+              ref={errorRef}
+              role="alert"
+              tabIndex={-1}
+              className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive focus:outline-none focus:ring-2 focus:ring-destructive"
+            >
+              {error}
+            </div>
+          )}
+
+          {conflictLatest !== null ? (
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="min-h-10"
+                onClick={() => {
+                  const latestRow = getRow(conflictLatest, role)?.effective as SettingsPageRoleValue | undefined;
+                  if (latestRow) setEntries(normalizeRoleEntries(latestRow));
+                  setConflictLatest(null);
+                  setError(null);
+                }}
+              >
+                Show the new default
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                className="min-h-10"
+                disabled={saving}
+                onClick={() => {
+                  const rev = conflictLatest.revision;
+                  setConflictLatest(null);
+                  void save(entries, undefined, rev);
+                }}
+              >
+                Save mine{scope.kind === "project" ? ` for ${projectName ?? scope.prefix}` : ""}
+              </Button>
+            </div>
+          ) : null}
+
+          {challenge !== null ? (
+            <div
+              ref={errorRef}
+              role="alert"
+              tabIndex={-1}
+              className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs focus:outline-none focus:ring-2 focus:ring-destructive"
+            >
+              <div className="font-medium text-foreground">Not saved: {challenge.reasons.join(" ")}</div>
+              <p className="text-muted-foreground">
+                If both run on the same provider, Reviewer 1 checks work from its own provider and can miss the same mistakes.
+              </p>
+            </div>
+          ) : null}
+
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+            <Button type="button" size="sm" variant="ghost" className="min-h-10" disabled={saving} onClick={onClose}>
+              Cancel
+            </Button>
+            {scope.kind === "project" && row.source === "project" && entries.length === 0 ? (
+              <Button type="button" size="sm" variant="outline" className="min-h-10" onClick={() => { onReset(role); onClose(); }}>
+                Use default
+              </Button>
+            ) : null}
+            {challenge !== null ? (
+              <>
+                <Button type="button" size="sm" variant="outline" className="min-h-10" disabled={saving} onClick={() => void save(entries, challenge.token)}>
+                  Save anyway
+                </Button>
+                {challenge.sharedProvider && entries.length > 1 ? (
+                  <Button type="button" size="sm" className="min-h-10" disabled={saving} onClick={removeSharedProviderAndSave}>
+                    Remove {providerDisplayName(challenge.sharedProvider, snapshot.catalog.providers)}
+                  </Button>
+                ) : null}
+              </>
+            ) : (
+              <Button type="button" size="sm" className="min-h-10" disabled={saving} onClick={() => void save()}>
+                {saving ? "Saving…" : "Save"}
+              </Button>
+            )}
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// ---------- Preset Dialog ----------
+
+function PresetDialog({
+  open,
+  scope,
+  projectName,
+  snapshot,
+  onClose,
+  onApply,
+}: {
+  open: boolean;
+  scope: SettingsScopeInput;
+  projectName: string | null;
+  snapshot: SettingsSnapshotDto;
+  onClose: () => void;
+  onApply: (change: ChangePayload, options?: { confirm?: string; revision?: string }) => Promise<SaveResult>;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [preview, setPreview] = useState<SettingsPresetPreviewDto | null>(null);
+  const [ticked, setTicked] = useState<Set<string>>(new Set());
+  const [loadingPreset, setLoadingPreset] = useState<RosterPreset | null>(null);
+  const [applying, setApplying] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [challenge, setChallenge] = useState<SettingsChallengeDto | null>(null);
+  const reqRef = useRef(0);
+
+  useEffect(() => {
+    if (!open) {
+      setPreview(null);
+      setTicked(new Set());
+      setError(null);
+      setChallenge(null);
+    }
+  }, [open]);
+
+  const loadPreset = async (preset: RosterPreset) => {
+    const reqId = ++reqRef.current;
+    setLoadingPreset(preset);
+    setError(null);
+    setChallenge(null);
+    try {
+      const next = await rpc.call("settings_preset_preview", { scope, preset });
+      if (reqRef.current !== reqId) return;
+      setPreview(next);
+      setTicked(new Set(next.seats.filter((s) => s.ticked).map((s) => s.key)));
+    } catch (cause) {
+      if (reqRef.current !== reqId) return;
+      setError(formatError(cause));
+    } finally {
+      if (reqRef.current === reqId) setLoadingPreset(null);
+    }
+  };
+
+  const applyPreset = async (confirm?: string) => {
+    if (!preview) return;
+    setApplying(true);
+    setError(null);
+    try {
+      const seats = preview.seats
+        .filter((s) => ticked.has(s.key))
+        .map((s) => ({ key: s.key, proposed: s.proposed }));
+      const result = await onApply(
+        { kind: "preset", preset: preview.preset, seats },
+        { revision: preview.revision, ...(confirm ? { confirm } : {}) },
+      );
+      if (result.ok) {
+        setChallenge(null);
+        onClose();
+        return;
+      }
+      if (result.kind === "preview" && result.challenge) {
+        setChallenge(result.challenge);
+        return;
+      }
+      if (result.kind === "invalid") {
+        setError(result.errors.map((e) => e.message).join(" "));
+        return;
+      }
+      if (result.kind === "conflict") {
+        setError("Settings changed while previewing. Reload this preset to apply.");
+        setChallenge(null);
+        return;
+      }
+      if (result.kind === "error") setError(result.message);
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
+        <DialogHeader>
+          <DialogTitle>Start from a preset{scope.kind === "project" ? ` in ${projectName ?? scope.prefix}` : ""}</DialogTitle>
+          <DialogDescription>Choose a preset to preview every change before applying. Reviewer seats start unticked.</DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3">
+          <div className="flex flex-wrap gap-2">
+            {ROSTER_PRESETS.map((preset) => (
+              <Button
+                key={preset}
+                type="button"
+                size="sm"
+                variant={preview?.preset === preset ? "default" : "outline"}
+                className="min-h-10"
+                disabled={loadingPreset !== null || applying}
+                onClick={() => void loadPreset(preset)}
+              >
+                {loadingPreset === preset ? "Loading…" : ROSTER_PRESET_LABELS[preset]}
+              </Button>
+            ))}
+          </div>
+          {preview === null ? (
+            <p className="text-xs text-muted-foreground">Built from the providers and models on this machine. Nothing changes until you apply it.</p>
+          ) : (
+            <>
+              <p className="text-xs text-muted-foreground">{ROSTER_PRESET_NOTES[preview.preset]}</p>
+              <ul className="divide-y divide-border rounded-lg border border-border text-xs">
+                {preview.seats.map((seat) => (
+                  <li key={seat.key} className="flex items-start gap-2.5 p-3">
+                    <Checkbox
+                      checked={ticked.has(seat.key)}
+                      disabled={!seat.changed || applying}
+                      aria-label={`Apply to ${seat.label}`}
+                      onCheckedChange={(checked) => {
+                        setChallenge(null);
+                        setTicked((curr) => {
+                          const next = new Set(curr);
+                          if (checked === true) next.add(seat.key);
+                          else next.delete(seat.key);
+                          return next;
+                        });
+                      }}
+                    />
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="font-medium">{seat.label}{seat.reviewer ? " (reviewer: your choice)" : ""}</div>
+                      <div className="text-muted-foreground">
+                        {seat.changed ? `${showExec(seat.current)} → ${showExec(seat.proposed)}` : `No change (${showExec(seat.current)})`}
+                      </div>
+                      {seat.why.length > 0 ? <div className="text-muted-foreground">{seat.why.join(". ")}.</div> : null}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          {error === null ? null : (
+            <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">{error}</div>
+          )}
+          {challenge !== null ? (
+            <div role="alert" className="space-y-2 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-xs">
+              <div className="font-medium">{challenge.reasons.join(" ")}</div>
+              {challenge.suggestions.length > 0 ? <p className="text-muted-foreground">{challenge.suggestions.join(" ")}</p> : null}
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" size="sm" className="min-h-10" disabled={applying} onClick={() => void applyPreset(challenge.token)}>Save anyway</Button>
+                <Button type="button" size="sm" variant="outline" className="min-h-10" onClick={() => setChallenge(null)}>Dismiss</Button>
+              </div>
+            </div>
+          ) : null}
+          <div className="flex justify-end gap-2 pt-1">
+            <Button type="button" size="sm" variant="ghost" className="min-h-10" disabled={applying} onClick={onClose}>Cancel</Button>
+            {preview !== null ? (
+              <Button type="button" size="sm" className="min-h-10" disabled={applying || ticked.size === 0} onClick={() => void applyPreset()}>
+                {applying ? "Applying…" : `Apply to ${ticked.size} seat${ticked.size === 1 ? "" : "s"}`}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// ---------- Quota ----------
+
+function QuotaSection({
+  snapshot,
+  scope,
+  projectName,
+  activeFactories,
+  busy,
+  nowData,
+  nowLoading,
+  nowError,
+  selectedHostId,
+  onSelectHost,
+  onRefreshNow,
+  onApply,
+  onReset,
+  onSelectProject,
+}: {
+  snapshot: SettingsSnapshotDto;
+  scope: SettingsScopeInput;
+  projectName: string | null;
+  activeFactories: SettingsSnapshotDto["factories"];
+  busy: boolean;
+  nowData: SettingsNowDto | null;
+  nowLoading: boolean;
+  nowError: string | null;
+  selectedHostId: string | undefined;
+  onSelectHost: (hostId: string) => void;
+  onRefreshNow: () => void;
+  onApply: (change: ChangePayload) => Promise<SaveResult>;
+  onReset: (key: string) => void;
+  onSelectProject: (prefix: string) => void;
+}) {
+  const row = getRow(snapshot, "quotaPolicy")!;
+  const currentPolicy = (row.effective as QuotaPolicy | undefined) ?? "off";
+  const { mode, spare } = decomposeQuotaPolicy(currentPolicy);
+  const spareOption = QUOTA_SPARE_OPTIONS.find((o) => o.value === spare) ?? QUOTA_SPARE_OPTIONS[2]!;
+  const spareLinePercent = quotaSparePercent(currentPolicy);
+
+  const selectMode = (nextMode: QuotaMode) => {
+    const nextPolicy: QuotaPolicy = nextMode === "off" ? "off" : nextMode === "most_quota" ? "most_quota" : spare;
+    void onApply({ kind: "set", key: "quotaPolicy", value: nextPolicy });
+  };
+
+  const selectSpare = (nextSpare: QuotaSpare) => {
+    void onApply({ kind: "set", key: "quotaPolicy", value: nextSpare });
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* When a provider runs low */}
+      <div className="space-y-2">
+        <div>
+          <h2 className="text-base font-semibold">When a provider runs low</h2>
+          <p className="text-xs text-muted-foreground">Checked each time an agent starts. This is not a spending limit.</p>
+        </div>
+        <div className="divide-y divide-border rounded-lg border border-border bg-card">
+          <label className="flex min-h-10 cursor-pointer items-start gap-3 p-4">
+            <input
+              type="radio"
+              name="quota-mode"
+              checked={mode === "off"}
+              disabled={busy}
+              onChange={() => selectMode("off")}
+              className="mt-1 size-4"
+            />
+            <div>
+              <div className="text-sm font-medium">Always use the first choice</div>
+              <div className="text-xs text-muted-foreground">Fallbacks are never used. If the first choice runs out, work waits until it resets.</div>
+            </div>
+          </label>
+
+          <label className="flex min-h-10 cursor-pointer items-start gap-3 p-4">
+            <input
+              type="radio"
+              name="quota-mode"
+              checked={mode === "ordered"}
+              disabled={busy}
+              onChange={() => selectMode("ordered")}
+              className="mt-1 size-4"
+            />
+            <div className="min-w-0 flex-1 space-y-2">
+              <div>
+                <div className="text-sm font-medium">Go in order</div>
+                <div className="text-xs text-muted-foreground">
+                  Use the first provider in the list with quota to spare, and skip the rest. If none qualifies, the agent doesn&apos;t start and you see why.
+                </div>
+              </div>
+              {mode === "ordered" ? (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-medium">Keep spare</span>
+                  <select
+                    aria-label="Keep spare"
+                    value={spare}
+                    disabled={busy}
+                    onChange={(e) => selectSpare(e.target.value as QuotaSpare)}
+                    className="min-h-10 rounded-md border border-input bg-background px-2.5 text-xs"
+                  >
+                    {QUOTA_SPARE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                  <span className="text-muted-foreground">{spareOption.explanation}</span>
+                </div>
+              ) : null}
+            </div>
+          </label>
+
+          <label className="flex min-h-10 cursor-pointer items-start gap-3 p-4">
+            <input
+              type="radio"
+              name="quota-mode"
+              checked={mode === "most_quota"}
+              disabled={busy}
+              onChange={() => selectMode("most_quota")}
+              className="mt-1 size-4"
+            />
+            <div>
+              <div className="text-sm font-medium">Use the most quota left</div>
+              <div className="text-xs text-muted-foreground">
+                Compare every provider in the list by its tightest limit. Order only breaks ties, and unknown quota comes last.
+              </div>
+            </div>
+          </label>
+
+          <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+            <SourceBadge scope={scope} source={row.source} projectName={projectName} />
+            <ResetRowControl row={row} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />
+          </div>
+        </div>
+      </div>
+
+      {/* Quota left & Who would start now */}
+      {scope.kind === "defaults" ? (
+        <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-4">
+          <h2 className="text-base font-semibold">Quota left and who would start now</h2>
+          <p className="text-xs text-muted-foreground">
+            Pick a project to see quota readings and who would start now, since machines and provider lists differ per project.
+          </p>
+          {activeFactories.length > 0 ? (
+            <div className="flex flex-wrap gap-2 pt-1">
+              {activeFactories.map((f) => (
+                <Button key={f.prefix} type="button" size="sm" variant="outline" className="min-h-10" onClick={() => onSelectProject(f.prefix)}>
+                  View {f.name}
+                </Button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <>
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold">Quota left</h2>
+              <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" disabled={nowLoading} onClick={onRefreshNow}>
+                {nowLoading ? "Checking…" : "Check again"}
+              </Button>
+            </div>
+            {nowData && nowData.hosts.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <span>On</span>
+                <select
+                  aria-label="Quota machine"
+                  value={selectedHostId ?? nowData.hostId ?? ""}
+                  onChange={(e) => onSelectHost(e.target.value)}
+                  className="min-h-10 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                >
+                  {nowData.hosts.map((h) => (
+                    <option key={h.id} value={h.id}>{h.name}</option>
+                  ))}
+                </select>
+                {spareLinePercent !== null && spareLinePercent > 0 ? (
+                  <span>The line marks your {spareLinePercent}% spare.</span>
+                ) : null}
+              </div>
+            ) : null}
+
+            {nowError ? (
+              <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
+                {nowError}
+              </div>
+            ) : null}
+
+            {nowLoading && nowData === null ? (
+              <div className="rounded-lg border border-border p-4 text-xs text-muted-foreground">Checking quota readings…</div>
+            ) : nowData && nowData.providers.length > 0 ? (
+              <div className="divide-y divide-border rounded-lg border border-border bg-card">
+                {nowData.providers.map((p) => {
+                  const age = formatQuotaAge(p.ageMs);
+                  const belowSpare = spareLinePercent !== null && p.remainingPercent !== null && p.remainingPercent < spareLinePercent;
+                  return (
+                    <div key={p.providerId} className="space-y-2 p-4">
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-medium">{p.providerName}</span>
+                            {p.sharedWithHosts.length > 0 ? (
+                              <span className="text-xs text-muted-foreground">Shared account with {p.sharedWithHosts.join(", ")}</span>
+                            ) : null}
+                          </div>
+
+                          {p.status === "signed_out" ? (
+                            <p className="text-xs text-muted-foreground">{p.note ?? "Signed out."} Sign in on this machine to use it.</p>
+                          ) : p.status === "unavailable" ? (
+                            <p className="text-xs text-muted-foreground">{p.note ?? "Unavailable."}</p>
+                          ) : p.status === "error" ? (
+                            <div className="space-y-1 text-xs">
+                              <p className="text-amber-700 dark:text-amber-400">
+                                {p.note ?? `Couldn\u2019t check ${p.providerName}\u2019s quota.`} {unknownQuotaRuleText(currentPolicy)}.
+                              </p>
+                              <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" onClick={onRefreshNow}>
+                                Check again
+                              </Button>
+                            </div>
+                          ) : p.status === "unknown" || p.windows.length === 0 ? (
+                            <p className="text-xs text-muted-foreground">
+                              <strong className="text-foreground">Unknown</strong>{" "}
+                              {p.providerName} doesn&apos;t report its quota right now. {unknownQuotaRuleText(currentPolicy)}.
+                            </p>
+                          ) : (
+                            <div className="space-y-2">
+                              {p.windows.map((w, wi) => {
+                                const reset = formatResetTime(w.resetsAtMs, nowData.observedAtMs);
+                                const wBelow = spareLinePercent !== null && w.remainingPercent < spareLinePercent;
+                                return (
+                                  <div key={wi} className="space-y-1">
+                                    <div className="flex items-baseline justify-between gap-2 text-xs">
+                                      <span className="min-w-0 truncate text-muted-foreground">
+                                        {w.label}{reset ? `, ${reset}` : ""}
+                                      </span>
+                                      <span className={cn("shrink-0 font-medium", wBelow ? "text-amber-700 dark:text-amber-400" : "text-foreground")}>
+                                        {w.remainingPercent}% left
+                                      </span>
+                                    </div>
+                                    <div className="relative h-2 w-full overflow-hidden rounded-full bg-muted">
+                                      <div
+                                        className="h-full rounded-full"
+                                        style={{
+                                          width: `${Math.max(0, Math.min(100, w.usedPercent))}%`,
+                                          backgroundColor: wBelow ? "var(--chart-4, #d97706)" : "var(--foreground)",
+                                        }}
+                                      />
+                                      {spareLinePercent !== null && spareLinePercent > 0 ? (
+                                        <div
+                                          aria-hidden="true"
+                                          className="absolute bottom-0 top-0 w-0.5"
+                                          style={{
+                                            left: `${100 - spareLinePercent}%`,
+                                            backgroundColor: "#b45309",
+                                          }}
+                                        />
+                                      ) : null}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                        <div className="shrink-0 text-left text-xs sm:text-right">
+                          {p.observedAtMs !== null ? (
+                            <div className={cn(age.stale ? "text-amber-700 dark:text-amber-400 font-medium" : "text-muted-foreground")}>
+                              {age.text}
+                            </div>
+                          ) : null}
+                          {age.stale && p.status === "ok" ? (
+                            <div className="text-muted-foreground">May have changed</div>
+                          ) : null}
+                          {belowSpare && spareLinePercent !== null ? (
+                            <div className="text-amber-700 dark:text-amber-400">Below your {spareLinePercent}% spare</div>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="rounded-lg border border-border p-4 text-xs text-muted-foreground">No quota readings available.</div>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <div>
+              <h2 className="text-base font-semibold">Who would start now in {projectName ?? scope.prefix}</h2>
+              <p className="text-xs text-muted-foreground">If an agent started this minute. Checking doesn&apos;t start anything.</p>
+            </div>
+            {nowLoading && nowData === null ? (
+              <div className="rounded-lg border border-border p-4 text-xs text-muted-foreground">Checking roles…</div>
+            ) : nowData && nowData.roles.length > 0 ? (
+              <div className="divide-y divide-border rounded-lg border border-border bg-card">
+                {nowData.roles.map((r) => (
+                  <div key={r.role} className="grid gap-1 p-3.5 text-sm sm:grid-cols-[8rem_10rem_1fr] sm:items-baseline sm:gap-3">
+                    <div className="font-medium">{r.label}</div>
+                    <div>
+                      {r.outcome === "cannot_start" ? (
+                        <span className="font-medium text-destructive">Can&apos;t start</span>
+                      ) : (
+                        <div>
+                          <div className="font-medium">{r.providerName ?? r.providerId}</div>
+                          {r.hostName ? <div className="text-xs text-muted-foreground">on {r.hostName}</div> : null}
+                        </div>
+                      )}
+                    </div>
+                    <div className="text-xs text-muted-foreground">
+                      {r.reason}
+                      {r.remedy ? ` ${r.remedy}` : ""}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            <p className="text-xs text-muted-foreground">
+              If a provider cuts off a running agent at its limit, a replacement continues on the next provider in the same worktree. It applies to the Lead, Planner, Builder, QA, Designer, Security and both reviewers.
+            </p>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------- Machines and permissions ----------
+
+function MachinesSection({
+  snapshot,
+  scope,
+  projectName,
+  projectNames,
+  busy,
+  onSet,
+  onReset,
+}: {
+  snapshot: SettingsSnapshotDto;
+  scope: SettingsScopeInput;
+  projectName: string | null;
+  projectNames: Map<string, string>;
+  busy: boolean;
+  onSet: (key: string, value: unknown) => Promise<void>;
+  onReset: (key: string) => void;
+}) {
+  const poolRow = getRow(snapshot, "machinePool")!;
+  const permRow = getRow(snapshot, "agentPermissions")!;
+  const currentPool = (poolRow.effective as string[] | undefined) ?? [];
+  const currentPerm = (permRow.effective as "auto" | "accept-edits" | "full" | undefined) ?? "auto";
+  const permRank: Record<string, number> = { auto: 0, "accept-edits": 1, full: 2 };
+  const [blockedPerm, setBlockedPerm] = useState<"auto" | "accept-edits" | "full" | null>(null);
+
+  const toggleMachine = (hostId: string, checked: boolean) => {
+    const next = checked
+      ? [...new Set([...currentPool, hostId])]
+      : currentPool.filter((id) => id !== hostId);
+    void onSet("machinePool", next);
+  };
+
+  const changePerm = (next: "auto" | "accept-edits" | "full") => {
+    if ((permRank[next] ?? 0) > (permRank[currentPerm] ?? 0)) {
+      setBlockedPerm(next);
+      return;
+    }
+    setBlockedPerm(null);
+    void onSet("agentPermissions", next);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="space-y-2">
+        <div>
+          <h2 className="text-base font-semibold">Machines for new worktrees</h2>
+          <p className="text-xs text-muted-foreground">
+            New Builder, Explorer and Designer work is shared between the machines you tick. Everything else stays on the project&apos;s own machine.
+          </p>
+        </div>
+        <div className="divide-y divide-border rounded-lg border border-border bg-card">
+          {snapshot.machines.length === 0 ? (
+            <div className="p-4 text-xs text-muted-foreground">No machines reported.</div>
+          ) : (
+            snapshot.machines.map((m) => {
+              const checked = currentPool.includes(m.id);
+              const disabled = busy || (scope.kind === "project" && !m.hasCheckout && !checked);
+              return (
+                <label
+                  key={m.id}
+                  className={cn("flex min-h-10 items-start gap-3 p-4", disabled ? "opacity-60" : "cursor-pointer")}
+                >
+                  <Checkbox
+                    checked={checked}
+                    disabled={disabled}
+                    aria-label={m.name}
+                    onCheckedChange={(val) => toggleMachine(m.id, val === true)}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium">{m.name}</div>
+                    <div className="text-xs text-muted-foreground">
+                      {!m.hasCheckout
+                        ? `Can\u2019t be picked: it has no ${scope.kind === "project" ? scope.prefix : "project"} checkout.`
+                        : m.connected
+                          ? `Connected.${m.isProjectHost ? ` ${projectName ?? (scope.kind === "project" ? scope.prefix : "Project")}\u2019s own machine.` : " Has a checkout."}`
+                          : "Offline right now. You can tick it, but it\u2019s skipped until it connects."}
+                    </div>
+                  </div>
+                </label>
+              );
+            })
+          )}
+          <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+            <SourceBadge scope={scope} source={poolRow.source} projectName={projectName} />
+            <ResetRowControl row={poolRow} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />
+          </div>
+          {scope.kind === "defaults" ? (
+            <div className="px-4 pb-3"><InheritorHint row={poolRow} scope={scope} projectNames={projectNames} /></div>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <h2 className="text-base font-semibold">What agents may do without asking</h2>
+        <div className="space-y-2 rounded-lg border border-border bg-card p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-medium">Agent permissions</div>
+              <div className="text-xs text-muted-foreground">
+                {PERMISSION_LABELS[currentPerm]}: {PERMISSION_EXPLANATIONS[currentPerm]}
+              </div>
+            </div>
+            <select
+              aria-label="Agent permissions"
+              value={currentPerm}
+              disabled={busy}
+              onChange={(e) => changePerm(e.target.value as "auto" | "accept-edits" | "full")}
+              className="min-h-10 rounded-md border border-input bg-background px-2.5 text-sm"
+            >
+              <option value="auto">Ask first</option>
+              <option value="accept-edits">Edit files freely</option>
+              <option value="full">Never ask</option>
+            </select>
+          </div>
+          {blockedPerm !== null ? (
+            <CommandBox
+              reason={`Loosening agent permissions (${PERMISSION_LABELS[currentPerm]} → ${PERMISSION_LABELS[blockedPerm]}) must be done from your own terminal.`}
+              command={`bb factory settings set agentPermissions ${blockedPerm} ${scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`}`}
+            />
+          ) : null}
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <SourceBadge scope={scope} source={permRow.source} projectName={projectName} />
+            <ResetRowControl row={permRow} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />
+          </div>
+          <InheritorHint row={permRow} scope={scope} projectNames={projectNames} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------- Shared Guard / Boolean Row ----------
+
+function GuardBoolRow({
+  snapshot,
+  rowKey,
+  scope,
+  projectName,
+  projectNames,
+  busy,
+  onSet,
+  onReset,
+  turnOffCommand,
+  turnOnCommand,
+  terminalOnly,
+}: {
+  snapshot: SettingsSnapshotDto;
+  rowKey: string;
+  scope: SettingsScopeInput;
+  projectName: string | null;
+  projectNames: Map<string, string>;
+  busy: boolean;
+  onSet: (key: string, value: unknown) => Promise<void>;
+  onReset: (key: string) => void;
+  turnOffCommand?: string;
+  turnOnCommand?: string;
+  terminalOnly?: boolean;
+}) {
+  const row = getRow(snapshot, rowKey);
+  if (!row) return null;
+  const val = row.effective === true;
+  const cannotToggle = busy || terminalOnly === true || (val && turnOffCommand !== undefined);
+  return (
+    <div className="space-y-2 p-4">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-medium">{row.label}</div>
+          <div className="text-xs text-muted-foreground">{row.explanation}</div>
+        </div>
+        <ToggleSwitch
+          checked={val}
+          disabled={cannotToggle}
+          label={row.label}
+          onChange={(next) => void onSet(rowKey, next)}
+        />
+      </div>
+      {terminalOnly ? (
+        <CollapsibleCommand
+          label={val ? "Show the command to turn it off" : "Show the command to turn it on"}
+          command={val ? (turnOffCommand ?? "") : (turnOnCommand ?? "")}
+          reason="This setting is changed only from your own terminal."
+        />
+      ) : val && turnOffCommand ? (
+        <CollapsibleCommand
+          label="Show the command to turn it off"
+          command={turnOffCommand}
+          reason="Turning this off removes a check, so it\u2019s done from your own terminal."
+        />
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <SourceBadge scope={scope} source={row.source} projectName={projectName} />
+        <ResetRowControl row={row} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />
+      </div>
+      <InheritorHint row={row} scope={scope} projectNames={projectNames} />
+    </div>
+  );
+}
+
+function NumberSettingRow({
+  snapshot,
+  rowKey,
+  unit,
+  min,
+  max,
+  scope,
+  projectName,
+  projectNames,
+  busy,
+  onSet,
+  onReset,
+  tightenOnlyIncreaseBlocked,
+}: {
+  snapshot: SettingsSnapshotDto;
+  rowKey: string;
+  unit: string;
+  min: number;
+  max: number;
+  scope: SettingsScopeInput;
+  projectName: string | null;
+  projectNames: Map<string, string>;
+  busy: boolean;
+  onSet: (key: string, value: unknown) => Promise<void>;
+  onReset: (key: string) => void;
+  tightenOnlyIncreaseBlocked?: boolean;
+}) {
+  const row = getRow(snapshot, rowKey);
+  const current = Number(row?.effective ?? min);
+  const [draft, setDraft] = useState(String(current));
+  const [blockedCmd, setBlockedCmd] = useState<string | null>(null);
+  useEffect(() => { setDraft(String(current)); }, [current]);
+  if (!row) return null;
+
+  const commit = () => {
+    const num = Number(draft);
+    if (!Number.isInteger(num) || num < min || num > max || num === current) return;
+    if (tightenOnlyIncreaseBlocked && num > current) {
+      const target = scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`;
+      setBlockedCmd(`bb factory settings set ${rowKey} ${num} ${target}`);
+      return;
+    }
+    setBlockedCmd(null);
+    void onSet(rowKey, num);
+  };
+
+  return (
+    <div className="space-y-2 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-medium">{row.label}</div>
+          <div className="text-xs text-muted-foreground">{row.explanation}</div>
+        </div>
+        <div className="flex items-center gap-2">
+          <Input
+            type="number"
+            min={min}
+            max={max}
+            aria-label={row.label}
+            value={draft}
+            disabled={busy}
+            onChange={(e) => { setDraft(e.target.value); setBlockedCmd(null); }}
+            onBlur={commit}
+            onKeyDown={(e) => { if (e.key === "Enter") commit(); }}
+            className="min-h-10 w-24 text-right text-sm"
+          />
+          <span className="text-xs text-muted-foreground">{unit}</span>
+        </div>
+      </div>
+      {blockedCmd ? (
+        <CommandBox command={blockedCmd} reason="Increasing this threshold weakens the check, so it\u2019s done from your own terminal." />
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <SourceBadge scope={scope} source={row.source} projectName={projectName} />
+        <ResetRowControl row={row} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />
+      </div>
+      {row.warning ? <p className="text-xs text-amber-700 dark:text-amber-400">{row.warning}</p> : null}
+      <InheritorHint row={row} scope={scope} projectNames={projectNames} />
+    </div>
+  );
+}
+
+// ---------- Reviews and merging ----------
+
+function ReviewsSection(props: {
+  snapshot: SettingsSnapshotDto;
+  scope: SettingsScopeInput;
+  projectName: string | null;
+  projectNames: Map<string, string>;
+  busy: boolean;
+  onSet: (key: string, value: unknown) => Promise<void>;
+  onReset: (key: string) => void;
+}) {
+  const { snapshot, scope, busy, onSet, onReset, projectName, projectNames } = props;
+  const target = scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`;
+  const cmdFor = (alias: string, val: string) =>
+    scope.kind === "project" ? `bb factory ${alias} ${scope.prefix} ${val}` : `bb factory settings set ${alias} ${val} ${target}`;
+  const mergeRow = getRow(snapshot, "mergePolicy")!;
+  const mergeVal = String(mergeRow.effective ?? "person");
+
+  return (
+    <div className="space-y-6">
+      <div className="space-y-2">
+        <h2 className="text-base font-semibold">Reviews</h2>
+        <div className="divide-y divide-border rounded-lg border border-border bg-card">
+          <GuardBoolRow {...props} rowKey="prReviews" />
+          <NumberSettingRow {...props} rowKey="deepReviewLines" unit="changed lines" min={1} max={100_000} tightenOnlyIncreaseBlocked />
+          <GuardBoolRow {...props} rowKey="evidenceContract" turnOffCommand={cmdFor("evidence-contract", "off")} />
+          <GuardBoolRow {...props} rowKey="visualProofEnabled" turnOffCommand={cmdFor("visual-proof", "off")} />
+          <GuardBoolRow {...props} rowKey="rafterScans" turnOffCommand={`bb factory settings set rafterScans off ${target}`} />
+        </div>
+      </div>
+      <div className="space-y-2">
+        <h2 className="text-base font-semibold">Merging</h2>
+        <div className="divide-y divide-border rounded-lg border border-border bg-card">
+          <div className="space-y-2 p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-medium">Who merges</div>
+                <div className="text-xs text-muted-foreground">
+                  {MERGE_POLICY_LABELS[mergeVal] ?? mergeVal}: {mergeVal === "person" ? "the factory tells you when a pull request is ready." : "small non-sensitive green pull requests can be merged by the Lead."}
+                </div>
+              </div>
+              <select
+                aria-label="Who merges"
+                value={mergeVal}
+                disabled={busy || mergeVal === "person"}
+                onChange={(e) => void onSet("mergePolicy", e.target.value)}
+                className="min-h-10 rounded-md border border-input bg-background px-2.5 text-sm"
+              >
+                <option value="person">You</option>
+                <option value="green">The Lead when green</option>
+              </select>
+            </div>
+            {mergeVal === "person" ? (
+              <CollapsibleCommand
+                label="Show the command to let the Lead merge"
+                command={cmdFor("merge-policy", "green")}
+                reason="Letting the Lead merge is set only from your own terminal."
+              />
+            ) : null}
+            <div className="flex flex-wrap items-center gap-2">
+              <SourceBadge scope={scope} source={mergeRow.source} projectName={projectName} />
+              <ResetRowControl row={mergeRow} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />
+            </div>
+            <InheritorHint row={mergeRow} scope={scope} projectNames={projectNames} />
+          </div>
+          <GuardBoolRow {...props} rowKey="mergeCards" />
+          <GuardBoolRow {...props} rowKey="riskSummaryEnabled" turnOffCommand={cmdFor("risk-summary", "off")} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------- Planning ----------
+
+function PlanningSection(props: {
+  snapshot: SettingsSnapshotDto;
+  scope: SettingsScopeInput;
+  projectName: string | null;
+  projectNames: Map<string, string>;
+  busy: boolean;
+  onSet: (key: string, value: unknown) => Promise<void>;
+  onReset: (key: string) => void;
+}) {
+  const { snapshot, scope, busy, onSet, onReset, projectName, projectNames } = props;
+  const target = scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`;
+  const cmdFor = (alias: string, val: string) =>
+    scope.kind === "project" ? `bb factory ${alias} ${scope.prefix} ${val}` : `bb factory settings set ${alias} ${val} ${target}`;
+  const modeRow = getRow(snapshot, "projectMode")!;
+  const modeVal = String(modeRow.effective ?? "auto");
+
+  return (
+    <div className="space-y-2">
+      <h2 className="text-base font-semibold">Planning</h2>
+      <div className="divide-y divide-border rounded-lg border border-border bg-card">
+        <GuardBoolRow {...props} rowKey="tracksEnabled" />
+        <GuardBoolRow {...props} rowKey="designReviewEnabled" turnOffCommand={cmdFor("design-review", "off")} />
+        <GuardBoolRow
+          {...props}
+          rowKey="designFixChecksEnabled"
+          terminalOnly
+          turnOnCommand={cmdFor("design-fix-checks", "on")}
+          turnOffCommand={cmdFor("design-fix-checks", "off")}
+        />
+        <GuardBoolRow {...props} rowKey="holdoutsEnabled" turnOffCommand={cmdFor("holdouts", "off")} />
+        <div className="space-y-2 p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-medium">{modeRow.label}</div>
+              <div className="text-xs text-muted-foreground">{PROJECT_MODE_LABELS[modeVal] ?? modeVal}</div>
+            </div>
+            <select
+              aria-label="Project type"
+              value={modeVal}
+              disabled={busy}
+              onChange={(e) => void onSet("projectMode", e.target.value)}
+              className="min-h-10 rounded-md border border-input bg-background px-2.5 text-sm"
+            >
+              <option value="auto">Detect</option>
+              <option value="greenfield">Greenfield</option>
+              <option value="brownfield">Brownfield</option>
+            </select>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <SourceBadge scope={scope} source={modeRow.source} projectName={projectName} />
+            <ResetRowControl row={modeRow} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />
+          </div>
+          <InheritorHint row={modeRow} scope={scope} projectNames={projectNames} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------- Upkeep ----------
+
+function UpkeepSection(props: {
+  snapshot: SettingsSnapshotDto;
+  scope: SettingsScopeInput;
+  projectName: string | null;
+  projectNames: Map<string, string>;
+  busy: boolean;
+  onSet: (key: string, value: unknown) => Promise<void>;
+  onReset: (key: string) => void;
+}) {
+  const { scope } = props;
+  const target = scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`;
+  const outcomeOff = scope.kind === "project" ? `bb factory outcomes ${scope.prefix} off` : `bb factory settings set outcomes off ${target}`;
+  return (
+    <div className="space-y-2">
+      <h2 className="text-base font-semibold">Upkeep</h2>
+      <div className="divide-y divide-border rounded-lg border border-border bg-card">
+        <GuardBoolRow {...props} rowKey="superviseAgents" />
+        <GuardBoolRow {...props} rowKey="nightlyChecks" />
+        <GuardBoolRow {...props} rowKey="outcomesEnabled" turnOffCommand={outcomeOff} />
+        <GuardBoolRow {...props} rowKey="taskCleanupEnabled" />
+        <NumberSettingRow {...props} rowKey="leadCompactAtTokens" unit="tokens" min={0} max={2_000_000} />
+      </div>
+    </div>
+  );
+}
+
+// ---------- Advanced: Security reviewer trial ----------
+
+function TrialSection(props: {
+  snapshot: SettingsSnapshotDto;
+  scope: SettingsScopeInput;
+  projectName: string | null;
+  projectNames: Map<string, string>;
+  busy: boolean;
+  onApply: (change: ChangePayload, options?: { confirm?: string }) => Promise<SaveResult>;
+  onSet: (key: string, value: unknown) => Promise<void>;
+  onReset: (key: string) => void;
+}) {
+  const { snapshot, scope, projectName, projectNames, busy, onApply, onSet, onReset } = props;
+  const target = scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`;
+  const modeRow = getRow(snapshot, "shadowMode")!;
+  const modeVal = String(modeRow.effective ?? "off") as "off" | "next" | "sensitive";
+  const shadowRank: Record<string, number> = { off: 0, next: 1, sensitive: 2 };
+  const [blockedMode, setBlockedMode] = useState<string | null>(null);
+  const [editingRole, setEditingRole] = useState<AgentKey | null>(null);
+
+  const changeMode = (next: "off" | "next" | "sensitive") => {
+    if ((shadowRank[next] ?? 0) < (shadowRank[modeVal] ?? 0)) {
+      setBlockedMode(next);
+      return;
+    }
+    setBlockedMode(null);
+    void onSet("shadowMode", next);
+  };
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <h2 className="text-base font-semibold">Security reviewer trial</h2>
+        <p className="text-xs text-muted-foreground">
+          Runs a second Security reviewer next to the usual one and compares them.{" "}
+          {snapshot.trialSummary.scope === "private"
+            ? `This project uses its own private trial (${snapshot.trialSummary.runs} run${snapshot.trialSummary.runs === 1 ? "" : "s"}).`
+            : `Uses the shared trial (${snapshot.trialSummary.runs} run${snapshot.trialSummary.runs === 1 ? "" : "s"}).`}
+        </p>
+      </div>
+      <div className="divide-y divide-border rounded-lg border border-border bg-card">
+        <div className="space-y-2 p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-medium">{modeRow.label}</div>
+              <div className="text-xs text-muted-foreground">{modeRow.explanation}</div>
+            </div>
+            <select
+              aria-label="When it runs"
+              value={modeVal}
+              disabled={busy}
+              onChange={(e) => changeMode(e.target.value as "off" | "next" | "sensitive")}
+              className="min-h-10 rounded-md border border-input bg-background px-2.5 text-sm"
+            >
+              <option value="off">{SHADOW_MODE_LABELS.off}</option>
+              <option value="next">{SHADOW_MODE_LABELS.next}</option>
+              <option value="sensitive">{SHADOW_MODE_LABELS.sensitive}</option>
+            </select>
+          </div>
+          {blockedMode !== null ? (
+            <CommandBox
+              reason="Reducing shadow security reviewer coverage is done from your own terminal."
+              command={`bb factory settings set shadowMode ${blockedMode} ${target}`}
+            />
+          ) : null}
+          <div className="flex flex-wrap items-center gap-2">
+            <SourceBadge scope={scope} source={modeRow.source} projectName={projectName} />
+            <ResetRowControl row={modeRow} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />
+          </div>
+          <InheritorHint row={modeRow} scope={scope} projectNames={projectNames} />
+        </div>
+
+        <NumberSettingRow {...props} rowKey="shadowPrs" unit="PRs" min={0} max={50} />
+        <GuardBoolRow {...props} rowKey="shadowBlocks" turnOffCommand={`bb factory settings set shadowBlocks off ${target}`} />
+
+        {TRIAL_ROLES.map((role) => {
+          const row = getRow(snapshot, role);
+          if (!row) return null;
+          const val = row.effective as SettingsPageRoleValue;
+          const label = role === "shadow" ? "Trial reviewer model" : "Comparison model";
+          return (
+            <div key={role} className="flex items-start justify-between gap-3 p-4">
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="text-sm font-medium">{label}</div>
+                <div className="text-xs text-muted-foreground">
+                  {providerDisplayName(val.providerId, snapshot.catalog.providers)}
+                  {val.shadowCustomModel ? `, custom model ${val.shadowCustomModel}` : val.model ? `, ${val.model}` : ", its default model"}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <SourceBadge scope={scope} source={row.source} projectName={projectName} />
+                  {scope.kind === "project" && row.source === "project" ? (
+                    <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" disabled={busy} onClick={() => onReset(role)}>
+                      Use default
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+              <Button type="button" size="sm" variant="outline" className="min-h-10" disabled={busy || snapshot.catalog.status === "unavailable"} onClick={() => setEditingRole(role)}>
+                Edit
+              </Button>
+            </div>
+          );
+        })}
+      </div>
+
+      {editingRole !== null ? (
+        <RoleEditDialog
+          open={true}
+          role={editingRole}
+          scope={scope}
+          projectName={projectName}
+          snapshot={snapshot}
+          onClose={() => setEditingRole(null)}
+          onApply={onApply}
+          onReset={onReset}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+// ---------- Advanced: Keys ----------
+
+function KeysSection({ snapshot }: { snapshot: SettingsSnapshotDto }) {
+  const href = `/settings/plugins/${encodeURIComponent(snapshot.pluginId)}`;
+  const rows = [
+    { key: "rafterApiKey", label: "Rafter key", emptyNote: "Used for Rafter security scans." },
+    { key: "rafterGithubToken", label: "GitHub token for Rafter", emptyNote: "Only needed for private repositories." },
+  ];
+  return (
+    <div className="space-y-2">
+      <div>
+        <h2 className="text-base font-semibold">Keys</h2>
+        <p className="text-xs text-muted-foreground">Shared by every project. A saved key is never shown again.</p>
+      </div>
+      <div className="divide-y divide-border rounded-lg border border-border bg-card">
+        {rows.map((item) => {
+          const row = getRow(snapshot, item.key);
+          const isSet = (row?.effective as { set?: boolean } | undefined)?.set === true;
+          return (
+            <div key={item.key} className="flex flex-wrap items-center justify-between gap-3 p-4">
+              <div>
+                <div className="text-sm font-medium">{item.label}</div>
+                <div className="text-xs text-muted-foreground">{isSet ? "Saved." : `Not set. ${item.emptyNote}`}</div>
+              </div>
+              <a
+                href={href}
+                className="inline-flex min-h-10 items-center justify-center rounded-md border border-input bg-background px-3 text-sm font-medium hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {isSet ? "Replace" : "Add"}
+              </a>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// ---------- Advanced: One-time migration ----------
+
+function MigrationSection({ snapshot }: { snapshot: SettingsSnapshotDto }) {
+  const hold = String(getRow(snapshot, "migrationHold")?.effective ?? "").trim();
+  const rev = String(getRow(snapshot, "migrationReview")?.effective ?? "").trim();
+  const stage = getRow(snapshot, "allowFactoryStage")?.effective === true;
+
+  return (
+    <div className="space-y-2">
+      <div>
+        <h2 className="text-base font-semibold">One-time migration</h2>
+        <p className="text-xs text-muted-foreground">For moving records from the old plugin. Leave these alone unless a migration is under way. Changed only from your own terminal.</p>
+      </div>
+      <div className="divide-y divide-border rounded-lg border border-border bg-card">
+        <div className="p-4">
+          <div className="text-sm font-medium">Pause one factory during migration</div>
+          <div className="text-xs text-muted-foreground">{hold ? `Holding ${hold}.` : "No factory is paused."}</div>
+        </div>
+        <div className="p-4">
+          <div className="text-sm font-medium">Let reviewers finish one paused pull request</div>
+          <div className="text-xs text-muted-foreground">{rev ? `Set: ${rev}.` : "None chosen."}</div>
+        </div>
+        <div className="p-4">
+          <div className="text-sm font-medium">Allow copying from the old plugin</div>
+          <div className="text-xs text-muted-foreground">{stage ? "On." : "Off."}</div>
+        </div>
+      </div>
+    </div>
+  );
+}

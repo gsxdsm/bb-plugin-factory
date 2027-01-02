@@ -44,6 +44,8 @@ import { DESIGN_LENS_LABELS, MERGE_POLICIES, ROLES, TRACKS, WORKER_ROLE_IDS, typ
 import { ROSTER_PRESETS, ROSTER_PRESET_LABELS, ROSTER_PRESET_NOTES, rosterWarnings, showExec, type RosterPreset } from "./roster";
 import { TOKEN_OUTCOME_LABELS, shareBarWidth, sharePercent } from "./token-profile";
 import { holdoutCounts, holdoutPassRate } from "./holdout-text";
+import { SettingsPage } from "./SettingsPage";
+import { buildSettingsSubPath, parseFactorySubPath } from "./settings-page-helpers";
 import {
   acceptPickerChange,
   armPickerFromKeyDown,
@@ -670,9 +672,10 @@ function FactoryPage({ subPath }: { subPath: string }) {
   const [actionError, setActionError] = useState<string | null>(null);
   const factories = useMemo(() => all?.filter((factory) => factory.archivedAt === null) ?? null, [all]);
   const archived = useMemo(() => all?.filter((factory) => factory.archivedAt !== null) ?? [], [all]);
-  const selected = subPath.split("/")[0]?.toUpperCase() ?? "";
+  const parsedRoute = useMemo(() => parseFactorySubPath(subPath), [subPath]);
+  const selected = parsedRoute.kind === "board" ? parsedRoute.prefix : (parsedRoute.scope.kind === "project" ? parsedRoute.scope.prefix : "");
   const first = factories?.[0]?.prefix ?? null;
-  const known = factories?.some((factory) => factory.prefix === selected) ?? false;
+  const known = parsedRoute.kind === "board" && (factories?.some((factory) => factory.prefix === selected) ?? false);
 
   const setArchived = (factory: FactorySummary, archive: boolean) => {
     setActionError(null);
@@ -711,8 +714,8 @@ function FactoryPage({ subPath }: { subPath: string }) {
     );
 
   useEffect(() => {
-    if (first !== null && !known) navigate.toPluginPanel(PANEL_PATH, { subPath: first, replace: true });
-  }, [first, known, navigate]);
+    if (parsedRoute.kind === "board" && first !== null && !known) navigate.toPluginPanel(PANEL_PATH, { subPath: first, replace: true });
+  }, [parsedRoute.kind, first, known, navigate]);
 
   if (error !== null && factories === null) {
     return (
@@ -726,6 +729,29 @@ function FactoryPage({ subPath }: { subPath: string }) {
       <Frame>
         <EmptyState>Loading factories…</EmptyState>
       </Frame>
+    );
+  }
+  if (parsedRoute.kind === "settings" && !creating) {
+    return (
+      <div className="flex h-full min-h-0 flex-1 flex-col overflow-y-auto">
+        <SettingsPage
+          scope={parsedRoute.scope}
+          section={parsedRoute.section}
+          onSelectScope={(nextScope) =>
+            navigate.toPluginPanel(PANEL_PATH, {
+              subPath: buildSettingsSubPath(nextScope, parsedRoute.section),
+            })
+          }
+          onSelectSection={(nextSection) =>
+            navigate.toPluginPanel(PANEL_PATH, {
+              subPath: buildSettingsSubPath(parsedRoute.scope, nextSection),
+            })
+          }
+          onBackToBoard={(prefix) => navigate.toPluginPanel(PANEL_PATH, { subPath: prefix })}
+          onNewFactory={() => setCreating(true)}
+        />
+        {dialogs}
+      </div>
     );
   }
   if (factories.length === 0 || creating) {
@@ -935,11 +961,11 @@ function FactoryView({ prefix }: { prefix: string }) {
   const { board, setBoard, error, setError, refetch } = useBoard(prefix);
   const { doctor, setDoctor, refetchDoctor } = useDoctor(prefix);
   const live = useLiveAgents(board?.agents ?? EMPTY_AGENTS, board?.liveThreads ?? EMPTY_LIVE_THREADS);
+  const navigate = useBbNavigate();
   const [openTaskId, setOpenTaskId] = useState<string | null>(null);
   const [showAlignment, setShowAlignment] = useState(false);
   const [showRuns, setShowRuns] = useState(false);
   const [showHealth, setShowHealth] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
 
   const move = useCallback(
     (taskId: string, column: Column) => {
@@ -977,7 +1003,11 @@ function FactoryView({ prefix }: { prefix: string }) {
             <Button size="sm" variant="secondary" onClick={() => setShowRuns(true)}>
               Runs
             </Button>
-            <Button size="sm" variant="secondary" onClick={() => setShowSettings(true)}>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => navigate.toPluginPanel(PANEL_PATH, { subPath: `${prefix}/settings` })}
+            >
               <Icon name="Settings" className="mr-1 size-3.5" />
               Settings
             </Button>
@@ -1009,12 +1039,6 @@ function FactoryView({ prefix }: { prefix: string }) {
       />
       <RunsDialog open={showRuns} prefix={prefix} onClose={() => setShowRuns(false)} />
       <HealthDialog open={showHealth} prefix={prefix} onClose={() => setShowHealth(false)} />
-      <SettingsDialog
-        open={showSettings}
-        factory={board.factory}
-        onClose={() => setShowSettings(false)}
-        onChanged={(summary) => setBoard((current) => (current === null ? current : { ...current, factory: summary }))}
-      />
       <AlignmentDialog
         open={showAlignment}
         doctor={doctor}
@@ -1786,6 +1810,16 @@ function StartLead({
   const navigate = useBbNavigate();
   const [goal, setGoal] = useState("");
   const [projectMode, setProjectMode] = useState<ProjectMode>(factory.projectMode ?? "auto");
+  const [modeTouched, setModeTouched] = useState(false);
+  const [settingsRev, setSettingsRev] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    let cancelled = false;
+    rpc.call("settings_read", { scope: { kind: "project", prefix: factory.prefix } }).then(
+      (snap) => { if (!cancelled) setSettingsRev(snap.revision); },
+      () => undefined,
+    );
+    return () => { cancelled = true; };
+  }, [rpc, factory.prefix]);
   const missingAnySpec =
     doctor !== null &&
     (doctor.files.agentsMd === null ||
@@ -1806,7 +1840,7 @@ function StartLead({
       const { threadId } = await rpc.call("lead_start", {
         prefix: factory.prefix,
         goal: goal.trim() || null,
-        projectMode,
+        ...(modeTouched ? { projectMode, ...(settingsRev ? { revision: settingsRev } : {}) } : {}),
         initSpecs: initSpecs && (missingAnySpec || doctor === null),
       });
       onStarted();
@@ -1848,7 +1882,7 @@ function StartLead({
           <span className="font-medium text-muted-foreground">Project type</span>
           <select
             value={projectMode}
-            onChange={(event) => setProjectMode(event.target.value as ProjectMode)}
+            onChange={(event) => { setProjectMode(event.target.value as ProjectMode); setModeTouched(true); }}
             className="h-8 w-full rounded-md border border-input bg-transparent px-2 text-xs"
             aria-label="Project type"
           >
@@ -2729,6 +2763,16 @@ function CreateFactory({
   const [prefix, setPrefix] = useState("");
   const [name, setName] = useState("");
   const [projectMode, setProjectMode] = useState<ProjectMode>("auto");
+  const [modeTouched, setModeTouched] = useState(false);
+  const [defaultsRev, setDefaultsRev] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    let cancelled = false;
+    rpc.call("settings_read", { scope: { kind: "defaults" } }).then(
+      (snap) => { if (!cancelled) setDefaultsRev(snap.revision); },
+      () => undefined,
+    );
+    return () => { cancelled = true; };
+  }, [rpc]);
   const [initSpecs, setInitSpecs] = useState(true);
   const [inspected, setInspected] = useState<(RepoInspection & { projectPath: string | null }) | null>(null);
   const [pending, setPending] = useState(false);
@@ -2769,7 +2813,7 @@ function CreateFactory({
         bbProjectId: project.id,
         prefix: prefix.trim().toUpperCase(),
         name: name.trim() || project.name,
-        projectMode,
+        ...(modeTouched ? { projectMode, ...(defaultsRev ? { revision: defaultsRev } : {}) } : {}),
         initSpecs,
       });
       onCreated(created.prefix);
@@ -2855,7 +2899,7 @@ function CreateFactory({
             <span className="font-medium text-muted-foreground">How should the Factory treat this project?</span>
             <select
               value={projectMode}
-              onChange={(event) => setProjectMode(event.target.value as ProjectMode)}
+              onChange={(event) => { setProjectMode(event.target.value as ProjectMode); setModeTouched(true); }}
               className="h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs"
             >
               <option value="auto">
@@ -3557,12 +3601,33 @@ function MergeCard({ interaction, submit }: PluginPendingInteractionProps) {
   );
 }
 
+function AgentsSettingsLink() {
+  const navigate = useBbNavigate();
+  return (
+    <div className="space-y-2.5 text-sm">
+      <p className="text-muted-foreground">
+        Agent providers, fallback lists, quota rules, machines, and per-project overrides now live on the Factory settings page.
+      </p>
+      <p className="text-xs text-muted-foreground">
+        bb&rsquo;s plugin settings still edit these same defaults. Reload the Factory settings page to see changes made here.
+      </p>
+      <Button
+        size="sm"
+        className="min-h-10"
+        onClick={() => navigate.toPluginPanel(PANEL_PATH, { subPath: "settings" })}
+      >
+        Open Factory settings
+      </Button>
+    </div>
+  );
+}
+
 export default definePluginApp((app) => {
   app.slots.settingsSection({
     id: "agents",
     title: "Agents",
-    description: "The provider, model and reasoning level each factory agent runs on.",
-    component: AgentsSettings,
+    description: "Manage providers, fallback lists, and per-project overrides on the Factory settings page.",
+    component: AgentsSettingsLink,
   });
   app.slots.pendingInteraction({ id: "merge-review", component: MergeCard });
   app.slots.navPanel({

@@ -917,25 +917,72 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       if (plan.rosterPatch !== undefined && plan.nativePatch?.providerChains !== undefined) {
         const origRoster = state.roster;
         const origNative = state.native;
+        const latestNativeBefore = toNativeSnapshot(await deps.readNativeRaw());
+        if (latestNativeBefore.providerChains !== origNative.providerChains) {
+          return { kind: "conflict", latest: buildSnapshotFromState(snapshot.scope, await loadState()) };
+        }
         const wroteRoster = await writeRosterVerified(origRoster, plan.rosterPatch);
         try {
           await deps.writeNative(plan.nativePatch);
           const readbackNative = toNativeSnapshot(await deps.readNativeRaw());
-          if (readbackNative.providerChains !== plan.nativePatch.providerChains) throw new Error("providerChains readback mismatch");
+          if (readbackNative.providerChains !== plan.nativePatch.providerChains) {
+            throw new Error("providerChains readback mismatch");
+          }
           cachedRoster = wroteRoster;
           cachedNative = readbackNative;
         } catch (error) {
+          const rollbackIssues: string[] = [];
+          let rosterRolledBack = false;
+          let nativeRolledBack = false;
+          const currentNative = await deps.readNativeRaw().then(toNativeSnapshot).catch(() => null);
+          if (currentNative !== null && currentNative.providerChains === plan.nativePatch.providerChains) {
+            try {
+              const restoredNative = toNativeSnapshot(await deps.writeNative({ providerChains: origNative.providerChains }));
+              cachedNative = restoredNative;
+              nativeRolledBack = true;
+            } catch (restoreError) {
+              cachedNative = currentNative;
+              rollbackIssues.push(`providerChains rollback failed (${String(restoreError)})`);
+            }
+          } else if (currentNative !== null && currentNative.providerChains !== origNative.providerChains) {
+            cachedNative = currentNative;
+            rollbackIssues.push("skipped providerChains rollback because it changed concurrently");
+          } else if (currentNative === null) {
+            rollbackIssues.push("could not verify providerChains state after failure");
+          }
           const currentRoster = await deps.readRoster().catch(() => null);
           if (currentRoster !== null && stableJson(currentRoster) === stableJson(plan.rosterPatch)) {
-            try { await deps.writeRoster(origRoster); cachedRoster = origRoster; cachedNative = origNative; }
-            catch (restoreError) { throw new Error(`FAILED: providerChains write failed (${String(error)}) and roster rollback failed (${String(restoreError)}); affected fields: agents, providerChains.`); }
-            throw new Error(`FAILED: providerChains write failed (${String(error)}); roster was restored; affected fields: providerChains.`);
+            try {
+              cachedRoster = await deps.writeRoster(origRoster);
+              rosterRolledBack = true;
+            } catch (restoreError) {
+              cachedRoster = currentRoster;
+              rollbackIssues.push(`roster rollback failed (${String(restoreError)})`);
+            }
+          } else if (currentRoster !== null && stableJson(currentRoster) !== stableJson(origRoster)) {
+            cachedRoster = currentRoster;
+            rollbackIssues.push("skipped roster rollback because agents changed concurrently");
+          } else if (currentRoster === null) {
+            rollbackIssues.push("could not verify roster state after failure");
           }
-          throw new Error(`FAILED: providerChains write failed (${String(error)}); skipped roster rollback because agents changed concurrently; affected fields: agents, providerChains.`);
+          const affected = rollbackIssues.length > 0 ? "agents, providerChains" : "providerChains";
+          const restored = [rosterRolledBack ? "roster" : null, nativeRolledBack ? "providerChains" : null].filter(Boolean).join(" and ");
+          const details = rollbackIssues.length > 0
+            ? rollbackIssues.join("; ")
+            : `${restored || "state"} was restored`;
+          throw new Error(`FAILED: providerChains write failed (${String(error)}); ${details}; affected fields: ${affected}.`);
         }
       } else {
         if (plan.rosterPatch !== undefined) cachedRoster = await writeRosterVerified(state.roster, plan.rosterPatch);
-        if (plan.nativePatch !== undefined) cachedNative = toNativeSnapshot(await deps.writeNative(plan.nativePatch));
+        if (plan.nativePatch !== undefined) {
+          if (plan.nativePatch.providerChains !== undefined) {
+            const latestNativeBefore = toNativeSnapshot(await deps.readNativeRaw());
+            if (latestNativeBefore.providerChains !== state.native.providerChains) {
+              return { kind: "conflict", latest: buildSnapshotFromState(snapshot.scope, await loadState()) };
+            }
+          }
+          cachedNative = toNativeSnapshot(await deps.writeNative(plan.nativePatch));
+        }
       }
 
       if (plan.factoryDefaultsPatch !== undefined) {
@@ -950,14 +997,33 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
           if (!deps.createTrial) throw new Error("Private trial storage is unavailable.");
           patch.nextOverrides.trialId = await deps.createTrial();
         }
-        if (patch.pauseKv === "set") { await deps.writeKv(`${PR_WATCH_PAUSED_PREFIX}${patch.prefix}`, true); cachedLegacyPaused.set(patch.prefix, true); }
-        else if (patch.pauseKv === "delete") { await deps.deleteKv(`${PR_WATCH_PAUSED_PREFIX}${patch.prefix}`); cachedLegacyPaused.set(patch.prefix, false); }
-        const updated = await deps.mutateFactory(patch.prefix, (current) => {
-          current.settingsOverrides = patch.nextOverrides;
-          const resolved = resolveFromCache(current);
-          syncFactoryRecordFields(current, resolved.scalars);
-          return current;
-        });
+        const pauseKey = `${PR_WATCH_PAUSED_PREFIX}${patch.prefix}`;
+        const hadPrevPauseCache = cachedLegacyPaused.has(patch.prefix);
+        const prevPauseCache = cachedLegacyPaused.get(patch.prefix);
+        const prevPauseKv = patch.pauseKv !== undefined ? await deps.readKv<boolean>(pauseKey) : undefined;
+        if (patch.pauseKv === "set") { await deps.writeKv(pauseKey, true); cachedLegacyPaused.set(patch.prefix, true); }
+        else if (patch.pauseKv === "delete") { await deps.deleteKv(pauseKey); cachedLegacyPaused.set(patch.prefix, false); }
+        let updated: TFactory;
+        try {
+          updated = await deps.mutateFactory(patch.prefix, (current) => {
+            current.settingsOverrides = patch.nextOverrides;
+            const resolved = resolveFromCache(current);
+            syncFactoryRecordFields(current, resolved.scalars);
+            return current;
+          });
+        } catch (error) {
+          if (patch.pauseKv !== undefined) {
+            try {
+              if (prevPauseKv === undefined) await deps.deleteKv(pauseKey);
+              else await deps.writeKv(pauseKey, prevPauseKv);
+            } catch (restoreError) {
+              deps.logWarn?.(`could not restore legacy pause flag for ${patch.prefix}: ${String(restoreError)}`);
+            }
+            if (hadPrevPauseCache) cachedLegacyPaused.set(patch.prefix, prevPauseCache!);
+            else cachedLegacyPaused.delete(patch.prefix);
+          }
+          throw error;
+        }
         indexFactorySync(updated);
       }
 

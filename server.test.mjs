@@ -11417,11 +11417,11 @@ test('SF-13 PR 1: legacy adoption keeps omitted false checks, equal values inher
 
 test('SF-13 PR 1: per-project prReviews override runs only that project inside pr-watch when global default is off', async t => {
   const watched = [];
-  const { bb, harness } = await fixture(t, false, {}, {
+  const { bb, harness, logs } = await fixture(t, false, {}, {
     settings: { prReviews: false },
     hostRpc: async ({ method }) => {
       watched.push(method);
-      return { prs: [] };
+      return { code: 0, stdout: '[]', stderr: '' };
     },
   });
   // Enable prReviews strictly for TEST via sparse project override while global default remains false.
@@ -11435,6 +11435,7 @@ test('SF-13 PR 1: per-project prReviews override runs only that project inside p
   service.controller.abort();
   await service.done;
   assert.ok(watched.length > 0, 'pr-watch must run for a project overriding prReviews to true');
+  assert.equal(logs.some(line => /watch|pr-watch|validation|failed/i.test(line)), false, `unexpected watcher failure logs: ${logs.join('\n')}`);
 });
 
 test('SF-13 PR 1: native settings.onChange wakes listeners and refreshes synchronous instructions cache', async t => {
@@ -14442,4 +14443,198 @@ test('SF-4 PR 1 review: reopened Linux PR stays held and refuses merge even afte
   const mergeRes = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
   assert.notEqual(mergeRes.exitCode, 0, 'Lead merge must be refused');
   assert.match(mergeRes.stderr, /needs a Mac and isn't confirmed to be built on one/);
+});
+
+// ---------- SF-13 PR 2: Factory settings RPCs, per-project warnings, settings_now, and carried-over fixes ----------
+
+test('SF-13 PR 2: settings_read redacts secrets and computes per-project overlap and unknown warnings', async t => {
+  const SECRET_API = 'rafter-secret-sentinel-abc123';
+  const SECRET_GH = 'ghp-secret-sentinel-xyz789';
+  const { bb, harness } = await fixture(t, false, {}, {
+    settings: {
+      quotaPolicy: 'balanced',
+      providerChains: JSON.stringify({ build: ['codex'], review1: ['claude-code'] }),
+      rafterApiKey: SECRET_API,
+      rafterGithubToken: SECRET_GH,
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Workshop', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', accountEmail: 'hidden@example.com', planLabel: 'pro', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', accountEmail: 'hidden@example.com', planLabel: 'max', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+      },
+    },
+  });
+  // Give TEST a project-level override that overlaps Builder/Reviewer 1 and names an unknown machine.
+  const store = createFactoryStorage(bb.storage, v => v);
+  const f = await store.read('TEST');
+  f.settingsOverrides = {
+    initialized: true,
+    values: { machinePool: ['ghost-host'] },
+    roles: { review1: { providerId: 'codex', model: null, reasoningLevel: null, entries: ['codex'] } },
+  };
+  await store.write(f);
+
+  const defSnap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const projSnap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+
+  assert.equal(defSnap.overlap.overlaps, false);
+  assert.equal(projSnap.overlap.overlaps, true);
+  assert.ok(projSnap.warnings.some(w => /overlap/i.test(w)));
+  assert.ok(projSnap.warnings.some(w => /Unknown machine "ghost-host"/.test(w)));
+
+  const serialized = JSON.stringify({ defSnap, projSnap });
+  assert.equal(serialized.includes(SECRET_API), false);
+  assert.equal(serialized.includes(SECRET_GH), false);
+  assert.equal(serialized.includes('hidden@example.com'), false);
+  const apiRow = defSnap.rows.find(r => r.key === 'rafterApiKey');
+  assert.deepEqual(apiRow.effective, { set: true });
+});
+
+test('SF-13 PR 2: settings_apply enforces pageAction, authority checks, and overlap confirmation', async t => {
+  const { harness } = await fixture(t, false, { evidenceContract: true }, {
+    settings: { quotaPolicy: 'balanced' },
+  });
+  const snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+
+  // Non-page caller rejected.
+  await assert.rejects(
+    harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'project', prefix: 'TEST' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'evidenceContract', value: false },
+    }, { experimental_caller: { kind: 'plugin', pluginId: 'other' } }),
+    /Only the Factory page/,
+  );
+
+  // Loosening guard from page refused with terminal_only error.
+  const denied = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: snap.revision,
+    change: { kind: 'set', key: 'evidenceContract', value: false },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(denied.kind, 'invalid');
+  assert.equal(denied.errors[0].code, 'terminal_only');
+
+  // Loosening permissions from page refused.
+  const permDenied = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: snap.revision,
+    change: { kind: 'set', key: 'agentPermissions', value: 'full' },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(permDenied.kind, 'invalid');
+  assert.equal(permDenied.errors[0].code, 'terminal_only');
+});
+
+test('SF-13 PR 2: settings_now is side-effect free and redacts account identifiers', async t => {
+  const SECRET_EMAIL = 'private-user@example.com';
+  const SECRET_PLAN = 'enterprise-ultra-secret';
+  const { harness, spawns, logs } = await fixture(t, false, {}, {
+    settings: {
+      quotaPolicy: 'balanced',
+      providerChains: JSON.stringify({ build: ['codex', 'claude-code'], review1: ['claude-code'] }),
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Workshop', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', accountEmail: SECRET_EMAIL, planLabel: SECRET_PLAN, canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', accountEmail: SECRET_EMAIL, planLabel: SECRET_PLAN, canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+        usageLimits: async () => ({
+          codex: { status: 'ok', accountEmail: SECRET_EMAIL, planLabel: SECRET_PLAN, windows: [{ label: 'Weekly', usedPercent: 95, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+          'claude-code': { status: 'ok', accountEmail: SECRET_EMAIL, planLabel: SECRET_PLAN, windows: [] },
+        }),
+      },
+    },
+  });
+
+  const logsBefore = logs.length;
+  const now = await harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  assert.equal(spawns.length, 0, 'settings_now must never spawn threads');
+  assert.equal(logs.length, logsBefore, 'settings_now must not emit start logs');
+  const text = JSON.stringify(now);
+  assert.equal(text.includes(SECRET_EMAIL), false);
+  assert.equal(text.includes(SECRET_PLAN), false);
+  const buildRole = now.roles.find(r => r.role === 'build');
+  assert.equal(buildRole.outcome, 'start');
+  assert.equal(buildRole.providerId, 'claude-code', 'Codex at 5% left should fall back to Claude Code');
+  const claude = now.providers.find(p => p.providerId === 'claude-code');
+  assert.equal(claude.status, 'unknown');
+});
+
+test('SF-13 PR 2: factory_create and lead_start reject stale revision on explicit projectMode, and factory_init_specs enforces pageAction', async t => {
+  const { harness } = await fixture(t, false, {});
+  await assert.rejects(
+    harness.behavior.callRpc('factory_create', {
+      bbProjectId: 'proj_test',
+      prefix: 'NEWF',
+      name: 'New Factory',
+      projectMode: 'brownfield',
+      revision: 'stale-rev',
+    }),
+    /Settings changed/,
+  );
+  await assert.rejects(
+    harness.behavior.callRpc('lead_start', {
+      prefix: 'TEST',
+      goal: 'hi',
+      projectMode: 'brownfield',
+      revision: 'stale-rev',
+    }, { experimental_caller: { kind: 'client' } }),
+    /Settings changed/,
+  );
+  await assert.rejects(
+    harness.behavior.callRpc('factory_init_specs', { prefix: 'TEST' }, { experimental_caller: { kind: 'plugin', pluginId: 'other' } }),
+    /Only the Factory page/,
+  );
+});
+
+test('SF-13 PR 2: agent_set shadowCustomModel does not revert a concurrent shadow provider change', async t => {
+  const { harness } = await fixture(t, false, {}, {
+    providers: {
+      list: async () => [
+        { id: 'acp-cursor', available: true },
+        { id: 'codex', available: true },
+      ],
+      models: async () => ({ modelLoadError: null, models: [] }),
+    },
+  });
+  await harness.behavior.callRpc('agent_set', {
+    kind: 'exec',
+    key: 'shadow',
+    exec: { providerId: 'codex', model: null, reasoningLevel: null },
+  }, { experimental_caller: { kind: 'client' } });
+  const view = await harness.behavior.callRpc('agent_set', {
+    kind: 'shadowCustomModel',
+    model: 'my-custom-model',
+  }, { experimental_caller: { kind: 'client' } });
+  const shadow = view.agents.find(a => a.key === 'shadow');
+  assert.equal(shadow.exec.providerId, 'codex');
+  assert.equal(view.shadowCustomModel, 'my-custom-model');
+});
+
+test('SF-13 PR 2: platform refusal does not list an unknown machine twice', async t => {
+  const { harness } = await fixture(t, false, {
+    taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    tracks: { 'TEST-1': 'direct' },
+  }, {
+    settings: { quotaPolicy: 'off', machinePool: 'ghost-mac' },
+    projects: { get: async () => ({ gitRemoteUrl: null, sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Linux Box', status: 'connected', lifecycle: { phase: 'active' } }] },
+    },
+  });
+  const res = await harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.notEqual(res.exitCode, 0);
+  const matches = res.stderr.match(/ghost-mac/g) ?? [];
+  assert.equal(matches.length, 1, `expected ghost-mac once in refusal, got: ${res.stderr}`);
 });

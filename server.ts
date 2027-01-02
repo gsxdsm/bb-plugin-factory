@@ -38,7 +38,30 @@ import {
   PR_WATCH_PAUSED_PREFIX,
   createSettingsService,
   type SettingsChange,
+  type SettingsImpact,
+  type SettingsOutcome,
+  type SettingsSnapshot,
 } from "./settings-service";
+import {
+  buildScopeWarnings,
+  countProjectOverrides,
+  settingsChangeSchema,
+  settingsNowSchema,
+  settingsOutcomeSchema,
+  settingsPresetPreviewSchema,
+  settingsScopeSchema,
+  settingsSnapshotSchema,
+  type SettingsCatalogModel,
+  type SettingsCatalogProvider,
+  type SettingsMachineDto,
+  type SettingsNowDto,
+  type SettingsNowProviderDto,
+  type SettingsNowRoleDto,
+  type SettingsNowWindowDto,
+  type SettingsPresetPreviewDto,
+  type SettingsScopeInput,
+  type SettingsSnapshotDto,
+} from "./settings-rpc";
 import {
   PluginCliError,
   cliCommand,
@@ -1948,6 +1971,7 @@ export const rpcContract = defineRpcContract({
       prefix: prefixSchema,
       name: z.string().trim().min(1).max(80),
       projectMode: z.enum(PROJECT_MODES).optional(),
+      revision: z.string().optional(),
       initSpecs: z.boolean().optional(),
     }),
     output: factorySummarySchema,
@@ -1985,7 +2009,6 @@ export const rpcContract = defineRpcContract({
   factory_init_specs: {
     input: z.object({
       prefix: z.string(),
-      mode: z.enum(["greenfield", "brownfield"]).optional(),
     }),
     output: z.object({
       created: z.array(z.string()),
@@ -2033,6 +2056,7 @@ export const rpcContract = defineRpcContract({
       prefix: z.string(),
       goal: z.string().trim().max(4000).nullable(),
       projectMode: z.enum(PROJECT_MODES).optional(),
+      revision: z.string().optional(),
       initSpecs: z.boolean().optional(),
     }),
     output: z.object({ threadId: z.string() }),
@@ -2120,6 +2144,38 @@ export const rpcContract = defineRpcContract({
       z.object({ kind: z.literal("shadowCustomModel"), model: z.string().trim().min(1).max(200).nullable(), confirm: z.string().optional() }),
     ]),
     output: agentsViewSchema,
+  },
+  settings_read: {
+    input: z.object({ scope: settingsScopeSchema }),
+    output: settingsSnapshotSchema,
+  },
+  settings_preset_preview: {
+    input: z.object({ scope: settingsScopeSchema, preset: z.enum(ROSTER_PRESETS) }),
+    output: settingsPresetPreviewSchema,
+  },
+  settings_preview: {
+    input: z.object({
+      scope: settingsScopeSchema,
+      revision: z.string(),
+      change: settingsChangeSchema,
+    }),
+    output: settingsOutcomeSchema,
+  },
+  settings_apply: {
+    input: z.object({
+      scope: settingsScopeSchema,
+      revision: z.string(),
+      change: settingsChangeSchema,
+      confirm: z.string().optional(),
+    }),
+    output: settingsOutcomeSchema,
+  },
+  settings_now: {
+    input: z.object({
+      prefix: z.string(),
+      hostId: z.string().optional(),
+    }),
+    output: settingsNowSchema,
   },
   /**
    * A factory's own settings, for the Factory page. Agents can make this call too, so it refuses to
@@ -2883,6 +2939,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       const checked = await Promise.all(candidatePool.map(async hostId => {
+        if (unknownMachines.includes(hostId)) return null;
         const source = sources.find(s => s.hostId === hostId);
         const projectPath = typeof source?.path === "string" && source.path.trim() !== "" ? source.path.trim() : null;
         if (projectPath === null) {
@@ -6836,7 +6893,7 @@ ${sections.join("\n\n---\n\n")}`;
     for (const factory of await listFactories()) {
       if (factory.archivedAt !== null) continue;
       const eff = await effectiveSettings(factory);
-      if (eff.trial.scope === "private" && eff.scalars.prReviews) {
+      if (eff.trial.scope === "private" && (force || eff.scalars.prReviews)) {
         results.push(`${factory.prefix}: ${await maybeCompareSingleTrial(force, eff.trial.trialId, factory)}`);
       }
     }
@@ -10170,6 +10227,668 @@ ${findings}`;
     return (await quietAgents(factory)).filter((agent) => !dismissed.includes(quietKey(agent)));
   }
 
+  // ----- Settings Page RPC helpers (SF-13 PR 2) -----
+
+  function toSettingsImpactDto(impact: SettingsImpact) {
+    return {
+      affectedProjects: impact.affectedProjects,
+      unchangedProjects: impact.unchangedProjects,
+      displacedChoices: impact.displacedChoices,
+      warnings: impact.warnings,
+      overlaps: impact.overlaps,
+      trialChange: impact.trialChange,
+    };
+  }
+
+  function safeProviderLabel(providerId: string, stateName?: string): string {
+    if (stateName && stateName.trim() !== "") return stateName.trim();
+    const known: Record<string, string> = {
+      "claude-code": "Claude Code",
+      codex: "Codex",
+      "acp-cursor": "Cursor",
+      "acp-antigravity": "Antigravity",
+      "acp-opencode": "OpenCode",
+      "acp-omp": "OMP",
+    };
+    return known[providerId] ?? providerId;
+  }
+
+  async function buildSettingsSnapshotDto(snap: SettingsSnapshot): Promise<SettingsSnapshotDto> {
+    const scope: SettingsScopeInput = snap.scope;
+    const allFactories = await listFactories();
+    const factory = scope.kind === "project"
+      ? allFactories.find((f) => f.prefix === scope.prefix)
+      : undefined;
+
+    const projectSummaries = await Promise.all(allFactories.map(async (f) => {
+      const eff = await effectiveSettings(f);
+      return {
+        prefix: f.prefix,
+        name: f.name,
+        archived: f.archivedAt !== null,
+        overrideCount: countProjectOverrides(eff),
+      };
+    }));
+
+    // Hosts and checkout membership (never expose raw error messages).
+    let hosts: Array<{ id: string; name: string; status: string; lifecycle: { phase: string } }> = [];
+    try {
+      hosts = await bb.sdk.hosts.list();
+    } catch {
+      hosts = [];
+    }
+    let projectSources: Array<{ hostId: string; isDefault?: boolean; path?: string }> = [];
+    let projectHostId: string | null = null;
+    if (factory) {
+      try {
+        const proj = await bb.sdk.projects.get({ projectId: factory.bbProjectId });
+        projectSources = proj.sources ?? [];
+        const def = projectSources.find((s) => s.isDefault) ?? projectSources[0];
+        projectHostId = def?.hostId ?? null;
+      } catch {
+        projectSources = [];
+      }
+    }
+    const connectedDefaultHost = hosts.find((h) => h.status === "connected" && h.lifecycle.phase === "active")?.id ?? null;
+    const inspectHostId = projectHostId ?? connectedDefaultHost ?? hosts[0]?.id ?? null;
+
+    const machines: SettingsMachineDto[] = hosts.map((h) => {
+      const hasCheckout = factory ? projectSources.some((s) => s.hostId === h.id) : true;
+      return {
+        id: h.id,
+        name: h.name || h.id,
+        status: h.status,
+        connected: h.status === "connected" && h.lifecycle.phase === "active",
+        hasCheckout,
+        isProjectHost: projectHostId === h.id,
+      };
+    });
+
+    // Provider catalog + readiness states (isolated per-provider errors, never leak emails/plans/messages).
+    let catalogStatus: "ok" | "unavailable" = "ok";
+    let catalogError: string | null = null;
+    let providers: SettingsCatalogProvider[] = [];
+    const listedProviders = await listProviders();
+    if (listedProviders === null) {
+      catalogStatus = "unavailable";
+      catalogError = "Couldn't read the provider list.";
+    } else {
+      const stateByProvider = new Map<string, { displayName: string; status: string }>();
+      if (inspectHostId !== null) {
+        try {
+          const states = await bb.sdk.system.providerStates({ hostId: inspectHostId });
+          for (const st of states.providers) {
+            stateByProvider.set(st.providerId, { displayName: st.displayName, status: st.status });
+          }
+        } catch {
+          // Readiness query failed; leave provider status unknown rather than claiming signed out.
+        }
+      }
+      providers = await Promise.all(listedProviders.map(async (p): Promise<SettingsCatalogProvider> => {
+        const st = stateByProvider.get(p.id);
+        const status = st?.status ?? (p.available ? "ready" : "unavailable");
+        const signedOut = status === "unauthenticated" || status === "expired";
+        let modelsStatus: "ok" | "unavailable" = "ok";
+        let models: SettingsCatalogModel[] = [];
+        let error: string | null = null;
+        if (p.available) {
+          try {
+            const res = await raceWithDeadline(QUOTA_CATALOG_TIMEOUT_MS, (signal) =>
+              inspectHostId !== null
+                ? bb.sdk.providers.models({ hostId: inspectHostId, providerId: p.id, signal })
+                : bb.sdk.providers.models({ providerId: p.id, signal }),
+            );
+            if (res.status === "ok" && res.value.modelLoadError === null) {
+              models = res.value.models.map((m) => ({
+                id: m.id,
+                model: m.model,
+                isDefault: m.isDefault,
+                defaultReasoningEffort: m.defaultReasoningEffort,
+                efforts: m.supportedReasoningEfforts.map((e) => e.reasoningEffort),
+              }));
+            } else {
+              modelsStatus = "unavailable";
+              error = "Couldn't load models for this provider.";
+            }
+          } catch {
+            modelsStatus = "unavailable";
+            error = "Couldn't load models for this provider.";
+          }
+        }
+        return {
+          id: p.id,
+          name: safeProviderLabel(p.id, st?.displayName),
+          available: p.available,
+          signedOut,
+          status,
+          modelsStatus,
+          models,
+          error,
+        };
+      }));
+    }
+
+    const trial = await readTrial(snap.resolved.trial.trialId);
+    const warnings = buildScopeWarnings({
+      scope,
+      resolved: snap.resolved,
+      overlap: snap.overlap,
+      catalogStatus,
+      providers,
+      machines,
+      baseWarnings: snap.warnings,
+    });
+
+    return {
+      scope,
+      pluginId: snap.pluginId,
+      revision: snap.revision,
+      rows: snap.rows.map((row) => ({
+        key: row.key,
+        section: row.section as SettingsSnapshotDto["rows"][number]["section"],
+        label: row.label,
+        explanation: row.explanation,
+        effective: row.effective,
+        default: row.default,
+        source: row.source,
+        allowedActions: row.allowedActions,
+        warning: row.warning,
+        affectedProjects: row.affectedProjects,
+      })),
+      warnings,
+      overlap: snap.overlap,
+      projectName: factory?.name ?? null,
+      projectHostId,
+      hostId: inspectHostId,
+      catalog: { status: catalogStatus, error: catalogError, providers },
+      machines,
+      trialSummary: {
+        scope: snap.resolved.trial.scope,
+        trialId: snap.resolved.trial.trialId,
+        runs: trial.runs.length,
+        comparedRuns: trial.comparedRuns,
+      },
+      factories: projectSummaries,
+    };
+  }
+
+  async function toSettingsOutcomeDto(outcome: SettingsOutcome) {
+    if (outcome.kind === "preview") {
+      return {
+        kind: "preview" as const,
+        impact: toSettingsImpactDto(outcome.impact),
+        ...(outcome.challenge ? { challenge: outcome.challenge } : {}),
+      };
+    }
+    if (outcome.kind === "ok") {
+      return {
+        kind: "ok" as const,
+        snapshot: await buildSettingsSnapshotDto(outcome.snapshot),
+        impact: toSettingsImpactDto(outcome.impact),
+      };
+    }
+    if (outcome.kind === "invalid") {
+      return { kind: "invalid" as const, errors: outcome.errors };
+    }
+    return {
+      kind: "conflict" as const,
+      latest: await buildSettingsSnapshotDto(outcome.latest),
+    };
+  }
+
+  async function buildSettingsPresetPreviewDto(scope: SettingsScopeInput, preset: RosterPreset): Promise<SettingsPresetPreviewDto> {
+    const snap = await settingsService.read(scope);
+    const catalog = await rosterCatalog();
+    if (catalog === null) {
+      throw new PluginCliError("Couldn't read the providers on this machine.", { code: "preset_providers_unreadable" });
+    }
+    const currentRoles = Object.fromEntries(AGENT_KEYS.map((key) => [key, snap.resolved.roles[key].exec])) as Record<AgentKey, { providerId: string; model: string | null; reasoningLevel: string | null }>;
+    const seats = computePreset(preset, currentRoles, catalog).map((seat) => {
+      const key = seat.key as AgentKey;
+      const effRole = snap.resolved.roles[key];
+      const listChoices = effRole.routesViaChain ? effRole.effectiveChain.map(formatChainTuple) : undefined;
+      return { ...seat, key, label: AGENT_LABELS[key], ...(listChoices ? { listChoices } : {}) };
+    });
+    return {
+      scope,
+      revision: snap.revision,
+      preset,
+      shadowOn: snap.resolved.scalars.shadowMode !== "off",
+      quotaPolicy: snap.resolved.scalars.quotaPolicy,
+      providers: [...catalog.providers],
+      seats,
+    };
+  }
+
+  /**
+   * Side-effect-free preview of quota readings and who would start now for a project.
+   * Reuses production readiness, usageLimits, model validation, normalizeQuotaBatch, and quotaOK
+   * without advancing cursors, mutating state, logging starts, spawning, or notifying.
+   */
+  async function buildSettingsNowDto(prefix: string, requestedHostId?: string): Promise<SettingsNowDto> {
+    const factory = await findFactory(prefix);
+    const eff = await effectiveSettings(factory);
+    const quotaPolicy = eff.scalars.quotaPolicy;
+    const pool = eff.scalars.machinePool;
+
+    let hosts: Array<{ id: string; name: string; status: string; lifecycle: { phase: string } }> = [];
+    let projectSources: Array<{ hostId: string; isDefault?: boolean; path?: string }> = [];
+    try {
+      const [hList, proj] = await Promise.all([
+        bb.sdk.hosts.list(),
+        bb.sdk.projects.get({ projectId: factory.bbProjectId }),
+      ]);
+      hosts = hList;
+      projectSources = proj.sources ?? [];
+    } catch {
+      return {
+        prefix: factory.prefix,
+        name: factory.name,
+        quotaPolicy,
+        hostId: null,
+        hosts: [],
+        observedAtMs: Date.now(),
+        providers: [],
+        roles: [],
+        error: "Couldn't read machines or project checkout information.",
+      };
+    }
+
+    const hostNames = new Map(hosts.map((h) => [h.id, h.name || h.id]));
+    const defaultHostId = (projectSources.find((s) => s.isDefault) ?? projectSources[0])?.hostId ?? null;
+    const eligiblePoolIds = pool.length > 0
+      ? pool.filter((id) => projectSources.some((s) => s.hostId === id) && hosts.some((h) => h.id === id && h.status === "connected" && h.lifecycle.phase === "active"))
+      : (defaultHostId ? [defaultHostId] : []);
+    const candidateHostIds = [...new Set(eligiblePoolIds)];
+    const displayHosts = hosts
+      .filter((h) => projectSources.some((s) => s.hostId === h.id) || pool.includes(h.id))
+      .map((h) => ({ id: h.id, name: h.name || h.id, status: h.status }));
+    const selectedHostId = requestedHostId && hosts.some((h) => h.id === requestedHostId)
+      ? requestedHostId
+      : (candidateHostIds[0] ?? defaultHostId ?? displayHosts[0]?.id ?? null);
+
+    const probeHostIds = [...new Set([...candidateHostIds, ...(selectedHostId ? [selectedHostId] : [])])];
+
+    const stateByHost = new Map<string, Map<string, { displayName: string; status: string }>>();
+    await Promise.all(probeHostIds.map(async (hid) => {
+      try {
+        const res = await bb.sdk.system.providerStates({ hostId: hid });
+        const map = new Map<string, { displayName: string; status: string }>();
+        for (const st of res.providers) map.set(st.providerId, { displayName: st.displayName, status: st.status });
+        stateByHost.set(hid, map);
+      } catch {
+        // Leave host missing in stateByHost.
+      }
+    }));
+
+    const providerIdsToShow = new Set<string>();
+    for (const map of stateByHost.values()) for (const pid of map.keys()) providerIdsToShow.add(pid);
+    for (const role of AGENT_KEYS) {
+      for (const entry of eff.roles[role].effectiveChain) providerIdsToShow.add(entry.provider);
+    }
+
+    const usageProbes = probeHostIds.map((hid) => {
+      const startedAtMs = Date.now();
+      return raceWithDeadline(QUOTA_USAGE_TIMEOUT_MS, (signal) =>
+        bb.sdk.system.usageLimits({ hostId: hid, refresh: true, signal }),
+      ).then((outcome): HostUsageObservation => ({
+        hostId: hid,
+        startedAtMs,
+        status: outcome.status,
+        ...(outcome.status === "ok" ? { usage: outcome.value } : {}),
+      }));
+    });
+
+    const catalogKeys = new Set<string>();
+    const catalogTargets: Array<{ hostId: string; providerId: string; key: string }> = [];
+    for (const hid of probeHostIds) {
+      const stMap = stateByHost.get(hid);
+      for (const pid of providerIdsToShow) {
+        if (stMap?.get(pid)?.status !== "ready") continue;
+        const key = catalogKey(hid, pid);
+        if (catalogKeys.has(key)) continue;
+        catalogKeys.add(key);
+        catalogTargets.push({ hostId: hid, providerId: pid, key });
+      }
+    }
+    const catalogProbes = catalogTargets.map((target) =>
+      raceWithDeadline(QUOTA_CATALOG_TIMEOUT_MS, (signal) =>
+        bb.sdk.providers.models({ hostId: target.hostId, providerId: target.providerId, signal }),
+      ).then((outcome) => ({ target, outcome })),
+    );
+
+    const [observations, catalogResults] = await Promise.all([
+      Promise.all(usageProbes),
+      Promise.all(catalogProbes),
+    ]);
+    const nowMs = Date.now();
+
+    const catalogs = new Map<string, CatalogProjectionEntry>();
+    const primaryModelsByKey = new Map<string, ValidatedCatalogModel[] | null>();
+    for (const { target, outcome } of catalogResults) {
+      if (outcome.status !== "ok") {
+        catalogs.set(target.key, { status: "unavailable" });
+        primaryModelsByKey.set(target.key, null);
+        continue;
+      }
+      const validated = validateBatchCatalogResponse(outcome.value, target.providerId);
+      if (!validated.ok) {
+        catalogs.set(target.key, { status: "unavailable" });
+        primaryModelsByKey.set(target.key, null);
+        continue;
+      }
+      catalogs.set(target.key, { status: "ok", pairs: validated.pairs });
+      primaryModelsByKey.set(target.key, validated.models);
+    }
+
+    // Build displayed per-provider quota readings for selectedHostId (strictly redacted).
+    const obsByHost = new Map(observations.map((o) => [o.hostId, o]));
+    const displayProviderIds = [...providerIdsToShow].sort();
+    const displayCandidates: QuotaCandidateInput[] = selectedHostId
+      ? displayProviderIds.map((pid) => ({ hostId: selectedHostId, providerId: pid, model: null }))
+      : [];
+    const displayBatch = selectedHostId
+      ? normalizeQuotaBatch({ observations, candidates: displayCandidates, catalogs, nowMs })
+      : null;
+
+    const formatWindowLabel = (w: { durationHours: number | null; scope: { kind: "global" } | { kind: "model"; value: string } }): string => {
+      const base = w.durationHours === 5 ? "5-hour limit"
+        : w.durationHours === 168 ? "Weekly limit"
+        : w.durationHours === 24 ? "Daily limit"
+        : "Usage limit";
+      return w.scope.kind === "model" ? `${base} (${w.scope.value})` : base;
+    };
+
+    const providerDtos: SettingsNowProviderDto[] = displayProviderIds.map((pid, idx) => {
+      const st = selectedHostId ? stateByHost.get(selectedHostId)?.get(pid) : undefined;
+      const name = safeProviderLabel(pid, st?.displayName);
+      const reading = displayBatch?.readings[idx];
+      const obs = selectedHostId ? obsByHost.get(selectedHostId) : undefined;
+      const ageMs = reading?.observedAtMs != null ? Math.max(0, nowMs - reading.observedAtMs) : (obs?.startedAtMs != null ? Math.max(0, nowMs - obs.startedAtMs) : null);
+      const sharedWithHosts = reading?.pool.shared
+        ? reading.pool.hostIds.filter((hid) => hid !== selectedHostId).map((hid) => hostNames.get(hid) ?? hid)
+        : [];
+      if (st?.status === "unauthenticated" || st?.status === "expired") {
+        return {
+          providerId: pid,
+          providerName: name,
+          status: "signed_out",
+          freshness: "fresh",
+          observedAtMs: reading?.observedAtMs ?? null,
+          ageMs,
+          remainingPercent: null,
+          windows: [],
+          reasons: [st.status],
+          sharedWithHosts: [],
+          note: selectedHostId ? `Signed out on ${hostNames.get(selectedHostId) ?? selectedHostId}.` : "Signed out.",
+        };
+      }
+      if (st?.status === "not_installed") {
+        return {
+          providerId: pid,
+          providerName: name,
+          status: "unavailable",
+          freshness: "unavailable",
+          observedAtMs: null,
+          ageMs: null,
+          remainingPercent: null,
+          windows: [],
+          reasons: ["not_installed"],
+          sharedWithHosts: [],
+          note: "Not installed on this machine.",
+        };
+      }
+      if (!reading || reading.freshness !== "fresh") {
+        const isErr = reading?.reasons.some((r) => r === "usage_error" || r === "usage_failed" || r === "usage_timeout");
+        return {
+          providerId: pid,
+          providerName: name,
+          status: isErr ? "error" : "unknown",
+          freshness: reading?.freshness ?? "unavailable",
+          observedAtMs: reading?.observedAtMs ?? null,
+          ageMs,
+          remainingPercent: null,
+          windows: [],
+          reasons: reading ? [...reading.reasons] : ["missing_usage"],
+          sharedWithHosts,
+          note: isErr ? `Couldn't check ${name}'s quota.` : (quotaPolicy === "most_quota" ? "Unknown quota; comes last." : "Unknown quota; treated as having enough."),
+        };
+      }
+      const windows: SettingsNowWindowDto[] = reading.windows.map((w) => ({
+        label: formatWindowLabel(w),
+        usedPercent: w.usedPercent,
+        remainingPercent: Math.max(0, 100 - w.usedPercent),
+        resetsAtMs: w.resetsAtMs,
+        durationHours: w.durationHours,
+        scope: w.scope.kind,
+        modelScope: w.scope.kind === "model" ? w.scope.value : null,
+      }));
+      const isErr = reading.reasons.some((r) => r === "usage_error" || r === "usage_failed" || r === "usage_timeout" || r === "malformed_provider_entry");
+      return {
+        providerId: pid,
+        providerName: name,
+        status: isErr ? "error" : reading.state === "known" ? "ok" : "unknown",
+        freshness: reading.freshness,
+        observedAtMs: reading.observedAtMs,
+        ageMs,
+        remainingPercent: reading.remainingPercent,
+        windows,
+        reasons: [...reading.reasons],
+        sharedWithHosts,
+        note: reading.state === "unknown"
+          ? (quotaPolicy === "most_quota" ? "Comes last." : "Treated as having enough.")
+          : (reading.remainingPercent === 0 ? "Confirmed 0% remaining." : null),
+      };
+    });
+
+    // Simulate each role strictly read-only (never advances cursors, never logs starts).
+    const PREVIEW_ROLES: AgentKey[] = [
+      "lead", "plan", "explore", "build", "qa", "design", "review1", "review2", "security", "designreview", "scenarios",
+    ];
+    const roleDtos: SettingsNowRoleDto[] = PREVIEW_ROLES.map((role) => {
+      const effRole = eff.roles[role];
+      const label = AGENT_LABELS[role];
+      const isDirectAux = (role === "designreview" || role === "scenarios") && !effRole.routesViaChain;
+      const chain = effRole.effectiveChain;
+
+      if (candidateHostIds.length === 0) {
+        return {
+          role,
+          label,
+          outcome: "cannot_start",
+          providerId: null,
+          providerName: null,
+          model: null,
+          reasoningLevel: null,
+          hostId: null,
+          hostName: null,
+          quotaSource: null,
+          reason: pool.length > 0
+            ? "No connected machine in the pool has this project's checkout."
+            : "No project checkout host found.",
+          remedy: "Check Machines and permissions or connect a machine.",
+          ageMs: null,
+        };
+      }
+
+      if (quotaPolicy === "off" || isDirectAux) {
+        const entry = chain[0] ?? { provider: effRole.exec.providerId };
+        const hid = candidateHostIds[0]!;
+        const st = stateByHost.get(hid)?.get(entry.provider);
+        const pName = safeProviderLabel(entry.provider, st?.displayName);
+        if (st && st.status !== "ready") {
+          return {
+            role,
+            label,
+            outcome: "cannot_start",
+            providerId: entry.provider,
+            providerName: pName,
+            model: effRole.exec.model,
+            reasoningLevel: effRole.exec.reasoningLevel,
+            hostId: hid,
+            hostName: hostNames.get(hid) ?? hid,
+            quotaSource: null,
+            reason: st.status === "unauthenticated" || st.status === "expired"
+              ? `${pName} is signed out on ${hostNames.get(hid) ?? hid}.`
+              : `${pName} is ${st.status} on ${hostNames.get(hid) ?? hid}.`,
+            remedy: st.status === "unauthenticated" || st.status === "expired"
+              ? `Sign in to ${pName} or pick another provider.`
+              : `Install ${pName} or pick another provider.`,
+            ageMs: null,
+          };
+        }
+        const reason = isDirectAux
+          ? `Uses its direct seat (${role === "designreview" ? "falls back to Planner if unavailable" : "falls back to QA if unavailable"}).`
+          : "First choice (fallback is off).";
+        return {
+          role,
+          label,
+          outcome: isDirectAux ? "direct" : "start",
+          providerId: entry.provider,
+          providerName: pName,
+          model: effRole.exec.model,
+          reasoningLevel: effRole.exec.reasoningLevel,
+          hostId: hid,
+          hostName: hostNames.get(hid) ?? hid,
+          quotaSource: null,
+          reason,
+          remedy: null,
+          ageMs: null,
+        };
+      }
+
+      type SimCandidate = {
+        hostId: string;
+        rank: number;
+        entry: ChainEntry;
+        quotaSource: string;
+        model: string | null;
+        reasoningLevel: string | null;
+      };
+      const simPending: SimCandidate[] = [];
+      const simBatchInputs: QuotaCandidateInput[] = [];
+      const skippedNotes: string[] = [];
+      for (const hid of candidateHostIds) {
+        const stMap = stateByHost.get(hid);
+        for (const [rank, entry] of chain.entries()) {
+          const st = stMap?.get(entry.provider);
+          const pName = safeProviderLabel(entry.provider, st?.displayName);
+          if (!st) {
+            skippedNotes.push(`${pName} is not available`);
+            continue;
+          }
+          if (st.status !== "ready") {
+            skippedNotes.push(st.status === "unauthenticated" || st.status === "expired" ? `${pName} is signed out` : `${pName} is ${st.status}`);
+            continue;
+          }
+          const primaryModels = primaryModelsByKey.get(catalogKey(hid, entry.provider)) ?? null;
+          let model: string | null = entry.model ?? null;
+          let reasoningLevel: string | null = entry.reasoningLevel ?? null;
+          if (entry.model !== undefined && primaryModels !== null) {
+            const matched = primaryModels.find((m) => m.id === entry.model || m.model === entry.model);
+            if (!matched) {
+              skippedNotes.push(`${pName}/${entry.model} isn't offered on ${hostNames.get(hid) ?? hid}`);
+              continue;
+            }
+            model = matched.id;
+            reasoningLevel = entry.reasoningLevel ?? matched.defaultReasoningEffort ?? null;
+          } else if (entry.model === undefined) {
+            const resolvedExec = resolveExecutionFromModels(role, effRole, entry.provider, primaryModels).execution;
+            model = resolvedExec.model ?? null;
+            reasoningLevel = resolvedExec.reasoningLevel ?? null;
+          }
+          const quotaSource = entry.quotaSource ?? entry.provider;
+          simPending.push({ hostId: hid, rank, entry, quotaSource, model, reasoningLevel });
+          simBatchInputs.push({
+            hostId: hid,
+            providerId: quotaSource,
+            model: quotaSource === entry.provider ? model : null,
+            reasoningLevel,
+          });
+        }
+      }
+
+      const simBatch = normalizeQuotaBatch({ observations, candidates: simBatchInputs, catalogs, nowMs });
+      type SimEligible = SimCandidate & {
+        score: number;
+        remainingPercent: number | null;
+        state: "known" | "unknown";
+        observedAtMs: number | null;
+      };
+      const eligible: SimEligible[] = [];
+      for (let i = 0; i < simPending.length; i++) {
+        const c = simPending[i]!;
+        const r = simBatch.readings[i]!;
+        const pName = safeProviderLabel(c.entry.provider, stateByHost.get(c.hostId)?.get(c.entry.provider)?.displayName);
+        if (!quotaOK(quotaPolicy, r.windows, nowMs)) {
+          skippedNotes.push(r.remainingPercent !== null ? `${pName} skipped (${r.remainingPercent}% left)` : `${pName} skipped by quota rule`);
+          continue;
+        }
+        eligible.push({
+          ...c,
+          score: quotaPolicy === "most_quota" ? (r.remainingPercent ?? -1) : -1,
+          remainingPercent: r.remainingPercent,
+          state: r.state,
+          observedAtMs: r.observedAtMs,
+        });
+      }
+      const winner = eligible.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+      if (!winner) {
+        const uniqueSkipped = [...new Set(skippedNotes)];
+        return {
+          role,
+          label,
+          outcome: "cannot_start",
+          providerId: null,
+          providerName: null,
+          model: null,
+          reasoningLevel: null,
+          hostId: null,
+          hostName: null,
+          quotaSource: null,
+          reason: uniqueSkipped.length > 0 ? uniqueSkipped.join("; ") + "." : "No eligible provider found.",
+          remedy: "Add a fallback provider, sign in, or wait for quota to reset.",
+          ageMs: null,
+        };
+      }
+      const winName = safeProviderLabel(winner.entry.provider, stateByHost.get(winner.hostId)?.get(winner.entry.provider)?.displayName);
+      const winAge = winner.observedAtMs !== null ? Math.max(0, nowMs - winner.observedAtMs) : null;
+      const baseWhy = winner.rank === 0
+        ? (chain.length === 1 ? "Its only provider" : "First choice")
+        : skippedNotes.slice(0, 2).join("; ") || "Fallback selected";
+      const quotaNote = winner.state === "unknown"
+        ? (quotaPolicy === "most_quota" ? "unknown quota (comes last)" : "unknown quota (treated as having enough)")
+        : (winner.remainingPercent !== null ? `${winner.remainingPercent}% left` : "");
+      return {
+        role,
+        label,
+        outcome: "start",
+        providerId: winner.entry.provider,
+        providerName: winName,
+        model: winner.model,
+        reasoningLevel: winner.reasoningLevel,
+        hostId: winner.hostId,
+        hostName: hostNames.get(winner.hostId) ?? winner.hostId,
+        quotaSource: winner.quotaSource !== winner.entry.provider ? winner.quotaSource : null,
+        reason: quotaNote ? `${baseWhy}; ${quotaNote}.` : `${baseWhy}.`,
+        remedy: null,
+        ageMs: winAge,
+      };
+    });
+
+    return {
+      prefix: factory.prefix,
+      name: factory.name,
+      quotaPolicy,
+      hostId: selectedHostId,
+      hosts: displayHosts,
+      observedAtMs: nowMs,
+      providers: providerDtos,
+      roles: roleDtos,
+      error: null,
+    };
+  }
+
   // ----- RPC for the Factory page -----
 
   bb.rpc.register(rpcContract, {
@@ -10178,7 +10897,15 @@ ${findings}`;
       projects: (await bb.sdk.projects.list()).map((project) => ({ id: project.id, name: project.name })),
     }),
     project_inspect: async ({ bbProjectId }) => inspectProjectById(bbProjectId),
-    factory_create: async (input) => summarize(await createFactory(input)),
+    factory_create: async (input) => {
+      if (input.projectMode !== undefined && input.revision !== undefined) {
+        const snap = await settingsService.read({ kind: "defaults" });
+        if (snap.revision !== input.revision) {
+          throw new PluginCliError("Settings changed while creating; reload and try again.", { code: "settings_conflict" });
+        }
+      }
+      return summarize(await createFactory(input));
+    },
     factory_archive: async ({ prefix }) => summarize(await setArchived(prefix, true)),
     factory_restore: async ({ prefix }) => summarize(await setArchived(prefix, false)),
     factory_delete: async (input, ctx) => {
@@ -10272,23 +10999,89 @@ ${findings}`;
         return summarize(await findFactory(factory.prefix));
       }, () => null);
     },
-    factory_init_specs: async ({ prefix, mode }) => {
-      const factory = await findFactory(prefix);
-      const { created, existing } = await scaffoldProjectSpecs(factory, mode);
-      const doctor = await computeDoctorReport(factory);
-      return { created, existing, doctor };
+    factory_init_specs: async ({ prefix }, ctx) => {
+      return pageAction(ctx, "Only the Factory page can scaffold specs this way.", async () => {
+        const factory = await findFactory(prefix);
+        const eff = await effectiveSettings(factory);
+        const mode = eff.scalars.projectMode === "auto" ? undefined : eff.scalars.projectMode;
+        const { created, existing } = await scaffoldProjectSpecs(factory, mode);
+        const doctor = await computeDoctorReport(factory);
+        return { created, existing, doctor };
+      }, () => null);
     },
     factory_reconcile: async ({ prefix, notifyLead }) => {
       const factory = await findFactory(prefix);
       return reconcileFactory(factory, notifyLead === true);
     },
-    lead_start: async ({ prefix, goal, projectMode, initSpecs }, ctx) => ({
-      threadId: await startLead(await findFactory(prefix), goal, {
-        projectMode,
-        initSpecs,
-        caller: ctx.experimental_caller?.kind === "client" ? { kind: "page" } : { kind: "cli-person" },
-      }),
-    }),
+    lead_start: async ({ prefix, goal, projectMode, revision, initSpecs }, ctx) => {
+      const factory = await findFactory(prefix);
+      if (projectMode !== undefined && revision !== undefined) {
+        const snap = await settingsService.read({ kind: "project", prefix: factory.prefix });
+        if (snap.revision !== revision) {
+          throw new PluginCliError("Settings changed while starting the Lead; reload and try again.", { code: "settings_conflict" });
+        }
+      }
+      return {
+        threadId: await startLead(factory, goal, {
+          projectMode,
+          initSpecs,
+          caller: ctx.experimental_caller?.kind === "client" ? { kind: "page" } : { kind: "cli-person" },
+        }),
+      };
+    },
+    settings_read: async ({ scope }) => {
+      const normalizedScope: SettingsScope = scope.kind === "project"
+        ? { kind: "project", prefix: (await findFactory(scope.prefix)).prefix }
+        : { kind: "defaults" };
+      const snap = await settingsService.read(normalizedScope);
+      return buildSettingsSnapshotDto(snap);
+    },
+    settings_preset_preview: async ({ scope, preset }) => {
+      const normalizedScope: SettingsScopeInput = scope.kind === "project"
+        ? { kind: "project", prefix: (await findFactory(scope.prefix)).prefix }
+        : { kind: "defaults" };
+      return buildSettingsPresetPreviewDto(normalizedScope, preset);
+    },
+    settings_preview: async ({ scope, revision, change }) => {
+      const normalizedScope: SettingsScope = scope.kind === "project"
+        ? { kind: "project", prefix: (await findFactory(scope.prefix)).prefix }
+        : { kind: "defaults" };
+      const current = await settingsService.read(normalizedScope);
+      const snap = { ...current, revision };
+      const outcome = await settingsService.preview(snap, change as SettingsChange, { kind: "page" });
+      return toSettingsOutcomeDto(outcome);
+    },
+    settings_apply: async ({ scope, revision, change, confirm }, ctx) => {
+      return pageAction(ctx, "Only the Factory page can change factory settings this way.", async () => {
+        const normalizedScope: SettingsScope = scope.kind === "project"
+          ? { kind: "project", prefix: (await findFactory(scope.prefix)).prefix }
+          : { kind: "defaults" };
+        const current = await settingsService.read(normalizedScope);
+        const snap = { ...current, revision };
+        const outcome = await settingsService.apply(snap, change as SettingsChange, { kind: "page" }, confirm);
+        if (outcome.kind === "ok") {
+          const prefixes = normalizedScope.kind === "project" ? [normalizedScope.prefix] : outcome.impact.affectedProjects;
+          if (change.kind !== "preset" && (change.key === "visualProofEnabled" || change.key === "outcomesEnabled")) {
+            for (const p of prefixes) {
+              if (change.key === "visualProofEnabled") await withdrawCardForProof(p);
+              if (change.key === "outcomesEnabled") outcomeChecks.delete(p);
+            }
+          }
+        }
+        return toSettingsOutcomeDto(outcome);
+      }, (result) => {
+        if (result.kind !== "ok") return null;
+        if (change.kind === "set" && change.key === "agentPermissions") {
+          return {
+            title: "Agent permissions changed",
+            body: `Set to ${String(change.value)} on the Factory settings page.`,
+            threadId: null,
+          };
+        }
+        return null;
+      });
+    },
+    settings_now: async ({ prefix, hostId }) => buildSettingsNowDto(prefix, hostId),
     task_create: async ({ prefix, title }) => {
       const factory = await findFactory(prefix);
       const task = unwrap(
@@ -10426,7 +11219,7 @@ ${findings}`;
       const challenge = await pageAction(ctx, "Only the plugin settings page can change agents.", async () => {
         const change: SettingsChange = input.kind === "exec"
           ? { kind: "set", key: input.key, value: input.exec }
-          : { kind: "set", key: "shadow", value: { ...(await readAgents()).roles.shadow, shadowCustomModel: input.model } };
+          : { kind: "set", key: "shadow", value: { shadowCustomModel: input.model } };
         return (await runSettingChange({ kind: "defaults" }, change, { kind: "page" }, input.confirm)).challenge;
       }, (pending) => pending !== undefined ? null : {
         title: "Factory agents changed",

@@ -240,6 +240,10 @@ Settings → Plugins → Factory, or `bb plugin config desvio-factory`:
     uses, and never touches the shadow or the trial comparison.
   - **Reviewer seats** (Reviewer 1, Reviewer 2 and Security) are shown but
     unticked: tick them yourself to apply them.
+  **From the Factory page:** open **Settings** on any board (or `factory/settings` for
+  Defaults) to edit providers, fallbacks, quota rules, machines, reviews, planning,
+  upkeep, trial settings, and view shared key status in one place. bb's plugin
+  settings still edit these same defaults temporarily until PR 4 retires them.
   - **From the command line:** `bb factory agents preset balanced|lower-cost|max-depth`
     previews, and `--apply` applies the ticked seats, or only those named with
     `--seats review1,plan`. Applying is refused from an agent thread, and when
@@ -852,9 +856,13 @@ open PR whose branch matches that task's builder. Add `--track-only` to save and
 validate the link without starting a reviewer or writing to GitHub. The watcher
 resumes missing reviewers when automatic reviews are enabled.
 
-For local recovery without automatic GitHub actions, run
-`bb factory reviews pause APP`. Assignments and verdict recording stay available;
-`bb factory reviews resume APP` resumes automatic reviewers, scans and ready gates.
+For local recovery without automatic GitHub actions, the person (outside an
+agent thread) can run `bb factory reviews pause APP`; `bb factory reviews resume APP`
+resumes automatic reviewers, scans and ready gates. Both commands are person-only
+and refused from agent threads (including the Lead). Changing `projectMode` with
+`--mode` on `bb factory start` or `bb factory init-specs` is likewise person-only
+and refused from agent threads. Assignments and verdict recording stay available
+while paused.
 
 ## Develop
 
