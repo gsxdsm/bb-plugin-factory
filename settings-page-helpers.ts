@@ -1,7 +1,7 @@
 // Pure helpers for SF-13 Factory settings screen: route parsing, plain-language quota labels,
 // age/reset formatting, provider/chain display, and section summaries.
 import { AGENT_KEYS, AGENT_LABELS, type AgentKey } from "./roster";
-import { MERGE_POLICIES } from "./roles";
+import { MERGE_CHOICES, MERGE_POLICIES } from "./roles";
 import type { QuotaPolicy, SettingsSection } from "./settings";
 import type { SettingsCatalogProvider, SettingsMachineDto, SettingsPageRoleValue, SettingsRowDto, SettingsSnapshotDto } from "./settings-rpc";
 
@@ -172,9 +172,15 @@ export const SHADOW_MODE_LABELS: Record<"off" | "next" | "sensitive", string> = 
 };
 
 export type MergePolicy = (typeof MERGE_POLICIES)[number];
+export type MergeChoice = (typeof MERGE_CHOICES)[number];
 export const MERGE_POLICY_LABELS: Record<MergePolicy, string> = {
   person: "You",
   "when-green": "The Lead when all checks pass",
+};
+export const MERGE_CHOICE_LABELS: Record<MergeChoice, string> = {
+  person: "You",
+  "when-green": "The Lead when all checks pass",
+  "when-green-all": "The Lead merges every green PR",
 };
 
 export const PROJECT_MODE_LABELS: Record<string, string> = {
@@ -289,7 +295,7 @@ export function formatScalarValueForReset(key: string, value: unknown, machines:
     return SHADOW_MODE_LABELS[value as keyof typeof SHADOW_MODE_LABELS] ?? value;
   }
   if (key === "mergePolicy" && typeof value === "string") {
-    return MERGE_POLICY_LABELS[value as MergePolicy] ?? value;
+    return MERGE_CHOICE_LABELS[value as MergeChoice] ?? value;
   }
   if (key === "projectMode" && typeof value === "string") {
     return PROJECT_MODE_LABELS[value] ?? value;
@@ -337,7 +343,8 @@ export function sectionSummaryText(snapshot: SettingsSnapshotDto | null, section
     }
     case "reviews": {
       const auto = getRow(snapshot, "prReviews")?.effective === true;
-      const merge = getRow(snapshot, "mergePolicy")?.effective === "person" ? "you merge" : "Lead merges small green PRs";
+      const mc = snapshot.mergeChoice ?? (getRow(snapshot, "mergePolicy")?.effective as MergeChoice | undefined) ?? "person";
+      const merge = mc === "person" ? "you merge" : mc === "when-green-all" ? "Lead merges every green PR" : "Lead merges small green PRs";
       return `${auto ? "Automatic" : "Paused"}, ${merge}`;
     }
     case "planning": {

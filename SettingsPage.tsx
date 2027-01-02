@@ -4,7 +4,7 @@ import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
 import type { AgentKey, RosterPreset } from "./roster";
 import { ROSTER_PRESETS, ROSTER_PRESET_LABELS, ROSTER_PRESET_NOTES, showExec } from "./roster";
-import { MERGE_POLICIES } from "./roles";
+import { MERGE_CHOICES, MERGE_POLICIES } from "./roles";
 import type { QuotaPolicy, SettingsSection } from "./settings";
 import type {
   SettingsCatalogProvider,
@@ -22,7 +22,7 @@ import type {
 import {
   HELPER_ROLES,
   MAIN_AGENT_ROLES,
-  MERGE_POLICY_LABELS,
+  MERGE_CHOICE_LABELS,
   PERMISSION_EXPLANATIONS,
   PERMISSION_LABELS,
   PROJECT_MODE_LABELS,
@@ -51,7 +51,7 @@ import {
   terminalCommandForReset,
   terminalHelpForSet,
   unknownQuotaRuleText,
-  type MergePolicy,
+  type MergeChoice,
   type NormalizedDisplayEntry,
   type QuotaMode,
   type QuotaSpare,
@@ -2506,8 +2506,16 @@ function ReviewsSection(props: {
 }) {
   const { snapshot, scope, busy, onSet, onReset, projectName, projectNames } = props;
   const mergeRow = getRow(snapshot, "mergePolicy")!;
-  const mergeVal = (mergeRow.effective ?? "person") as MergePolicy;
+  const mergeVal = (scope.kind === "project" ? (snapshot.mergeChoice ?? mergeRow.effective ?? "person") : (mergeRow.effective ?? "person")) as MergeChoice;
+  const mergeOptions: readonly MergeChoice[] = scope.kind === "project" ? MERGE_CHOICES : MERGE_POLICIES;
   const delegateHelp = terminalHelpForSet("mergePolicy", "when-green", scope);
+  const delegateAllHelp = terminalHelpForSet("mergePolicy", "when-green-all", scope);
+  const stopHelp = terminalHelpForSet("mergePolicy", "person", scope);
+  const mergeExplanation = mergeVal === "when-green-all"
+    ? `${MERGE_CHOICE_LABELS["when-green-all"]}: the Lead also merges large, sensitive, rule and CI pull requests without asking, at any hour, including while you\u2019re away. Large or sensitive ones need a QA pass on that exact commit. The factory can\u2019t tell whether your GitHub checks run your tests. Each merge sends a notification and task comment with how to undo it.`
+    : mergeVal === "when-green"
+      ? `${MERGE_CHOICE_LABELS["when-green"]}: small non-sensitive green pull requests can be merged by the Lead. Large or sensitive ones stay yours.`
+      : `${MERGE_CHOICE_LABELS.person}: the factory tells you when a pull request is ready.`;
 
   return (
     <div className="space-y-6">
@@ -2528,35 +2536,66 @@ function ReviewsSection(props: {
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="text-sm font-medium">Who merges</div>
-                <div className="text-xs text-muted-foreground">
-                  {MERGE_POLICY_LABELS[mergeVal] ?? mergeVal}: {mergeVal === "person" ? "the factory tells you when a pull request is ready." : "small non-sensitive green pull requests can be merged by the Lead."}
-                </div>
+                <div className="text-xs text-muted-foreground">{mergeExplanation}</div>
               </div>
               <select
                 aria-label="Who merges"
                 value={mergeVal}
                 disabled={busy}
                 onChange={(e) => {
-                  const next = e.target.value as MergePolicy;
-                  if (mergeVal === "person" && next !== "person") return;
-                  void onSet("mergePolicy", next);
+                  const next = e.target.value as MergeChoice;
+                  if (next !== "person") return;
+                  void onSet("mergePolicy", "person");
                 }}
                 className="min-h-10 w-auto rounded-md border border-input bg-background px-2.5 text-sm"
               >
-                {MERGE_POLICIES.map((policy) => (
-                  <option key={policy} value={policy} disabled={mergeVal === "person" && policy !== "person"}>
-                    {MERGE_POLICY_LABELS[policy]}
+                {mergeOptions.map((choice) => (
+                  <option key={choice} value={choice} disabled={choice !== mergeVal && choice !== "person"}>
+                    {MERGE_CHOICE_LABELS[choice]}
                   </option>
                 ))}
               </select>
             </div>
             {mergeVal === "person" ? (
+              scope.kind === "project" ? (
+                <div className="space-y-1">
+                  <CollapsibleCommand
+                    label="Show the command to let the Lead merge small PRs"
+                    command={delegateHelp.command}
+                    reason={delegateHelp.reason}
+                  />
+                  <CollapsibleCommand
+                    label="Show the command to let the Lead merge every green PR"
+                    command={delegateAllHelp.command}
+                    reason="Letting the Lead merge large, sensitive, rule and CI pull requests without asking is set only from your own terminal."
+                  />
+                </div>
+              ) : (
+                <CollapsibleCommand
+                  label="Why can’t I let the Lead merge here?"
+                  command={delegateHelp.command}
+                  reason={`${delegateHelp.reason} Letting the Lead merge every green PR (including large ones) is only available per project from your own terminal.`}
+                />
+              )
+            ) : mergeVal === "when-green" ? (
+              scope.kind === "project" ? (
+                <CollapsibleCommand
+                  label="Show the command to also let the Lead merge large PRs"
+                  command={delegateAllHelp.command}
+                  reason="To also let the Lead merge large and sensitive pull requests while you’re away, run this in your own terminal:"
+                />
+              ) : (
+                <div className="text-xs text-muted-foreground">
+                  Letting the Lead merge every green PR (including large ones) is only available per project from your own terminal.
+                </div>
+              )
+            ) : (
               <CollapsibleCommand
-                label={delegateHelp.command ? "Show the command to let the Lead merge" : "Why can\u2019t I let the Lead merge here?"}
-                command={delegateHelp.command}
-                reason={delegateHelp.reason}
+                label="Show the command to stop automatic merging"
+                command={stopHelp.command}
+                reason="Pick You above or run this in your own terminal to stop the Lead from merging:"
               />
-            ) : null}
+            )}
             <div className="flex flex-wrap items-center gap-2">
               <SourceBadge scope={scope} source={mergeRow.source} projectName={projectName} />
               <ResetRowControl row={mergeRow} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />

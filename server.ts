@@ -31,6 +31,8 @@ import {
   machinePoolSettingSchema,
   promotePresetList,
   safeProviderChainWarnings,
+  type QuotaPolicy,
+  type ResolvedRole,
   type ResolvedSettings,
   type SettingsCaller,
   type SettingsScope,
@@ -3156,6 +3158,312 @@ export default async function plugin(bb: BbPluginApi) {
     return `most free: ${stats.free} of ${stats.limit} slots`;
   }
 
+  const CREDENTIAL_EXCLUDED_STATUSES = new Set(["not_installed", "unauthenticated", "expired"]);
+  const UNREADABLE_QUOTA_REASONS = new Set<QuotaReasonCode>([
+    "missing_provider", "usage_error", "usage_timeout", "usage_failed",
+    "not_installed", "unauthenticated", "expired",
+    "stale_observation", "future_observation", "invalid_observation",
+    "malformed_provider_entry", "missing_usage",
+  ]);
+  type RouteReadyHost = { hostId: string; readyProviders: Set<string> };
+  type PendingRouteCandidate = {
+    hostId: string;
+    entry: ChainEntry;
+    quotaSource: string;
+    rank: number;
+    execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel };
+    reasoningWarning?: string;
+  };
+  type EligibleRouteCandidate = PendingRouteCandidate & {
+    score: number;
+    remainingPercent: number | null;
+    state: "known" | "unknown";
+    reasons: readonly QuotaReasonCode[];
+    observedAtMs: number | null;
+  };
+
+  /**
+   * Side-effect-free candidate building, model validation, quota normalization, and quotaOK filtering
+   * shared by `route()` and the Settings page "Who would start now" preview.
+   * Returns warnings and skip notes as data so callers control logging without side effects.
+   */
+  function evaluateRouteCandidates(args: {
+    role: AgentKey;
+    effRole: ResolvedRole;
+    quotaPolicy: QuotaPolicy;
+    chain: readonly ChainEntry[];
+    ids: readonly string[];
+    readyByHost: ReadonlyMap<string, RouteReadyHost>;
+    observationByHost: ReadonlyMap<string, HostUsageObservation>;
+    observations: readonly HostUsageObservation[];
+    catalogs: ReadonlyMap<string, CatalogProjectionEntry>;
+    primaryModelsByKey: ReadonlyMap<string, ValidatedCatalogModel[] | null>;
+    nowMs: number;
+    skipEntries: ReadonlySet<string>;
+    skipQuotaSources: ReadonlySet<string>;
+    skipProviders: ReadonlySet<string>;
+    hostNames: ReadonlyMap<string, string>;
+    providerDisplayName?: (hostId: string, providerId: string) => string;
+  }): {
+    eligibleByHost: Map<string, EligibleRouteCandidate[]>;
+    warnings: string[];
+    skippedNotes: string[];
+  } {
+    const {
+      role, effRole, quotaPolicy, chain, ids, readyByHost, observationByHost, observations,
+      catalogs, primaryModelsByKey, nowMs, skipEntries, skipQuotaSources, skipProviders,
+      hostNames, providerDisplayName,
+    } = args;
+    const labelOf = (hostId: string, providerId: string) =>
+      providerDisplayName ? providerDisplayName(hostId, providerId) : providerId;
+    const pending: PendingRouteCandidate[] = [];
+    const batchCandidates: QuotaCandidateInput[] = [];
+    const warnings: string[] = [];
+    const skippedNotes: string[] = [];
+
+    for (const hostId of ids) {
+      const host = readyByHost.get(hostId);
+      if (!host) continue;
+      const obs = observationByHost.get(hostId);
+      const usageObj = obs?.status === "ok" && obs.startedAtMs !== null && nowMs >= obs.startedAtMs && nowMs - obs.startedAtMs < QUOTA_MAX_AGE_MS && isPlainRecord(obs.usage)
+        ? obs.usage
+        : null;
+      for (const [rank, entry] of chain.entries()) {
+        const entryId = chainEntryId(entry.provider, entry.model);
+        const quotaSource = entry.quotaSource ?? entry.provider;
+        const pName = labelOf(hostId, entry.provider);
+        if (
+          skipEntries.has(entryId) ||
+          skipQuotaSources.has(quotaSource) ||
+          skipProviders.has(entry.provider)
+        ) continue;
+        if (!host.readyProviders.has(entry.provider)) {
+          skippedNotes.push(`${pName} is not ready or signed in on ${hostNames.get(hostId) ?? hostId}`);
+          continue;
+        }
+        // Credential exclusions apply to the execution provider itself.
+        const ownInfo = usageObj?.[entry.provider];
+        if (isPlainRecord(ownInfo) && typeof ownInfo.status === "string" && CREDENTIAL_EXCLUDED_STATUSES.has(ownInfo.status)) {
+          skippedNotes.push(ownInfo.status === "unauthenticated" || ownInfo.status === "expired"
+            ? `${pName} is signed out`
+            : `${pName} is ${ownInfo.status}`);
+          continue;
+        }
+        const primaryModels = primaryModelsByKey.get(catalogKey(hostId, entry.provider)) ?? null;
+        let execution: PendingRouteCandidate["execution"];
+        let reasoningWarning: string | undefined;
+        if (entry.model !== undefined) {
+          if (primaryModels === null) {
+            warnings.push(`could not verify ${entry.provider}/${entry.model} for ${role} on ${hostId}: catalog unavailable; keeping entry`);
+            execution = {
+              providerId: entry.provider,
+              model: entry.model,
+              ...(entry.reasoningLevel === undefined ? {} : { reasoningLevel: entry.reasoningLevel }),
+            };
+          } else {
+            const modelEntry = primaryModels.find(m => m.id === entry.model || m.model === entry.model);
+            if (modelEntry === undefined) {
+              warnings.push(`skipping ${entry.provider}/${entry.model} for ${role} on ${hostId}: model is not offered on this machine`);
+              skippedNotes.push(`${pName}/${entry.model} isn't offered on ${hostNames.get(hostId) ?? hostId}`);
+              continue;
+            }
+            const level = entry.reasoningLevel ?? modelEntry.defaultReasoningEffort ?? null;
+            if (entry.reasoningLevel !== undefined && !modelEntry.supportedReasoningEfforts.some(e => e.reasoningEffort === entry.reasoningLevel)) {
+              const offered = modelEntry.supportedReasoningEfforts.map(e => e.reasoningEffort).join(", ") || "none";
+              reasoningWarning = `${entry.provider}/${modelEntry.id} doesn't advertise reasoning level ${entry.reasoningLevel}; the ${role} agent sends it anyway because the list set it. It advertises: ${offered}.`;
+            }
+            execution = { providerId: entry.provider, model: modelEntry.id, ...(level === null ? {} : { reasoningLevel: level }) };
+          }
+        } else {
+          ({ execution, reasoningWarning } = resolveExecutionFromModels(role, effRole, entry.provider, primaryModels));
+        }
+        pending.push({ hostId, entry, quotaSource, rank, execution, ...(reasoningWarning === undefined ? {} : { reasoningWarning }) });
+        batchCandidates.push({
+          hostId,
+          providerId: quotaSource,
+          model: quotaSource === entry.provider ? (execution.model ?? null) : null,
+          reasoningLevel: execution.reasoningLevel ?? null,
+        });
+      }
+    }
+
+    const batch = normalizeQuotaBatch({ observations: [...observations], candidates: batchCandidates, catalogs: catalogs as Map<string, CatalogProjectionEntry>, nowMs });
+    const eligibleByHost = new Map<string, EligibleRouteCandidate[]>();
+    for (let i = 0; i < pending.length; i++) {
+      const candidate = pending[i]!;
+      const reading = batch.readings[i]!;
+      if (candidate.quotaSource !== candidate.entry.provider) {
+        const badReason = reading.reasons.find(r => UNREADABLE_QUOTA_REASONS.has(r));
+        if (badReason !== undefined) {
+          warnings.push(`quota source "${candidate.quotaSource}" for ${candidate.entry.provider}${candidate.entry.model ? `/${candidate.entry.model}` : ""} (${role} on ${candidate.hostId}) is ${badReason}; treating as no reading`);
+        }
+      }
+      if (!quotaOK(quotaPolicy, reading.windows, nowMs)) {
+        const pName = labelOf(candidate.hostId, candidate.entry.provider);
+        skippedNotes.push(reading.remainingPercent !== null
+          ? `${pName} skipped (${reading.remainingPercent}% left)`
+          : `${pName} skipped by quota rule`);
+        continue;
+      }
+      const list = eligibleByHost.get(candidate.hostId) ?? [];
+      list.push({
+        ...candidate,
+        score: quotaPolicy === "most_quota" ? (reading.remainingPercent ?? -1) : -1,
+        remainingPercent: reading.remainingPercent,
+        state: reading.state,
+        reasons: reading.reasons,
+        observedAtMs: reading.observedAtMs,
+      });
+      eligibleByHost.set(candidate.hostId, list);
+    }
+
+    return { eligibleByHost, warnings, skippedNotes };
+  }
+
+  /**
+   * Synchronous, side-effect-free host selection for the `quotaPolicy === "off"` branch.
+   * Never mutates cursors or reserves hosts; callers do that synchronously right after.
+   */
+  function selectOffHostCandidate(args: {
+    ids: string[];
+    readyHostIds: readonly (string | null)[];
+    loadSnapshot: MachineLoadSnapshot | null;
+    cursorStart: number;
+    hostNames: ReadonlyMap<string, string>;
+  }): {
+    selectedHost: string | undefined;
+    loadStats: HostLoadStats | null;
+    loadMode: LoadReasonMode;
+    nextCursor: number | null;
+    pausedReasons: { hostId: string; name: string; reason: string }[];
+    allPaused: boolean;
+  } {
+    const { ids, readyHostIds, loadSnapshot, cursorStart, hostNames } = args;
+    const nameOf = (hostId: string) => hostNames.get(hostId) ?? hostId;
+    const pausedReasons: { hostId: string; name: string; reason: string }[] = [];
+    if (loadSnapshot !== null) {
+      const statsByHost = computeHostLoadStats(ids, loadSnapshot);
+      const activeIds = ids.filter(id => {
+        if (statsByHost.get(id)!.limit === 0) {
+          pausedReasons.push({ hostId: id, name: nameOf(id), reason: "paused: its thread limit is 0" });
+          return false;
+        }
+        return true;
+      });
+      if (activeIds.length === 0) {
+        return { selectedHost: undefined, loadStats: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: true };
+      }
+      const readySet = new Set(readyHostIds.filter((id): id is string => id !== null));
+      let poolHosts = activeIds.filter(id => readySet.has(id));
+      const allLimitsKnown = loadSnapshot.runningKnown && poolHosts.every(id => statsByHost.get(id)!.limit !== null);
+      if (allLimitsKnown && poolHosts.some(id => statsByHost.get(id)!.free! > 0)) {
+        poolHosts = poolHosts.filter(id => statsByHost.get(id)!.free! > 0);
+      }
+      const start = cursorStart % (ids.length || 1);
+      const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+      const rotatedSet = new Set(poolHosts);
+      const ordered = rotatedIds.filter(id => rotatedSet.has(id));
+      const hasUnknownLimit = ordered.some(id => statsByHost.get(id)!.limit === null);
+      const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
+      const selectedHost = ordered.sort((a, b) => compareHostLoad(statsByHost.get(a)!, statsByHost.get(b)!, loadUnknown))[0];
+      if (selectedHost !== undefined) {
+        const loadStats = statsByHost.get(selectedHost)!;
+        const loadMode: LoadReasonMode = !loadSnapshot.runningKnown
+          ? "unknown_running"
+          : hasUnknownLimit
+            ? "unknown_limit"
+            : loadStats.free! <= 0
+              ? "all_full"
+              : "most_free";
+        return { selectedHost, loadStats, loadMode, nextCursor: ids.indexOf(selectedHost) + 1, pausedReasons, allPaused: false };
+      }
+      return { selectedHost: undefined, loadStats: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: false };
+    }
+    const start = cursorStart % (ids.length || 1);
+    const ordered = readyHostIds.slice(start).concat(readyHostIds.slice(0, start)).filter((id): id is string => id !== null);
+    return { selectedHost: ordered[0], loadStats: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: false };
+  }
+
+  /**
+   * Synchronous, side-effect-free candidate selection for quota-enabled routing.
+   * Never mutates cursors or reserves hosts; callers do that synchronously right after.
+   */
+  function selectRouteCandidate(args: {
+    ids: string[];
+    eligibleByHost: ReadonlyMap<string, EligibleRouteCandidate[]>;
+    loadSnapshot: MachineLoadSnapshot | null;
+    quotaPolicy: QuotaPolicy;
+    cursorStart: number;
+    hostNames: ReadonlyMap<string, string>;
+  }): {
+    selected: EligibleRouteCandidate | undefined;
+    selectedLoad: HostLoadStats | null;
+    loadMode: LoadReasonMode;
+    nextCursor: number | null;
+    pausedReasons: { hostId: string; name: string; reason: string }[];
+    allPaused: boolean;
+  } {
+    const { ids, eligibleByHost, loadSnapshot, quotaPolicy, cursorStart, hostNames } = args;
+    const nameOf = (hostId: string) => hostNames.get(hostId) ?? hostId;
+    const pausedReasons: { hostId: string; name: string; reason: string }[] = [];
+    if (loadSnapshot !== null) {
+      const statsByHost = computeHostLoadStats(ids, loadSnapshot);
+      const activeIds = ids.filter(id => {
+        if (statsByHost.get(id)!.limit === 0) {
+          pausedReasons.push({ hostId: id, name: nameOf(id), reason: "paused: its thread limit is 0" });
+          return false;
+        }
+        return true;
+      });
+      if (activeIds.length === 0) {
+        return { selected: undefined, selectedLoad: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: true };
+      }
+      let candidateIds = activeIds.filter(id => (eligibleByHost.get(id) ?? []).length > 0);
+      const allLimitsKnown = loadSnapshot.runningKnown && candidateIds.every(id => statsByHost.get(id)!.limit !== null);
+      if (allLimitsKnown && candidateIds.some(id => statsByHost.get(id)!.free! > 0)) {
+        candidateIds = candidateIds.filter(id => statsByHost.get(id)!.free! > 0);
+      }
+      const start = cursorStart % (ids.length || 1);
+      const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+      const allowedSet = new Set(candidateIds);
+      const ordered = rotatedIds.filter(id => allowedSet.has(id)).flatMap(hostId => eligibleByHost.get(hostId) ?? []);
+      const winner = ordered.slice().sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+      if (winner) {
+        // Apply the known/unknown split and 10-point tolerance only for most_quota; other policies tie on rank alone.
+        const tied = quotaPolicy === "most_quota"
+          ? ordered.filter(c =>
+              c.rank === winner.rank &&
+              (winner.remainingPercent === null
+                ? c.remainingPercent === null
+                // shortcut: 10-point quota tolerance stops small differences between readings of one shared account from deciding the machine, remove once shared-account pooling covers every provider without accountEmail.
+                : c.remainingPercent !== null && c.score >= winner.score - 10),
+            )
+          : ordered.filter(c => c.rank === winner.rank);
+        const hasUnknownLimit = tied.some(c => statsByHost.get(c.hostId)!.limit === null);
+        const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
+        const selected = tied.sort((a, b) => compareHostLoad(statsByHost.get(a.hostId)!, statsByHost.get(b.hostId)!, loadUnknown))[0];
+        if (selected) {
+          const selectedLoad = statsByHost.get(selected.hostId)!;
+          const loadMode: LoadReasonMode = !loadSnapshot.runningKnown
+            ? "unknown_running"
+            : hasUnknownLimit
+              ? "unknown_limit"
+              : selectedLoad.free! <= 0
+                ? "all_full"
+                : "most_free";
+          return { selected, selectedLoad, loadMode, nextCursor: ids.indexOf(selected.hostId) + 1, pausedReasons, allPaused: false };
+        }
+      }
+      return { selected: undefined, selectedLoad: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: false };
+    }
+    // Stable sort preserves machine rotation on ties.
+    const start = cursorStart % (ids.length || 1);
+    const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+    const ordered = rotatedIds.flatMap(hostId => eligibleByHost.get(hostId) ?? []);
+    const selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+    return { selected, selectedLoad: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: false };
+  }
+
   async function route(
     factory: Factory,
     role: AgentKey,
@@ -3265,8 +3573,11 @@ export default async function plugin(bb: BbPluginApi) {
         ? "no machines configured"
         : machineReasons.map((m) => `${m.name}: ${m.reason}`).join("; ");
       const label = requiredPlatform === null ? "" : `${requiredPlatform} `;
+      const providerNote = unknownProviders.size > 0
+        ? ` (unknown provider(s): ${[...unknownProviders].join(", ")})`
+        : "";
       throw new PluginCliError(
-        `No eligible ${label}machine for ${roleName(role)} (${details})${unknownNote()}.`,
+        `No eligible ${label}machine for ${roleName(role)} (${details})${providerNote}.`,
         { code: "no_machine" },
       );
     };
@@ -3308,49 +3619,20 @@ export default async function plugin(bb: BbPluginApi) {
       if (loadSnapshot !== null) {
         for (const warning of loadSnapshot.warnings) bb.log.warn(warning);
       }
-      let selectedHost: string | undefined;
-      let loadStats: HostLoadStats | null = null;
-      let loadMode: LoadReasonMode = "most_free";
+      const offPick = selectOffHostCandidate({
+        ids,
+        readyHostIds: readyHosts,
+        loadSnapshot,
+        cursorStart: cursors.get(factory.bbProjectId) ?? 0,
+        hostNames,
+      });
+      for (const reason of offPick.pausedReasons) machineReasons.push(reason);
+      if (offPick.allPaused) throwNoMachine();
+      const { selectedHost, loadStats, loadMode } = offPick;
       let reservation: ReservationHandle | null = null;
-      if (loadSnapshot !== null) {
-        const statsByHost = computeHostLoadStats(ids, loadSnapshot);
-        const activeIds = ids.filter(id => {
-          if (statsByHost.get(id)!.limit === 0) {
-            machineReasons.push({ hostId: id, name: nameOf(id), reason: "paused: its thread limit is 0" });
-            return false;
-          }
-          return true;
-        });
-        if (activeIds.length === 0) throwNoMachine();
-        const readySet = new Set(readyHosts.filter((id): id is string => id !== null));
-        let poolHosts = activeIds.filter(id => readySet.has(id));
-        const allLimitsKnown = loadSnapshot.runningKnown && poolHosts.every(id => statsByHost.get(id)!.limit !== null);
-        if (allLimitsKnown && poolHosts.some(id => statsByHost.get(id)!.free! > 0)) {
-          poolHosts = poolHosts.filter(id => statsByHost.get(id)!.free! > 0);
-        }
-        const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-        const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
-        const rotatedSet = new Set(poolHosts);
-        const ordered = rotatedIds.filter(id => rotatedSet.has(id));
-        const hasUnknownLimit = ordered.some(id => statsByHost.get(id)!.limit === null);
-        const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
-        selectedHost = ordered.sort((a, b) => compareHostLoad(statsByHost.get(a)!, statsByHost.get(b)!, loadUnknown))[0];
-        if (selectedHost !== undefined) {
-          loadStats = statsByHost.get(selectedHost)!;
-          loadMode = !loadSnapshot.runningKnown
-            ? "unknown_running"
-            : hasUnknownLimit
-              ? "unknown_limit"
-              : loadStats.free! <= 0
-                ? "all_full"
-                : "most_free";
-          cursors.set(factory.bbProjectId, ids.indexOf(selectedHost) + 1);
-          reservation = reserveHost(selectedHost);
-        }
-      } else {
-        const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-        const ordered = readyHosts.slice(start).concat(readyHosts.slice(0, start)).filter((id): id is string => id !== null);
-        selectedHost = ordered[0];
+      if (selectedHost !== undefined && offPick.nextCursor !== null) {
+        cursors.set(factory.bbProjectId, offPick.nextCursor);
+        reservation = reserveHost(selectedHost);
       }
       if (selectedHost !== undefined) {
         const baseReason = `quotaPolicy=off; ${requiredPlatform !== null ? `matched ${requiredPlatform}` : "sharded"}`;
@@ -3373,8 +3655,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
 
     // Phase 1: check readiness on every eligible distinct host before starting usage freshness clocks.
-    type ReadyHost = { hostId: string; readyProviders: Set<string> };
-    const readinessResults = await Promise.all(ids.map(async (hostId): Promise<ReadyHost | null> => {
+    const readinessResults = await Promise.all(ids.map(async (hostId): Promise<RouteReadyHost | null> => {
       try {
         const { providers } = await bb.sdk.system.providerStates({ hostId });
         const knownProviders = new Set<string>(providers.map(p => p.providerId));
@@ -3397,7 +3678,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }));
 
-    const readyHosts = readinessResults.filter((h): h is ReadyHost => {
+    const readyHosts = readinessResults.filter((h): h is RouteReadyHost => {
       if (h === null) return false;
       const hasReady = chain.some((entry) => {
         const entryId = chainEntryId(entry.provider, entry.model);
@@ -3485,114 +3766,29 @@ export default async function plugin(bb: BbPluginApi) {
 
     const observationByHost = new Map<string, HostUsageObservation>();
     for (const obs of observations) observationByHost.set(obs.hostId, obs);
-    const readyByHost = new Map<string, ReadyHost>();
+    const readyByHost = new Map<string, RouteReadyHost>();
     for (const host of readyHosts) readyByHost.set(host.hostId, host);
 
-    // Phase 3: build candidates and resolve executions from the single roster snapshot and fetched catalogs.
-    type PendingCandidate = {
-      hostId: string;
-      entry: ChainEntry;
-      quotaSource: string;
-      rank: number;
-      execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel };
-      reasoningWarning?: string;
-    };
-    const pending: PendingCandidate[] = [];
-    const batchCandidates: QuotaCandidateInput[] = [];
-    const CREDENTIAL_EXCLUDED = new Set(["not_installed", "unauthenticated", "expired"]);
-    for (const hostId of ids) {
-      const host = readyByHost.get(hostId);
-      if (!host) continue;
-      const obs = observationByHost.get(hostId);
-      const usageObj = obs?.status === "ok" && obs.startedAtMs !== null && nowMs >= obs.startedAtMs && nowMs - obs.startedAtMs < QUOTA_MAX_AGE_MS && isPlainRecord(obs.usage)
-        ? obs.usage
-        : null;
-      for (const [rank, entry] of chain.entries()) {
-        const entryId = chainEntryId(entry.provider, entry.model);
-        const quotaSource = entry.quotaSource ?? entry.provider;
-        if (
-          skipEntries.has(entryId) ||
-          skipQuotaSources.has(quotaSource) ||
-          skipProviders.has(entry.provider) ||
-          !host.readyProviders.has(entry.provider)
-        ) continue;
-        // Credential exclusions apply to the execution provider itself.
-        const ownInfo = usageObj?.[entry.provider];
-        if (isPlainRecord(ownInfo) && typeof ownInfo.status === "string" && CREDENTIAL_EXCLUDED.has(ownInfo.status)) {
-          continue;
-        }
-        const primaryModels = primaryModelsByKey.get(catalogKey(hostId, entry.provider)) ?? null;
-        let execution: PendingCandidate["execution"];
-        let reasoningWarning: string | undefined;
-        if (entry.model !== undefined) {
-          if (primaryModels === null) {
-            bb.log.warn(`could not verify ${entry.provider}/${entry.model} for ${role} on ${hostId}: catalog unavailable; keeping entry`);
-            execution = {
-              providerId: entry.provider,
-              model: entry.model,
-              ...(entry.reasoningLevel === undefined ? {} : { reasoningLevel: entry.reasoningLevel }),
-            };
-          } else {
-            const modelEntry = primaryModels.find(m => m.id === entry.model || m.model === entry.model);
-            if (modelEntry === undefined) {
-              bb.log.warn(`skipping ${entry.provider}/${entry.model} for ${role} on ${hostId}: model is not offered on this machine`);
-              continue;
-            }
-            const level = entry.reasoningLevel ?? modelEntry.defaultReasoningEffort ?? null;
-            if (entry.reasoningLevel !== undefined && !modelEntry.supportedReasoningEfforts.some(e => e.reasoningEffort === entry.reasoningLevel)) {
-              const offered = modelEntry.supportedReasoningEfforts.map(e => e.reasoningEffort).join(", ") || "none";
-              reasoningWarning = `${entry.provider}/${modelEntry.id} doesn't advertise reasoning level ${entry.reasoningLevel}; the ${role} agent sends it anyway because the list set it. It advertises: ${offered}.`;
-            }
-            execution = { providerId: entry.provider, model: modelEntry.id, ...(level === null ? {} : { reasoningLevel: level }) };
-          }
-        } else {
-          ({ execution, reasoningWarning } = resolveExecutionFromModels(role, effRole, entry.provider, primaryModels));
-        }
-        pending.push({ hostId, entry, quotaSource, rank, execution, ...(reasoningWarning === undefined ? {} : { reasoningWarning }) });
-        batchCandidates.push({
-          hostId,
-          providerId: quotaSource,
-          model: quotaSource === entry.provider ? (execution.model ?? null) : null,
-          reasoningLevel: execution.reasoningLevel ?? null,
-        });
-      }
-    }
-
-    // Phase 4: batch normalize readings (shared-account pooling + model-scope projection) and select synchronously.
-    const batch = normalizeQuotaBatch({ observations, candidates: batchCandidates, catalogs, nowMs });
-    const UNREADABLE_REASONS = new Set<QuotaReasonCode>([
-      "missing_provider", "usage_error", "usage_timeout", "usage_failed",
-      "not_installed", "unauthenticated", "expired",
-      "stale_observation", "future_observation", "invalid_observation",
-      "malformed_provider_entry", "missing_usage",
-    ]);
-    type EligibleCandidate = PendingCandidate & {
-      score: number;
-      remainingPercent: number | null;
-      state: "known" | "unknown";
-      reasons: readonly QuotaReasonCode[];
-    };
-    const eligibleByHost = new Map<string, EligibleCandidate[]>();
-    for (let i = 0; i < pending.length; i++) {
-      const candidate = pending[i]!;
-      const reading = batch.readings[i]!;
-      if (candidate.quotaSource !== candidate.entry.provider) {
-        const badReason = reading.reasons.find(r => UNREADABLE_REASONS.has(r));
-        if (badReason !== undefined) {
-          bb.log.warn(`quota source "${candidate.quotaSource}" for ${candidate.entry.provider}${candidate.entry.model ? `/${candidate.entry.model}` : ""} (${role} on ${candidate.hostId}) is ${badReason}; treating as no reading`);
-        }
-      }
-      if (!quotaOK(quotaPolicy, reading.windows, nowMs)) continue;
-      const list = eligibleByHost.get(candidate.hostId) ?? [];
-      list.push({
-        ...candidate,
-        score: quotaPolicy === "most_quota" ? (reading.remainingPercent ?? -1) : -1,
-        remainingPercent: reading.remainingPercent,
-        state: reading.state,
-        reasons: reading.reasons,
-      });
-      eligibleByHost.set(candidate.hostId, list);
-    }
+    // Phases 3 & 4: shared side-effect-free candidate evaluation, model validation, and quota normalization.
+    const evaluated = evaluateRouteCandidates({
+      role,
+      effRole,
+      quotaPolicy,
+      chain,
+      ids,
+      readyByHost,
+      observationByHost,
+      observations,
+      catalogs,
+      primaryModelsByKey,
+      nowMs,
+      skipEntries,
+      skipQuotaSources,
+      skipProviders,
+      hostNames,
+    });
+    for (const warning of evaluated.warnings) bb.log.warn(warning);
+    const { eligibleByHost } = evaluated;
 
     const loadSnapshot = multiHost ? await machineLoad(ids) : null;
     if (loadSnapshot !== null) {
@@ -3600,63 +3796,21 @@ export default async function plugin(bb: BbPluginApi) {
     }
 
     // Synchronous load-filtering, provider/machine selection, and reservation (no await below).
-    let selected: EligibleCandidate | undefined;
-    let selectedLoad: HostLoadStats | null = null;
-    let loadMode: LoadReasonMode = "most_free";
+    const pick = selectRouteCandidate({
+      ids,
+      eligibleByHost,
+      loadSnapshot,
+      quotaPolicy,
+      cursorStart: cursors.get(factory.bbProjectId) ?? 0,
+      hostNames,
+    });
+    for (const reason of pick.pausedReasons) machineReasons.push(reason);
+    if (pick.allPaused) throwNoMachine();
+    const { selected, selectedLoad, loadMode } = pick;
     let reservation: ReservationHandle | null = null;
-    if (loadSnapshot !== null) {
-      const statsByHost = computeHostLoadStats(ids, loadSnapshot);
-      const activeIds = ids.filter(id => {
-        if (statsByHost.get(id)!.limit === 0) {
-          machineReasons.push({ hostId: id, name: nameOf(id), reason: "paused: its thread limit is 0" });
-          return false;
-        }
-        return true;
-      });
-      if (activeIds.length === 0) throwNoMachine();
-      let candidateIds = activeIds.filter(id => (eligibleByHost.get(id) ?? []).length > 0);
-      const allLimitsKnown = loadSnapshot.runningKnown && candidateIds.every(id => statsByHost.get(id)!.limit !== null);
-      if (allLimitsKnown && candidateIds.some(id => statsByHost.get(id)!.free! > 0)) {
-        candidateIds = candidateIds.filter(id => statsByHost.get(id)!.free! > 0);
-      }
-      const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-      const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
-      const allowedSet = new Set(candidateIds);
-      const ordered = rotatedIds.filter(id => allowedSet.has(id)).flatMap(hostId => eligibleByHost.get(hostId) ?? []);
-      const winner = ordered.slice().sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
-      if (winner) {
-        // Apply the known/unknown split and 10-point tolerance only for most_quota; other policies tie on rank alone.
-        const tied = quotaPolicy === "most_quota"
-          ? ordered.filter(c =>
-              c.rank === winner.rank &&
-              (winner.remainingPercent === null
-                ? c.remainingPercent === null
-                // shortcut: 10-point quota tolerance stops small differences between readings of one shared account from deciding the machine, remove once shared-account pooling covers every provider without accountEmail.
-                : c.remainingPercent !== null && c.score >= winner.score - 10),
-            )
-          : ordered.filter(c => c.rank === winner.rank);
-        const hasUnknownLimit = tied.some(c => statsByHost.get(c.hostId)!.limit === null);
-        const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
-        selected = tied.sort((a, b) => compareHostLoad(statsByHost.get(a.hostId)!, statsByHost.get(b.hostId)!, loadUnknown))[0];
-        if (selected) {
-          selectedLoad = statsByHost.get(selected.hostId)!;
-          loadMode = !loadSnapshot.runningKnown
-            ? "unknown_running"
-            : hasUnknownLimit
-              ? "unknown_limit"
-              : selectedLoad.free! <= 0
-                ? "all_full"
-                : "most_free";
-          cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
-          reservation = reserveHost(selected.hostId);
-        }
-      }
-    } else {
-      // Stable sort preserves machine rotation on ties.
-      const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-      const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
-      const ordered = rotatedIds.flatMap(hostId => eligibleByHost.get(hostId) ?? []);
-      selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+    if (selected && pick.nextCursor !== null) {
+      cursors.set(factory.bbProjectId, pick.nextCursor);
+      reservation = reserveHost(selected.hostId);
     }
     if (selected) {
       if (selected.reasoningWarning !== undefined) bb.log.warn(selected.reasoningWarning);
@@ -11282,6 +11436,9 @@ ${findings}`;
       projectName: factory?.name ?? null,
       projectHostId,
       hostId: inspectHostId,
+      mergeChoice: factory
+        ? mergeChoice({ mergePolicy: snap.resolved.scalars.mergePolicy, mergeLarge: factory.mergeLarge })
+        : snap.resolved.scalars.mergePolicy,
       catalog: { status: catalogStatus, error: catalogError, providers },
       machines,
       trialSummary: {
@@ -11382,6 +11539,7 @@ ${findings}`;
       ? pool.filter((id) => projectSources.some((s) => s.hostId === id) && hosts.some((h) => h.id === id && h.status === "connected" && h.lifecycle.phase === "active"))
       : (defaultHostId ? [defaultHostId] : []);
     const candidateHostIds = [...new Set(eligiblePoolIds)];
+    const projectHostIds = defaultHostId ? [defaultHostId] : [];
     const displayHosts = hosts
       .filter((h) => projectSources.some((s) => s.hostId === h.id) || pool.includes(h.id))
       .map((h) => ({ id: h.id, name: h.name || h.id, status: h.status }));
@@ -11389,7 +11547,7 @@ ${findings}`;
       ? requestedHostId
       : (candidateHostIds[0] ?? defaultHostId ?? displayHosts[0]?.id ?? null);
 
-    const probeHostIds = [...new Set([...candidateHostIds, ...(selectedHostId ? [selectedHostId] : [])])];
+    const probeHostIds = [...new Set([...candidateHostIds, ...projectHostIds, ...(selectedHostId ? [selectedHostId] : [])])];
 
     const stateByHost = new Map<string, Map<string, { displayName: string; status: string }>>();
     await Promise.all(probeHostIds.map(async (hid) => {
@@ -11563,17 +11721,46 @@ ${findings}`;
       };
     });
 
-    // Simulate each role strictly read-only (never advances cursors, never logs starts).
+    // Simulate each role using the same pure helpers as route() and auxiliaryExecution()
+    // (never advances cursors, reserves hosts, logs starts, spawns, writes, or notifies).
+    const readyByHost = new Map<string, RouteReadyHost>();
+    for (const [hid, stMap] of stateByHost.entries()) {
+      readyByHost.set(hid, {
+        hostId: hid,
+        readyProviders: new Set(
+          [...stMap.entries()].filter(([, st]) => st.status === "ready").map(([pid]) => pid),
+        ),
+      });
+    }
+    const cursorStart = cursors.get(factory.bbProjectId) ?? 0;
+    const emptySkip = new Set<string>();
+    const builderPrimary = eff.roles.build.effectiveChain[0]?.provider ?? null;
+
     const PREVIEW_ROLES: AgentKey[] = [
-      "lead", "plan", "explore", "build", "qa", "design", "review1", "review2", "security", "designreview", "scenarios",
+      "lead", "plan", "explore", "build", "qa", "design", "review1", "review2", "security", "shadow", "designreview", "scenarios", "comparison", "risk",
     ];
     const roleDtos: SettingsNowRoleDto[] = PREVIEW_ROLES.map((role) => {
       const effRole = eff.roles[role];
       const label = AGENT_LABELS[role];
-      const isDirectAux = (role === "designreview" || role === "scenarios") && !effRole.routesViaChain;
+      const isOwnWorktree = (role as string) in ROLES && ROLES[role as RoleId].environment === "own-worktree";
+      const roleUsesPool = isOwnWorktree && pool.length > 0;
+      const roleIds = roleUsesPool ? candidateHostIds : projectHostIds;
+      const isDirectAux = (role === "designreview" || role === "scenarios" || role === "comparison") && !effRole.routesViaChain;
       const chain = effRole.effectiveChain;
+      const taskNotes: string[] = [];
+      if (role === "review1" && quotaPolicy !== "off" && builderPrimary !== null && chain.some((entry) => entry.provider === builderPrimary)) {
+        taskNotes.push("On a task, Reviewer 1 skips the provider that built it");
+      }
+      if (isOwnWorktree && (roleUsesPool || factory.platform !== "any")) {
+        taskNotes.push(factory.platform !== "any" ? `requires a ${factory.platform} machine at start` : "machine checks run at start");
+      }
+      const appendNotes = (text: string) => {
+        if (taskNotes.length === 0) return text;
+        const clean = text.endsWith(".") ? text.slice(0, -1) : text;
+        return `${clean}. (${taskNotes.join("; ")}.)`;
+      };
 
-      if (candidateHostIds.length === 0) {
+      if (roleIds.length === 0) {
         return {
           role,
           label,
@@ -11585,7 +11772,7 @@ ${findings}`;
           hostId: null,
           hostName: null,
           quotaSource: null,
-          reason: pool.length > 0
+          reason: roleUsesPool
             ? "No connected machine in the pool has this project's checkout."
             : "No project checkout host found.",
           remedy: "Check Machines and permissions or connect a machine.",
@@ -11593,11 +11780,50 @@ ${findings}`;
         };
       }
 
-      if (quotaPolicy === "off" || isDirectAux) {
+      if (isDirectAux) {
         const entry = chain[0] ?? { provider: effRole.exec.providerId };
-        const hid = candidateHostIds[0]!;
+        const hid = roleIds[0]!;
         const st = stateByHost.get(hid)?.get(entry.provider);
         const pName = safeProviderLabel(entry.provider, st?.displayName);
+        const fallbackRole: AgentKey | null = role === "designreview" ? "plan" : role === "scenarios" ? "qa" : null;
+        if (st && st.status !== "ready" && fallbackRole !== null) {
+          const fbExec = eff.roles[fallbackRole].exec;
+          const fbSt = stateByHost.get(hid)?.get(fbExec.providerId);
+          const fbName = safeProviderLabel(fbExec.providerId, fbSt?.displayName);
+          const fbLabel = AGENT_LABELS[fallbackRole];
+          if (!fbSt || fbSt.status === "ready") {
+            return {
+              role,
+              label,
+              outcome: "direct",
+              providerId: fbExec.providerId,
+              providerName: fbName,
+              model: fbExec.model,
+              reasoningLevel: fbExec.reasoningLevel,
+              hostId: hid,
+              hostName: hostNames.get(hid) ?? hid,
+              quotaSource: null,
+              reason: `${pName} is ${st.status === "unauthenticated" || st.status === "expired" ? "signed out" : st.status}; falls back to ${fbLabel}'s seat.`,
+              remedy: null,
+              ageMs: null,
+            };
+          }
+          return {
+            role,
+            label,
+            outcome: "cannot_start",
+            providerId: fbExec.providerId,
+            providerName: fbName,
+            model: fbExec.model,
+            reasoningLevel: fbExec.reasoningLevel,
+            hostId: hid,
+            hostName: hostNames.get(hid) ?? hid,
+            quotaSource: null,
+            reason: `${pName} and ${fbLabel} fallback (${fbName}) are not ready on ${hostNames.get(hid) ?? hid}.`,
+            remedy: `Sign in to ${pName} or ${fbName}, or pick another provider.`,
+            ageMs: null,
+          };
+        }
         if (st && st.status !== "ready") {
           return {
             role,
@@ -11619,13 +11845,15 @@ ${findings}`;
             ageMs: null,
           };
         }
-        const reason = isDirectAux
-          ? `Uses its direct seat (${role === "designreview" ? "falls back to Planner if unavailable" : "falls back to QA if unavailable"}).`
-          : "First choice (fallback is off).";
+        const reason = role === "designreview"
+          ? "Uses its direct seat (falls back to Planner if unavailable)."
+          : role === "scenarios"
+            ? "Uses its direct seat (falls back to QA if unavailable)."
+            : "Uses its direct seat.";
         return {
           role,
           label,
-          outcome: isDirectAux ? "direct" : "start",
+          outcome: "direct",
           providerId: entry.provider,
           providerName: pName,
           model: effRole.exec.model,
@@ -11639,84 +11867,90 @@ ${findings}`;
         };
       }
 
-      type SimCandidate = {
-        hostId: string;
-        rank: number;
-        entry: ChainEntry;
-        quotaSource: string;
-        model: string | null;
-        reasoningLevel: string | null;
-      };
-      const simPending: SimCandidate[] = [];
-      const simBatchInputs: QuotaCandidateInput[] = [];
-      const skippedNotes: string[] = [];
-      for (const hid of candidateHostIds) {
-        const stMap = stateByHost.get(hid);
-        for (const [rank, entry] of chain.entries()) {
-          const st = stMap?.get(entry.provider);
-          const pName = safeProviderLabel(entry.provider, st?.displayName);
-          if (!st) {
-            skippedNotes.push(`${pName} is not available`);
-            continue;
-          }
-          if (st.status !== "ready") {
-            skippedNotes.push(st.status === "unauthenticated" || st.status === "expired" ? `${pName} is signed out` : `${pName} is ${st.status}`);
-            continue;
-          }
-          const primaryModels = primaryModelsByKey.get(catalogKey(hid, entry.provider)) ?? null;
-          let model: string | null = entry.model ?? null;
-          let reasoningLevel: string | null = entry.reasoningLevel ?? null;
-          if (entry.model !== undefined && primaryModels !== null) {
-            const matched = primaryModels.find((m) => m.id === entry.model || m.model === entry.model);
-            if (!matched) {
-              skippedNotes.push(`${pName}/${entry.model} isn't offered on ${hostNames.get(hid) ?? hid}`);
-              continue;
-            }
-            model = matched.id;
-            reasoningLevel = entry.reasoningLevel ?? matched.defaultReasoningEffort ?? null;
-          } else if (entry.model === undefined) {
-            const resolvedExec = resolveExecutionFromModels(role, effRole, entry.provider, primaryModels).execution;
-            model = resolvedExec.model ?? null;
-            reasoningLevel = resolvedExec.reasoningLevel ?? null;
-          }
-          const quotaSource = entry.quotaSource ?? entry.provider;
-          simPending.push({ hostId: hid, rank, entry, quotaSource, model, reasoningLevel });
-          simBatchInputs.push({
-            hostId: hid,
-            providerId: quotaSource,
-            model: quotaSource === entry.provider ? model : null,
-            reasoningLevel,
-          });
+      if (quotaPolicy === "off") {
+        const entry = chain[0] ?? { provider: effRole.exec.providerId };
+        const readyHostIds = roleIds.map((hid) =>
+          readyByHost.get(hid)?.readyProviders.has(entry.provider) ? hid : null,
+        );
+        const offPick = selectOffHostCandidate({
+          ids: roleIds,
+          readyHostIds,
+          loadSnapshot: null,
+          cursorStart,
+          hostNames,
+        });
+        const chosenHost = offPick.selectedHost ?? roleIds[0]!;
+        const st = stateByHost.get(chosenHost)?.get(entry.provider);
+        const pName = safeProviderLabel(entry.provider, st?.displayName);
+        if (offPick.selectedHost === undefined) {
+          return {
+            role,
+            label,
+            outcome: "cannot_start",
+            providerId: entry.provider,
+            providerName: pName,
+            model: effRole.exec.model,
+            reasoningLevel: effRole.exec.reasoningLevel,
+            hostId: chosenHost,
+            hostName: hostNames.get(chosenHost) ?? chosenHost,
+            quotaSource: null,
+            reason: !st
+              ? `${pName} is not available on ${roleIds.map((id) => hostNames.get(id) ?? id).join(", ")}.`
+              : st.status === "unauthenticated" || st.status === "expired"
+                ? `${pName} is signed out on ${roleIds.map((id) => hostNames.get(id) ?? id).join(", ")}.`
+                : `${pName} is ${st.status} on ${roleIds.map((id) => hostNames.get(id) ?? id).join(", ")}.`,
+            remedy: st?.status === "unauthenticated" || st?.status === "expired"
+              ? `Sign in to ${pName} or pick another provider.`
+              : `Install ${pName} or pick another provider.`,
+            ageMs: null,
+          };
         }
+        return {
+          role,
+          label,
+          outcome: "start",
+          providerId: entry.provider,
+          providerName: pName,
+          model: effRole.exec.model,
+          reasoningLevel: effRole.exec.reasoningLevel,
+          hostId: offPick.selectedHost,
+          hostName: hostNames.get(offPick.selectedHost) ?? offPick.selectedHost,
+          quotaSource: null,
+          reason: appendNotes("First choice (fallback is off)."),
+          remedy: null,
+          ageMs: null,
+        };
       }
 
-      const simBatch = normalizeQuotaBatch({ observations, candidates: simBatchInputs, catalogs, nowMs });
-      type SimEligible = SimCandidate & {
-        score: number;
-        remainingPercent: number | null;
-        state: "known" | "unknown";
-        observedAtMs: number | null;
-      };
-      const eligible: SimEligible[] = [];
-      for (let i = 0; i < simPending.length; i++) {
-        const c = simPending[i]!;
-        const r = simBatch.readings[i]!;
-        const pName = safeProviderLabel(c.entry.provider, stateByHost.get(c.hostId)?.get(c.entry.provider)?.displayName);
-        if (!quotaOK(quotaPolicy, r.windows, nowMs)) {
-          skippedNotes.push(r.remainingPercent !== null ? `${pName} skipped (${r.remainingPercent}% left)` : `${pName} skipped by quota rule`);
-          continue;
-        }
-        eligible.push({
-          ...c,
-          score: quotaPolicy === "most_quota" ? (r.remainingPercent ?? -1) : -1,
-          remainingPercent: r.remainingPercent,
-          state: r.state,
-          observedAtMs: r.observedAtMs,
-        });
-      }
-      const winner = eligible.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+      const evaluated = evaluateRouteCandidates({
+        role,
+        effRole,
+        quotaPolicy,
+        chain,
+        ids: roleIds,
+        readyByHost,
+        observationByHost: obsByHost,
+        observations,
+        catalogs,
+        primaryModelsByKey,
+        nowMs,
+        skipEntries: emptySkip,
+        skipQuotaSources: emptySkip,
+        skipProviders: emptySkip,
+        hostNames,
+        providerDisplayName: (hid, pid) => safeProviderLabel(pid, stateByHost.get(hid)?.get(pid)?.displayName),
+      });
+      const pick = selectRouteCandidate({
+        ids: roleIds,
+        eligibleByHost: evaluated.eligibleByHost,
+        loadSnapshot: null,
+        quotaPolicy,
+        cursorStart,
+        hostNames,
+      });
+      const winner = pick.selected;
       if (!winner) {
-        const uniqueSkipped = [...new Set(skippedNotes)];
+        const uniqueSkipped = [...new Set(evaluated.skippedNotes)];
         return {
           role,
           label,
@@ -11737,7 +11971,7 @@ ${findings}`;
       const winAge = winner.observedAtMs !== null ? Math.max(0, nowMs - winner.observedAtMs) : null;
       const baseWhy = winner.rank === 0
         ? (chain.length === 1 ? "Its only provider" : "First choice")
-        : skippedNotes.slice(0, 2).join("; ") || "Fallback selected";
+        : evaluated.skippedNotes.slice(0, 2).join("; ") || "Fallback selected";
       const quotaNote = winner.state === "unknown"
         ? (quotaPolicy === "most_quota" ? "unknown quota (comes last)" : "unknown quota (treated as having enough)")
         : (winner.remainingPercent !== null ? `${winner.remainingPercent}% left` : "");
@@ -11747,12 +11981,12 @@ ${findings}`;
         outcome: "start",
         providerId: winner.entry.provider,
         providerName: winName,
-        model: winner.model,
-        reasoningLevel: winner.reasoningLevel,
+        model: winner.execution.model ?? null,
+        reasoningLevel: winner.execution.reasoningLevel ?? null,
         hostId: winner.hostId,
         hostName: hostNames.get(winner.hostId) ?? winner.hostId,
         quotaSource: winner.quotaSource !== winner.entry.provider ? winner.quotaSource : null,
-        reason: quotaNote ? `${baseWhy}; ${quotaNote}.` : `${baseWhy}.`,
+        reason: appendNotes(quotaNote ? `${baseWhy}; ${quotaNote}.` : `${baseWhy}.`),
         remedy: null,
         ageMs: winAge,
       };
@@ -11955,6 +12189,16 @@ ${findings}`;
             for (const p of prefixes) {
               if (change.key === "visualProofEnabled") await withdrawCardForProof(p);
               if (change.key === "outcomesEnabled") outcomeChecks.delete(p);
+            }
+          }
+          if (change.kind !== "preset" && change.key === "mergePolicy" && (change.kind === "reset" ? outcome.snapshot.resolved.scalars.mergePolicy === "person" : change.value === "person")) {
+            for (const p of prefixes) {
+              await mutateFactory(p, (current) => {
+                current.mergeLarge = false;
+                for (const candidate of current.prs) {
+                  if (candidate.state === "open") candidate.leadMergeNotice = null;
+                }
+              });
             }
           }
         }

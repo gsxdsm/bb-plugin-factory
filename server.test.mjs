@@ -16885,3 +16885,224 @@ test('SF-35 after #7: settings overrides, effectiveSettings, no escalation, and 
   });
   assert.match(staleApproval.hint, /approval on an older head/);
 });
+
+test('SF-13 PR 2 R1-2/R2-7: settings_now matches route() and auxiliaryExecution() without side effects', async t => {
+  // 1) Offline pool blocks only own-worktree roles (build/explore/design); non-pool roles still start on project host.
+  const poolFx = await fixture(t, false, {}, {
+    settings: {
+      quotaPolicy: 'balanced',
+      machinePool: 'h_off',
+      providerChains: JSON.stringify({
+        build: ['codex', 'claude-code'],
+        review1: ['codex', 'claude-code'],
+        qa: ['codex', 'claude-code'],
+        security: ['codex', 'claude-code'],
+      }),
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h_proj', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: {
+        list: async () => [
+          { id: 'h_off', name: 'Offline', status: 'disconnected', lifecycle: { phase: 'active' } },
+          { id: 'h_proj', name: 'Online', status: 'connected', lifecycle: { phase: 'active' } },
+        ],
+      },
+      system: {
+        providerStates: async ({ hostId }) => ({
+          providers: hostId === 'h_proj'
+            ? [
+                { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+                { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+                { providerId: 'acp-cursor', displayName: 'Cursor', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              ]
+            : [],
+        }),
+        usageLimits: async () => ({
+          codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+        }),
+      },
+    },
+  });
+  const poolLogsBefore = poolFx.logs.length;
+  const poolNow = await poolFx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  assert.equal(poolFx.spawns.length, 0);
+  assert.equal(poolFx.logs.length, poolLogsBefore);
+  for (const r of ['build', 'explore', 'design']) {
+    assert.equal(poolNow.roles.find(x => x.role === r)?.outcome, 'cannot_start', `${r} uses the offline pool`);
+  }
+  for (const r of ['lead', 'plan', 'qa', 'review1', 'review2', 'security', 'shadow', 'designreview', 'scenarios', 'comparison', 'risk']) {
+    const entry = poolNow.roles.find(x => x.role === r);
+    assert.ok(entry, `PREVIEW_ROLES must include ${r}`);
+    assert.notEqual(entry.outcome, 'cannot_start', `${r} must not be blocked by offline pool`);
+  }
+  const rev1 = poolNow.roles.find(x => x.role === 'review1');
+  assert.match(rev1.reason, /skips the provider that built it/i);
+  // designreview/scenarios fall back to Planner/QA when their direct seat is signed out.
+  const poolFb = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'balanced', providerChains: '{}' },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'claude-code', displayName: 'Claude Code', status: 'unauthenticated', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+        usageLimits: async () => ({ codex: { status: 'ok', windows: [] } }),
+      },
+    },
+  });
+  await poolFb.bb.storage.kv.set('agents', {
+    roles: {
+      plan: { providerId: 'codex', model: null, reasoningLevel: null },
+      designreview: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    },
+    shadowCustomModel: null,
+  });
+  const fbNow = await poolFb.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  assert.equal(fbNow.roles.find(x => x.role === 'designreview').outcome, 'direct');
+  assert.equal(fbNow.roles.find(x => x.role === 'designreview').providerId, 'codex');
+  assert.equal(fbNow.roles.find(x => x.role === 'scenarios').outcome, 'direct');
+  assert.equal(fbNow.roles.find(x => x.role === 'scenarios').providerId, 'codex');
+
+  // 2) quotaPolicy=off checks all pool machines, not just the first.
+  const offPool = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'off', machinePool: 'h1,h2', providerChains: JSON.stringify({ build: ['codex'] }) },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }, { hostId: 'h2', path: '/r' }] }) },
+    routingSdk: {
+      hosts: {
+        list: async () => [
+          { id: 'h1', name: 'First', status: 'connected', lifecycle: { phase: 'active' } },
+          { id: 'h2', name: 'Second', status: 'connected', lifecycle: { phase: 'active' } },
+        ],
+      },
+      system: {
+        providerStates: async ({ hostId }) => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: hostId === 'h1' ? 'unauthenticated' : 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+      },
+    },
+  });
+  await offPool.bb.storage.kv.set('agents', {
+    roles: { build: { providerId: 'codex', model: null, reasoningLevel: null } },
+    shadowCustomModel: null,
+  });
+  const offNow = await offPool.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  const offBuild = offNow.roles.find(x => x.role === 'build');
+  assert.equal(offBuild.outcome, 'start');
+  assert.equal(offBuild.hostId, 'h2', 'quotaPolicy=off pool preview must check second machine when first is signed out');
+
+  // 3) CREDENTIAL_EXCLUDED from usageLimits excludes provider in preview just like route().
+  const credFx = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'balanced', providerChains: JSON.stringify({ qa: ['codex', 'claude-code'] }) },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+        usageLimits: async () => ({
+          codex: { status: 'unauthenticated', windows: [] },
+          'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+        }),
+      },
+    },
+  });
+  const credNow = await credFx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  assert.equal(credNow.roles.find(x => x.role === 'qa').providerId, 'claude-code', 'usageLimits unauthenticated must exclude codex in preview');
+});
+
+test('SF-13 PR 2 + SF-42 item 2: when-green-all in settings_read and tightening default mergePolicy clears mergeLarge', async t => {
+  // 1) settings_read returns mergeChoice: 'when-green-all'; switching to person clears mergeLarge and open leadMergeNotice.
+  const fx = await sf35Fixture(t, {
+    initial: {
+      mergePolicy: 'when-green',
+      mergeLarge: true,
+      prs: [{
+        number: 77, url: 'https://github.com/o/r/pull/77', branch: 'feat', headSha: 'a'.repeat(40),
+        state: 'open', taskKey: 'TEST-1', authorThreadId: null, deep: true, openedAt: new Date().toISOString(),
+        isDraft: false, scans: [], readyRequested: false, reviews: [], leadMergeNotice: 'x',
+      }],
+    },
+  });
+  const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  assert.equal(snap.mergeChoice, 'when-green-all');
+
+  const toPerson = await fx.harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: snap.revision,
+    change: { kind: 'set', key: 'mergePolicy', value: 'person' },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(toPerson.kind, 'ok');
+  assert.equal(toPerson.snapshot.mergeChoice, 'person');
+  const saved = await fx.readFactory();
+  assert.equal(saved.mergePolicy, 'person');
+  assert.equal(saved.mergeLarge, false);
+  assert.equal(saved.prs[0].leadMergeNotice, null);
+
+  // 2) SF-42 item 2: tightening default mergePolicy to person clears mergeLarge on inheriting factories
+  //    (including stale person+mergeLarge records), while leaving overriding factories intact.
+  const { createSettingsService, FACTORY_DEFAULTS_KV } = await import('./settings-service.ts');
+  const kv = new Map([[FACTORY_DEFAULTS_KV, { mergePolicy: 'when-green' }]]);
+  const factories = new Map([
+    ['INH', { prefix: 'INH', archivedAt: null, mergePolicy: 'when-green', mergeLarge: true, evidenceContract: true, tracksEnabled: true, designReviewEnabled: true, designFixChecksEnabled: false, holdoutsEnabled: true, riskSummaryEnabled: true, outcomesEnabled: true, visualProofEnabled: true, taskCleanupEnabled: true, projectMode: 'auto', settingsOverrides: { initialized: true } }],
+    ['STALE', { prefix: 'STALE', archivedAt: null, mergePolicy: 'person', mergeLarge: true, evidenceContract: true, tracksEnabled: true, designReviewEnabled: true, designFixChecksEnabled: false, holdoutsEnabled: true, riskSummaryEnabled: true, outcomesEnabled: true, visualProofEnabled: true, taskCleanupEnabled: true, projectMode: 'auto', settingsOverrides: { initialized: true } }],
+    ['OVR', { prefix: 'OVR', archivedAt: null, mergePolicy: 'when-green', mergeLarge: true, evidenceContract: true, tracksEnabled: true, designReviewEnabled: true, designFixChecksEnabled: false, holdoutsEnabled: true, riskSummaryEnabled: true, outcomesEnabled: true, visualProofEnabled: true, taskCleanupEnabled: true, projectMode: 'auto', settingsOverrides: { initialized: true, values: { mergePolicy: 'when-green' } } }],
+  ]);
+  const native = {
+    quotaPolicy: 'off', providerChains: '{}', machinePool: '', agentPermissions: 'auto',
+    prReviews: true, deepReviewLines: 500, rafterScans: false, mergeCards: true,
+    superviseAgents: true, nightlyChecks: true, leadCompactAtTokens: 0,
+    shadowMode: 'off', shadowBlocks: false, shadowPrs: 0,
+    migrationHold: '', migrationReview: '', allowFactoryStage: false,
+    rafterApiKey: '', rafterGithubToken: '',
+  };
+  const { AGENT_KEYS } = await import('./roster.ts');
+  const fullRoles = Object.fromEntries(AGENT_KEYS.map(k => [k, { providerId: 'codex', model: null, reasoningLevel: null }]));
+  const svc = createSettingsService({
+    pluginId: 'desvio-factory',
+    readNativeRaw: async () => native,
+    writeNative: async (p) => Object.assign(native, p),
+    readRoster: async () => ({ roles: fullRoles, presets: {} }),
+    writeRoster: async (r) => r,
+    readKv: async (k) => kv.get(k),
+    writeKv: async (k, v) => { kv.set(k, v); },
+    deleteKv: async (k) => { kv.delete(k); },
+    listFactories: async () => [...factories.values()].map(f => ({ ...f })),
+    findFactory: async (p) => ({ ...factories.get(p) }),
+    mutateFactory: async (p, fn) => {
+      const cur = { ...factories.get(p) };
+      fn(cur);
+      factories.set(p, cur);
+      return cur;
+    },
+    onFactoriesChanged: () => {},
+  });
+
+  await svc.initializeExistingFactories();
+  const dSnap1 = await svc.read({ kind: 'defaults' });
+  const tighten = await svc.apply(dSnap1, { kind: 'set', key: 'mergePolicy', value: 'person' }, { kind: 'page' });
+  assert.equal(tighten.kind, 'ok');
+  assert.equal(factories.get('INH').mergePolicy, 'person');
+  assert.equal(factories.get('INH').mergeLarge, false, 'inheriting factory must clear mergeLarge when default tightens to person');
+  assert.equal(factories.get('STALE').mergeLarge, false, 'stale person+mergeLarge factory must clear mergeLarge when default tightens to person');
+  assert.equal(factories.get('OVR').mergePolicy, 'when-green');
+  assert.equal(factories.get('OVR').mergeLarge, true, 'overriding factory must keep mergeLarge');
+
+  // Re-opening default to when-green must NOT turn INH or STALE into when-green-all.
+  const reopen = await svc.apply(tighten.snapshot, { kind: 'set', key: 'mergePolicy', value: 'when-green' }, { kind: 'cli-person' });
+  assert.equal(reopen.kind, 'ok');
+  assert.equal(mergeChoice(factories.get('INH')), 'when-green');
+  assert.equal(mergeChoice(factories.get('STALE')), 'when-green');
+  assert.equal(mergeChoice(factories.get('OVR')), 'when-green-all');
+});

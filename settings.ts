@@ -369,6 +369,7 @@ export type FactorySettingsInput = {
   prefix: string;
   archivedAt: string | null;
   mergePolicy: FactoryDefaults["mergePolicy"];
+  mergeLarge?: boolean;
   evidenceContract: boolean;
   tracksEnabled: boolean;
   designReviewEnabled: boolean;
@@ -1438,6 +1439,7 @@ export function computeSettingsRevision(input: {
     prefix: f.prefix,
     archived: f.archivedAt !== null,
     legacyPaused: legacyPausedByPrefix[f.prefix] === true,
+    mergeLarge: f.mergeLarge === true,
     initialized: f.settingsOverrides?.initialized === true,
     overrides: f.settingsOverrides ?? null,
     scalars: f.settingsOverrides?.initialized === true ? null : {

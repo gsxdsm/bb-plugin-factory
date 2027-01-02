@@ -753,4 +753,61 @@ describe("SettingsPage UI", () => {
     await user.type(input, "5000000{Enter}");
     expect(await screen.findByRole("alert")).toHaveTextContent(/between 0 and 2,000,000/);
   });
+
+  it("SF-35 / PR 12: renders when-green-all with terminal commands and allows switching back to person", async () => {
+    const user = userEvent.setup();
+    const allSnap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" }, mergeChoice: "when-green-all" });
+    const mergeRow = allSnap.rows.find((r) => r.key === "mergePolicy")!;
+    mergeRow.effective = "when-green";
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return allSnap;
+      return {
+        kind: "ok",
+        snapshot: { ...allSnap, mergeChoice: "person", rows: allSnap.rows.map((r) => r.key === "mergePolicy" ? { ...r, effective: "person" } : r) },
+        impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null },
+      };
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="reviews"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const select = await screen.findByLabelText("Who merges");
+    expect(select).toHaveValue("when-green-all");
+    expect(screen.getByText("Automatic, Lead merges every green PR")).toBeInTheDocument();
+    expect(screen.getByText(/large, sensitive, rule and CI pull requests without asking/i)).toBeInTheDocument();
+    await user.click(screen.getByText("Show the command to stop automatic merging"));
+    expect(screen.getByText("bb factory merge-policy SHOP person")).toBeInTheDocument();
+    await user.selectOptions(select, "person");
+    await waitFor(() => {
+      expect(rpcCallMock).toHaveBeenCalledWith("settings_apply", expect.objectContaining({
+        change: { kind: "set", key: "mergePolicy", value: "person" },
+      }));
+    });
+  });
+
+  it("SF-35 / PR 12: shows working when-green and when-green-all commands when policy is person", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" }, mergeChoice: "person" });
+    rpcCallMock.mockResolvedValue(snap);
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="reviews"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    await user.click(await screen.findByText("Show the command to let the Lead merge small PRs"));
+    expect(screen.getByText("bb factory merge-policy SHOP when-green")).toBeInTheDocument();
+    await user.click(screen.getByText("Show the command to let the Lead merge every green PR"));
+    expect(screen.getByText("bb factory merge-policy SHOP when-green-all")).toBeInTheDocument();
+  });
 });

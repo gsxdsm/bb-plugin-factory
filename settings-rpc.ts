@@ -1,6 +1,7 @@
 // Shared RPC schemas and pure formatting helpers for the SF-13 Factory settings page.
 import { z } from "zod";
 import { AGENT_KEYS, AGENT_LABELS, ROSTER_PRESETS, type AgentKey, type Exec } from "./roster";
+import { MERGE_CHOICES } from "./roles";
 import { SETTINGS_SECTIONS, type OverlapResult, type QuotaPolicy, type ResolvedSettings, type SettingsSection, type ValueSource } from "./settings";
 
 export const settingsScopeSchema = z.discriminatedUnion("kind", [
@@ -119,6 +120,7 @@ export const settingsSnapshotSchema = z.object({
   projectName: z.string().nullable(),
   projectHostId: z.string().nullable(),
   hostId: z.string().nullable(),
+  mergeChoice: z.enum(MERGE_CHOICES).optional(),
   catalog: z.object({
     status: z.enum(["ok", "unavailable"]),
     error: z.string().nullable(),

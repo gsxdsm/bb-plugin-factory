@@ -1053,7 +1053,8 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         for (const f of latestFactories) {
           const resolved = resolveFromCache(f);
           cachedEffective.set(f.prefix, resolved);
-          if (plan.factoryDefaultsPatch !== undefined && FACTORY_OWNED_DEFAULT_KEYS.some((k) => f[k] !== resolved.scalars[k])) {
+          const needsMergeLargeClear = resolved.scalars.mergePolicy === "person" && f.mergeLarge === true;
+          if (plan.factoryDefaultsPatch !== undefined && (FACTORY_OWNED_DEFAULT_KEYS.some((k) => f[k] !== resolved.scalars[k]) || needsMergeLargeClear)) {
             await deps.mutateFactory(f.prefix, (current) => { syncFactoryRecordFields(current, resolved.scalars); });
           }
         }
