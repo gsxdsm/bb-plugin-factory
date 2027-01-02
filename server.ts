@@ -30,6 +30,7 @@ import {
   suggestPlatform,
   touchesXcode,
   type Platform,
+  type PlatformBy,
 } from "./platform";
 import { createFactoryStorage } from "./factory-storage";
 import {
@@ -3172,6 +3173,23 @@ export default async function plugin(bb: BbPluginApi) {
       cleared: false,
     };
   }
+  type PlatformSnapshot = {
+    project: Platform | null;
+    task: { platform: Platform; by: PlatformBy; at: string } | null;
+  };
+  function capturePlatformSnapshot(factory: Factory, taskKey: string): PlatformSnapshot {
+    return {
+      project: factory.platform ?? null,
+      task: factory.taskPlatforms[taskKey] ?? null,
+    };
+  }
+  function platformSnapshotMatches(current: Factory, taskKey: string, snapshot: PlatformSnapshot): boolean {
+    if ((current.platform ?? null) !== snapshot.project) return false;
+    const now = current.taskPlatforms[taskKey] ?? null;
+    if (now === null && snapshot.task === null) return true;
+    if (now === null || snapshot.task === null) return false;
+    return now.platform === snapshot.task.platform && now.by === snapshot.task.by && now.at === snapshot.task.at;
+  }
   async function computePrPlatformUpdate(
     factory: Factory,
     taskKey: string,
@@ -3179,13 +3197,15 @@ export default async function plugin(bb: BbPluginApi) {
     truncated: boolean,
     existingWrongMachine: Pr["wrongMachine"],
   ): Promise<{
+    snapshot: PlatformSnapshot;
     nextTaskPlatform?: { platform: Platform; by: "factory"; at: string };
     wrongMachine: Pr["wrongMachine"];
     clearQa: boolean;
     cleared: boolean;
   }> {
-    const stored = factory.taskPlatforms[taskKey] ?? null;
-    const projectPlatform = factory.platform ?? null;
+    const snapshot = capturePlatformSnapshot(factory, taskKey);
+    const stored = snapshot.task;
+    const projectPlatform = snapshot.project;
     let nextTaskPlatform: { platform: Platform; by: "factory"; at: string } | undefined;
     if (stored?.platform !== "mac" && stored?.by !== "person" && projectPlatform !== "linux") {
       const xcodeDirs = await readXcodeDirs(factory);
@@ -3197,26 +3217,36 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const effective = (nextTaskPlatform ?? stored)?.platform ?? projectPlatform ?? "any";
     if (effective !== "mac") {
-      return { nextTaskPlatform, wrongMachine: null, clearQa: false, cleared: existingWrongMachine !== null };
+      return { snapshot, nextTaskPlatform, wrongMachine: null, clearQa: false, cleared: existingWrongMachine !== null };
     }
     const answer = await checkPrBuilderMachine(factory, taskKey);
     const { next, clearQa, cleared } = nextWrongMachineState(existingWrongMachine, answer);
-    return { nextTaskPlatform, wrongMachine: next, clearQa, cleared };
+    return { snapshot, nextTaskPlatform, wrongMachine: next, clearQa, cleared };
   }
   async function refreshOpenPrWrongMachine(prefix: string, taskKey: string | null): Promise<void> {
     const factory = await findFactory(prefix);
     const open = factory.prs.filter((pr) => pr.state === "open" && (taskKey === null ? factory.taskPlatforms[pr.taskKey] === undefined : pr.taskKey === taskKey));
     let woke = false;
     for (const pr of open) {
-      const effective = factory.taskPlatforms[pr.taskKey]?.platform ?? factory.platform ?? "any";
+      const snapshot = capturePlatformSnapshot(factory, pr.taskKey);
+      const effective = snapshot.task?.platform ?? snapshot.project ?? "any";
       const evaluated = effective === "mac"
         ? nextWrongMachineState(pr.wrongMachine, await checkPrBuilderMachine(factory, pr.taskKey))
         : { next: null, clearQa: false, cleared: pr.wrongMachine !== null };
-      if (evaluated.cleared) woke = true;
       await mutateFactory(prefix, (current) => {
         const target = current.prs.find((candidate) => candidate.number === pr.number);
         if (target === undefined) return;
+        if (!platformSnapshotMatches(current, pr.taskKey, snapshot)) {
+          const currentEffective = current.taskPlatforms[pr.taskKey]?.platform ?? current.platform ?? "any";
+          if (currentEffective !== "mac" && target.wrongMachine !== null) {
+            target.wrongMachine = null;
+            woke = true;
+          }
+          return;
+        }
+        const wasSet = target.wrongMachine !== null;
         target.wrongMachine = evaluated.next;
+        if (wasSet && evaluated.next === null) woke = true;
         if (evaluated.clearQa) {
           target.qa = null;
           delete current.qaResults[pr.taskKey];
@@ -5259,8 +5289,15 @@ export default async function plugin(bb: BbPluginApi) {
     const checkedWorktree = affinity === null || requiredPlatform === null
       ? null
       : await assertWorktreeMachine(factory, args.role, task.key, affinity.environmentId, requiredPlatform);
-    const pinnedHost = affinity && (await settings.get()).quotaPolicy !== "off"
-      ? (checkedWorktree?.hostId ?? (await bb.sdk.environments.get({ environmentId: affinity.environmentId })).hostId) : undefined;
+    const quotaOff = (await settings.get()).quotaPolicy === "off";
+    const affinityHostId = affinity === null
+      ? undefined
+      : (checkedWorktree?.hostId ?? (
+          quotaOff
+            ? await Promise.resolve().then(() => bb.sdk.environments?.get?.({ environmentId: affinity.environmentId })).then((env) => env?.hostId ?? null, () => null)
+            : (await bb.sdk.environments.get({ environmentId: affinity.environmentId })).hostId
+        ));
+    const pinnedHost = affinity !== null && !quotaOff ? affinityHostId : undefined;
     if (pinnedHost === null) throw new Error("Cannot verify worktree machine.");
     const builderProviders = args.role === "review1" ? builderProvidersFor(factory, task.key) : [];
     const routed = await route(
@@ -5322,7 +5359,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (role.environment === "project") {
       thread = await bb.sdk.threads.spawn({ ...base, environment: { type: "project-default" } });
     } else if (builder !== null || continuing !== null) {
-      chosenHostId = checkedWorktree?.hostId ?? pinnedHost ?? null;
+      chosenHostId = affinityHostId ?? null;
       thread = await bb.sdk.threads.spawn({
         ...base,
         environment: { type: "reuse", environmentId: (builder ?? continuing)!.environmentId },
@@ -5918,8 +5955,12 @@ ${sections.join("\n\n---\n\n")}`;
    * recover PRs that the watcher could not persist while legacy KV was full. */
   async function trackPr(factory: Factory, hostId: string, repo: string, gp: GhPr, taskKey: string): Promise<{ deep: boolean; sensitive: string[]; wrongMachine: Pr["wrongMachine"] }> {
     const { deep, sensitive, shadow, files, truncated } = await classifyPr(hostId, repo, gp);
-    const platformUpdate = await computePrPlatformUpdate(factory, taskKey, files, truncated, null);
+    const freshFactory = await findFactory(factory.prefix);
+    const platformUpdate = await computePrPlatformUpdate(freshFactory, taskKey, files, truncated, null);
     await mutateFactory(factory.prefix, (current) => {
+      if (!platformSnapshotMatches(current, taskKey, platformUpdate.snapshot)) {
+        throw new Error(`Platform changed while tracking PR #${gp.number}; retrying on next pass.`);
+      }
       if (platformUpdate.nextTaskPlatform !== undefined) {
         current.taskPlatforms[taskKey] = platformUpdate.nextTaskPlatform;
       }
@@ -6043,10 +6084,15 @@ ${sections.join("\n\n---\n\n")}`;
 
   async function onPrPushed(factory: Factory, hostId: string, repo: string, gp: GhPr, pr: Pr): Promise<void> {
     const { deep, sensitive, shadow, files, truncated } = await classifyPr(hostId, repo, gp);
-    const platformUpdate = await computePrPlatformUpdate(factory, pr.taskKey, files, truncated, pr.wrongMachine);
+    const freshFactory = await findFactory(factory.prefix);
+    const freshPr = freshFactory.prs.find((candidate) => candidate.number === pr.number) ?? pr;
+    const platformUpdate = await computePrPlatformUpdate(freshFactory, pr.taskKey, files, truncated, freshPr.wrongMachine);
     const lines = gp.additions + gp.deletions;
     // A push can only raise a PR's review depth: a later smaller diff doesn't undo what it touched.
     await mutateFactory(factory.prefix, (current) => {
+      if (!platformSnapshotMatches(current, pr.taskKey, platformUpdate.snapshot)) {
+        throw new Error(`Platform changed while processing push on PR #${pr.number}; retrying on next pass.`);
+      }
       if (platformUpdate.nextTaskPlatform !== undefined) {
         current.taskPlatforms[pr.taskKey] = platformUpdate.nextTaskPlatform;
       }
@@ -7604,12 +7650,23 @@ ${sections.join("\n\n---\n\n")}`;
    * have been closed because of what came after, and a pass mustn't stay valid through a later QA run.
    */
   async function onPrReopened(factory: Factory, pr: Pr): Promise<void> {
+    const freshFactory = await findFactory(factory.prefix);
+    const freshPr = freshFactory.prs.find((candidate) => candidate.number === pr.number) ?? pr;
+    const snapshot = capturePlatformSnapshot(freshFactory, pr.taskKey);
+    const effective = snapshot.task?.platform ?? snapshot.project ?? "any";
+    const evaluated = effective === "mac"
+      ? nextWrongMachineState(freshPr.wrongMachine, await checkPrBuilderMachine(freshFactory, pr.taskKey))
+      : { next: null, clearQa: false, cleared: false };
     await mutateFactory(factory.prefix, (current) => {
+      if (!platformSnapshotMatches(current, pr.taskKey, snapshot)) {
+        throw new Error(`Platform changed while reopening PR #${pr.number}; retrying on next pass.`);
+      }
       const target = current.prs.find((candidate) => candidate.number === pr.number);
       if (target === undefined) return;
       target.state = "open";
       target.closedAt = null;
       target.qa = null;
+      target.wrongMachine = evaluated.next;
       // Still "marked ready by the factory", so the draft path runs and says why on the PR. A PR that's
       // a draft again has to be able to reach the ready gate.
       target.readyRequested = target.readyRequested && !target.isDraft;
@@ -7714,12 +7771,20 @@ ${sections.join("\n\n---\n\n")}`;
       await forPr(pr.number, async () => {
         let currentPr = pr;
         if (currentPr.wrongMachine !== null) {
+          let staleCheck = false;
           if (!currentPr.wrongMachine.confirmed) {
+            const snapshot = capturePlatformSnapshot(factory, currentPr.taskKey);
             const answer = await checkPrBuilderMachine(factory, currentPr.taskKey);
             const evaluated = nextWrongMachineState(currentPr.wrongMachine, answer);
             await mutateFactory(prefix, (current) => {
               const target = current.prs.find((candidate) => candidate.number === pr.number);
               if (target === undefined) return;
+              if (!platformSnapshotMatches(current, pr.taskKey, snapshot)) {
+                const currentEffective = current.taskPlatforms[pr.taskKey]?.platform ?? current.platform ?? "any";
+                if (currentEffective !== "mac") target.wrongMachine = null;
+                else staleCheck = true;
+                return;
+              }
               target.wrongMachine = evaluated.next;
               if (evaluated.clearQa) {
                 target.qa = null;
@@ -7730,7 +7795,7 @@ ${sections.join("\n\n---\n\n")}`;
             currentPr = factory.prs.find((candidate) => candidate.number === pr.number) ?? currentPr;
           }
           if (currentPr.wrongMachine !== null) {
-            if (currentPr.wrongMachine.notifiedAt === null) {
+            if (!staleCheck && currentPr.wrongMachine.notifiedAt === null) {
               const message = currentPr.wrongMachine.confirmed
                 ? `[factory] PR #${currentPr.number} (${currentPr.taskKey}) requires a Mac, and its worktree isn't on one (or is gone). Reviews, scans and merge are held, and QA was cleared. To fix: close PR #${currentPr.number} on GitHub, then assign a Builder again so it starts on a Mac and can merge the old branch.`
                 : `[factory] PR #${currentPr.number} (${currentPr.taskKey}) requires a Mac, and the factory can't check its Builder's machine yet. Reviews, scans and merge are held; the factory will keep checking on each pass.`;
@@ -10495,20 +10560,20 @@ ${findings}`;
               });
             }
             const to: Platform | null = requested === "clear" ? null : (requested as Platform);
-            const stored = factory.taskPlatforms[task.key] ?? null;
-            const projectPlatform = factory.platform ?? null;
-            if (!mayChangePlatform({ who, task: stored, project: projectPlatform, to })) {
-              const why = stored?.by === "person"
-                ? "the person set this task's platform"
-                : projectPlatform === "mac" || projectPlatform === "linux"
-                  ? `the project is set to ${projectPlatform}`
-                  : "this task is already set to mac";
-              throw new PluginCliError(`Cannot change ${task.key}'s platform because ${why}.`, {
-                code: "platform_not_allowed",
-                hint: `Only the person can make this change, from outside an agent thread: \`bb factory platform ${task.key} ${requested}\`.`,
-              });
-            }
             await mutateFactory(factory.prefix, (current) => {
+              const stored = current.taskPlatforms[task.key] ?? null;
+              const projectPlatform = current.platform ?? null;
+              if (!mayChangePlatform({ who, task: stored, project: projectPlatform, to })) {
+                const why = stored?.by === "person"
+                  ? "the person set this task's platform"
+                  : projectPlatform === "mac" || projectPlatform === "linux"
+                    ? `the project is set to ${projectPlatform}`
+                    : "this task is already set to mac";
+                throw new PluginCliError(`Cannot change ${task.key}'s platform because ${why}.`, {
+                  code: "platform_not_allowed",
+                  hint: `Only the person can make this change, from outside an agent thread: \`bb factory platform ${task.key} ${requested}\`.`,
+                });
+              }
               if (to === null) delete current.taskPlatforms[task.key];
               else current.taskPlatforms[task.key] = { platform: to, by: who, at: new Date().toISOString() };
             });
