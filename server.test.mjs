@@ -23027,6 +23027,41 @@ test('SF-41: retried Lead message says QA was restarted and paused-reviews hint 
   assert.doesNotMatch(noQaLead.input[0].text, /Previous QA was cleared/i);
 });
 
+// ----- SF-44: Recheck outside answers right before steps that can't be undone -----
+
+/**
+ * Runs `attempt` once with nothing changed, then once for each call it lists before `step`,
+ * changing the live answer as that call starts. It sees only the calls `attempt` returns: for a
+ * merge, the `gh` calls, not Tasks, bb or other host calls.
+ */
+async function changeBeforeEachCall(step, attempt) {
+  const calls = await attempt(0);
+  const before = calls.indexOf(step);
+  assert.ok(before > 0, `with nothing changed, ${step} must run after at least one other call`);
+  for (let at = 1; at <= before; at++) {
+    assert.ok(!(await attempt(at)).includes(step), `${step} ran although the answer changed as call ${at} (${calls[at - 1]}) started`);
+  }
+}
+
+for (const [what, change] of [
+  ['the base branch changes', { baseRefName: 'release' }],
+  ['a check fails', { statusCheckRollup: [{ name: 'ci', conclusion: 'FAILURE', state: 'COMPLETED' }] }],
+  ['the PR goes back to draft', { isDraft: true }],
+  ['the PR is closed', { state: 'CLOSED' }],
+]) {
+  test(`SF-44: no merge if ${what} on GitHub during any read before it`, async t => {
+    await changeBeforeEachCall('merge', async at => {
+      let live = sf35View({ baseRefName: 'main' });
+      const fx = await sf41Fixture(t, {
+        view: () => live,
+        onGh: (_args, calls) => { if (calls.length === at) live = { ...live, ...change }; },
+      });
+      await fx.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+      return fx.ghCalls.map(args => args[1]);
+    });
+  });
+}
+
 // ----- SF-34 part 2 PR A: re-read race tests (units 3, 4, 9, 10, 11, 12) -----
 
 const deferred = () => {
