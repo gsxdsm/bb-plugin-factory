@@ -210,20 +210,29 @@ export function createFactoryStorage(storage: BbPluginApi["storage"], parse: (va
       }
     })().catch(error => { trialMigration = undefined; throw error; });
   }
-  async function readTrial(): Promise<unknown> {
+  async function readTrial(trialId = 0): Promise<unknown> {
     await ensureTrials();
-    const row = db.prepare("SELECT payload FROM factory_trials WHERE id=0").get() as { payload: string };
-    const runs = db.prepare("SELECT payload FROM factory_trial_runs WHERE trial_id=0 ORDER BY position").all() as { payload: string }[];
+    const row = db.prepare("SELECT payload FROM factory_trials WHERE id=?").get(trialId) as { payload: string } | undefined;
+    if (row === undefined) return { runs: [], comparisonThreadId: null, comparedRuns: 0 };
+    const runs = db.prepare("SELECT payload FROM factory_trial_runs WHERE trial_id=? ORDER BY position").all(trialId) as { payload: string }[];
     return { ...JSON.parse(row.payload), runs: runs.map(run => JSON.parse(run.payload)) };
   }
-  async function writeTrial(trial: Trial, retired: Trial | null = null): Promise<void> {
+  async function writeTrial(trial: Trial, retired: Trial | null = null, trialId = 0): Promise<void> {
     await ensureTrials();
     db.transaction(() => {
       if (retired !== null) {
         const { id } = db.prepare("SELECT COALESCE(MAX(id), 0) + 1 AS id FROM factory_trials").get() as { id: number };
         putTrial(id, retired);
       }
-      putTrial(0, trial);
+      putTrial(trialId, trial);
+    })();
+  }
+  async function createTrial(): Promise<number> {
+    await ensureTrials();
+    return db.transaction(() => {
+      const { id } = db.prepare("SELECT COALESCE(MAX(id), 0) + 1 AS id FROM factory_trials").get() as { id: number };
+      putTrial(id, { runs: [], comparisonThreadId: null, comparedRuns: 0 });
+      return id;
     })();
   }
   async function retireTrial(trial: Trial): Promise<void> {
@@ -324,7 +333,7 @@ export function createFactoryStorage(storage: BbPluginApi["storage"], parse: (va
   }
 
   return {
-    read, write, remove, readTrial, writeTrial, retireTrial, prefixes,
+    read, write, remove, readTrial, writeTrial, createTrial, retireTrial, prefixes,
     runCursor, appendRuns, runGroups, recentRuns, tokenTurns, tokensByTask, threadModels,
     lessons, recordLesson, markLessonNotified,
   };
