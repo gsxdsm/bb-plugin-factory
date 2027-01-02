@@ -170,6 +170,7 @@ import {
   type RoleId,
   type WorkerRoleId,
 } from "./roles";
+import { TASK_DESCRIPTION_MAX, TASK_PRIORITIES, TASK_TITLE_MAX } from "./task-limits";
 
 // ---------- Tasks plugin wire shapes (the subset this plugin reads) ----------
 
@@ -183,7 +184,7 @@ const taskSchema = z.object({
   title: z.string(),
   description: z.string(),
   status: z.enum(TASK_STATUSES),
-  priority: z.enum(["urgent", "high", "medium", "low", "none"]),
+  priority: z.enum(TASK_PRIORITIES),
   position: z.number(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -2340,7 +2341,12 @@ export const rpcContract = defineRpcContract({
     output: z.object({ threadId: z.string() }),
   },
   task_create: {
-    input: z.object({ prefix: z.string(), title: z.string().trim().min(1).max(200) }),
+    input: z.object({
+      prefix: z.string(),
+      title: z.string().trim().min(1).max(TASK_TITLE_MAX),
+      description: z.string().max(TASK_DESCRIPTION_MAX).optional(),
+      priority: z.enum(TASK_PRIORITIES).optional(),
+    }).strict(),
     output: boardTaskSchema,
   },
   task_move: {
@@ -14381,12 +14387,18 @@ ${findings}`;
       }, () => null);
     },
     settings_now: async ({ prefix, hostId }) => buildSettingsNowDto(prefix, hostId),
-    task_create: async ({ prefix, title }) => {
+    task_create: async ({ prefix, title, description, priority }) => {
       const factory = await findFactory(prefix);
       const task = unwrap(
         await tasksRpc(
           "createTask",
-          { projectId: factory.trackerProjectId, title, status: "backlog" },
+          {
+            projectId: factory.trackerProjectId,
+            title,
+            ...(description === undefined ? {} : { description }),
+            ...(priority === undefined ? {} : { priority }),
+            status: "backlog",
+          },
           taskResultSchema,
         ),
       );
