@@ -6615,7 +6615,7 @@ ${sections.join("\n\n---\n\n")}`;
   }
 
   /** The Risk reviewer's ratings, from the thread the factory started for the PR's current head only. */
-  async function recordRisk(args: { taskKey: string; review: RiskReview; pr: number | null; threadId: string | null }): Promise<Pr> {
+  async function recordRisk(args: { taskKey: string; review: RiskReview; pr: number | null; threadId: string | null; sha?: string | null }): Promise<Pr> {
     const task = await getTaskByKey(args.taskKey);
     const factory = await factoryForTaskKey(task.key);
     const open = factory.prs.filter((candidate) => candidate.taskKey === task.key && candidate.state === "open" && (args.pr === null || candidate.number === args.pr));
@@ -6624,6 +6624,26 @@ ${sections.join("\n\n---\n\n")}`;
       throw new PluginCliError(`Only the Risk reviewer the factory started for ${task.key}'s latest commit can record its merge risk.`, {
         code: "not_the_risk_reviewer",
         hint: "The factory starts one when a ready PR has something flagged. To see a PR's merge risk, run the command without ratings.",
+      });
+    }
+    const given = (args.sha ?? "").trim().toLowerCase();
+    const expectedSha = pr.risk!.sha;
+    if (given === "") {
+      throw new PluginCliError("Give the commit you rated with --sha <commit>.", {
+        code: "risk_sha_required",
+        hint: `Confirm you rated \`${expectedSha}\`, then re-run with \`--sha ${expectedSha}\`.`,
+      });
+    }
+    if (!/^[0-9a-f]{7,40}$/.test(given)) {
+      throw new PluginCliError("--sha must be a commit hash (7 to 40 hex characters).", {
+        code: "risk_sha_input",
+        hint: `Pass the exact commit from your assignment: \`--sha ${expectedSha}\`.`,
+      });
+    }
+    if (!expectedSha.toLowerCase().startsWith(given)) {
+      throw new PluginCliError(`PR #${pr.number} did not ask this Risk reviewer thread to rate \`${given.slice(0, 7)}\`.`, {
+        code: "risk_sha_unknown",
+        hint: `Pass \`--sha ${expectedSha}\` to rate the commit you were assigned.`,
       });
     }
     if (pr.risk!.overall !== null) {
@@ -8138,6 +8158,19 @@ ${findings}`;
         check.environmentId !== old.environmentId || check.activeBackgroundAgentCount ||
         (await bb.sdk.threads.queuedMessages.list({threadId})).length) return;
     const lead = agent.role === "lead";
+    const pendingReviews = (PR_REVIEW_ROLES as readonly string[]).includes(agent.role)
+      ? current.prs.flatMap((pr) =>
+          pr.reviews
+            .filter((review) => review.role === agent.role && review.threadId === threadId && review.verdict === "pending")
+            .map((review) => ({ prNumber: pr.number, sha: review.sha })),
+        )
+      : [];
+    const coverage = current.evidenceContract && agent.role !== "shadow" ? ` ${COVERAGE_FLAG}` : "";
+    const reviewRequests = pendingReviews.length === 0
+      ? []
+      : [
+          `Pending review request${pendingReviews.length === 1 ? "" : "s"} moved to you: ${pendingReviews.map((item) => `PR #${item.prNumber} at \`${item.sha}\` (\`bb factory verdict ${agent.taskKey} --role ${agent.role} --verdict approve|changes${coverage} --sha ${item.sha}\`)`).join("; ")}.`,
+        ];
     const successor = await bb.sdk.threads.spawn({
       projectId: factory.bbProjectId, ...execution, permissionMode,
       environment: { type: "reuse", environmentId: old.environmentId },
@@ -8148,6 +8181,7 @@ ${findings}`;
       prompt: [
         "You are the replacement " + ROLES[agent.role].label + " for " + (agent.taskKey ?? factory.prefix) + " after a subscription limit.",
         "Before acting read the original assignment and unfinished requests with bb thread log " + threadId + " --all.",
+        ...reviewRequests,
         "Follow the same Factory role, gates and constraints. Check git status and existing task/PR state first.",
         "Continue only unfinished work. Do not repeat external actions or assume prior steps failed. Stop if history cannot be verified.",
       ].join(" "),
@@ -9417,12 +9451,13 @@ ${findings}`;
             "rollback-why": { type: "string", description: "One line on why" },
             errors: { type: "enum", values: RISK_LEVELS, description: "low, medium or high: would a failure in production go unnoticed" },
             "errors-why": { type: "string", description: "One line on why" },
+            sha: { type: "string", description: "The commit you rated (7 to 40 hex characters)" },
             pr: { type: "integer", min: 1, max: 10_000_000, description: "PR number; defaults to the task's open PR" },
           },
           async run(input, ctx) {
             const { options } = input;
             const ratings = [options.impact, options["impact-why"], options.rollback, options["rollback-why"], options.errors, options["errors-why"]];
-            if (ratings.every((value) => value === undefined)) {
+            if (ratings.every((value) => value === undefined) && options.sha === undefined) {
               const task = await getTaskByKey(input.positionals.task);
               const factory = await factoryForTaskKey(task.key);
               const pr = options.pr === undefined ? latestPr(factory, task.key) : factory.prs.find((candidate) => candidate.number === options.pr && candidate.taskKey === task.key) ?? null;
@@ -9442,6 +9477,7 @@ ${findings}`;
                 rollback: rating(options.rollback, options["rollback-why"], "--rollback"),
                 errors: rating(options.errors, options["errors-why"], "--errors"),
               },
+              sha: options.sha ?? null,
               pr: options.pr ?? null,
               threadId: ctx.threadId ?? null,
             });

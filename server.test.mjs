@@ -7385,7 +7385,7 @@ test('a flagged PR starts a Risk reviewer; only its thread can rate, and the car
   const threadId = (await readPrs(bb))[0].risk.threadId;
   assert.match(threadId, /^thr_spawned_/);
   assert.equal(cards().length, 0, 'the card waits for the rating');
-  const args = ['risk', 'TEST-1', '--impact', 'high', '--impact-why', 'session cookies for every user', '--rollback', 'low', '--rollback-why', 'a revert restores it', '--errors', 'medium', '--errors-why', 'refresh failures are only logged @owner'];
+  const args = ['risk', 'TEST-1', '--impact', 'high', '--impact-why', 'session cookies for every user', '--rollback', 'low', '--rollback-why', 'a revert restores it', '--errors', 'medium', '--errors-why', 'refresh failures are only logged @owner', '--sha', FULL_A];
   const refused = await harness.behavior.runCli(args, { threadId: 'thr_lead' });
   assert.notEqual(refused.exitCode, 0);
   assert.match(refused.stderr, /Only the Risk reviewer the factory started/);
@@ -7527,7 +7527,7 @@ test('a Risk reviewer that was spawned before assign failed still gets to rate',
   const risk = (await readPrs(bb))[0].risk;
   assert.match(risk.threadId ?? '', /^thr_spawned_/, 'the running reviewer is recorded');
   assert.equal(risk.overall, null, 'not settled as unfinished');
-  const recorded = await harness.behavior.runCli(['risk', 'TEST-1', '--impact', 'medium', '--impact-why', 'login form', '--rollback', 'low', '--rollback-why', 'revert', '--errors', 'low', '--errors-why', 'errors shown'], { threadId: risk.threadId });
+  const recorded = await harness.behavior.runCli(['risk', 'TEST-1', '--impact', 'medium', '--impact-why', 'login form', '--rollback', 'low', '--rollback-why', 'revert', '--errors', 'low', '--errors-why', 'errors shown', '--sha', FULL_A], { threadId: risk.threadId });
   assert.equal(recorded.exitCode, 0, recorded.stderr);
 });
 
@@ -10406,4 +10406,87 @@ test('dismissing a pending shadow review records the dismissed commit so a late 
     assert.equal(released.exitCode, 0, `${label}: ${released.stderr}`);
     assert.equal(merges().length, 1, label);
   }
+});
+
+test('risk rating requires a matching commit and prompt command includes --sha', async t => {
+  const { bb, harness, spawns } = await cardFixture(t, {
+    initial: { riskSummaryEnabled: true },
+    riskFiles: [file('src/auth/session.ts'), file('src/auth/session.test.ts')],
+    threadStatus: () => 'running',
+  });
+  await runPasses(harness);
+  const reviewer = spawns.find(spawn => spawn.pluginMetadata?.role === 'risk');
+  assert.ok(reviewer);
+  assert.match(reviewer.prompt, new RegExp(`bb factory risk TEST-1 --impact <level>.*--sha ${FULL_A}`));
+  const threadId = (await readPrs(bb))[0].risk.threadId;
+  const base = ['risk', 'TEST-1', '--impact', 'low', '--impact-why', 'scoped', '--rollback', 'low', '--rollback-why', 'revertible', '--errors', 'low', '--errors-why', 'tested'];
+
+  const missingSha = await harness.behavior.runCli(base, { threadId });
+  assert.notEqual(missingSha.exitCode, 0);
+  assert.match(missingSha.stderr, /--sha/);
+  assert.match(missingSha.stderr, new RegExp(FULL_A));
+
+  const badSha = await harness.behavior.runCli([...base, '--sha', 'not-a-sha'], { threadId });
+  assert.notEqual(badSha.exitCode, 0);
+  assert.match(badSha.stderr, /7 to 40 hex/);
+
+  const wrongSha = await harness.behavior.runCli([...base, '--sha', FULL_B], { threadId });
+  assert.notEqual(wrongSha.exitCode, 0);
+  assert.match(wrongSha.stderr, /did not ask/);
+  assert.match(wrongSha.stderr, new RegExp(FULL_A));
+
+  const shortOk = await harness.behavior.runCli([...base, '--sha', FULL_A.slice(0, 7).toUpperCase()], { threadId });
+  assert.equal(shortOk.exitCode, 0, shortOk.stderr);
+  assert.notEqual((await readPrs(bb))[0].risk.review, null);
+});
+
+test('quota handoff replacement reviewer prompt includes the pending commit and verdict command', async t => {
+  const sendAt = Date.now() + 120_000;
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const makeModel = id => ({ id, model: id, isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] });
+  const { harness, spawns } = await fixture(t, false, {
+    agents: [
+      leadAgent,
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_r1', role: 'review1', taskKey: 'TEST-1', providerId: 'pi', model: 'm1', quotaSource: 'srcA', createdAt: '', pr: 7 },
+    ],
+    prs: [prRecord({ headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+  }, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        review1: [
+          { provider: 'pi', model: 'm1', quotaSource: 'srcA' },
+          { provider: 'pi', model: 'm2', quotaSource: 'srcB' },
+        ],
+      }),
+    },
+    extra: {
+      providers: { models: async () => ({ models: [makeModel('m1'), makeModel('m2')] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'pi', status: 'ready' }] }),
+          usageLimits: async () => ({
+            srcA: { status: 'ok', windows: [{ usedPercent: 100, resetsAt: new Date(Date.now() + 3600_000).toISOString(), windowSeconds: 3600 }] },
+            srcB: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), windowSeconds: 3600 }] },
+          }),
+        },
+      },
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async ({ threadId }) => threadId === 'thr_r1'
+          ? makeThreadResponse({ id: 'thr_r1', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'pi' })
+          : makeThreadResponse({ id: threadId, environmentId: 'env_builder', environmentHostId: 'b' }),
+        events: { list: async () => [{ data: { requestId: 'req' } }] },
+        queuedMessages: { list: async () => queue, delete: async () => { queue.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_r1', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'pi', windows: [] } });
+  assert.equal(spawns.length, 1);
+  assert.match(spawns[0].prompt, new RegExp(`PR #7 at \`${FULL_A}\``));
+  assert.match(spawns[0].prompt, new RegExp(`bb factory verdict TEST-1 --role review1 --verdict approve\\|changes --sha ${FULL_A}`));
 });
