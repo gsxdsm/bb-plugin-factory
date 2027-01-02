@@ -21,7 +21,16 @@ import {
 import { z } from "zod";
 import { blockerKeys, describeClearedBlocker } from "./blockers";
 import { describeQuietAgent, lastAction, openQuestion, quietKey, SILENCE_LIMIT_MS, type QuietAgent } from "./silence";
-import { hostContract, isDisposableBranch, repoInspectionSchema, type RepoInspection } from "./host-contract";
+import { hostContract, isDisposableBranch, repoInspectionSchema, type MachineCheckProblem, type MachinePlatform, type RepoInspection } from "./host-contract";
+import {
+  PLATFORM_BY,
+  PLATFORMS,
+  mayChangePlatform,
+  resolvePlatform,
+  suggestPlatform,
+  touchesXcode,
+  type Platform,
+} from "./platform";
 import { createFactoryStorage } from "./factory-storage";
 import {
   AGENT_KEYS,
@@ -165,6 +174,13 @@ const agentSchema = z.object({
   triedProviders: z.array(z.string()).optional(),
   triedEntries: z.array(z.string()).optional(),
   triedQuotaSources: z.array(z.string()).optional(),
+  /** The machine this agent started on (or copied on handoff). platform is null when no machine_check ran. */
+  machine: z.object({
+    id: z.string(),
+    name: z.string(),
+    platform: z.enum(["mac", "linux", "other"]).nullable(),
+    why: z.string(),
+  }).nullable().optional(),
 });
 export type Agent = z.infer<typeof agentSchema>;
 
@@ -335,6 +351,11 @@ const prSchema = z.object({
   /** CI on the base branch at the merge commit, checked with outcome signals on. settledAt: no more checks. */
   postMergeCi: z.object({ state: z.enum(["running", "none", "passed", "failed"]), checkedAt: z.string(), failedAt: z.string().nullable(), settledAt: z.string().nullable() }).nullable().default(null),
   outcomes: z.array(outcomeSignalSchema).default([]),
+  /** Set when a PR requires a Mac and its Builder's worktree isn't confirmed to be on one. */
+  wrongMachine: z.object({
+    confirmed: z.boolean(),
+    notifiedAt: z.string().nullable(),
+  }).nullable().default(null),
 });
 type Pr = z.infer<typeof prSchema>;
 
@@ -464,7 +485,7 @@ export function sortChecks(reported: CheckRun[], required: ReadonlySet<string> |
 }
 
 export function mergeBlockers(
-  pr: Pick<Pr, "deep" | "reviews" | "scans" | "shadow"> & { pushFollowUp?: Pr["pushFollowUp"] },
+  pr: Pick<Pr, "deep" | "reviews" | "scans" | "shadow"> & { pushFollowUp?: Pr["pushFollowUp"]; wrongMachine?: Pr["wrongMachine"] },
   view: z.infer<typeof prMergeViewSchema>,
   shadowBlocks: boolean,
   shadowMode = "off",
@@ -474,6 +495,7 @@ export function mergeBlockers(
   if (view.state !== "OPEN") blockers.push(`it is ${view.state.toLowerCase()}`);
   if (view.isDraft) blockers.push("it is still a draft");
   if (view.mergeable !== "MERGEABLE") blockers.push(`GitHub reports it as ${view.mergeable.toLowerCase()}`);
+  if (pr.wrongMachine != null) blockers.push("it needs a Mac and isn't confirmed to be built on one");
   for (const role of requiredReviewRoles(pr)) {
     const review = latestReview(pr, role);
     if (review?.verdict !== "approve") blockers.push(`${ROLES[role].label} has not approved`);
@@ -1564,6 +1586,14 @@ const factorySchema = z.object({
   closeAdvice: z.record(z.string(), z.object({ role: z.enum(["plan", "explore"]), threadId: z.string(), commentId: z.string(), at: z.string() })).default({}),
   /** Each time a Builder stopped and reported instead of working around a rule, a check or a criterion. */
   stopReports: z.array(stopReportSchema).default([]),
+  /** Project-level platform restriction (mac, linux, any), or null to detect from the repository. */
+  platform: z.enum(PLATFORMS).nullable().default(null),
+  /** Task-level platform settings overriding the project and repository detection. */
+  taskPlatforms: z.record(z.string(), z.object({
+    platform: z.enum(PLATFORMS),
+    by: z.enum(PLATFORM_BY),
+    at: z.string(),
+  })).default({}),
 });
 export type Factory = z.infer<typeof factorySchema>;
 
@@ -2623,6 +2653,7 @@ export default async function plugin(bb: BbPluginApi) {
     excludeReason?: string;
     skip?: RouteSkip;
     deferLog?: boolean;
+    platform?: Platform;
   };
   const cursors = new Map<string, number>();
   async function route(
@@ -2635,11 +2666,13 @@ export default async function plugin(bb: BbPluginApi) {
     const config = await settings.get();
     const pool = fresh ? [...new Set(config.machinePool.split(",").map(id => id.trim()).filter(Boolean))] : [];
     const sharded = pool.length > 0;
-    if (!sharded && config.quotaPolicy === "off") {
+    const requiredPlatform = fresh && options?.platform && options.platform !== "any" ? options.platform : null;
+    const multiHost = sharded || requiredPlatform !== null;
+    if (!multiHost && config.quotaPolicy === "off") {
       const execution = await executionFor(role);
       const log = () => logStart(factory.prefix, role, execution, "quotaPolicy=off");
       if (!options?.deferLog) log();
-      return { execution, hostId: undefined, quotaSource: undefined as string | undefined, log };
+      return { execution, hostId: undefined, hostName: undefined as string | undefined, hostPlatform: null as MachinePlatform | null, why: "quotaPolicy=off", quotaSource: undefined as string | undefined, log };
     }
     const roster = (await readAgents()).roles[role].providerId;
     let rawChain: ChainEntry[];
@@ -2660,8 +2693,58 @@ export default async function plugin(bb: BbPluginApi) {
     const skipQuotaSources = new Set(options?.skip?.quotaSources ?? []);
     const skipProviders = new Set(options?.skip?.providers ?? []);
     let ids: string[];
-    if (sharded) {
+    const hostNames = new Map<string, string>();
+    const checkedPlatforms = new Map<string, MachinePlatform>();
+    const machineReasons: { hostId: string; name: string; reason: string }[] = [];
+    const nameOf = (hostId: string) => hostNames.get(hostId) ?? hostId;
+    if (requiredPlatform !== null) {
       const [project, hosts] = await Promise.all([bb.sdk.projects.get({ projectId: factory.bbProjectId }), bb.sdk.hosts.list()]);
+      for (const entry of hosts) hostNames.set(entry.id, entry.name);
+      const repo = parseGithubRepoFromRemote(project.gitRemoteUrl ?? null);
+      const sources = project.sources ?? [];
+      const candidatePool = sharded ? pool : [...new Set(sources.map(s => s.hostId))];
+      if (sharded) {
+        const poolSet = new Set(pool);
+        for (const source of sources) {
+          if (!poolSet.has(source.hostId)) {
+            machineReasons.push({ hostId: source.hostId, name: nameOf(source.hostId), reason: "not in the machine list" });
+          }
+        }
+      }
+      const checked = await Promise.all(candidatePool.map(async hostId => {
+        const source = sources.find(s => s.hostId === hostId);
+        const projectPath = typeof source?.path === "string" && source.path.trim() !== "" ? source.path.trim() : null;
+        if (projectPath === null) {
+          machineReasons.push({ hostId, name: nameOf(hostId), reason: "no checkout of this project is registered" });
+          return null;
+        }
+        const hostEntry = hosts.find(h => h.id === hostId);
+        if (!hostEntry || hostEntry.status !== "connected" || hostEntry.lifecycle.phase !== "active") {
+          machineReasons.push({ hostId, name: nameOf(hostId), reason: "disconnected" });
+          return null;
+        }
+        let result: { platform: MachinePlatform; problems: MachineCheckProblem[] };
+        try {
+          result = await host.call("machine_check", { projectPath, repo, xcode: requiredPlatform === "mac" }, { hostId, timeoutMs: 30_000 });
+        } catch {
+          machineReasons.push({ hostId, name: nameOf(hostId), reason: "machine did not answer" });
+          return null;
+        }
+        if (result.platform !== requiredPlatform) {
+          machineReasons.push({ hostId, name: nameOf(hostId), reason: `runs ${result.platform}, needs ${requiredPlatform}` });
+          return null;
+        }
+        if (result.problems.length > 0) {
+          machineReasons.push({ hostId, name: nameOf(hostId), reason: result.problems.map(describeMachineProblem).join(", ") });
+          return null;
+        }
+        checkedPlatforms.set(hostId, result.platform);
+        return hostId;
+      }));
+      ids = checked.filter((id): id is string => id !== null);
+    } else if (sharded) {
+      const [project, hosts] = await Promise.all([bb.sdk.projects.get({ projectId: factory.bbProjectId }), bb.sdk.hosts.list()]);
+      for (const entry of hosts) hostNames.set(entry.id, entry.name);
       ids = pool.filter(id => project.sources.some(s => s.hostId === id) &&
         hosts.some(h => h.id === id && h.status === "connected" && h.lifecycle.phase === "active"));
     } else ids = [pinnedHost ?? (await projectHost(factory)).hostId];
@@ -2691,6 +2774,7 @@ export default async function plugin(bb: BbPluginApi) {
           return modelCache.get(providerId) ?? null;
         };
         const eligible: Candidate[] = [];
+        let readyCount = 0;
         for (const [rank, entry] of chain.entries()) {
           const entryId = chainEntryId(entry.provider, entry.model);
           const quotaSource = entry.quotaSource ?? entry.provider;
@@ -2700,6 +2784,7 @@ export default async function plugin(bb: BbPluginApi) {
             skipProviders.has(entry.provider) ||
             !providers.some(p => p.providerId === entry.provider && p.status === "ready")
           ) continue;
+          readyCount++;
           const ownInfo = usage?.[entry.provider];
           if (ownInfo && ownInfo.status !== "ok" && ownInfo.status !== "error") continue;
           const info = usage?.[quotaSource];
@@ -2730,9 +2815,17 @@ export default async function plugin(bb: BbPluginApi) {
           }
           eligible.push({ hostId, entry, quotaSource, rank, score: config.quotaPolicy === "most_quota" ? headroom(windows) : -1, resolvedModel });
         }
+        if (requiredPlatform !== null && eligible.length === 0) {
+          machineReasons.push({
+            hostId,
+            name: nameOf(hostId),
+            reason: readyCount === 0 ? "chosen provider is not ready or signed in" : "quota policy or model check excluded all providers",
+          });
+        }
         return eligible;
       } catch {
         bb.log.warn("Factory could not check providers on " + hostId);
+        if (requiredPlatform !== null) machineReasons.push({ hostId, name: nameOf(hostId), reason: "could not check providers" });
         return [];
       }
     }));
@@ -2741,17 +2834,34 @@ export default async function plugin(bb: BbPluginApi) {
     const ordered = candidates.slice(start).concat(candidates.slice(0, start)).flat();
     const selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
     if (selected) {
-      if (sharded) cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
+      if (multiHost) cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
       const execution = selected.resolvedModel ?? await executionFor(role, selected.entry.provider);
       const sourceNote = selected.entry.quotaSource ? ` via ${selected.quotaSource}` : "";
       const reason = config.quotaPolicy === "off"
-        ? "quotaPolicy=off; sharded"
+        ? `quotaPolicy=off; ${requiredPlatform !== null ? `matched ${requiredPlatform}` : "sharded"}`
         : selected.score < 0
           ? `${config.quotaPolicy}${selected.quotaSource !== selected.entry.provider ? ` (quota: ${selected.quotaSource})` : ""}`
           : `${config.quotaPolicy}: ${selected.score}% remaining${sourceNote}`;
       const log = () => logStart(factory.prefix, role, execution, reason, selected.hostId);
       if (!options?.deferLog) log();
-      return { execution, hostId: sharded ? selected.hostId : undefined, quotaSource: selected.entry.quotaSource, log };
+      return {
+        execution,
+        hostId: multiHost ? selected.hostId : undefined,
+        hostName: hostNames.get(selected.hostId),
+        hostPlatform: checkedPlatforms.get(selected.hostId) ?? null,
+        why: reason,
+        quotaSource: selected.entry.quotaSource,
+        log,
+      };
+    }
+    if (requiredPlatform !== null) {
+      const details = machineReasons.length === 0
+        ? "no machines configured"
+        : machineReasons.map((m) => `${m.name}: ${m.reason}`).join("; ");
+      throw new PluginCliError(
+        `No eligible ${requiredPlatform} machine for ${roleName(role)} (${details}).`,
+        { code: "no_machine" },
+      );
     }
     const excludedNote = excluded.size > 0
       ? ` (excluded ${[...excluded].join(", ")}${options?.excludeReason ? `: ${options.excludeReason}` : ""})`
@@ -2903,6 +3013,218 @@ export default async function plugin(bb: BbPluginApi) {
   // ----- gh and repository alignment on the project's machine -----
 
   const host = bb.hosts.experimental_client({ contract: hostContract });
+  function parseGithubRepoFromRemote(remote: string | null | undefined): string | null {
+    const match = /github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(remote ?? "");
+    return match === null ? null : `${match[1]}/${match[2]}`;
+  }
+  function describeMachineProblem(problem: MachineCheckProblem): string {
+    switch (problem) {
+      case "no_checkout": return "no checkout at the registered path";
+      case "wrong_repo": return "checkout remote does not match this repository";
+      case "gh_signed_out": return "GitHub CLI is signed out";
+      case "no_xcode": return "Xcode is not ready";
+    }
+  }
+  async function hostDisplayName(hostId: string): Promise<string> {
+    try {
+      const hosts = await bb.sdk.hosts.list();
+      return hosts.find((entry) => entry.id === hostId)?.name ?? hostId;
+    } catch {
+      return hostId;
+    }
+  }
+  /** Reads xcodeDirs directly from the host worker; fails closed with platform_unknown if unchecked. */
+  async function readXcodeDirs(factory: Factory): Promise<string[]> {
+    const { hostId, projectPath } = await projectHost(factory);
+    if (projectPath === null) return [];
+    let inspected: RepoInspection;
+    try {
+      inspected = await host.call("inspect_repo", { projectPath }, { hostId, timeoutMs: 30_000 });
+    } catch (error) {
+      throw new PluginCliError(`Could not inspect ${factory.prefix} to check for an Xcode project: ${String(error)}`, {
+        code: "platform_unknown",
+        hint: "Retry once the machine answers, or set the platform explicitly with `bb factory platform <TASK|PREFIX> mac|linux|any`.",
+      });
+    }
+    if (!Array.isArray(inspected.xcodeDirs)) {
+      throw new PluginCliError(`Could not check whether ${factory.prefix} has an Xcode project (repository inspection returned no xcodeDirs).`, {
+        code: "platform_unknown",
+        hint: "Retry once git can inspect the repository, or set the platform explicitly with `bb factory platform <TASK|PREFIX> mac|linux|any`.",
+      });
+    }
+    return inspected.xcodeDirs;
+  }
+  /** Re-checks a reused worktree's machine against the task's required platform. */
+  async function assertWorktreeMachine(
+    factory: Factory,
+    agentRole: RoleId,
+    taskKey: string | null,
+    environmentId: string,
+    overridePlatform?: Platform,
+  ): Promise<{ hostId: string | null; platform: MachinePlatform | null }> {
+    if (ROLES[agentRole].environment === "project" || taskKey === null) {
+      return { hostId: null, platform: null };
+    }
+    const platform = overridePlatform ?? factory.taskPlatforms[taskKey]?.platform ?? factory.platform ?? "any";
+    if (platform === "any") return { hostId: null, platform: null };
+    let env: { hostId: string | null };
+    try {
+      env = await bb.sdk.environments.get({ environmentId });
+    } catch (error) {
+      throw new PluginCliError(`Could not look up the worktree machine for ${taskKey}: ${String(error)}`, {
+        code: "machine_offline",
+      });
+    }
+    if (!env.hostId) {
+      throw new PluginCliError(`Could not determine the worktree machine for ${taskKey}.`, {
+        code: "machine_offline",
+      });
+    }
+    let checked: { platform: MachinePlatform; problems: MachineCheckProblem[] };
+    try {
+      checked = await host.call(
+        "machine_check",
+        { projectPath: null, repo: null, xcode: platform === "mac" },
+        { hostId: env.hostId, timeoutMs: 30_000 },
+      );
+    } catch (error) {
+      throw new PluginCliError(`Machine ${env.hostId} did not answer for ${taskKey}: ${String(error)}`, {
+        code: "machine_offline",
+      });
+    }
+    if (checked.platform !== platform) {
+      throw new PluginCliError(
+        `${taskKey} requires ${platform}, but its worktree is on a ${checked.platform} machine (${env.hostId}).`,
+        { code: "wrong_machine" },
+      );
+    }
+    if (platform === "mac" && checked.problems.includes("no_xcode")) {
+      throw new PluginCliError(
+        `Xcode is not ready on ${env.hostId} for ${taskKey}.`,
+        { code: "xcode_not_ready" },
+      );
+    }
+    return { hostId: env.hostId, platform: checked.platform };
+  }
+  /** Saves a Rafter report on the Builder's worktree machine when one exists, else the project's default machine. */
+  async function saveReport(factory: Factory, taskKey: string, scanId: string, data: unknown): Promise<string> {
+    let hostId: string | null = null;
+    const env = await builderEnvironment(factory, taskKey);
+    if (env !== null) {
+      const details = await bb.sdk.environments.get({ environmentId: env.environmentId }).catch(() => null);
+      if (details?.hostId) hostId = details.hostId;
+    }
+    if (hostId === null) hostId = (await projectHost(factory)).hostId;
+    const saved = await host.call(
+      "save_report",
+      { name: `rafter-${scanId.replace(/[^A-Za-z0-9._-]/g, "_")}.json`, content: JSON.stringify(data, null, 1) },
+      { hostId, timeoutMs: 60_000 },
+    );
+    return saved.path;
+  }
+  /** Checks whether the task's latest Builder is on a Mac, not a Mac (or gone), or unreachable. */
+  async function checkPrBuilderMachine(factory: Factory, taskKey: string): Promise<"mac" | "not_mac" | "unknown"> {
+    const builders = factory.agents.filter((agent) => agent.role === "build" && agent.taskKey === taskKey);
+    const latest = builders.at(-1);
+    if (latest?.machine?.platform === "mac") return "mac";
+    if (latest?.machine?.platform === "linux" || latest?.machine?.platform === "other") return "not_mac";
+    if (builders.length === 0) return "not_mac";
+    for (const agent of [...builders].reverse()) {
+      let thread;
+      try {
+        thread = await bb.sdk.threads.get({ threadId: agent.threadId });
+      } catch {
+        return "unknown";
+      }
+      if (thread.deletedAt === null && thread.environmentId !== null) {
+        let env;
+        try {
+          env = await bb.sdk.environments.get({ environmentId: thread.environmentId });
+        } catch {
+          return "unknown";
+        }
+        if (!env.hostId) return "unknown";
+        try {
+          const checked = await host.call("machine_check", { projectPath: null, repo: null, xcode: false }, { hostId: env.hostId, timeoutMs: 30_000 });
+          return checked.platform === "mac" ? "mac" : "not_mac";
+        } catch {
+          return "unknown";
+        }
+      }
+    }
+    return "not_mac";
+  }
+  function nextWrongMachineState(
+    existing: Pr["wrongMachine"],
+    answer: "mac" | "not_mac" | "unknown",
+  ): { next: Pr["wrongMachine"]; clearQa: boolean; cleared: boolean } {
+    if (answer === "mac") return { next: null, clearQa: false, cleared: existing !== null };
+    if (answer === "not_mac") {
+      return {
+        next: { confirmed: true, notifiedAt: existing?.confirmed ? existing.notifiedAt : null },
+        clearQa: true,
+        cleared: false,
+      };
+    }
+    return {
+      next: { confirmed: false, notifiedAt: existing && !existing.confirmed ? existing.notifiedAt : null },
+      clearQa: false,
+      cleared: false,
+    };
+  }
+  async function computePrPlatformUpdate(
+    factory: Factory,
+    taskKey: string,
+    files: readonly string[],
+    truncated: boolean,
+    existingWrongMachine: Pr["wrongMachine"],
+  ): Promise<{
+    nextTaskPlatform?: { platform: Platform; by: "factory"; at: string };
+    wrongMachine: Pr["wrongMachine"];
+    clearQa: boolean;
+    cleared: boolean;
+  }> {
+    const stored = factory.taskPlatforms[taskKey] ?? null;
+    const projectPlatform = factory.platform ?? null;
+    let nextTaskPlatform: { platform: Platform; by: "factory"; at: string } | undefined;
+    if (stored?.platform !== "mac" && stored?.by !== "person" && projectPlatform !== "linux") {
+      const xcodeDirs = await readXcodeDirs(factory);
+      if (touchesXcode(files, xcodeDirs) || (truncated && xcodeDirs.length > 0)) {
+        nextTaskPlatform = { platform: "mac", by: "factory", at: new Date().toISOString() };
+      } else if (stored === null && projectPlatform === null && xcodeDirs.length > 0) {
+        nextTaskPlatform = { platform: "any", by: "factory", at: new Date().toISOString() };
+      }
+    }
+    const effective = (nextTaskPlatform ?? stored)?.platform ?? projectPlatform ?? "any";
+    if (effective !== "mac") {
+      return { nextTaskPlatform, wrongMachine: null, clearQa: false, cleared: existingWrongMachine !== null };
+    }
+    const answer = await checkPrBuilderMachine(factory, taskKey);
+    const { next, clearQa, cleared } = nextWrongMachineState(existingWrongMachine, answer);
+    return { nextTaskPlatform, wrongMachine: next, clearQa, cleared };
+  }
+  async function refreshOpenPrWrongMachine(prefix: string, taskKey: string | null): Promise<void> {
+    const factory = await findFactory(prefix);
+    const open = factory.prs.filter((pr) => pr.state === "open" && (taskKey === null ? factory.taskPlatforms[pr.taskKey] === undefined : pr.taskKey === taskKey));
+    let woke = false;
+    for (const pr of open) {
+      const effective = factory.taskPlatforms[pr.taskKey]?.platform ?? factory.platform ?? "any";
+      const evaluated = effective === "mac"
+        ? nextWrongMachineState(pr.wrongMachine, await checkPrBuilderMachine(factory, pr.taskKey))
+        : { next: null, clearQa: false, cleared: pr.wrongMachine !== null };
+      if (evaluated.cleared) woke = true;
+      await mutateFactory(prefix, (current) => {
+        const target = current.prs.find((candidate) => candidate.number === pr.number);
+        if (target === undefined) return;
+        target.wrongMachine = evaluated.next;
+        if (evaluated.clearQa) {
+          target.qa = null;
+          delete current.qaResults[pr.taskKey];
+        }
+      });
+    }
+    if (woke) wakePrWatch();
+  }
   async function projectSourceById(bbProjectId: string): Promise<{
     hostId: string;
     repo: string | null;
@@ -2915,9 +3237,9 @@ export default async function plugin(bb: BbPluginApi) {
     const source = project.sources?.find((candidate) => candidate.isDefault) ?? project.sources?.[0];
     const hostId = source?.hostId ?? (await bb.sdk.system.config()).primaryHostId;
     if (hostId == null) throw new Error(`No machine found for project ${bbProjectId}.`);
-    const match = /github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(project.gitRemoteUrl ?? "");
+    const repo = parseGithubRepoFromRemote(project.gitRemoteUrl ?? null);
     const projectPath = typeof source?.path === "string" && source.path.trim() !== "" ? source.path.trim() : null;
-    return { hostId, repo: match === null ? null : `${match[1]}/${match[2]}`, projectPath };
+    return { hostId, repo, projectPath };
   }
   async function projectHost(factory: Factory): Promise<{ hostId: string; repo: string | null; projectPath: string | null }> {
     return projectSourceById(factory.bbProjectId);
@@ -2935,6 +3257,7 @@ export default async function plugin(bb: BbPluginApi) {
     detectedMode: "greenfield",
     files: { agentsMd: null, constitution: null, specs: null, roadmap: null },
     existingDocs: [],
+    xcodeDirs: null,
   };
   async function inspectProjectById(bbProjectId: string): Promise<RepoInspection & { projectPath: string | null }> {
     try {
@@ -3262,6 +3585,8 @@ export default async function plugin(bb: BbPluginApi) {
       visualProofs: {},
       taskCleanupEnabled: true,
       taskCleanups: {},
+      platform: null,
+      taskPlatforms: {},
       leadThreadId: null,
       agents: [],
       createdAt: new Date().toISOString(),
@@ -4813,7 +5138,17 @@ export default async function plugin(bb: BbPluginApi) {
     if (branch === undefined) return;
     const done = () => updateExploration(factory.prefix, entry, (target) => { target.branch = branch; target.branchDeletedAt = new Date(now).toISOString(); });
     if (branch === null) return done();
-    const { hostId, projectPath } = await projectHost(factory);
+    const recordedHostId = factory.agents.find((agent) => agent.threadId === entry.threadId)?.machine?.id ?? null;
+    let hostId: string;
+    let projectPath: string | null;
+    if (recordedHostId !== null) {
+      const project = (await bb.sdk.projects.get({ projectId: factory.bbProjectId })) as { sources?: { hostId?: string; path?: string | null }[] };
+      const source = project.sources?.find((candidate) => candidate.hostId === recordedHostId);
+      hostId = recordedHostId;
+      projectPath = typeof source?.path === "string" && source.path.trim() !== "" ? source.path.trim() : null;
+    } else {
+      ({ hostId, projectPath } = await projectHost(factory));
+    }
     if (projectPath === null) return;
     try {
       const result = await host.call("delete_explorer_branch", { projectPath, branch, threadId: entry.threadId }, { hostId, timeoutMs: 60_000 });
@@ -4902,17 +5237,43 @@ export default async function plugin(bb: BbPluginApi) {
     const openPr = args.role === "build" ? factory.prs.find((candidate) => candidate.taskKey === task.key && candidate.state === "open") : undefined;
     const continuing = openPr === undefined ? null : await continuingEnvironment(factory, task.key, openPr);
     const affinity = builder ?? continuing;
+    let requiredPlatform: Platform | null = null;
+    if (role.environment !== "project") {
+      const storedPlatform = factory.taskPlatforms[task.key] ?? null;
+      const projectPlatform = factory.platform ?? null;
+      const xcodeDirs = storedPlatform === null && projectPlatform === null ? await readXcodeDirs(factory) : [];
+      const resolved = resolvePlatform(storedPlatform, projectPlatform, xcodeDirs);
+      if (resolved.platform === "undecided") {
+        const hint = suggestPlatform(task.title, task.description, resolved.xcodeDirs);
+        const folders = resolved.xcodeDirs.join(", ");
+        throw new PluginCliError(
+          `${task.key} needs a platform before ${role.label} can start (Xcode project in: ${folders}). Suggested: ${hint}. Set it with \`bb factory platform ${task.key} ${hint}\` (or mac|linux|any).`,
+          {
+            code: "platform_required",
+            hint: `Set the platform with \`bb factory platform ${task.key} ${hint}\` (or mac|linux|any).`,
+          },
+        );
+      }
+      requiredPlatform = resolved.platform;
+    }
+    const checkedWorktree = affinity === null || requiredPlatform === null
+      ? null
+      : await assertWorktreeMachine(factory, args.role, task.key, affinity.environmentId, requiredPlatform);
     const pinnedHost = affinity && (await settings.get()).quotaPolicy !== "off"
-      ? (await bb.sdk.environments.get({ environmentId: affinity.environmentId })).hostId : undefined;
+      ? (checkedWorktree?.hostId ?? (await bb.sdk.environments.get({ environmentId: affinity.environmentId })).hostId) : undefined;
     if (pinnedHost === null) throw new Error("Cannot verify worktree machine.");
     const builderProviders = args.role === "review1" ? builderProvidersFor(factory, task.key) : [];
-    const { execution, hostId: shard, quotaSource } = await route(
+    const routed = await route(
       factory,
       args.role,
       role.environment === "own-worktree" && !affinity,
       pinnedHost,
-      builderProviders.length === 0 ? undefined : { excludeProviders: builderProviders, excludeReason: `built ${task.key}` },
+      {
+        ...(builderProviders.length === 0 ? {} : { excludeProviders: builderProviders, excludeReason: `built ${task.key}` }),
+        ...(requiredPlatform === null || affinity !== null ? {} : { platform: requiredPlatform }),
+      },
     );
+    const { execution, hostId: shard, quotaSource } = routed;
     const { providerId } = execution;
     const pr = args.pr ?? null;
     const prSha = pr === null ? null : pr.sha ?? factory.prs.find((candidate) => candidate.number === pr.number)?.headSha ?? null;
@@ -4957,31 +5318,47 @@ export default async function plugin(bb: BbPluginApi) {
     };
     let thread;
     let ownWorktree = false;
+    let chosenHostId: string | null = null;
     if (role.environment === "project") {
       thread = await bb.sdk.threads.spawn({ ...base, environment: { type: "project-default" } });
     } else if (builder !== null || continuing !== null) {
+      chosenHostId = checkedWorktree?.hostId ?? pinnedHost ?? null;
       thread = await bb.sdk.threads.spawn({
         ...base,
         environment: { type: "reuse", environmentId: (builder ?? continuing)!.environmentId },
       });
     } else {
+      const targetHostId = shard ?? (await projectHost(factory)).hostId;
       try {
         thread = await bb.sdk.threads.spawn({
           ...base,
           environment: {
             type: "host",
-            hostId: shard ?? (await projectHost(factory)).hostId,
+            hostId: targetHostId,
             workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
           },
         });
         ownWorktree = true;
+        chosenHostId = targetHostId;
       } catch (error) {
-        if (shard) throw error;
+        if (shard || (requiredPlatform !== null && requiredPlatform !== "any")) throw error;
         // Not a Git project (or no commits yet): work in the project checkout.
         bb.log.warn(`worktree spawn failed; using the project checkout: ${String(error)}`);
         thread = await bb.sdk.threads.spawn({ ...base, environment: { type: "project-default" } });
+        chosenHostId = targetHostId;
       }
     }
+    const recordedMachineId = chosenHostId ?? (await projectHost(factory).catch(() => null))?.hostId ?? null;
+    const recordedMachine = recordedMachineId === null ? null : {
+      id: recordedMachineId,
+      name: routed.hostName && recordedMachineId === shard ? routed.hostName : await hostDisplayName(recordedMachineId),
+      platform: affinity !== null ? (checkedWorktree?.platform ?? null) : (routed.hostPlatform ?? null),
+      why: role.environment === "project"
+        ? "project's default machine"
+        : affinity !== null
+          ? "reused builder worktree"
+          : (routed.why ?? "project's default machine"),
+    };
     await mutateFactory(factory.prefix, (current) => {
       // Assigning a role is a choice of track for a task that has none, and plan and explore move it there.
       if (current.tracksEnabled && track !== null) current.tracks[task.key] = track;
@@ -5021,6 +5398,7 @@ export default async function plugin(bb: BbPluginApi) {
         createdAt: new Date().toISOString(),
         pr: pr?.number ?? null,
         relayFinal: args.role === "qa" && factory.holdoutsEnabled,
+        ...(recordedMachine === null ? {} : { machine: recordedMachine }),
       });
       // Persist the reviewer assignment and its pending review together. A later
       // task-comment failure must not leave a spawned reviewer outside the gate.
@@ -5521,7 +5899,7 @@ ${sections.join("\n\n---\n\n")}`;
    * error propagates, leaving the head unrecorded so the next pass retries, and a file list shorter
    * than the PR's real file count counts as deep, because the unseen files could be sensitive.
    */
-  async function classifyPr(hostId: string, repo: string, gp: GhPr): Promise<{ deep: boolean; sensitive: string[]; shadow: boolean }> {
+  async function classifyPr(hostId: string, repo: string, gp: GhPr): Promise<{ deep: boolean; sensitive: string[]; shadow: boolean; files: string[]; truncated: boolean }> {
     const { deepReviewLines } = await settings.get();
     const view = JSON.parse(await gh(hostId, ["pr", "view", String(gp.number), "--repo", repo, "--json", "files,changedFiles"])) as { files?: { path: string }[]; changedFiles?: number };
     const files = (view.files ?? []).map((file) => file.path);
@@ -5531,14 +5909,20 @@ ${sections.join("\n\n---\n\n")}`;
       deep: truncated || gp.additions + gp.deletions > deepReviewLines || sensitive.length > 0,
       sensitive,
       shadow: truncated || wantsShadow(files, gp.title).length > 0,
+      files,
+      truncated,
     };
   }
 
   /** Track locally without spawning agents or writing to GitHub. Also used to
    * recover PRs that the watcher could not persist while legacy KV was full. */
-  async function trackPr(factory: Factory, hostId: string, repo: string, gp: GhPr, taskKey: string): Promise<{ deep: boolean; sensitive: string[] }> {
-    const { deep, sensitive, shadow } = await classifyPr(hostId, repo, gp);
+  async function trackPr(factory: Factory, hostId: string, repo: string, gp: GhPr, taskKey: string): Promise<{ deep: boolean; sensitive: string[]; wrongMachine: Pr["wrongMachine"] }> {
+    const { deep, sensitive, shadow, files, truncated } = await classifyPr(hostId, repo, gp);
+    const platformUpdate = await computePrPlatformUpdate(factory, taskKey, files, truncated, null);
     await mutateFactory(factory.prefix, (current) => {
+      if (platformUpdate.nextTaskPlatform !== undefined) {
+        current.taskPlatforms[taskKey] = platformUpdate.nextTaskPlatform;
+      }
       if (current.prs.some((pr) => pr.number === gp.number)) return;
       current.prs.push({
         number: gp.number,
@@ -5559,7 +5943,7 @@ ${sections.join("\n\n---\n\n")}`;
         approvedNotifiedSha: null,
         readySha: null,
         qaHoldNotifiedSha: null,
-        qa: current.qaResults[taskKey] ?? null,
+        qa: platformUpdate.clearQa ? null : (current.qaResults[taskKey] ?? null),
         draftNotice: null,
         qaFailureNotifiedAt: null,
         overlapNotified: [],
@@ -5577,10 +5961,11 @@ ${sections.join("\n\n---\n\n")}`;
         proofNoticeSha: null,
         postMergeCi: null,
         outcomes: [],
+        wrongMachine: platformUpdate.wrongMachine,
       });
       delete current.qaResults[taskKey];
     });
-    return { deep, sensitive };
+    return { deep, sensitive, wrongMachine: platformUpdate.wrongMachine };
   }
 
   async function trackRequestedPr(factory: Factory, taskKey: string, number: number): Promise<Pr> {
@@ -5604,8 +5989,12 @@ ${sections.join("\n\n---\n\n")}`;
   }
 
   async function onPrOpened(factory: Factory, hostId: string, repo: string, gp: GhPr, taskKey: string): Promise<void> {
-    const { deep, sensitive } = await trackPr(factory, hostId, repo, gp, taskKey);
+    const { deep, sensitive, wrongMachine } = await trackPr(factory, hostId, repo, gp, taskKey);
     const task = await getTaskByKey(taskKey);
+    if (wrongMachine !== null) {
+      await comment(task.id, `[PR #${gp.number}](${gp.url}) opened${gp.isDraft ? " as a draft" : ""}. Held because this task requires a Mac and its worktree isn't confirmed to be on one.`);
+      return;
+    }
     const why = deep
       ? ` Reviewer 2 added: ${gp.additions + gp.deletions} changed lines${sensitive.length > 0 ? `, ${sensitive.length} sensitive path(s)` : ""}.`
       : "";
@@ -5653,10 +6042,14 @@ ${sections.join("\n\n---\n\n")}`;
   }
 
   async function onPrPushed(factory: Factory, hostId: string, repo: string, gp: GhPr, pr: Pr): Promise<void> {
-    const { deep, sensitive, shadow } = await classifyPr(hostId, repo, gp);
+    const { deep, sensitive, shadow, files, truncated } = await classifyPr(hostId, repo, gp);
+    const platformUpdate = await computePrPlatformUpdate(factory, pr.taskKey, files, truncated, pr.wrongMachine);
     const lines = gp.additions + gp.deletions;
     // A push can only raise a PR's review depth: a later smaller diff doesn't undo what it touched.
     await mutateFactory(factory.prefix, (current) => {
+      if (platformUpdate.nextTaskPlatform !== undefined) {
+        current.taskPlatforms[pr.taskKey] = platformUpdate.nextTaskPlatform;
+      }
       const target = current.prs.find((candidate) => candidate.number === pr.number);
       if (target === undefined) return;
       const raisedDeep = deep && !target.deep;
@@ -5666,6 +6059,11 @@ ${sections.join("\n\n---\n\n")}`;
       target.approvedNotifiedSha = null;
       target.deep ||= deep;
       target.shadow ||= shadow;
+      target.wrongMachine = platformUpdate.wrongMachine;
+      if (platformUpdate.clearQa) {
+        target.qa = null;
+        delete current.qaResults[pr.taskKey];
+      }
       target.pushFollowUp = {
         notify: raisedDeep
           ? {
@@ -5676,6 +6074,7 @@ ${sections.join("\n\n---\n\n")}`;
         shadow: raisedShadow || (target.pushFollowUp?.shadow ?? false),
       };
     });
+    if (platformUpdate.cleared) wakePrWatch();
     await finishPush(factory.prefix, pr.number);
   }
 
@@ -5732,6 +6131,7 @@ ${sections.join("\n\n---\n\n")}`;
     const factory = await findFactory(prefix);
     const pr = factory.prs.find((candidate) => candidate.number === prNumber);
     if (pr === undefined || pr.pushFollowUp === null) return;
+    if (pr.wrongMachine !== null) return;
     const sha = pr.headSha;
     const { shadowMode, shadowBlocks } = await settings.get();
 
@@ -5803,12 +6203,7 @@ ${sections.join("\n\n---\n\n")}`;
     let fullReportPath: string | null = null;
     if (result.status === "completed" && scan.scanId !== null) {
       try {
-        const saved = await host.call(
-          "save_report",
-          { name: `rafter-${scan.scanId.replace(/[^A-Za-z0-9._-]/g, "_")}.json`, content: JSON.stringify(result.data, null, 1) },
-          { hostId, timeoutMs: 60_000 },
-        );
-        fullReportPath = saved.path;
+        fullReportPath = await saveReport(factory, pr.taskKey, scan.scanId, result.data);
       } catch (error) {
         bb.log.warn(`could not save the Rafter report: ${String(error)}`);
       }
@@ -6724,7 +7119,8 @@ ${sections.join("\n\n---\n\n")}`;
   /** Offered once the factory has told the Lead the PR is ready for the person to merge. */
   function mergeCardDue(factory: Factory, pr: Pr): boolean {
     return factory.leadThreadId !== null && pr.state === "open" && !pr.isDraft && pr.merge === null && !leadMayMerge(factory, pr)
-      && pr.approvedNotifiedSha === pr.headSha && pr.mergeCardDismissedSha !== pr.headSha && !riskPending(factory, pr);
+      && pr.approvedNotifiedSha === pr.headSha && pr.mergeCardDismissedSha !== pr.headSha && !riskPending(factory, pr)
+      && pr.wrongMachine === null;
   }
 
   /**
@@ -7091,7 +7487,14 @@ ${sections.join("\n\n---\n\n")}`;
   async function maybeReturnToDraft(factory: Factory, hostId: string, repo: string, pr: Pr): Promise<boolean> {
     if (await held(factory.prefix)) return false;
     if (pr.draftNotice !== null) await deliverDraftNotice(factory.prefix, hostId, repo, pr.number);
-    if (!factory.evidenceContract || pr.isDraft || !pr.readyRequested) return false;
+    if (pr.isDraft || !pr.readyRequested) return false;
+    const wrongMachineHold = pr.wrongMachine !== null
+      ? {
+          reason: pr.wrongMachine.confirmed ? "it needs a Mac and isn't built on one" : "it needs a Mac and its machine couldn't be confirmed",
+          next: pr.wrongMachine.confirmed ? `Close PR #${pr.number} and assign a Builder on a Mac.` : "The factory keeps checking the Builder's machine.",
+        }
+      : null;
+    if (wrongMachineHold === null && !factory.evidenceContract) return false;
     const { shadowBlocks, shadowMode } = await settings.get();
     const qa = qaHold(factory, pr);
     // A shadow that hasn't answered is waiting, not blocking, so it's only a reason on a new commit.
@@ -7099,7 +7502,8 @@ ${sections.join("\n\n---\n\n")}`;
     const newCommitsWaiting = pr.readySha !== pr.headSha && (shadowHolds(pr, shadowBlocks, shadowMode) || !approvalsCover(pr, pr.headSha));
     // The next step goes with the reason, so someone reading only the PR knows what happens now.
     const hold =
-      requiredReviewRoles(pr).some((role) => latestReview(pr, role)?.verdict === "changes") ? { reason: "a reviewer requested changes", next: "The builder fixes what was requested, and the reviewers check it again." }
+      wrongMachineHold !== null ? wrongMachineHold
+      : requiredReviewRoles(pr).some((role) => latestReview(pr, role)?.verdict === "changes") ? { reason: "a reviewer requested changes", next: "The builder fixes what was requested, and the reviewers check it again." }
       : qa !== null ? { reason: qa, next: qaNextStep(factory, pr) }
       : shadowBlocked ? { reason: "the shadow reviewer's block is open", next: `The builder fixes what the shadow reviewer found, or the owner dismisses it from task ${pr.taskKey} on the Factory page.` }
       : newCommitsWaiting ? { reason: "new commits need review", next: "The factory asks the reviewers to check them, so nobody needs to do anything yet." }
@@ -7273,11 +7677,13 @@ ${sections.join("\n\n---\n\n")}`;
         if (known.headSha !== gp.headRefOid) await onPrPushed(factory, hostId, repo, gp, known);
         else if (known.pushFollowUp !== null) await finishPush(prefix, known.number);
         if (known.isDraft !== gp.isDraft) {
+          const freshPr = (await findFactory(prefix)).prs.find((pr) => pr.number === gp.number);
+          if (freshPr?.wrongMachine != null) return;
           await mutateFactory(prefix, (current) => {
             const target = current.prs.find((pr) => pr.number === gp.number);
             if (target !== undefined) target.isDraft = gp.isDraft;
           });
-          if (!gp.isDraft && (await rafterEnabled()) && !finalScanSpent(known)) {
+          if (!gp.isDraft && (await rafterEnabled()) && !finalScanSpent(freshPr ?? known)) {
             await startScan(prefix, repo, gp.number, "ready");
           }
         }
@@ -7293,6 +7699,7 @@ ${sections.join("\n\n---\n\n")}`;
     }
     factory = await findFactory(prefix);
     for (const pr of factory.prs.filter((candidate) => candidate.state === "open" && !failed.has(candidate.number))) {
+      if (pr.wrongMachine !== null) continue;
       await forPr(pr.number, async () => {
         for (const scan of pr.scans.filter((candidate) => candidate.status === "running" || (candidate.status === "failed" && candidate.scanId === null && !pr.reviews.some((review) => review.role === "security")))) {
           await onScanFinished(factory, hostId, repo, pr, scan);
@@ -7305,23 +7712,55 @@ ${sections.join("\n\n---\n\n")}`;
       // behind, and its approvals would vouch for code nobody reviewed.
       if (failed.has(pr.number) || liveHeads.get(pr.number) !== pr.headSha) continue;
       await forPr(pr.number, async () => {
+        let currentPr = pr;
+        if (currentPr.wrongMachine !== null) {
+          if (!currentPr.wrongMachine.confirmed) {
+            const answer = await checkPrBuilderMachine(factory, currentPr.taskKey);
+            const evaluated = nextWrongMachineState(currentPr.wrongMachine, answer);
+            await mutateFactory(prefix, (current) => {
+              const target = current.prs.find((candidate) => candidate.number === pr.number);
+              if (target === undefined) return;
+              target.wrongMachine = evaluated.next;
+              if (evaluated.clearQa) {
+                target.qa = null;
+                delete current.qaResults[pr.taskKey];
+              }
+            });
+            factory = await findFactory(prefix);
+            currentPr = factory.prs.find((candidate) => candidate.number === pr.number) ?? currentPr;
+          }
+          if (currentPr.wrongMachine !== null) {
+            if (currentPr.wrongMachine.notifiedAt === null) {
+              const message = currentPr.wrongMachine.confirmed
+                ? `[factory] PR #${currentPr.number} (${currentPr.taskKey}) requires a Mac, and its worktree isn't on one (or is gone). Reviews, scans and merge are held, and QA was cleared. To fix: close PR #${currentPr.number} on GitHub, then assign a Builder again so it starts on a Mac and can merge the old branch.`
+                : `[factory] PR #${currentPr.number} (${currentPr.taskKey}) requires a Mac, and the factory can't check its Builder's machine yet. Reviews, scans and merge are held; the factory will keep checking on each pass.`;
+              await deliverThenMark(factory, currentPr.number, message, (target) => {
+                if (target.wrongMachine !== null) target.wrongMachine.notifiedAt = new Date().toISOString();
+              });
+              factory = await findFactory(prefix);
+              currentPr = factory.prs.find((candidate) => candidate.number === pr.number) ?? currentPr;
+            }
+            await maybeReturnToDraft(factory, hostId, repo, currentPr);
+            return;
+          }
+        }
         // Tracking commits before spawning. Resume any reviewers that never
         // started (a failed write/spawn or a deliberate --track-only recovery).
-        for (const role of requiredReviewRoles(pr)) {
-          if (latestReview(pr, role) !== null) continue;
-          if (role === "security" && pr.scans.some(scan => scan.status === "running")) continue;
-          await startPrReviewer(prefix, pr.number, role, null, null);
+        for (const role of requiredReviewRoles(currentPr)) {
+          if (latestReview(currentPr, role) !== null) continue;
+          if (role === "security" && currentPr.scans.some(scan => scan.status === "running")) continue;
+          await startPrReviewer(prefix, currentPr.number, role, null, null);
         }
-        await retryMissingShadow(factory, pr);
-        await refreshStaleVerdicts(factory, pr);
-        await maybeReportRound(factory, pr.number);
-        await maybeReportQaFailure(factory, pr);
-        if (await maybeReturnToDraft(factory, hostId, repo, pr)) return;
-        await maybeAnnounceReapproval(factory, hostId, repo, pr);
-        await maybeMarkReady(factory, hostId, repo, pr);
-        await maybeAssessRisk(prefix, hostId, repo, pr.number);
-        await maybePostProofNotice(prefix, hostId, repo, pr.number);
-        await maybeOfferMergeCard(prefix, hostId, repo, pr.number);
+        await retryMissingShadow(factory, currentPr);
+        await refreshStaleVerdicts(factory, currentPr);
+        await maybeReportRound(factory, currentPr.number);
+        await maybeReportQaFailure(factory, currentPr);
+        if (await maybeReturnToDraft(factory, hostId, repo, currentPr)) return;
+        await maybeAnnounceReapproval(factory, hostId, repo, currentPr);
+        await maybeMarkReady(factory, hostId, repo, currentPr);
+        await maybeAssessRisk(prefix, hostId, repo, currentPr.number);
+        await maybePostProofNotice(prefix, hostId, repo, currentPr.number);
+        await maybeOfferMergeCard(prefix, hostId, repo, currentPr.number);
       });
     }
     await withdrawStaleMergeCard(prefix);
@@ -8175,6 +8614,15 @@ ${findings}`;
     const key = "handoff:" + threadId;
     if (await bb.storage.kv.get(key) === requestId) return;
     // At most once, even if the host restarts after dispatch but before saving the successor.
+    try {
+      await assertWorktreeMachine(current, agent.role, agent.taskKey, old.environmentId);
+    } catch (error) {
+      const code = error instanceof PluginCliError ? error.code : "machine_offline";
+      const message = error instanceof Error ? error.message : String(error);
+      bb.log.warn(`Factory quota handoff held for ${threadId} (${code}): ${message}`);
+      await tellLead(current, `[factory] Quota handoff for ${ROLES[agent.role].label}${agent.taskKey === null ? "" : ` (${agent.taskKey})`} was held (${code}): ${message} BB's retry stays queued.`);
+      return;
+    }
     await bb.storage.kv.set(key, requestId);
     if (retry) await bb.sdk.threads.queuedMessages.delete({ threadId, queuedMessageId: retry.id });
     const check = await bb.sdk.threads.get({ threadId });
@@ -8277,6 +8725,36 @@ ${findings}`;
         ? "no error details; often a daemon restart, a lost connection or a stalled provider turn"
         : `${event.errorInfo.category}${event.errorInfo.httpStatusCode === null ? "" : ` (HTTP ${event.errorInfo.httpStatusCode})`}`;
     if (action === "retry") {
+      if (ROLES[agent.role].environment !== "project" && agent.taskKey !== null) {
+        const required = factory.taskPlatforms[agent.taskKey]?.platform ?? factory.platform ?? "any";
+        if (required !== "any") {
+          const thread = await bb.sdk.threads.get({ threadId: event.threadId }).catch((error) => {
+            bb.log.warn(`supervisor could not inspect ${event.threadId} before retry: ${String(error)}`);
+            return null;
+          });
+          if (thread === null || thread.environmentId === null) {
+            bb.log.warn(`supervisor skipped retry for ${event.threadId}: could not verify worktree machine`);
+            return;
+          }
+          try {
+            await assertWorktreeMachine(factory, agent.role, agent.taskKey, thread.environmentId, required);
+          } catch (error) {
+            const code = error instanceof PluginCliError ? error.code : "machine_offline";
+            const message = error instanceof Error ? error.message : String(error);
+            if (code === "wrong_machine") {
+              try {
+                await setBlocked(agent.taskKey, true, `${who} stopped on the wrong machine: ${message}`);
+              } catch (blockError) {
+                bb.log.warn(`supervisor could not block ${agent.taskKey}: ${String(blockError)}`);
+              }
+              await tellLead(factory, `[factory] ${who} stopped on the wrong machine (${message}). ${agent.taskKey} is marked Blocked and was not retried.`);
+              return;
+            }
+            await tellLead(factory, `[factory] ${who} was not retried (${code}): ${message}`);
+            return;
+          }
+        }
+      }
       try {
         await bb.sdk.threads.retry({
           threadId: event.threadId,
@@ -9964,6 +10442,82 @@ ${findings}`;
             return { exitCode: 0, stdout: `${input.positionals.task.toUpperCase()}'s plan is accepted; a Builder can start.` };
           },
         }),
+        platform: cliCommand({
+          summary: "Show or set a factory's or task's required platform (mac, linux, any, or clear)",
+          positionals: [
+            { name: "target", description: "Factory prefix (APP) or task key (APP-12)", required: true },
+            { name: "platform", description: "mac, linux, any, or clear; omit to show it" },
+          ],
+          async run(input, ctx) {
+            const ref = input.positionals.target.trim().toUpperCase();
+            const requested = input.positionals.platform;
+            const isTask = ref.includes("-");
+            if (!isTask) {
+              const factory = await findFactory(ref);
+              if (requested === undefined) {
+                return { exitCode: 0, stdout: `${factory.prefix}: ${factory.platform ?? "not set (detected from repository)"}` };
+              }
+              if (requested !== "clear" && !(PLATFORMS as readonly string[]).includes(requested)) {
+                throw new PluginCliError("The platform is mac, linux, any or clear.", { code: "platform_input" });
+              }
+              if (ctx.threadId != null) {
+                throw new PluginCliError("Only the person can set a project's platform, from outside an agent thread.", {
+                  code: "platform_person_only",
+                  hint: `Ask the person to run \`bb factory platform ${factory.prefix} ${requested}\`.`,
+                });
+              }
+              const to: Platform | null = requested === "clear" ? null : (requested as Platform);
+              await mutateFactory(factory.prefix, (current) => { current.platform = to; });
+              await refreshOpenPrWrongMachine(factory.prefix, null);
+              bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
+              return { exitCode: 0, stdout: `${factory.prefix}: ${to ?? "cleared"}` };
+            }
+            const task = await getTaskByKey(ref);
+            const factory = await factoryForTaskKey(task.key);
+            if (requested === undefined) {
+              const stored = factory.taskPlatforms[task.key] ?? null;
+              const projectPlatform = factory.platform ?? null;
+              const xcodeDirs = stored === null && projectPlatform === null ? await readXcodeDirs(factory) : [];
+              const resolved = resolvePlatform(stored, projectPlatform, xcodeDirs);
+              if (resolved.platform === "undecided") {
+                return { exitCode: 0, stdout: `${task.key}: undecided (Xcode in: ${resolved.xcodeDirs.join(", ")})` };
+              }
+              return { exitCode: 0, stdout: `${task.key}: ${resolved.platform} (from ${resolved.source})` };
+            }
+            if (requested !== "clear" && !(PLATFORMS as readonly string[]).includes(requested)) {
+              throw new PluginCliError("The platform is mac, linux, any or clear.", { code: "platform_input" });
+            }
+            const who = ctx.threadId == null ? "person" : isLeadThread(factory, ctx.threadId) ? "lead" : null;
+            if (who === null) {
+              throw new PluginCliError("Only the factory's Lead or the person can change a task's platform.", {
+                code: "platform_not_allowed",
+                hint: `Only the person can make this change from outside an agent thread: \`bb factory platform ${task.key} ${requested}\`.`,
+              });
+            }
+            const to: Platform | null = requested === "clear" ? null : (requested as Platform);
+            const stored = factory.taskPlatforms[task.key] ?? null;
+            const projectPlatform = factory.platform ?? null;
+            if (!mayChangePlatform({ who, task: stored, project: projectPlatform, to })) {
+              const why = stored?.by === "person"
+                ? "the person set this task's platform"
+                : projectPlatform === "mac" || projectPlatform === "linux"
+                  ? `the project is set to ${projectPlatform}`
+                  : "this task is already set to mac";
+              throw new PluginCliError(`Cannot change ${task.key}'s platform because ${why}.`, {
+                code: "platform_not_allowed",
+                hint: `Only the person can make this change, from outside an agent thread: \`bb factory platform ${task.key} ${requested}\`.`,
+              });
+            }
+            await mutateFactory(factory.prefix, (current) => {
+              if (to === null) delete current.taskPlatforms[task.key];
+              else current.taskPlatforms[task.key] = { platform: to, by: who, at: new Date().toISOString() };
+            });
+            await refreshOpenPrWrongMachine(factory.prefix, task.key);
+            await comment(task.id, `Platform: **${to ?? "cleared"}**, set by ${who === "person" ? "the person" : "the Lead"}.`);
+            bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
+            return { exitCode: 0, stdout: `${task.key}: ${to ?? "cleared"}` };
+          },
+        }),
         tracks: cliCommand({
           summary: "Show or set whether a factory uses tracks (direct, plan, explore) and the Explorer: on or off (setting it is for the person only)",
           positionals: [
@@ -10218,12 +10772,8 @@ ${findings}`;
               const result = await rafterPoll(scan.scanId);
               if (result.status === "completed") {
                 const view = JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "files"])) as { files?: { path: string }[] };
-                const saved = await host.call(
-                  "save_report",
-                  { name: `rafter-${scan.scanId.replace(/[^A-Za-z0-9._-]/g, "_")}.json`, content: JSON.stringify(result.data, null, 1) },
-                  { hostId, timeoutMs: 60_000 },
-                );
-                findings = findingsText(focusFindings(result.data, (view.files ?? []).map((file) => file.path)), saved.path);
+                const savedPath = await saveReport(factory, task.key, scan.scanId, result.data);
+                findings = findingsText(focusFindings(result.data, (view.files ?? []).map((file) => file.path)), savedPath);
               }
             }
             const { shadowPrs } = await settings.get();
@@ -10265,13 +10815,8 @@ ${findings}`;
             }
             const result = await rafterPoll(scan.scanId);
             if (result.status !== "completed") throw new PluginCliError(`Rafter scan ${scan.scanId} is ${result.status}.`, { code: "scan_unavailable" });
-            const { hostId } = await projectHost(factory);
-            const saved = await host.call(
-              "save_report",
-              { name: `rafter-${scan.scanId.replace(/[^A-Za-z0-9._-]/g, "_")}.json`, content: JSON.stringify(result.data, null, 1) },
-              { hostId, timeoutMs: 60_000 },
-            );
-            return { exitCode: 0, stdout: saved.path };
+            const savedPath = await saveReport(factory, task.key, scan.scanId, result.data);
+            return { exitCode: 0, stdout: savedPath };
           },
         }),
         "rafter scan": cliCommand({
@@ -10369,14 +10914,14 @@ ${findings}`;
               environmentBranchName: string | null;
             }[];
             const branches = new Map(listed.map((thread) => [thread.id, thread.environmentBranchName]));
-            const lines = [`Factory ${factory.prefix} · ${factory.name} · Lead ${factory.leadThreadId ?? "not started"} · Merge policy ${factory.mergePolicy}`];
+            const lines = [`Factory ${factory.prefix} · ${factory.name} · Lead ${factory.leadThreadId ?? "not started"} · Merge policy ${factory.mergePolicy}${factory.platform === "mac" ? " · Mac only" : factory.platform === "linux" ? " · Linux only" : ""}`];
             for (const column of COLUMNS) {
               const inColumn = tasks.filter((task) => task.column === column);
               lines.push("", `${COLUMN_LABELS[column]} (${inColumn.length})`);
               for (const task of inColumn) {
                 const agents = listedAgents(factory)
                   .filter((agent) => agent.taskKey === task.key)
-                  .map((agent) => `${ROLES[agent.role].label} ${agent.threadId}`);
+                  .map((agent) => `${ROLES[agent.role].label} ${agent.threadId}${agent.machine ? ` @ ${agent.machine.name}` : ""}`);
                 lines.push(`  ${task.key}  ${task.title}${agents.length > 0 ? `  [${agents.join(", ")}]` : ""}`);
                 if (task.track !== null) lines.push(`      Track ${task.track}${task.closeAdvice === null ? "" : ` · the ${task.closeAdvice.role === "plan" ? "Planner" : "Explorer"} recommends closing it (comment ${task.closeAdvice.commentId}); only the person can`}`);
                 for (const entry of task.exploration ?? []) {
