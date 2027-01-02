@@ -17458,5 +17458,5 @@ test('SF-41: retried Lead message says QA was restarted and paused-reviews hint 
   await pausedFx.harness.behavior.setSettings({ prReviews: false });
   const pausedVerdict = await pausedFx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'review1', '--verdict', 'approve', '--sha', FULL_A, '--coverage', 'reviewed src/a.ts'], { threadId: 'thr_r1' });
   assert.notEqual(pausedVerdict.exitCode, 0);
-  assert.match(pausedVerdict.stderr, /paused.*resumed/i);
+  assert.match(pausedVerdict.stderr, /paused.*person resumes.*Ask the person to resume reviews/i);
 });

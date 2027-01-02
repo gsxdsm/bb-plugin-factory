@@ -8130,7 +8130,7 @@ ${sections.join("\n\n---\n\n")}`;
     if (cleanCheckName(live) !== expected) {
       const paused = !(await effectiveSettings(factory)).scalars.prReviews;
       const hint = paused
-        ? `PR reviews are paused, so the factory won't notice this change until they're resumed with \`bb factory reviews resume ${factory.prefix}\`. Resume reviews and wait for them to restart for the new diff, or change the base branch back.`
+        ? `PR reviews are paused, so the factory won't notice this change until the person resumes them with \`bb factory reviews resume ${factory.prefix}\`. Ask the person to resume reviews and wait for them to restart for the new diff, or to change the base branch back.`
         : "Wait for the factory to notice the new base branch and restart reviews for the new diff, or change the base branch back.";
       throw new PluginCliError(`PR #${pr.number}'s base branch is ${cleanCheckName(live)}, not ${expected}, so this verdict wasn't saved.`, {
         code,
