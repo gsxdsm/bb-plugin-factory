@@ -1881,6 +1881,17 @@ const runReportSchema = z.object({
 });
 export type RunReport = z.infer<typeof runReportSchema>;
 
+const liveThreadSchema = z.object({
+  id: z.string(),
+  status: z.string(),
+  runtimeStatus: z.string().nullable().default(null),
+  hasPendingInteraction: z.boolean(),
+  displayTitle: z.string(),
+  latestAttentionAt: z.number(),
+  indicator: z.enum(["none", "waiting-for-input", "unread-error", "unread-success", "runtime"]),
+});
+export type LiveThread = z.infer<typeof liveThreadSchema>;
+
 export const rpcContract = defineRpcContract({
   factories_list: {
     input: z.null(),
@@ -1922,6 +1933,7 @@ export const rpcContract = defineRpcContract({
       factory: factorySummarySchema,
       agents: z.array(agentSchema),
       tasks: z.array(boardTaskSchema),
+      liveThreads: z.array(liveThreadSchema).default([]),
     }),
   },
   factory_doctor: {
@@ -3316,6 +3328,42 @@ export default async function plugin(bb: BbPluginApi) {
     );
     return tasks;
   }
+  async function liveAgentThreads(factory: Factory, agents: Agent[]): Promise<LiveThread[]> {
+    const byId = new Map(agents.map((agent) => [agent.threadId, agent]));
+    if (byId.size === 0) return [];
+    const found: LiveThread[] = [];
+    const seen = new Set<string>();
+    for (let offset = 0; ; offset += QUIET_THREAD_PAGE) {
+      let page;
+      try {
+        page = await bb.sdk.threads.list({ projectId: factory.bbProjectId, archived: false, includeHidden: true, limit: QUIET_THREAD_PAGE, offset });
+      } catch (error) {
+        bb.log.warn(`could not list live agent threads for ${factory.prefix}: ${redactThreadIds(String(error))}`);
+        return [];
+      }
+      let added = 0;
+      for (const thread of page) {
+        if (seen.has(thread.id)) continue;
+        seen.add(thread.id);
+        added += 1;
+        const agent = byId.get(thread.id);
+        if (agent === undefined || thread.archivedAt !== null || thread.deletedAt !== null) continue;
+        const hasPendingInteraction = thread.hasPendingInteraction === true;
+        found.push({
+          id: thread.id,
+          status: thread.status,
+          runtimeStatus: (thread as { runtimeStatus?: string | null }).runtimeStatus ?? null,
+          hasPendingInteraction,
+          displayTitle: thread.title ?? thread.titleFallback ?? ROLES[agent.role].label,
+          latestAttentionAt: typeof thread.latestAttentionAt === "number" ? thread.latestAttentionAt : 0,
+          indicator: hasPendingInteraction ? "waiting-for-input" : thread.status === "error" ? "unread-error" : "none",
+        });
+      }
+      if (page.length < QUIET_THREAD_PAGE || added === 0) break;
+    }
+    return found;
+  }
+
   /**
    * The agents any listing shows: all but the Scenario writer, whose thread holds the scenarios. Every
    * output an agent can read (status, the board, which the page and `bb plugin rpc` both reach) uses this.
@@ -4362,8 +4410,7 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       ({ execution, fellBack, quotaSource } = await auxiliaryExecution(factory, "designreview", "plan"));
       for (const lens of lenses) {
-        const spawn = factory.leadThreadId === null ? spawnHidden : (spawnArgs: Parameters<typeof bb.sdk.threads.spawn>[0]) => bb.sdk.threads.spawn(spawnArgs);
-        const thread = await spawn({
+        const thread = await spawnHidden({
           projectId: factory.bbProjectId,
           ...execution,
           permissionMode: await permissionModeFor(execution.providerId),
@@ -4591,16 +4638,16 @@ export default async function plugin(bb: BbPluginApi) {
     return version;
   }
 
-  // ----- Hidden parentless helper threads -----
+  // ----- Hidden factory agents and helper threads -----
 
   /** Plugin metadata roles for parentless helper threads that shouldn't appear in the sidebar or Needs you. */
   const HIDDEN_HELPER_ROLES = new Set(["scenarios", "shadow", "risk", "trial-comparison"]);
-  /** Set once this bb rejects `visibility: "hidden"` as unsupported, so helpers start visible without failing. */
+  /** Set once this bb rejects `visibility: "hidden"` as unsupported, so agents start visible without failing. */
   let hiddenUnsupported = false;
   const hideWarned = new Set<string>();
   type HelperState = { notified: string | null; surfaced: boolean };
   const helperStates = new Map<string, HelperState>();
-  const helperMetaCache = new Map<string, { role: string; factory: string } | null>();
+  const helperMetaCache = new Map<string, { role: string; factory: string; taskKey: string | null } | null>();
   const helperStateKey = (threadId: string) => `helper-watch:${threadId}`;
   function redactThreadIds(text: string): string {
     return text.replace(/\bthr_[A-Za-z0-9_-]+/g, "[thread]");
@@ -4697,12 +4744,14 @@ export default async function plugin(bb: BbPluginApi) {
     thread: { id: string; status: string; visibility: string; pinnedAt: number | null; hasPendingInteraction: boolean; queuedWork?: string },
     role: string,
     taskKey: string | null,
+    options?: { isChild?: boolean; leadCanBeTold?: () => Promise<boolean | null> },
   ): Promise<void> {
+    const isChild = options?.isChild === true;
     const label = helperLabel(role, taskKey, factory.prefix);
     const state = await loadHelperState(thread.id);
     const hideIfNeeded = async () => {
       if (thread.visibility === "hidden") return;
-      if ((await setHelperVisibility(thread.id, "hidden", label)) && thread.pinnedAt !== null && typeof bb.sdk.threads.unpin === "function") {
+      if ((await setHelperVisibility(thread.id, "hidden", label)) && !isChild && thread.pinnedAt !== null && typeof bb.sdk.threads.unpin === "function") {
         await bb.sdk.threads.unpin({ threadId: thread.id }).catch(() => undefined);
       }
     };
@@ -4728,8 +4777,17 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return;
     }
-    // Error: stay hidden while a retry is queued; otherwise surface once (leaving pre-existing visible failures and person-hidden ones alone).
+    // Error: a child whose Lead can be told stays hidden; otherwise stay hidden while a retry is queued or surface once (leaving pre-existing visible failures and person-hidden ones alone).
     if (thread.status === "error") {
+      if (isChild) {
+        const reachable = options?.leadCanBeTold === undefined ? true : await options.leadCanBeTold();
+        if (reachable === null) return;
+        if (reachable) {
+          if (state.notified !== null || state.surfaced) await saveHelperState(thread.id, { notified: null, surfaced: false });
+          await hideIfNeeded();
+          return;
+        }
+      }
       const retrying = await hasQueuedRetry(thread);
       if (retrying === null) return;
       if (retrying) {
@@ -4772,17 +4830,32 @@ export default async function plugin(bb: BbPluginApi) {
       await saveHelperState(thread.id, { notified: null, surfaced: false });
     }
   }
-  /** Reconciles every unarchived parentless helper thread from its live state using one threads.list per origin. */
+  /** Reconciles every unarchived parentless helper and child agent thread from its live state using one threads.list stream per origin. */
   async function maintainHiddenHelpers(factory: Factory): Promise<void> {
     if (hiddenUnsupported) return;
     const trial = await readTrial();
+    let leadCanBeTold: boolean | null | undefined;
+    const checkLeadCanBeTold = async (): Promise<boolean | null> => {
+      if (leadCanBeTold !== undefined) return leadCanBeTold;
+      if (factory.leadThreadId === null) {
+        leadCanBeTold = false;
+        return leadCanBeTold;
+      }
+      try {
+        const leadThread = await bb.sdk.threads.get({ threadId: factory.leadThreadId });
+        leadCanBeTold = leadThread != null && leadThread.archivedAt === null && leadThread.deletedAt === null;
+      } catch (error) {
+        leadCanBeTold = isThreadNotFoundError(error) ? false : null;
+      }
+      return leadCanBeTold;
+    };
     const origins = imported ? [bb.pluginId, factory.prefix === "SF" ? "desvio" : "factory"] : [bb.pluginId];
     for (const origin of origins) {
       const seen = new Set<string>();
       for (let offset = 0; ; offset += QUIET_THREAD_PAGE) {
         let page;
         try {
-          page = await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: origin, hasParent: false, archived: false, includeHidden: true, limit: QUIET_THREAD_PAGE, offset });
+          page = await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: origin, archived: false, includeHidden: true, limit: QUIET_THREAD_PAGE, offset });
         } catch {
           break;
         }
@@ -4791,15 +4864,19 @@ export default async function plugin(bb: BbPluginApi) {
           if (seen.has(thread.id)) continue;
           seen.add(thread.id);
           added += 1;
-          if (thread.archivedAt !== null || thread.deletedAt !== null || thread.parentThreadId !== null || thread.originPluginId !== origin) continue;
+          if (thread.archivedAt !== null || thread.deletedAt !== null || thread.originPluginId !== origin) continue;
+          if (thread.id === factory.leadThreadId) continue;
+          const isChild = thread.parentThreadId !== null;
+          if (isChild && thread.pinnedAt !== null) continue;
           let role: string | null = null;
           let taskKey: string | null = null;
           const entry = agentsByThread.get(thread.id);
           if (entry !== undefined) {
-            if (entry.factory.prefix !== factory.prefix || !HIDDEN_HELPER_ROLES.has(entry.agent.role)) continue;
+            if (entry.factory.prefix !== factory.prefix || entry.agent.role === "lead") continue;
+            if (!isChild && !HIDDEN_HELPER_ROLES.has(entry.agent.role)) continue;
             role = entry.agent.role;
             taskKey = entry.agent.taskKey;
-          } else if (trial.comparisonThreadId === thread.id && (trial.runs.length === 0 || trial.runs[0]!.prefix === factory.prefix)) {
+          } else if (!isChild && trial.comparisonThreadId === thread.id && (trial.runs.length === 0 || trial.runs[0]!.prefix === factory.prefix)) {
             role = "trial-comparison";
           } else {
             let meta = helperMetaCache.get(thread.id);
@@ -4807,18 +4884,25 @@ export default async function plugin(bb: BbPluginApi) {
               if (typeof bb.sdk.threads.getPluginMetadata !== "function") continue;
               try {
                 const raw = await bb.sdk.threads.getPluginMetadata({ threadId: thread.id, pluginId: origin });
-                const data = raw.metadata as { factory?: unknown; role?: unknown } | undefined;
-                meta = typeof data?.role === "string" && typeof data?.factory === "string" ? { role: data.role, factory: data.factory } : null;
+                const data = raw.metadata as { factory?: unknown; role?: unknown; taskKey?: unknown } | undefined;
+                meta = typeof data?.role === "string" && typeof data?.factory === "string"
+                  ? { role: data.role, factory: data.factory, taskKey: typeof data.taskKey === "string" ? data.taskKey : null }
+                  : null;
                 helperMetaCache.set(thread.id, meta);
               } catch (error) {
                 if (isThreadNotFoundError(error)) helperMetaCache.set(thread.id, null);
                 continue;
               }
             }
-            if (meta === null || meta.factory !== factory.prefix || !HIDDEN_HELPER_ROLES.has(meta.role)) continue;
+            if (meta === null || meta.factory !== factory.prefix || meta.role === "lead") continue;
+            const roleAllowed = isChild
+              ? (ROLE_IDS as readonly string[]).includes(meta.role) || HIDDEN_HELPER_ROLES.has(meta.role)
+              : HIDDEN_HELPER_ROLES.has(meta.role);
+            if (!roleAllowed) continue;
             role = meta.role;
+            taskKey = meta.taskKey;
           }
-          await reconcileHelperThread(factory, thread, role, taskKey);
+          await reconcileHelperThread(factory, thread, role, taskKey, { isChild, leadCanBeTold: checkLeadCanBeTold });
           if (hiddenUnsupported) return;
         }
         if (page.length < QUIET_THREAD_PAGE || added === 0) break;
@@ -5496,7 +5580,7 @@ export default async function plugin(bb: BbPluginApi) {
       }),
       pluginMetadata: { factory: factory.prefix, role: args.role, taskKey: task.key, ...(pr === null ? {} : { pr: pr.number }) },
     };
-    const spawn = (spawnArgs: Parameters<typeof bb.sdk.threads.spawn>[0]) => isShadow ? spawnHidden(spawnArgs) : bb.sdk.threads.spawn(spawnArgs);
+    const spawn = spawnHidden;
     let thread;
     let ownWorktree = false;
     if (role.environment === "project") {
@@ -8772,7 +8856,8 @@ ${findings}`;
       : [
           `Pending review request${pendingReviews.length === 1 ? "" : "s"} moved to you: ${pendingReviews.map((item) => `PR #${item.prNumber} at \`${item.sha}\` (\`bb factory verdict ${agent.taskKey} --role ${agent.role} --verdict approve|changes${coverage} --sha ${item.sha}\`)`).join("; ")}.`,
         ];
-    const successor = await bb.sdk.threads.spawn({
+    const spawnSuccessor = lead ? bb.sdk.threads.spawn : spawnHidden;
+    const successor = await spawnSuccessor({
       projectId: factory.bbProjectId, ...execution, permissionMode,
       environment: { type: "reuse", environmentId: old.environmentId },
       ...(lead ? { pinned: true } : { parentThreadId: current.leadThreadId ?? undefined, parentNotifications: old.parentNotifications }),
@@ -9232,10 +9317,12 @@ ${findings}`;
     factory_board: async ({ prefix }) => {
       const factory = await findFactory(prefix);
       const tasks = await listTasks(factory);
+      const agents = listedAgents(factory);
       return {
         factory: await summarize(factory),
-        agents: listedAgents(factory),
+        agents,
         tasks: tasks.filter((task) => task.status !== "canceled").map((task) => toBoardTask(factory, task)),
+        liveThreads: await liveAgentThreads(factory, agents),
       };
     },
     factory_nightly: async ({ prefix }) => readNightlyReport((await findFactory(prefix)).prefix),

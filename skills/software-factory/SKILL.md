@@ -325,6 +325,8 @@ Provider retry plugin, even when its retry budget is exhausted or it is disabled
 
 - Spawn factory agents only with `bb factory assign`, never with `bb thread
   spawn`, so they appear on the board and report to the Lead.
+- Start any throwaway test thread with `bb thread spawn --visibility hidden`,
+  and archive it when done.
 - Assign a Builder before QA or a reviewer: they check the builder's worktree.
 - Blocked is a label on top of the status. Use `bb factory block`, not a
   status change, and always give the reason.

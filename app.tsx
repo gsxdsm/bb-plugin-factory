@@ -28,6 +28,7 @@ import type {
   FactoryDoctorReport,
   FactoryHealth,
   FactorySummary,
+  LiveThread,
   MergeCardPayload,
   NightlyReport,
   PrSummary,
@@ -83,7 +84,9 @@ function errorText(cause: unknown): string {
 
 type AgentState = { label: string; tone: "working" | "attention" | "error" | "idle" };
 
-function agentState(thread: PluginSidebarThread): AgentState {
+type LiveThreadView = Omit<LiveThread, "indicator"> & { indicator: PluginSidebarThread["indicator"] };
+
+function agentState(thread: LiveThreadView): AgentState {
   if (thread.hasPendingInteraction || thread.indicator === "waiting-for-input") {
     return { label: "Needs you", tone: "attention" };
   }
@@ -109,15 +112,16 @@ const TONE_TEXT: Record<AgentState["tone"], string> = {
   idle: "text-muted-foreground",
 };
 
-/** Factory agents that are still in the sidebar (not archived), with their live thread. */
-function useLiveAgents(agents: Agent[]) {
+/** Factory agents that are still unarchived (sidebar threads plus hidden agents from factory_board), with their live thread state. */
+function useLiveAgents(agents: Agent[], fallbackThreads: LiveThread[]) {
   const { threads } = experimental_useSidebarThreads();
   return useMemo(() => {
-    const byId = new Map(threads.map((thread) => [thread.id, thread]));
+    const byId = new Map<string, LiveThreadView>(fallbackThreads.map((thread) => [thread.id, thread]));
+    for (const thread of threads) byId.set(thread.id, thread);
     return agents
       .map((agent) => ({ agent, thread: byId.get(agent.threadId) }))
-      .filter((entry): entry is { agent: Agent; thread: PluginSidebarThread } => entry.thread !== undefined);
-  }, [agents, threads]);
+      .filter((entry): entry is { agent: Agent; thread: LiveThreadView } => entry.thread !== undefined);
+  }, [agents, fallbackThreads, threads]);
 }
 type LiveAgent = ReturnType<typeof useLiveAgents>[number];
 
@@ -593,7 +597,7 @@ function useFactories() {
   return { factories, error, refetch };
 }
 
-type BoardData = { agents: Agent[]; tasks: BoardTask[]; factory: FactorySummary };
+type BoardData = { agents: Agent[]; tasks: BoardTask[]; factory: FactorySummary; liveThreads: LiveThread[] };
 
 function useBoard(prefix: string) {
   const rpc = useRpc<typeof rpcContract>();
@@ -920,7 +924,7 @@ function FactoryView({ prefix }: { prefix: string }) {
   const rpc = useRpc<typeof rpcContract>();
   const { board, setBoard, error, setError, refetch } = useBoard(prefix);
   const { doctor, setDoctor, refetchDoctor } = useDoctor(prefix);
-  const live = useLiveAgents(board?.agents ?? EMPTY_AGENTS);
+  const live = useLiveAgents(board?.agents ?? EMPTY_AGENTS, board?.liveThreads ?? EMPTY_LIVE_THREADS);
   const [openTaskId, setOpenTaskId] = useState<string | null>(null);
   const [showAlignment, setShowAlignment] = useState(false);
   const [showRuns, setShowRuns] = useState(false);
@@ -1015,6 +1019,7 @@ function FactoryView({ prefix }: { prefix: string }) {
   );
 }
 const EMPTY_AGENTS: Agent[] = [];
+const EMPTY_LIVE_THREADS: LiveThread[] = [];
 
 // ---------- Quiet agents ----------
 
