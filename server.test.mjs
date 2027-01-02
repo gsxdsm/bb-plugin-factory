@@ -1173,6 +1173,145 @@ test('merge race: migration hold set while GitHub is being read refuses the merg
   });
 });
 
+test('merge race (part 1 gap): PR becomes large while GitHub is being read refuses the Lead merge', async t => {
+  const ghCalls = [];
+  let viewStarted;
+  let releaseView;
+  const viewOpen = new Promise(resolve => { viewStarted = resolve; });
+  const viewGate = new Promise(resolve => { releaseView = resolve; });
+  const pr = {
+    number: 7, taskKey: 'TEST-1', url: 'https://example.org/7', headSha: HEAD, branch: 'b',
+    state: 'open', isDraft: false, deep: false, readyRequested: true, openedAt: '', scans: [],
+    reviews: [...readyPr().reviews, { role: 'review2', threadId: 'thr_r2', sha: HEAD, verdict: 'approve', covered: [], at: '' }],
+  };
+  const { bb, harness } = await fixture(t, false, {
+    mergePolicy: 'when-green',
+    prs: [pr],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_security', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+      { threadId: 'thr_r2', role: 'review2', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    ],
+  }, {
+    hostRpc: async ({ method, input }) => {
+      if (method !== 'gh') throw new Error(`Unexpected host call: ${method}`);
+      ghCalls.push(input.args);
+      if (input.args[1] === 'view') {
+        viewStarted();
+        await viewGate;
+        return { code: 0, stdout: JSON.stringify(liveView()), stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  const mergePromise = harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  await viewOpen;
+  try {
+    const store = createFactoryStorage(bb.storage, value => value);
+    const current = await store.read('TEST');
+    current.prs[0].deep = true;
+    await store.write(current);
+  } finally {
+    releaseView();
+  }
+  const result = await mergePromise;
+  assert.notEqual(result.exitCode, 0, 'merge should have been refused');
+  assert.match(result.stderr, /large or sensitive/);
+  assert.equal(ghCalls.filter(args => args[1] === 'merge').length, 0);
+});
+
+test('merge race (part 1 gap): policy changed during the person merge saves the new policy', async t => {
+  const ghCalls = [];
+  let viewStarted;
+  let releaseView;
+  const viewOpen = new Promise(resolve => { viewStarted = resolve; });
+  const viewGate = new Promise(resolve => { releaseView = resolve; });
+  const pr = {
+    number: 7, taskKey: 'TEST-1', url: 'https://example.org/7', headSha: HEAD, branch: 'b',
+    state: 'open', isDraft: false, deep: false, readyRequested: true, openedAt: '', scans: [],
+    reviews: readyPr().reviews,
+  };
+  const { bb, harness } = await fixture(t, false, {
+    mergePolicy: 'person',
+    prs: [pr],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    hostRpc: async ({ method, input }) => {
+      if (method !== 'gh') throw new Error(`Unexpected host call: ${method}`);
+      ghCalls.push(input.args);
+      if (input.args[1] === 'view') {
+        viewStarted();
+        await viewGate;
+        return { code: 0, stdout: JSON.stringify(liveView()), stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  const mergePromise = harness.behavior.runCli(['merge', 'TEST-1']);
+  await viewOpen;
+  try {
+    const updated = await harness.behavior.runCli(['merge-policy', 'TEST', 'when-green']);
+    assert.equal(updated.exitCode, 0, updated.stderr);
+  } finally {
+    releaseView();
+  }
+  const result = await mergePromise;
+  assert.equal(result.exitCode, 0, result.stderr);
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(stored.prs[0].merge?.policy, 'when-green');
+});
+
+test('merge race (part 1 gap): policy changed during required-checks read refuses the Lead merge', async t => {
+  const ghCalls = [];
+  let checksStarted;
+  let releaseChecks;
+  const checksOpen = new Promise(resolve => { checksStarted = resolve; });
+  const checksGate = new Promise(resolve => { releaseChecks = resolve; });
+  const pr = {
+    number: 7, taskKey: 'TEST-1', url: 'https://example.org/7', headSha: HEAD, branch: 'b',
+    state: 'open', isDraft: false, deep: false, readyRequested: true, openedAt: '', scans: [],
+    reviews: readyPr().reviews,
+  };
+  const { harness } = await fixture(t, false, {
+    mergePolicy: 'when-green',
+    prs: [pr],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    hostRpc: async ({ method, input }) => {
+      if (method !== 'gh') throw new Error(`Unexpected host call: ${method}`);
+      ghCalls.push(input.args);
+      if (input.args[1] === 'view') {
+        return { code: 0, stdout: JSON.stringify(liveView()), stderr: '' };
+      }
+      if (input.args[1] === 'checks') {
+        checksStarted();
+        await checksGate;
+        return { code: 8, stdout: JSON.stringify([{ name: 'build' }]), stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  const mergePromise = harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  await checksOpen;
+  try {
+    const updated = await harness.behavior.runCli(['merge-policy', 'TEST', 'person']);
+    assert.equal(updated.exitCode, 0, updated.stderr);
+  } finally {
+    releaseChecks();
+  }
+  const result = await mergePromise;
+  assert.notEqual(result.exitCode, 0, 'merge should have been refused');
+  assert.match(result.stderr, /merge policy is person/);
+  assert.equal(ghCalls.filter(args => args[1] === 'merge').length, 0);
+});
+
 test('the Lead hears one merge rule, matching the factory policy', () => {
   const person = leadCharter({ factoryName: 'F', prefix: 'T' });
   assert.match(person, /merge policy is `person`/);
@@ -16604,4 +16743,1121 @@ test('SF-35 after #7: settings overrides, effectiveSettings, no escalation, and 
     required: null, shadowBlocks: false, shadowMode: 'off', byLead: true,
   });
   assert.match(staleApproval.hint, /approval on an older head/);
+});
+
+// ----- SF-34 part 2 PR A: re-read race tests (units 3, 4, 9, 10, 11, 12) -----
+
+const deferred = () => {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+};
+
+async function runUnit3TwoPrRace(t, change) {
+  const ghCalls = [];
+  const pr7Ready = deferred();
+  const releasePr7 = deferred();
+  const prs = [
+    {
+      number: 7, url: 'https://example.org/7', taskKey: 'TEST-1', branch: 'b1',
+      state: 'open', headSha: FULL_A, isDraft: true, deep: false, shadow: false, readyRequested: false, openedAt: '', scans: [],
+      reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+    },
+    {
+      number: 8, url: 'https://example.org/8', taskKey: 'TEST-2', branch: 'b2',
+      state: 'open', headSha: FULL_A, isDraft: true, deep: false, shadow: false, readyRequested: false, openedAt: '', scans: [],
+      reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+    },
+  ];
+  const { harness } = await fixture(t, false, {
+    repo: 'owner/repo',
+    prs,
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b2', role: 'build', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    threads: {
+      list: async () => [
+        { id: 'thr_b1', environmentBranchName: 'b1' },
+        { id: 'thr_b2', environmentBranchName: 'b2' },
+      ],
+    },
+    hostRpc: async ({ input }) => {
+      ghCalls.push(input.args);
+      if (input.args[1] === 'list') {
+        return {
+          code: 0, stderr: '', stdout: JSON.stringify([
+            { number: 7, url: 'https://example.org/7', title: 'PR 7', headRefName: 'b1', headRefOid: FULL_A, isDraft: true, additions: 1, deletions: 1, isCrossRepository: false },
+            { number: 8, url: 'https://example.org/8', title: 'PR 8', headRefName: 'b2', headRefOid: FULL_A, isDraft: true, additions: 1, deletions: 1, isCrossRepository: false },
+          ]),
+        };
+      }
+      if (input.args[1] === 'ready' && input.args[2] === '7') {
+        pr7Ready.resolve();
+        await releasePr7.promise;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (input.args[1] === 'view') {
+        return { code: 0, stdout: JSON.stringify({ files: [{ path: 'src/a.ts' }] }), stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  await harness.behavior.setSettings({ prReviews: true });
+  const service = harness.behavior.runService('pr-watch');
+  await pr7Ready.promise;
+  try {
+    await change(harness);
+  } finally {
+    releasePr7.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.deepEqual(ghCalls.filter(args => args[1] === 'ready').map(args => args[2]), ['7'], 'PR 8 must not be marked ready after the change');
+}
+
+test('SF-34 race (unit 3): archiving while PR 7 is handled stops PR 8 from being marked ready', async t => {
+  await runUnit3TwoPrRace(t, async harness => {
+    const res = await harness.behavior.runCli(['archive', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  });
+});
+
+test('SF-34 race (unit 3): pausing reviews while PR 7 is handled stops PR 8 from being marked ready', async t => {
+  await runUnit3TwoPrRace(t, async harness => {
+    const res = await harness.behavior.runCli(['reviews', 'pause', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  });
+});
+
+async function runUnit3DraftNoticeRace(t, { isDraft, readyRequested, change, expectAction }) {
+  const ghCalls = [];
+  const noticeStarted = deferred();
+  const releaseNotice = deferred();
+  const pr = {
+    number: 7, url: 'https://example.org/7', taskKey: 'TEST-1', branch: 'b1',
+    state: 'open', headSha: FULL_A, isDraft, deep: false, shadow: false, readyRequested, readySha: readyRequested ? FULL_A : null, openedAt: '', scans: [],
+    draftNotice: { pr: 'Draft notice text', task: null },
+    reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+  };
+  const { harness } = await fixture(t, false, {
+    repo: 'owner/repo',
+    evidenceContract: false,
+    prs: [pr],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'linux1', name: 'Linux', platform: 'linux', why: 'default' } },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_b1', environmentBranchName: 'b1' }],
+    },
+    hostRpc: async ({ input }) => {
+      ghCalls.push(input.args);
+      if (input.args[1] === 'list') {
+        return {
+          code: 0, stderr: '', stdout: JSON.stringify([
+            { number: 7, url: 'https://example.org/7', title: 'PR 7', headRefName: 'b1', headRefOid: FULL_A, isDraft, additions: 1, deletions: 1, isCrossRepository: false },
+          ]),
+        };
+      }
+      if (input.args[1] === 'comment' && input.stdin === 'Draft notice text') {
+        noticeStarted.resolve();
+        await releaseNotice.promise;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (input.args[1] === 'view') {
+        return { code: 0, stdout: JSON.stringify({ files: [{ path: 'src/a.ts' }] }), stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  await harness.behavior.setSettings({ prReviews: true });
+  const service = harness.behavior.runService('pr-watch');
+  await noticeStarted.promise;
+  try {
+    await change(harness);
+  } finally {
+    releaseNotice.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  expectAction(ghCalls);
+}
+
+test('SF-34 race (unit 3): turning evidence contract on during draft notice keeps PR in draft', async t => {
+  await runUnit3DraftNoticeRace(t, {
+    isDraft: true,
+    readyRequested: false,
+    change: async harness => {
+      const res = await harness.behavior.runCli(['evidence-contract', 'TEST', 'on']);
+      assert.equal(res.exitCode, 0, res.stderr);
+    },
+    expectAction: ghCalls => {
+      assert.equal(ghCalls.filter(args => args[1] === 'ready').length, 0, 'PR must stay in draft when evidence contract is on without QA');
+    },
+  });
+});
+
+test('SF-34 race (unit 3): archiving during draft notice stops PR from being marked ready', async t => {
+  await runUnit3DraftNoticeRace(t, {
+    isDraft: true,
+    readyRequested: false,
+    change: async harness => {
+      const res = await harness.behavior.runCli(['archive', 'TEST']);
+      assert.equal(res.exitCode, 0, res.stderr);
+    },
+    expectAction: ghCalls => {
+      assert.equal(ghCalls.filter(args => args[1] === 'ready').length, 0, 'PR must not be marked ready after archive');
+    },
+  });
+});
+
+test('SF-34 race (unit 3): setting task to mac during draft notice stops PR from being marked ready', async t => {
+  await runUnit3DraftNoticeRace(t, {
+    isDraft: true,
+    readyRequested: false,
+    change: async harness => {
+      const res = await harness.behavior.runCli(['platform', 'TEST-1', 'mac']);
+      assert.equal(res.exitCode, 0, res.stderr);
+    },
+    expectAction: ghCalls => {
+      assert.equal(ghCalls.filter(args => args[1] === 'ready').length, 0, 'PR must not be marked ready after task is set to mac');
+    },
+  });
+});
+
+test('SF-34 race (unit 3): archiving during draft notice in maybeReturnToDraft stops PR from going back to draft', async t => {
+  const ghCalls = [];
+  const noticeStarted = deferred();
+  const releaseNotice = deferred();
+  const pr = {
+    number: 7, url: 'https://example.org/7', taskKey: 'TEST-1', branch: 'b1',
+    state: 'open', headSha: FULL_A, isDraft: false, deep: false, shadow: false, readyRequested: true, readySha: FULL_A, openedAt: '', scans: [],
+    draftNotice: { pr: 'Draft notice text', task: null },
+    reviews: [approved('review1', FULL_A), { ...approved('security', FULL_A, 'changes') }],
+  };
+  const { harness } = await fixture(t, false, {
+    repo: 'owner/repo',
+    evidenceContract: true,
+    prs: [pr],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_b1', environmentBranchName: 'b1' }],
+    },
+    hostRpc: async ({ input }) => {
+      ghCalls.push(input.args);
+      if (input.args[1] === 'list') {
+        return {
+          code: 0, stderr: '', stdout: JSON.stringify([
+            { number: 7, url: 'https://example.org/7', title: 'PR 7', headRefName: 'b1', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 1, isCrossRepository: false },
+          ]),
+        };
+      }
+      if (input.args[1] === 'comment' && input.stdin === 'Draft notice text') {
+        noticeStarted.resolve();
+        await releaseNotice.promise;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  await harness.behavior.setSettings({ prReviews: true });
+  const service = harness.behavior.runService('pr-watch');
+  await noticeStarted.promise;
+  try {
+    const res = await harness.behavior.runCli(['archive', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  } finally {
+    releaseNotice.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.equal(ghCalls.filter(args => args[1] === 'ready' && args.includes('--undo')).length, 0, 'PR must not be put back to draft after archive');
+});
+
+test('SF-34 race (unit 4): turning cleanup off during cache clear stops next clear and archives', async t => {
+  const dayAgo = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+  const clearStarted = deferred();
+  const releaseClear = deferred();
+  const hostCalls = [];
+  const archived = [];
+  const all = [
+    { id: 'thr_b1', environmentId: 'env_b1', environmentPath: '/wt/env_b1', archivedAt: null, deletedAt: null, environmentIsWorktree: true, environmentWorkspaceDisplayKind: 'managed-worktree', environmentHostId: 'host_test', status: 'idle' },
+    { id: 'thr_b2', environmentId: 'env_b2', environmentPath: '/wt/env_b2', archivedAt: null, deletedAt: null, environmentIsWorktree: true, environmentWorkspaceDisplayKind: 'managed-worktree', environmentHostId: 'host_test', status: 'idle' },
+  ];
+  const { harness } = await fixture(t, false, {
+    taskCleanupEnabled: true,
+    taskCleanups: {
+      'TEST-1': { doneAt: dayAgo, cachesClearedAt: null, archivedAt: null },
+      'TEST-2': { doneAt: dayAgo, cachesClearedAt: null, archivedAt: null },
+    },
+    agents: [
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b2', role: 'build', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    projectPath: '/repo/test',
+    hostRpc: async ({ method, input }) => {
+      if (method === 'clear_worktree_caches') {
+        hostCalls.push(input.worktreePath);
+        if (hostCalls.length === 1) {
+          clearStarted.resolve();
+          await releaseClear.promise;
+        }
+        return { teardown: 0, cleaned: true, error: null };
+      }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+    tasksRpc: async ({ method }) => {
+      if (method === 'listTasks') {
+        return {
+          tasks: [
+            { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: '1', description: '', status: 'done', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+            { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: '2', description: '', status: 'done', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+          ],
+        };
+      }
+      return undefined;
+    },
+    threads: {
+      list: async ({ threadIds, environmentId }) => all.filter(thread => (threadIds === undefined || threadIds.includes(thread.id)) && (environmentId === undefined || thread.environmentId === environmentId)),
+      archive: async ({ threadId }) => { archived.push(threadId); return {}; },
+    },
+  });
+  const service = harness.behavior.runService('cleanup-watch');
+  await clearStarted.promise;
+  try {
+    const res = await harness.behavior.runCli(['cleanup', 'TEST', 'off']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  } finally {
+    releaseClear.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.deepEqual(hostCalls, ['/wt/env_b1'], 'must not clear second worktree after cleanup turned off');
+  assert.deepEqual(archived, [], 'must not archive threads after cleanup turned off');
+});
+
+test('SF-34 race (unit 4): reopening a task during cache clear stops archiving its thread', async t => {
+  const dayAgo = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+  const clearStarted = deferred();
+  const releaseClear = deferred();
+  let taskStatus = 'done';
+  const archived = [];
+  const all = [
+    { id: 'thr_b1', environmentId: 'env_b1', environmentPath: '/wt/env_b1', archivedAt: null, deletedAt: null, environmentIsWorktree: true, environmentWorkspaceDisplayKind: 'managed-worktree', environmentHostId: 'host_test', status: 'idle' },
+  ];
+  const { harness } = await fixture(t, false, {
+    taskCleanupEnabled: true,
+    taskCleanups: { 'TEST-1': { doneAt: dayAgo, cachesClearedAt: null, archivedAt: null } },
+    agents: [{ threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+  }, {
+    projectPath: '/repo/test',
+    hostRpc: async ({ method }) => {
+      if (method === 'clear_worktree_caches') {
+        clearStarted.resolve();
+        await releaseClear.promise;
+        return { teardown: 0, cleaned: true, error: null };
+      }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+    tasksRpc: async ({ method }) => {
+      if (method === 'listTasks') {
+        return { tasks: [{ id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: '1', description: '', status: taskStatus, priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' }] };
+      }
+      return undefined;
+    },
+    threads: {
+      list: async ({ threadIds, environmentId }) => all.filter(thread => (threadIds === undefined || threadIds.includes(thread.id)) && (environmentId === undefined || thread.environmentId === environmentId)),
+      archive: async ({ threadId }) => { archived.push(threadId); return {}; },
+    },
+  });
+  const service = harness.behavior.runService('cleanup-watch');
+  await clearStarted.promise;
+  taskStatus = 'in_progress';
+  releaseClear.resolve();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.deepEqual(archived, [], 'must not archive thread for a reopened task');
+});
+
+test('SF-34 race (unit 4): an agent starting during cache clear stops archiving its worktree', async t => {
+  const dayAgo = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+  const clearStarted = deferred();
+  const releaseClear = deferred();
+  let status = 'idle';
+  const archived = [];
+  const { harness } = await fixture(t, false, {
+    taskCleanupEnabled: true,
+    taskCleanups: { 'TEST-1': { doneAt: dayAgo, cachesClearedAt: null, archivedAt: null } },
+    agents: [{ threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+  }, {
+    projectPath: '/repo/test',
+    hostRpc: async ({ method }) => {
+      if (method === 'clear_worktree_caches') {
+        clearStarted.resolve();
+        await releaseClear.promise;
+        return { teardown: 0, cleaned: true, error: null };
+      }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+    tasksRpc: async ({ method }) => {
+      if (method === 'listTasks') {
+        return { tasks: [{ id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: '1', description: '', status: 'done', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' }] };
+      }
+      return undefined;
+    },
+    threads: {
+      list: async () => [{ id: 'thr_b1', environmentId: 'env_b1', environmentPath: '/wt/env_b1', archivedAt: null, deletedAt: null, environmentIsWorktree: true, environmentWorkspaceDisplayKind: 'managed-worktree', environmentHostId: 'host_test', status }],
+      archive: async ({ threadId }) => { archived.push(threadId); return {}; },
+    },
+  });
+  const service = harness.behavior.runService('cleanup-watch');
+  await clearStarted.promise;
+  status = 'active';
+  releaseClear.resolve();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.deepEqual(archived, [], 'must not archive worktree while an agent is running');
+});
+
+test('SF-34 race (unit 9): archiving during project lookup refuses startLead', async t => {
+  const getStarted = deferred();
+  const releaseGet = deferred();
+  const { harness, spawns } = await fixture(t, false, { leadThreadId: null, agents: [] }, {
+    projects: {
+      get: async () => {
+        getStarted.resolve();
+        await releaseGet.promise;
+        return { name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: '/repo/test' }] };
+      },
+    },
+  });
+  const starting = harness.behavior.runCli(['start', 'TEST']);
+  await getStarted.promise;
+  try {
+    const res = await harness.behavior.runCli(['archive', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  } finally {
+    releaseGet.resolve();
+  }
+  const result = await starting;
+  assert.notEqual(result.exitCode, 0);
+  assert.match(result.stderr, /archived/i);
+  assert.equal(spawns.length, 0);
+});
+
+test('SF-34 race (unit 9): two concurrent startLead commands leave only one Lead', async t => {
+  const getStarted = deferred();
+  const releaseGet = deferred();
+  let calls = 0;
+  const { harness, spawns } = await fixture(t, false, { leadThreadId: null, agents: [] }, {
+    projects: {
+      get: async () => {
+        calls += 1;
+        if (calls === 1) {
+          getStarted.resolve();
+          await releaseGet.promise;
+        }
+        return { name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: '/repo/test' }] };
+      },
+    },
+  });
+  const first = harness.behavior.runCli(['start', 'TEST']);
+  await getStarted.promise;
+  const second = harness.behavior.runCli(['start', 'TEST']);
+  releaseGet.resolve();
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(spawns.length, 1, 'only one Lead should be spawned');
+  assert.equal([r1, r2].filter(r => r.exitCode === 0).length, 1);
+  assert.match([r1, r2].find(r => r.exitCode !== 0).stderr, /already has a Lead/);
+});
+
+test('SF-34 race (unit 9): archiving while plan task is read starts no design reviewers', async t => {
+  const taskRead = deferred();
+  const releaseTask = deferred();
+  let getCount = 0;
+  const fx = await designFixture(t, {}, {
+    tasksRpc: async ({ method }) => {
+      if (method === 'getTaskByKey') {
+        getCount += 1;
+        if (getCount === 2) {
+          taskRead.resolve();
+          await releaseTask.promise;
+        }
+      }
+      return undefined;
+    },
+  });
+  const ready = fx.markReady();
+  await taskRead.promise;
+  try {
+    const res = await fx.harness.behavior.runCli(['archive', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  } finally {
+    releaseTask.resolve();
+  }
+  const result = await ready;
+  assert.notEqual(result.exitCode, 0);
+  assert.match(result.stderr, /archived/i);
+  assert.equal(fx.spawns.length, 0);
+});
+
+test('SF-34 race (unit 9): archiving during first design reviewer spawn stops it and throws archive refusal', async t => {
+  const firstSpawn = deferred();
+  const releaseFirst = deferred();
+  let spawned = 0;
+  const fx = await designFixture(t, {}, {
+    threads: {
+      list: async () => [],
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'active' }),
+      spawn: async args => {
+        spawned += 1;
+        fx.spawns.push(args);
+        if (spawned === 1) {
+          firstSpawn.resolve();
+          await releaseFirst.promise;
+        }
+        return makeThreadResponse({ id: `thr_d${spawned}` });
+      },
+    },
+  });
+  const ready = fx.markReady();
+  await firstSpawn.promise;
+  try {
+    const res = await fx.harness.behavior.runCli(['archive', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  } finally {
+    releaseFirst.resolve();
+  }
+  const result = await ready;
+  assert.notEqual(result.exitCode, 0);
+  assert.match(result.stderr, /archived/i);
+  assert.equal(fx.spawns.length, 1, 'must stop before spawning the second reviewer');
+  assert.deepEqual(fx.stopped, ['thr_d1'], 'must stop the reviewer already started');
+  assert.equal(fx.say('thr_lead').length, 0, 'must not message the Lead about a failed start');
+  assert.equal((await fx.read()).plans[0].roundNotStarted ?? null, null, 'must not record roundNotStarted');
+});
+
+test('SF-34 race (unit 9): turning holdouts off during task read stops Scenario writer from spawning', async t => {
+  const taskRead = deferred();
+  const releaseTask = deferred();
+  let getCount = 0;
+  const { harness, spawns } = await fixture(t, false, {
+    holdoutsEnabled: true,
+    agents: [leadAgent],
+  }, {
+    tasksRpc: async ({ method }) => {
+      if (method === 'getTaskByKey') {
+        getCount += 1;
+        if (getCount === 2) {
+          taskRead.resolve();
+          await releaseTask.promise;
+        }
+      }
+      return undefined;
+    },
+  });
+  const assigning = harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  await taskRead.promise;
+  try {
+    const res = await harness.behavior.runCli(['holdouts', 'TEST', 'off']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  } finally {
+    releaseTask.resolve();
+  }
+  assert.equal((await assigning).exitCode, 0);
+  assert.equal(spawns.filter(s => s.pluginMetadata?.role === 'scenarios').length, 0, 'must not spawn Scenario writer once holdouts are off');
+});
+
+test('SF-34 race (unit 9): archiving during task read stops Scenario writer from spawning', async t => {
+  const taskRead = deferred();
+  const releaseTask = deferred();
+  let getCount = 0;
+  const { harness, spawns } = await fixture(t, false, {
+    holdoutsEnabled: true,
+    agents: [leadAgent],
+  }, {
+    tasksRpc: async ({ method }) => {
+      if (method === 'getTaskByKey') {
+        getCount += 1;
+        if (getCount === 2) {
+          taskRead.resolve();
+          await releaseTask.promise;
+        }
+      }
+      return undefined;
+    },
+  });
+  const assigning = harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  await taskRead.promise;
+  try {
+    const res = await harness.behavior.runCli(['archive', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  } finally {
+    releaseTask.resolve();
+  }
+  assert.equal((await assigning).exitCode, 0);
+  assert.equal(spawns.filter(s => s.pluginMetadata?.role === 'scenarios').length, 0, 'must not spawn Scenario writer once factory is archived');
+});
+
+test('SF-34 race (unit 10): newer shadow verdict recorded while thread is checked refuses dismissal', async t => {
+  const getStarted = deferred();
+  const releaseGet = deferred();
+  const prs = [prRecord({ shadow: true, reviews: [approved('review1', SHA_A), approved('security', SHA_A), { role: 'shadow', threadId: 'thr_shadow', sha: SHA_A, verdict: 'pending', covered: [], at: '' }] })];
+  const { bb, harness } = await fixture(t, false, { prs }, {
+    threads: {
+      get: async ({ threadId }) => {
+        if (threadId === 'thr_shadow') {
+          getStarted.resolve();
+          await releaseGet.promise;
+          return makeThreadResponse({ id: 'thr_shadow', status: 'idle' });
+        }
+        return makeThreadResponse({ id: threadId });
+      },
+    },
+  });
+  const dismissing = harness.behavior.callRpc('shadow_dismiss', { taskKey: 'TEST-1', reason: 'stale pending' });
+  await getStarted.promise;
+  try {
+    const store = createFactoryStorage(bb.storage, value => value);
+    const current = await store.read('TEST');
+    current.prs[0].reviews.push({ role: 'shadow', threadId: 'thr_shadow', sha: SHA_A, verdict: 'changes', covered: [], at: '' });
+    await store.write(current);
+  } finally {
+    releaseGet.resolve();
+  }
+  await assert.rejects(dismissing, /changed/i);
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(stored.prs[0].reviews.filter(r => r.role === 'shadow').at(-1).verdict, 'changes', 'newer verdict must not be overwritten');
+});
+
+async function runUnit11CardRace(t, { initial = {}, change }) {
+  const viewStarted = deferred();
+  const releaseView = deferred();
+  const pr = prRecord({
+    isDraft: false, readyRequested: true, readySha: FULL_A, approvedNotifiedSha: FULL_A, headSha: FULL_A,
+    reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+  });
+  const sent = [];
+  const { bb, harness } = await fixture(t, false, {
+    repo: 'owner/repo',
+    mergePolicy: 'person',
+    prs: [pr],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_security', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    ],
+    ...initial,
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_builder', environmentBranchName: 'build' }],
+    },
+    hostRpc: async ({ input }) => {
+      if (input.args[1] === 'list') {
+        return { code: 0, stderr: '', stdout: ghList([{ number: 7, url: 'https://example.org/7', title: 't', headRefName: 'build', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 1, isCrossRepository: false }]) };
+      }
+      if (input.args[1] === 'view' && input.args.at(-1) === 'title,files,commits,headRefOid,statusCheckRollup,mergeable,mergeStateStatus') {
+        viewStarted.resolve();
+        await releaseView.promise;
+        return { code: 0, stderr: '', stdout: JSON.stringify({ title: 'Fix', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', headRefOid: FULL_A, commits: [{ oid: FULL_A }], files: [{ path: 'src/a.tsx', additions: 3, deletions: 1 }], statusCheckRollup: [{ name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS' }] }) };
+      }
+      if (input.args[1] === 'checks') return { code: 8, stderr: '', stdout: JSON.stringify([{ name: 'build' }]) };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'notifications.send') { sent.push(input); return { ok: true, channels: [] }; }
+      return undefined;
+    },
+  });
+  await harness.behavior.setSettings({ prReviews: true, mergeCards: true });
+  const service = harness.behavior.runService('pr-watch');
+  await viewStarted.promise;
+  try {
+    await change(harness, bb);
+  } finally {
+    releaseView.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  const cards = harness.behavior.pendingInteractions.filter(entry => entry.rendererId === 'merge-review');
+  assert.equal(cards.length, 0, 'stale merge card must not be shown');
+  assert.equal(sent.length, 0, 'person must not be notified for a stale merge card');
+}
+
+test('SF-34 race (unit 11): Security requesting changes while GitHub is read suppresses merge card', async t => {
+  await runUnit11CardRace(t, {
+    change: async harness => {
+      const res = await harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'changes', '--pr', '7', '--sha', FULL_A], { threadId: 'thr_security' });
+      assert.equal(res.exitCode, 0, res.stderr);
+    },
+  });
+});
+
+test('SF-34 race (unit 11): archiving while GitHub is read suppresses merge card', async t => {
+  await runUnit11CardRace(t, {
+    change: async harness => {
+      const res = await harness.behavior.runCli(['archive', 'TEST']);
+      assert.equal(res.exitCode, 0, res.stderr);
+    },
+  });
+});
+
+test('SF-34 race (unit 11): recording visual proof screenshots while GitHub is read defers merge card', async t => {
+  await runUnit11CardRace(t, {
+    initial: { visualProofEnabled: true },
+    change: async (_harness, bb) => {
+      const store = createFactoryStorage(bb.storage, value => value);
+      const current = await store.read('TEST');
+      current.visualProofs['TEST-1'] = { shots: [{ attachmentId: 'att_1', sha: FULL_A, caption: 'after', at: new Date().toISOString() }], none: null };
+      await store.write(current);
+    },
+  });
+});
+
+test('SF-34 race (unit 12): replacing the Lead during a wait delivers the message to the new Lead', async t => {
+  const commentStarted = deferred();
+  const releaseComment = deferred();
+  const pr = prRecord({
+    number: 7, isDraft: false, readyRequested: true, headSha: FULL_A, state: 'open',
+  });
+  const { bb, harness, messages } = await fixture(t, false, {
+    repo: 'owner/repo',
+    prs: [pr],
+    leadThreadId: 'thr_lead_old',
+    agents: [
+      { threadId: 'thr_lead_old', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_builder', environmentBranchName: 'build' }],
+    },
+    hostRpc: async ({ input }) => {
+      if (input.args[1] === 'list') return { code: 0, stderr: '', stdout: '[]' };
+      if (input.args[1] === 'view') {
+        return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'CLOSED', number: 7, url: 'https://example.org/7', title: 't', headRefName: 'build', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 1 }) };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'createComment' && /closed without merging/.test(input.body)) {
+        commentStarted.resolve();
+        await releaseComment.promise;
+      }
+      return undefined;
+    },
+  });
+  await harness.behavior.setSettings({ prReviews: true });
+  const service = harness.behavior.runService('pr-watch');
+  await commentStarted.promise;
+  try {
+    const store = createFactoryStorage(bb.storage, value => value);
+    const current = await store.read('TEST');
+    current.leadThreadId = 'thr_lead_new';
+    current.agents.push({ threadId: 'thr_lead_new', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null });
+    await store.write(current);
+  } finally {
+    releaseComment.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.ok(messages.some(m => m.threadId === 'thr_lead_new' && /closed without merging/.test(m.input[0].text)), 'message should go to the new Lead');
+  assert.ok(!messages.some(m => m.threadId === 'thr_lead_old'), 'message must not go to the old Lead');
+});
+
+async function runPromptLeadMergeRace(t, change) {
+  const viewStarted = deferred();
+  const releaseView = deferred();
+  const pr = prRecord({
+    number: 7, isDraft: false, readyRequested: true, readySha: FULL_A, approvedNotifiedSha: FULL_A, headSha: FULL_A,
+    deep: true,
+    qa: { verdict: 'pass', threadId: 'thr_qa', sha: FULL_A, at: '' },
+    reviews: [approved('review1', FULL_A), approved('review2', FULL_A), approved('security', FULL_A)],
+  });
+  const { harness, messages } = await fixture(t, false, {
+    repo: 'owner/repo',
+    mergePolicy: 'when-green',
+    mergeLarge: true,
+    evidenceContract: false,
+    prs: [pr],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_builder', environmentBranchName: 'build' }],
+    },
+    hostRpc: async ({ input }) => {
+      if (input.args[1] === 'list') {
+        return { code: 0, stderr: '', stdout: ghList([{ number: 7, url: 'https://example.org/7', title: 't', headRefName: 'build', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 1, isCrossRepository: false }]) };
+      }
+      if (input.args[1] === 'view' && input.args.at(-1) === 'state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup') {
+        viewStarted.resolve();
+        await releaseView.promise;
+        return { code: 0, stderr: '', stdout: JSON.stringify(liveView({ headRefOid: FULL_A, statusCheckRollup: [{ name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS' }] })) };
+      }
+      if (input.args[1] === 'checks') return { code: 8, stderr: '', stdout: JSON.stringify([{ name: 'build' }]) };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  await harness.behavior.setSettings({ prReviews: true });
+  const service = harness.behavior.runService('pr-watch');
+  await viewStarted.promise;
+  try {
+    await change(harness);
+  } finally {
+    releaseView.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.equal(messages.filter(m => m.threadId === 'thr_lead' && /can merge now/.test(m.input[0].text)).length, 0, 'Lead must not be prompted to merge after archive or pause');
+  assert.equal(messages.filter(m => m.threadId === 'thr_lead').length, 0, 'no merge prompt or hold notice after archive or pause');
+}
+
+test('SF-34 recheck (PR #12): archiving while GitHub is read suppresses maybePromptLeadMerge', async t => {
+  await runPromptLeadMergeRace(t, async harness => {
+    const res = await harness.behavior.runCli(['archive', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  });
+});
+
+test('SF-34 recheck (PR #12): pausing reviews while GitHub is read suppresses maybePromptLeadMerge', async t => {
+  await runPromptLeadMergeRace(t, async harness => {
+    const res = await harness.behavior.runCli(['reviews', 'pause', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  });
+});
+
+async function runQa1ReapprovalRace(t, change) {
+  const overlapView = deferred();
+  const releaseOverlap = deferred();
+  const prs = [
+    prRecord({
+      number: 7, taskKey: 'TEST-1', branch: 'b1', isDraft: false, readyRequested: true, readySha: FULL_A, approvedNotifiedSha: null, headSha: FULL_A,
+      reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+    }),
+    prRecord({
+      number: 8, taskKey: 'TEST-2', branch: 'b2', isDraft: false, readyRequested: true, readySha: FULL_A, approvedNotifiedSha: FULL_A, headSha: FULL_A,
+      reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+    }),
+  ];
+  const { harness, messages } = await fixture(t, false, {
+    repo: 'owner/repo',
+    evidenceContract: false,
+    prs,
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b2', role: 'build', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_security', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_b1', environmentBranchName: 'b1' }, { id: 'thr_b2', environmentBranchName: 'b2' }],
+    },
+    hostRpc: async ({ input }) => {
+      if (input.args[1] === 'list') {
+        return {
+          code: 0, stderr: '', stdout: JSON.stringify([
+            { number: 7, url: 'https://example.org/7', title: 'PR 7', headRefName: 'b1', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 1, isCrossRepository: false },
+            { number: 8, url: 'https://example.org/8', title: 'PR 8', headRefName: 'b2', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 1, isCrossRepository: false },
+          ]),
+        };
+      }
+      if (input.args[1] === 'view' && input.args[2] === '7') {
+        overlapView.resolve();
+        await releaseOverlap.promise;
+        return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'src/a.ts' }] }) };
+      }
+      if (input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'src/b.ts' }] }) };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  await harness.behavior.setSettings({ prReviews: true });
+  const service = harness.behavior.runService('pr-watch');
+  await overlapView.promise;
+  try {
+    await change(harness);
+  } finally {
+    releaseOverlap.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.equal(messages.filter(m => m.threadId === 'thr_lead' && /has every approval/.test(m.input[0].text)).length, 0, 'Lead must not get stale every-approval message');
+}
+
+test('SF-34 QA1: Security requesting changes while overlaps are read suppresses maybeAnnounceReapproval', async t => {
+  await runQa1ReapprovalRace(t, async harness => {
+    const res = await harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'changes', '--pr', '7', '--sha', FULL_A], { threadId: 'thr_security' });
+    assert.equal(res.exitCode, 0, res.stderr);
+  });
+});
+
+test('SF-34 QA1: archiving while overlaps are read suppresses maybeAnnounceReapproval', async t => {
+  await runQa1ReapprovalRace(t, async harness => {
+    const res = await harness.behavior.runCli(['archive', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  });
+});
+
+test('SF-34 QA1: Security requesting changes while ready comment posts suppresses maybeMarkReady announcement', async t => {
+  const commentStarted = deferred();
+  const releaseComment = deferred();
+  const pr = prRecord({
+    number: 7, taskKey: 'TEST-1', branch: 'b1', isDraft: true, readyRequested: false, approvedNotifiedSha: null, headSha: FULL_A,
+    reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+  });
+  const { harness, messages } = await fixture(t, false, {
+    repo: 'owner/repo',
+    evidenceContract: false,
+    prs: [pr],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_security', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_b1', environmentBranchName: 'b1' }],
+    },
+    hostRpc: async ({ input }) => {
+      if (input.args[1] === 'list') {
+        return {
+          code: 0, stderr: '', stdout: JSON.stringify([
+            { number: 7, url: 'https://example.org/7', title: 'PR 7', headRefName: 'b1', headRefOid: FULL_A, isDraft: true, additions: 1, deletions: 1, isCrossRepository: false },
+          ]),
+        };
+      }
+      if (input.args[1] === 'comment') {
+        commentStarted.resolve();
+        await releaseComment.promise;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'src/a.ts' }] }) };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  await harness.behavior.setSettings({ prReviews: true });
+  const service = harness.behavior.runService('pr-watch');
+  await commentStarted.promise;
+  try {
+    const res = await harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'changes', '--pr', '7', '--sha', FULL_A], { threadId: 'thr_security' });
+    assert.equal(res.exitCode, 0, res.stderr);
+  } finally {
+    releaseComment.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.equal(messages.filter(m => m.threadId === 'thr_lead' && /has every approval/.test(m.input[0].text)).length, 0, 'Lead must not get stale every-approval message from maybeMarkReady');
+});
+
+test('SF-34 QA2: reopening task 2 while task 1 caches are cleared skips clearing task 2 caches', async t => {
+  const dayAgo = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+  const clearStarted = deferred();
+  const releaseClear = deferred();
+  let task2Status = 'done';
+  const hostCalls = [];
+  const all = [
+    { id: 'thr_b1', environmentId: 'env_b1', environmentPath: '/wt/env_b1', archivedAt: null, deletedAt: null, environmentIsWorktree: true, environmentWorkspaceDisplayKind: 'managed-worktree', environmentHostId: 'host_test', status: 'idle' },
+    { id: 'thr_b2', environmentId: 'env_b2', environmentPath: '/wt/env_b2', archivedAt: null, deletedAt: null, environmentIsWorktree: true, environmentWorkspaceDisplayKind: 'managed-worktree', environmentHostId: 'host_test', status: 'idle' },
+  ];
+  const { harness } = await fixture(t, false, {
+    taskCleanupEnabled: true,
+    taskCleanups: {
+      'TEST-1': { doneAt: dayAgo, cachesClearedAt: null, archivedAt: null },
+      'TEST-2': { doneAt: dayAgo, cachesClearedAt: null, archivedAt: null },
+    },
+    agents: [
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b2', role: 'build', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    projectPath: '/repo/test',
+    hostRpc: async ({ method, input }) => {
+      if (method === 'clear_worktree_caches') {
+        hostCalls.push(input.worktreePath);
+        if (hostCalls.length === 1) {
+          clearStarted.resolve();
+          await releaseClear.promise;
+        }
+        return { teardown: 0, cleaned: true, error: null };
+      }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+    tasksRpc: async ({ method }) => {
+      if (method === 'listTasks') {
+        return {
+          tasks: [
+            { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: '1', description: '', status: 'done', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+            { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: '2', description: '', status: task2Status, priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+          ],
+        };
+      }
+      return undefined;
+    },
+    threads: {
+      list: async ({ threadIds, environmentId }) => all.filter(thread => (threadIds === undefined || threadIds.includes(thread.id)) && (environmentId === undefined || thread.environmentId === environmentId)),
+      archive: async () => ({}),
+    },
+  });
+  const service = harness.behavior.runService('cleanup-watch');
+  await clearStarted.promise;
+  task2Status = 'in_progress';
+  releaseClear.resolve();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.deepEqual(hostCalls, ['/wt/env_b1'], 'must not clear caches for reopened task 2');
+});
+
+test('SF-34 QA3: setting task to mac while machine check is pending holds PR in draft (PR #13 fix)', async t => {
+  const checkStarted = deferred();
+  const releaseCheck = deferred();
+  let envGetCalls = 0;
+  const ghCalls = [];
+  const pr = prRecord({
+    number: 7, taskKey: 'TEST-1', branch: 'b1', isDraft: true, readyRequested: false, headSha: FULL_A,
+    reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+  });
+  const { bb, harness } = await fixture(t, false, {
+    repo: 'owner/repo',
+    evidenceContract: false,
+    prs: [pr],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_b1', environmentBranchName: 'b1', environmentId: 'env_b1', deletedAt: null }],
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_b1' }),
+    },
+    environments: {
+      get: async () => {
+        envGetCalls += 1;
+        if (envGetCalls === 1) {
+          checkStarted.resolve();
+          await releaseCheck.promise;
+        }
+        return { id: 'env_b1', hostId: 'host_test' };
+      },
+    },
+    hostRpc: async ({ method, input }) => {
+      if (method === 'check_machine') return { platform: 'linux', problems: [] };
+      if (method !== 'gh') return { code: 0, stdout: '{}', stderr: '' };
+      ghCalls.push(input.args);
+      if (input.args[1] === 'list') {
+        return {
+          code: 0, stderr: '', stdout: JSON.stringify([
+            { number: 7, url: 'https://example.org/7', title: 'PR 7', headRefName: 'b1', headRefOid: FULL_A, isDraft: true, additions: 1, deletions: 1, isCrossRepository: false },
+          ]),
+        };
+      }
+      return { code: 0, stdout: '{}', stderr: '' };
+    },
+  });
+  const setting = harness.behavior.runCli(['platform', 'TEST-1', 'mac']);
+  await checkStarted.promise;
+  try {
+    const storedMid = await createFactoryStorage(bb.storage, value => value).read('TEST');
+    assert.ok(storedMid.prs[0].wrongMachine !== null, 'wrongMachine must be set atomically with platform before machine check finishes');
+    await harness.behavior.setSettings({ prReviews: true });
+    await runPasses(harness, 1);
+    assert.equal(ghCalls.filter(args => args[1] === 'ready').length, 0, 'PR must not be marked ready while mac machine check is pending');
+  } finally {
+    releaseCheck.resolve();
+  }
+  const setRes = await setting;
+  assert.equal(setRes.exitCode, 0, setRes.stderr);
+});
+
+async function runCleanupTaskCheckRace(t, change) {
+  const taskCheckStarted = deferred();
+  const releaseTaskCheck = deferred();
+  let listTasksCalls = 0;
+  const hostCalls = [];
+  let threadStatus = 'idle';
+  const { harness } = await fixture(t, false, {
+    taskCleanupEnabled: true,
+    agents: [{ threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+  }, {
+    projectPath: '/repo/test',
+    hostRpc: async ({ method, input }) => {
+      if (method === 'clear_worktree_caches') {
+        hostCalls.push(input.worktreePath);
+        return { teardown: 0, cleaned: true, error: null };
+      }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+    tasksRpc: async ({ method }) => {
+      if (method === 'listTasks') {
+        listTasksCalls += 1;
+        if (listTasksCalls === 2) {
+          taskCheckStarted.resolve();
+          await releaseTaskCheck.promise;
+        }
+        return {
+          tasks: [{ id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: '1', description: '', status: 'done', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' }],
+        };
+      }
+      return undefined;
+    },
+    threads: {
+      list: async () => [{ id: 'thr_b1', environmentId: 'env_b1', environmentPath: '/wt/env_b1', archivedAt: null, deletedAt: null, environmentIsWorktree: true, environmentWorkspaceDisplayKind: 'managed-worktree', environmentHostId: 'host_test', status: threadStatus }],
+      archive: async () => ({}),
+    },
+  });
+  const service = harness.behavior.runService('cleanup-watch');
+  await taskCheckStarted.promise;
+  try {
+    await change(harness, () => { threadStatus = 'active'; });
+  } finally {
+    releaseTaskCheck.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.deepEqual(hostCalls, [], 'caches must not be cleared after change during task check');
+}
+
+test('SF-34 Security: turning cleanup off during task check stops cache clear', async t => {
+  await runCleanupTaskCheckRace(t, async harness => {
+    const res = await harness.behavior.runCli(['cleanup', 'TEST', 'off']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  });
+});
+
+test('SF-34 Security: archiving during task check stops cache clear', async t => {
+  await runCleanupTaskCheckRace(t, async harness => {
+    const res = await harness.behavior.runCli(['archive', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  });
+});
+
+test('SF-34 Security: an agent starting during task check stops cache clear', async t => {
+  await runCleanupTaskCheckRace(t, async (_harness, startAgent) => {
+    startAgent();
+  });
 });
