@@ -119,6 +119,7 @@ import {
   TASK_KINDS,
   TRACKS,
   type Track,
+  PARENTLESS_ROLES,
   PROJECT_MODES,
   PR_REVIEW_ROLES,
   ROLES,
@@ -130,6 +131,7 @@ import {
   workerPrompt,
   workerReminder,
   type AlignmentContext,
+  type HideableRole,
   type PrReviewRole,
   type ProjectMode,
   type RoleId,
@@ -5444,7 +5446,7 @@ export default async function plugin(bb: BbPluginApi) {
   // ----- Hidden factory agents and helper threads -----
 
   /** Plugin metadata roles for parentless helper threads that shouldn't appear in the sidebar or Needs you. */
-  const HIDDEN_HELPER_ROLES = new Set(["scenarios", "shadow", "risk", "trial-comparison"]);
+  const HIDDEN_HELPER_ROLES: ReadonlySet<string> = new Set(PARENTLESS_ROLES);
   /** Set once this bb rejects `visibility: "hidden"` as unsupported, so agents start visible without failing. */
   let hiddenUnsupported = false;
   const hideWarned = new Set<string>();
@@ -5494,7 +5496,9 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
   async function spawnHidden(
-    args: Parameters<typeof bb.sdk.threads.spawn>[0],
+    args: Parameters<typeof bb.sdk.threads.spawn>[0] & {
+      pluginMetadata: { role: HideableRole };
+    },
     fallbackExtra?: { pinned?: boolean },
   ) {
     if (hiddenUnsupported) return bb.sdk.threads.spawn(fallbackExtra === undefined ? args : { ...args, ...fallbackExtra });
@@ -10406,14 +10410,10 @@ ${findings}`;
       : [
           `Pending review request${pendingReviews.length === 1 ? "" : "s"} moved to you: ${pendingReviews.map((item) => `PR #${item.prNumber} at \`${item.sha}\` (\`bb factory verdict ${agent.taskKey} --role ${agent.role} --verdict approve|changes${coverage} --sha ${item.sha}\`)`).join("; ")}.`,
         ];
-    const spawnSuccessor = lead ? bb.sdk.threads.spawn : spawnHidden;
-    const successor = await spawnSuccessor({
+    const commonSpawn = {
       projectId: factory.bbProjectId, ...execution, permissionMode,
-      environment: { type: "reuse", environmentId: old.environmentId! },
-      ...(lead ? { pinned: true } : { parentThreadId: factory.leadThreadId ?? undefined, parentNotifications: old.parentNotifications }),
+      environment: { type: "reuse" as const, environmentId: old.environmentId! },
       title: old.title ?? old.titleFallback ?? ROLES[agent.role].label,
-      pluginMetadata: { factory: factory.prefix, role: agent.role, ...(agent.taskKey ? { taskKey: agent.taskKey } : {}),
-        ...(agent.pr === null ? {} : { pr: agent.pr }) },
       prompt: [
         "You are the replacement " + ROLES[agent.role].label + " for " + (agent.taskKey ?? factory.prefix) + " after " + args.reason + ".",
         "Before acting read the original assignment and unfinished requests with bb thread log " + threadId + " --all.",
@@ -10421,7 +10421,24 @@ ${findings}`;
         "Follow the same Factory role, gates and constraints. Check git status and existing task/PR state first.",
         "Continue only unfinished work. Do not repeat external actions or assume prior steps failed. Stop if history cannot be verified.",
       ].join(" "),
-    });
+    };
+    const metaRest = {
+      factory: factory.prefix,
+      ...(agent.taskKey ? { taskKey: agent.taskKey } : {}),
+      ...(agent.pr === null ? {} : { pr: agent.pr }),
+    };
+    const successor = agent.role === "lead"
+      ? await bb.sdk.threads.spawn({
+          ...commonSpawn,
+          pinned: true,
+          pluginMetadata: { ...metaRest, role: agent.role },
+        })
+      : await spawnHidden({
+          ...commonSpawn,
+          parentThreadId: factory.leadThreadId ?? undefined,
+          parentNotifications: old.parentNotifications,
+          pluginMetadata: { ...metaRest, role: agent.role },
+        });
     await mutateFactory(factory.prefix, f => {
       if (!currentAssignment(f, agent)) throw new Error("Assignment changed during handoff: " + successor.id);
       f.agents.push({

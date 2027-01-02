@@ -5,6 +5,14 @@
 export const ROLE_IDS = ["lead", "plan", "explore", "build", "qa", "design", "review1", "review2", "security", "shadow", "designreview", "scenarios", "risk"] as const;
 export type RoleId = (typeof ROLE_IDS)[number];
 export type WorkerRoleId = Exclude<RoleId, "lead">;
+/** Plugin metadata roles for parentless helper threads that run without a parent Lead. */
+export const PARENTLESS_ROLES = ["scenarios", "shadow", "risk", "trial-comparison"] as const;
+export type HideableRole = WorkerRoleId | (typeof PARENTLESS_ROLES)[number];
+/** Every role the factory may start hidden, without duplicates. */
+export const HIDEABLE_ROLES: readonly HideableRole[] = [...new Set<HideableRole>([
+  ...ROLE_IDS.filter((role): role is WorkerRoleId => role !== "lead"),
+  ...PARENTLESS_ROLES,
+])];
 /** Roles the Lead or the person can assign. The shadow reviewer, design reviewers, the Scenario writer and the Risk reviewer are started only by the factory. */
 export type AssignableRoleId = Exclude<WorkerRoleId, "shadow" | "designreview" | "scenarios" | "risk">;
 /** Roles that review a pull request and record a verdict on it. */
