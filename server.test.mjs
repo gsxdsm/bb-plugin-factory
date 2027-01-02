@@ -3977,7 +3977,7 @@ const cardFixture = async (t, { prs = [readyForPerson()], initial = {}, live = n
       if (input.args[1] === 'view' && input.args.at(-1) === 'files,headRefOid' && riskFiles !== null) {
         return { code: 0, stderr: '', stdout: JSON.stringify({ headRefOid: FULL_A, files: riskFiles }) };
       }
-      if (input.args[1] === 'view' && input.args.at(-1) === 'state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup') {
+      if (input.args[1] === 'view' && input.args.at(-1) === 'state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,statusCheckRollup') {
         return { code: 0, stderr: '', stdout: JSON.stringify(liveView({ headRefOid: mergeHead(), statusCheckRollup: checks(), mergeStateStatus: mergeState() })) };
       }
       if (input.args[1] === 'checks') {
@@ -3987,7 +3987,7 @@ const cardFixture = async (t, { prs = [readyForPerson()], initial = {}, live = n
       if (input.args[1] === 'view' && input.args.at(-1).startsWith('state,number')) {
         return { code: 0, stderr: '', stdout: JSON.stringify({ state: unlistedState(), number: 7, url: 'https://example.org/7', title: 't', headRefName: 'build', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 1 }) };
       }
-      if (input.args[1] === 'view' && input.args.at(-1) === 'title,files,commits,headRefOid,statusCheckRollup,mergeable,mergeStateStatus') {
+      if (input.args[1] === 'view' && input.args.at(-1) === 'title,files,commits,headRefOid,baseRefName,statusCheckRollup,mergeable,mergeStateStatus') {
         return { code: 0, stderr: '', stdout: JSON.stringify({ title: 'Fix the thing', mergeable: mergeable(), mergeStateStatus: mergeState(), headRefOid: FULL_A, commits: commits().map(oid => ({ oid })), files: cardFiles, statusCheckRollup: checks() }) };
       }
       if (input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'src/a.ts' }] }) };
@@ -12570,10 +12570,10 @@ async function verdictFixture(t, {
       if (input.args[1] === 'list') {
         return { code: 0, stderr: '', stdout: ghList([{ headRefOid: liveHead, isDraft }]) };
       }
-      if (input.args[1] === 'view' && input.args.at(-1) === 'state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup') {
+      if (input.args[1] === 'view' && input.args.at(-1) === 'state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,statusCheckRollup') {
         return { code: 0, stderr: '', stdout: JSON.stringify(liveView({ headRefOid: liveHead, statusCheckRollup: greenChecks })) };
       }
-      if (input.args[1] === 'view' && input.args.at(-1) === 'title,files,commits,headRefOid,statusCheckRollup,mergeable,mergeStateStatus') {
+      if (input.args[1] === 'view' && input.args.at(-1) === 'title,files,commits,headRefOid,baseRefName,statusCheckRollup,mergeable,mergeStateStatus') {
         return { code: 0, stderr: '', stdout: JSON.stringify({ title: 'Fix', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', headRefOid: liveHead, commits: [{ oid: FULL_A }, { oid: liveHead }], files: [{ path: 'src/a.ts', additions: 1, deletions: 1 }], statusCheckRollup: greenChecks }) };
       }
       if (input.args[1] === 'checks') {
@@ -16601,4 +16601,465 @@ test('SF-35 after #7: settings overrides, effectiveSettings, no escalation, and 
     required: null, shadowBlocks: false, shadowMode: 'off', byLead: true,
   });
   assert.match(staleApproval.hint, /approval on an older head/);
+});
+
+// ----- SF-41: Hold merge on base-branch change and save full QA commit hash -----
+
+function sf41Fixture(t, { initial = {}, view = sf35View({ baseRefName: 'main' }), list = null, files = [{ path: 'src/a.ts', additions: 5, deletions: 1 }], changedFiles = null, onGh, onSpawn, onSend } = {}) {
+  const ghCalls = [];
+  const comments = [];
+  const messages = [];
+  const spawns = [];
+  const agents = [
+    { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+    { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    { threadId: 'thr_r1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    { threadId: 'thr_sec', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    ...(initial.agents ?? []),
+  ];
+  const prs = initial.prs ?? [fullDeepPr({
+    deep: false,
+    baseBranch: 'main',
+    reviews: [
+      { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+      { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+      { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+      { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+    ],
+  })];
+  return fixture(t, false, { repo: 'owner/repo', mergePolicy: 'when-green', mergeLarge: true, evidenceContract: true, ...initial, agents, prs }, {
+    settings: { prReviews: true, mergeCards: true, rafterScans: false },
+    threads: {
+      list: async () => [{ id: 'thr_builder', environmentBranchName: 'feat' }],
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder', status: 'idle' }),
+      spawn: async args => {
+        spawns.push(args);
+        if (onSpawn) {
+          const custom = await onSpawn(args, spawns);
+          if (custom !== undefined) return custom;
+        }
+        return makeThreadResponse({ id: `thr_${args.pluginMetadata?.role ?? 'x'}_${spawns.length}` });
+      },
+      send: async args => {
+        messages.push(args);
+        if (onSend) {
+          const custom = await onSend(args, messages);
+          if (custom !== undefined) return custom;
+        }
+        return {};
+      },
+    },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'createComment') {
+        comments.push(input.body);
+        return { comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
+      }
+      if (method === 'notifications.send') return { ok: true };
+      if (method === 'listTasks') return { tasks: [{ id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' }] };
+      if (method === 'updateTask') return { task: { id: input.taskId, key: 'TEST-1', status: input.status, labelIds: [] } };
+      return undefined;
+    },
+    hostRpc: async ({ method, input }) => {
+      if (method !== 'gh') throw new Error(`Unexpected host call: ${method}`);
+      ghCalls.push(input.args);
+      if (onGh) {
+        const custom = await onGh(input.args, ghCalls);
+        if (custom !== undefined) return custom;
+      }
+      if (input.args[1] === 'list') {
+        const v = typeof view === 'function' ? view() : view;
+        if (list !== null) {
+          const rows = typeof list === 'function' ? list() : list;
+          return { code: 0, stderr: '', stdout: ghList(rows) };
+        }
+        return {
+          code: 0, stderr: '',
+          stdout: v.state === 'OPEN'
+            ? ghList([{ number: 7, headRefOid: v.headRefOid, isDraft: v.isDraft, headRefName: 'feat', baseRefName: v.baseRefName, additions: v.additions ?? 5, deletions: v.deletions ?? 1 }])
+            : '[]',
+        };
+      }
+      if (input.args[1] === 'view') {
+        const jsonArg = input.args[input.args.indexOf('--json') + 1] ?? '';
+        const v = typeof view === 'function' ? view() : view;
+        if (jsonArg === 'files,changedFiles') {
+          const f = typeof files === 'function' ? files() : files;
+          return { code: 0, stderr: '', stdout: JSON.stringify({ files: f, changedFiles: changedFiles ?? f.length }) };
+        }
+        if (jsonArg === 'files') {
+          const f = typeof files === 'function' ? files() : files;
+          return { code: 0, stderr: '', stdout: JSON.stringify({ files: f }) };
+        }
+        if (jsonArg === 'mergeCommit,mergedAt,baseRefName') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ mergeCommit: { oid: MERGE_OID }, mergedAt: '2027-01-01T01:00:00.000Z', baseRefName: v.baseRefName ?? 'main' }) };
+        }
+        if (jsonArg === 'state,headRefOid,mergedAt') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ state: v.state, headRefOid: v.headRefOid, mergedAt: v.mergedAt ?? null }) };
+        }
+        if (jsonArg === 'headRefOid') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ headRefOid: v.headRefOid }) };
+        }
+        if (jsonArg.includes('title,files,commits')) {
+          const f = typeof files === 'function' ? files() : files;
+          return { code: 0, stderr: '', stdout: JSON.stringify({ title: 'Test PR', mergeable: v.mergeable, mergeStateStatus: v.mergeStateStatus, headRefOid: v.headRefOid, baseRefName: v.baseRefName, commits: [{ oid: v.headRefOid }], files: f, statusCheckRollup: v.statusCheckRollup }) };
+        }
+        return { code: 0, stderr: '', stdout: JSON.stringify(v) };
+      }
+      if (input.args[1] === 'checks' && input.args.includes('--required')) {
+        return { code: 1, stdout: '', stderr: 'no required checks reported' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  }).then(res => ({
+    ...res,
+    ghCalls,
+    comments,
+    messages,
+    spawns,
+    merges: () => ghCalls.filter(args => args[1] === 'merge'),
+    readFactory: () => createFactoryStorage(res.bb.storage, v => v).read('TEST'),
+  }));
+}
+
+test('SF-41: base-branch change holds Lead, person, and card merges and clears when switched back', async t => {
+  let liveBase = 'main';
+  const fx = await sf41Fixture(t, {
+    initial: { mergeLarge: false, prs: [fullDeepPr({ deep: false, baseBranch: 'main', reviews: [approved('review1', FULL_A), approved('security', FULL_A)] })] },
+    view: () => sf35View({ baseRefName: liveBase }),
+  });
+
+  // Card is shown while baseBranch matches main.
+  await runPasses(fx.harness, 1);
+  // Retarget on GitHub WITHOUT a push and BEFORE the watcher sees it.
+  liveBase = 'desvio';
+
+  const lead = await fx.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(lead.exitCode, 0);
+  assert.match(lead.stderr, /base branch changed from main to desvio/i);
+  assert.match(lead.stderr, /restart reviews and QA|change the base branch back/i);
+
+  const person = await fx.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.notEqual(person.exitCode, 0);
+  assert.match(person.stderr, /base branch changed from main to desvio/i);
+
+  // Merge card path: card is shown for a deep PR under when-green (mergeLarge: false).
+  let cardBase = 'main';
+  const cardFx = await sf41Fixture(t, {
+    initial: { mergePolicy: 'when-green', mergeLarge: false, prs: [fullDeepPr({ deep: true, baseBranch: 'main' })] },
+    view: () => sf35View({ baseRefName: cardBase }),
+  });
+  await runPasses(cardFx.harness, 1);
+  cardBase = 'desvio';
+  const card = await cardFx.harness.behavior.callRpc('merge_from_card', { prefix: 'TEST', pr: 7, headSha: FULL_A }, { experimental_caller: { kind: 'client' } });
+  assert.equal(card.ok, false);
+  assert.match(card.message, /base branch changed from main to desvio/i);
+  assert.equal(cardFx.merges().length, 0);
+  cardBase = 'main';
+  const cardOk = await cardFx.harness.behavior.callRpc('merge_from_card', { prefix: 'TEST', pr: 7, headSha: FULL_A }, { experimental_caller: { kind: 'client' } });
+  assert.equal(cardOk.ok, true, cardOk.message);
+  assert.equal(cardFx.merges().length, 1);
+
+  assert.equal(fx.merges().length, 0);
+
+  // Missing baseRefName fails closed when baseBranch is recorded.
+  const missing = await sf41Fixture(t, {
+    view: () => ({ state: 'OPEN', isDraft: false, headRefOid: FULL_A, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [{ name: 'ci', conclusion: 'SUCCESS', state: 'COMPLETED' }] }),
+  });
+  const missingRes = await missing.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.notEqual(missingRes.exitCode, 0);
+  assert.match(missingRes.stderr, /base branch/i);
+  assert.equal(missing.merges().length, 0);
+
+  // Switching back to original base clears the hold immediately.
+  liveBase = 'main';
+  const cleared = await fx.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.equal(cleared.exitCode, 0, cleared.stderr);
+  assert.equal(fx.merges().length, 1);
+
+  // Legacy PR with baseBranch: null is not blocked when baseRefName matches or is set.
+  const legacy = await sf41Fixture(t, {
+    initial: { prs: [fullDeepPr({ baseBranch: null })] },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+  });
+  const legacyRes = await legacy.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.equal(legacyRes.exitCode, 0, legacyRes.stderr);
+  assert.equal(legacy.merges().length, 1);
+
+  // Lead merge prompt does not tell the Lead to merge while base branch mismatches.
+  const promptFx = await sf41Fixture(t, {
+    initial: { mergePolicy: 'when-green', mergeLarge: true, prs: [fullDeepPr({ deep: false, baseBranch: 'main', reviews: [approved('review1', FULL_A), approved('security', FULL_A)] })] },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+  });
+  // Only test the prompt directly without watcher updating baseBranch by checking view mismatch on gh pr view while list keeps main.
+  const promptHold = mergeDecision({
+    factory: { evidenceContract: true, agents: [], mergePolicy: 'when-green', mergeLarge: true },
+    pr: fullDeepPr({ deep: false, baseBranch: 'main', reviews: [approved('review1', FULL_A), approved('security', FULL_A)] }),
+    view: sf35View({ baseRefName: 'desvio' }),
+    required: null, shadowBlocks: false, shadowMode: 'off', byLead: true,
+  });
+  assert.ok(promptHold.blockers.some(b => /base branch changed from main to desvio/i.test(b)));
+  assert.equal(promptHold.waiting, 'other');
+  assert.match(promptHold.hint, /restart reviews and QA|change the base branch back/i);
+  assert.ok(promptFx);
+});
+
+test('SF-41: watcher detects base-branch change, reclassifies, restarts reviews and QA, and clears hold after re-approval', async t => {
+  let liveBase = 'main';
+  let liveDraft = false;
+  let liveAdditions = 5;
+  const fx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        isDraft: false,
+        readyRequested: true,
+        readySha: FULL_A,
+        approvedNotifiedSha: FULL_A,
+        qa: { verdict: 'pass', threadId: 'thr_qa_old', sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: liveBase, isDraft: liveDraft, additions: liveAdditions }),
+    onGh: args => {
+      if (args[1] === 'ready' && args.includes('--undo')) liveDraft = true;
+      return undefined;
+    },
+  });
+
+  // Retarget base branch to desvio without a push; diff grows past deepReviewLines.
+  liveBase = 'desvio';
+  liveAdditions = 900;
+  await runPasses(fx.harness, 1);
+
+  const afterChange = await fx.readFactory();
+  const pr = afterChange.prs[0];
+  assert.equal(pr.baseBranch, 'desvio');
+  assert.equal(pr.deep, true, 'new diff grew past deepReviewLines');
+  assert.equal(pr.qa, null, 'old QA pass cleared');
+  assert.equal(pr.approvedNotifiedSha, null, 'ready announcement cleared');
+  assert.equal(pr.readySha, null, 'readySha cleared');
+  assert.equal(pr.isDraft, true, 'PR put back to draft');
+  assert.ok(fx.ghCalls.some(args => args[1] === 'ready' && args.includes('--undo')));
+
+  // Old reviewers re-requested with base-change message, Reviewer 2 spawned, new QA spawned.
+  const review1Msgs = fx.messages.filter(m => m.threadId === 'thr_r1').map(m => m.input[0].text);
+  const secMsgs = fx.messages.filter(m => m.threadId === 'thr_sec').map(m => m.input[0].text);
+  assert.ok(review1Msgs.some(text => /base branch.*changed from.*main.*to.*desvio/i.test(text)), review1Msgs.join('\n'));
+  assert.ok(secMsgs.some(text => /base branch.*changed from.*main.*to.*desvio/i.test(text)), secMsgs.join('\n'));
+  const spawnedRoles = fx.spawns.map(s => s.pluginMetadata?.role);
+  assert.ok(spawnedRoles.includes('review2'), `expected review2 spawn, got ${spawnedRoles.join(', ')}`);
+  assert.ok(spawnedRoles.includes('qa'), `expected qa restart spawn, got ${spawnedRoles.join(', ')}`);
+
+  // Old QA thread is revoked and cannot record a stale pass.
+  const oldQa = await fx.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', FULL_A], { threadId: 'thr_qa_old' });
+  assert.notEqual(oldQa.exitCode, 0);
+  assert.match(oldQa.stderr, /Only the latest QA thread/i);
+
+  // Merge is held while re-reviews and QA are pending.
+  const blocked = await fx.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(blocked.exitCode, 0);
+  assert.equal(fx.merges().length, 0);
+
+  // Re-approvals + new QA pass (using a 7-char prefix!) clear the hold.
+  const r2Thread = afterChange.agents.find(a => a.role === 'review2').threadId;
+  const qaThread = afterChange.agents.filter(a => a.role === 'qa').at(-1).threadId;
+  assert.notEqual(qaThread, 'thr_qa_old');
+  for (const [role, threadId] of [['review1', 'thr_r1'], ['review2', r2Thread], ['security', 'thr_sec']]) {
+    const v = await fx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', role, '--verdict', 'approve', '--sha', FULL_A, '--coverage', 'reviewed src/a.ts'], { threadId });
+    assert.equal(v.exitCode, 0, `${role}: ${v.stderr}`);
+  }
+  const qaPass = await fx.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', FULL_A.slice(0, 7)], { threadId: qaThread });
+  assert.equal(qaPass.exitCode, 0, qaPass.stderr);
+  assert.equal((await fx.readFactory()).prs[0].qa.sha, FULL_A, 'short QA prefix resolved to full 40-char hash');
+
+  // Mark ready again and merge succeeds for Lead.
+  liveDraft = false;
+  await mutatePrReady(fx);
+  const ok = await fx.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.equal(ok.exitCode, 0, ok.stderr);
+  assert.equal(fx.merges().length, 1);
+
+  async function mutatePrReady(f) {
+    const s = createFactoryStorage(f.bb.storage, v => v);
+    const cur = await s.read('TEST');
+    cur.prs[0].isDraft = false;
+    cur.prs[0].readyRequested = true;
+    cur.prs[0].readySha = FULL_A;
+    await s.write(cur);
+  }
+});
+
+test('SF-41: base-branch change retries failed reviewer/QA restarts and holds until cleared', async t => {
+  let failSend = true;
+  let failQaSpawn = true;
+  const fx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        qa: { verdict: 'pass', threadId: 'thr_qa_old', sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+    onSend: async args => {
+      if (failSend && args.threadId === 'thr_sec') throw new Error('transient delivery failure');
+      return {};
+    },
+    onSpawn: async args => {
+      if (failQaSpawn && args.pluginMetadata?.role === 'qa') throw new Error('transient spawn failure');
+      if (args.pluginMetadata?.role === 'security' && failSend) throw new Error('transient spawn failure');
+      return undefined;
+    },
+  });
+
+  await runPasses(fx.harness, 1);
+  const mid = (await fx.readFactory()).prs[0];
+  assert.ok(mid.baseFollowUp != null, 'baseFollowUp persists while restart incomplete');
+  const held = await fx.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.notEqual(held.exitCode, 0);
+  assert.match(held.stderr, /base branch changed from main to desvio/i);
+
+  // Next pass retries and completes the follow-up.
+  failSend = false;
+  failQaSpawn = false;
+  await runPasses(fx.harness, 1);
+  const done = (await fx.readFactory()).prs[0];
+  assert.equal(done.baseFollowUp, null);
+  assert.equal(done.reviews.filter(r => r.role === 'security').at(-1).verdict, 'pending');
+  assert.ok(fx.spawns.some(s => s.pluginMetadata?.role === 'qa'));
+});
+
+test('SF-41: base-branch change clears skipped QA without spawning a QA agent', async t => {
+  const fx = await sf41Fixture(t, {
+    initial: {
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        qa: { verdict: 'skipped', threadId: null, sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+  });
+
+  await runPasses(fx.harness, 1);
+  const pr = (await fx.readFactory()).prs[0];
+  assert.equal(pr.qa, null, 'skip cleared after base change');
+  assert.equal(fx.spawns.some(s => s.pluginMetadata?.role === 'qa'), false, 'no unwanted QA spawn');
+});
+
+test('SF-41: qa verdict resolves short prefix to full hash, rejects ambiguous prefix, and accepts legacy short verdicts', async t => {
+  const shortA = FULL_A.slice(0, 7);
+  const ambigA = 'abcdef1111111111111111111111111111111111';
+  const ambigB = 'abcdef1222222222222222222222222222222222';
+
+  // 1) Known head commit prefix resolves to full 40-char hash.
+  const fx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({ headSha: FULL_A, qa: null, baseBranch: 'main' })],
+    },
+  });
+  const res = await fx.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', shortA], { threadId: 'thr_qa' });
+  assert.equal(res.exitCode, 0, res.stderr);
+  assert.equal((await fx.readFactory()).prs[0].qa.sha, FULL_A);
+
+  // 2) Live head not yet synced by watcher resolves to full 40-char hash.
+  const liveFx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({ headSha: FULL_A, qa: null, baseBranch: 'main' })],
+    },
+    view: () => sf35View({ headRefOid: FULL_B, baseRefName: 'main' }),
+  });
+  const liveRes = await liveFx.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', FULL_B.slice(0, 7)], { threadId: 'thr_qa' });
+  assert.equal(liveRes.exitCode, 0, liveRes.stderr);
+  assert.equal((await liveFx.readFactory()).prs[0].qa.sha, FULL_B);
+
+  // 3) Ambiguous prefix on PR is rejected.
+  const ambigFx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({ headSha: ambigA, qa: null, baseBranch: 'main', reviews: [approved('review1', ambigB), approved('security', ambigA)] })],
+    },
+  });
+  const ambigRes = await ambigFx.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', 'abcdef1'], { threadId: 'thr_qa' });
+  assert.notEqual(ambigRes.exitCode, 0);
+  assert.match(ambigRes.stderr, /matches more than one commit/i);
+
+  // 4) Existing short QA verdict still passes mergeQaHold and Lead merge until next verdict.
+  const legacyFx = await sf41Fixture(t, {
+    initial: {
+      prs: [fullDeepPr({ baseBranch: 'main', qa: { verdict: 'pass', threadId: 'thr_qa', sha: shortA, at: '2027-01-01T00:00:00.000Z' } })],
+    },
+  });
+  const legacyMerge = await legacyFx.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.equal(legacyMerge.exitCode, 0, legacyMerge.stderr);
+  assert.equal(legacyFx.merges().length, 1);
+});
+
+test('SF-41: race where base branch changes while mergePr waits on required checks holds the merge', async t => {
+  let fx;
+  fx = await sf41Fixture(t, {
+    initial: { prs: [fullDeepPr({ deep: false, baseBranch: 'main', reviews: [approved('review1', FULL_A), approved('security', FULL_A)] })] },
+    view: () => sf35View({ baseRefName: 'main' }),
+    onGh: async args => {
+      if (args[1] === 'checks') {
+        const s = createFactoryStorage(fx.bb.storage, v => v);
+        const cur = await s.read('TEST');
+        cur.prs[0].baseBranch = 'desvio';
+        await s.write(cur);
+        return { code: 1, stdout: '', stderr: 'no required checks reported' };
+      }
+      return undefined;
+    },
+  });
+  const res = await fx.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(res.exitCode, 0);
+  assert.match(res.stderr, /base branch changed/i);
+  assert.equal(fx.merges().length, 0);
+});
+
+test('SF-41: watchPrs records baseBranch on newly tracked PR and backfills null without restarting', async t => {
+  // Backfill null on existing open PR without restarting reviews or clearing QA.
+  const backfill = await sf41Fixture(t, {
+    initial: {
+      prs: [fullDeepPr({ deep: false, baseBranch: null, reviews: [approved('review1', FULL_A), approved('security', FULL_A)] })],
+    },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+  });
+  await runPasses(backfill.harness, 1);
+  const backfilled = (await backfill.readFactory()).prs[0];
+  assert.equal(backfilled.baseBranch, 'desvio');
+  assert.equal(backfilled.baseFollowUp, null);
+  assert.ok(backfilled.qa !== null);
+  assert.equal(backfill.messages.filter(m => /base branch/i.test(m.input[0].text)).length, 0);
+
+  // Newly tracked PR saves baseBranch right away.
+  const fresh = await sf41Fixture(t, {
+    initial: { prs: [] },
+    list: [{ number: 7, url: 'https://example.org/7', title: 'New', headRefName: 'feat', headRefOid: FULL_A, baseRefName: 'desvio', isDraft: true, additions: 5, deletions: 1, isCrossRepository: false }],
+  });
+  await runPasses(fresh.harness, 1);
+  const tracked = (await fresh.readFactory()).prs[0];
+  assert.equal(tracked.baseBranch, 'desvio');
 });

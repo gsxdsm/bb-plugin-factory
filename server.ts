@@ -397,8 +397,18 @@ const prSchema = z.object({
   mergedAt: z.string().nullable().default(null),
   /** The head whose "QA added visual proof" comment was posted, so it's posted once per commit. */
   proofNoticeSha: z.string().nullable().default(null),
-  /** The branch it merged into, so only that branch's CI counts. */
+  /** The branch it targets or merged into, so base-branch changes are caught and only that branch's CI counts. */
   baseBranch: z.string().nullable().default(null),
+  /** Work owed after the PR's base branch changed. Held until every listed review and QA restart completes. */
+  baseFollowUp: z.object({
+    from: z.string(),
+    to: z.string(),
+    sha: z.string(),
+    roles: z.array(z.enum(PR_REVIEW_ROLES)),
+    qa: z.boolean(),
+    raisedDeep: z.boolean().default(false),
+    notified: z.boolean(),
+  }).nullable().default(null),
   /** CI on the base branch at the merge commit, checked with outcome signals on. settledAt: no more checks. */
   postMergeCi: z.object({ state: z.enum(["running", "none", "passed", "failed"]), checkedAt: z.string(), failedAt: z.string().nullable(), settledAt: z.string().nullable() }).nullable().default(null),
   outcomes: z.array(outcomeSignalSchema).default([]),
@@ -414,6 +424,7 @@ const prMergeViewSchema = z.object({
   state: z.string(),
   isDraft: z.boolean(),
   headRefOid: z.string(),
+  baseRefName: z.string().nullish(),
   mergeable: z.string(),
   /** GitHub's own verdict on its branch rules. gh refuses to merge while it's BLOCKED, BEHIND or DIRTY. */
   mergeStateStatus: z.string().nullish(),
@@ -1159,6 +1170,38 @@ export function mergeQaHold(
   };
 }
 
+/** Why a PR's base branch stops it from merging, with the next step, or null when it matches. */
+export function baseBranchMismatch(
+  pr: { baseBranch?: string | null; baseFollowUp?: Pr["baseFollowUp"] },
+  view: Pick<z.infer<typeof prMergeViewSchema>, "baseRefName">,
+): { reason: string; next: string } | null {
+  if (pr.baseBranch != null) {
+    const expected = cleanCheckName(pr.baseBranch);
+    const live = typeof view.baseRefName === "string" && view.baseRefName !== "" ? cleanCheckName(view.baseRefName) : null;
+    if (live === null) {
+      return {
+        reason: `GitHub didn't report the base branch (reviews were for ${expected})`,
+        next: "Wait a moment and try again once GitHub reports the PR's base branch.",
+      };
+    }
+    if (live !== expected) {
+      return {
+        reason: `its base branch changed from ${expected} to ${live} after reviews started`,
+        next: "Wait for the factory to notice the new base branch and restart reviews and QA for the new diff, or change the base branch back.",
+      };
+    }
+  }
+  if (pr.baseFollowUp != null) {
+    const from = cleanCheckName(pr.baseFollowUp.from);
+    const to = cleanCheckName(pr.baseFollowUp.to);
+    return {
+      reason: `its base branch changed from ${from} to ${to} after reviews started, and the factory is still restarting reviews and QA`,
+      next: "Wait for the factory to finish restarting reviews and QA for the new base branch.",
+    };
+  }
+  return null;
+}
+
 export type MergeWaiting = "running" | "qa" | "other" | null;
 /**
  * Shared merge decision used by both `mergePr` and the Lead merge prompt, with no waits.
@@ -1166,7 +1209,7 @@ export type MergeWaiting = "running" | "qa" | "other" | null;
  */
 export function mergeDecision(args: {
   factory: QaState & { mergePolicy: MergePolicy; mergeLarge?: boolean };
-  pr: Pick<Pr, "deep" | "reviews" | "scans" | "shadow" | "state" | "headSha" | "number" | "taskKey" | "qa" | "pushFollowUp" | "wrongMachine">;
+  pr: Pick<Pr, "deep" | "reviews" | "scans" | "shadow" | "state" | "headSha" | "number" | "taskKey" | "qa" | "pushFollowUp" | "wrongMachine"> & { baseBranch?: string | null; baseFollowUp?: Pr["baseFollowUp"] };
   view: z.infer<typeof prMergeViewSchema>;
   required: ReadonlySet<string> | null;
   shadowBlocks: boolean;
@@ -1185,8 +1228,10 @@ export function mergeDecision(args: {
   );
   const reopened = pr.state === "closed" && view.state === "OPEN";
   const headMoved = view.headRefOid !== pr.headSha;
+  const baseHold = baseBranchMismatch(pr, view);
   if (reopened) blockers.push("it was reopened and the factory hasn't caught up yet, so try again in a couple of minutes");
   if (headMoved) blockers.push("the factory hasn't processed the latest push yet, so try again in a couple of minutes");
+  if (baseHold !== null) blockers.push(baseHold.reason);
   const staleApproval = requiredReviewRoles(pr).some((role) => {
     const review = latestReview(pr, role);
     return review?.verdict === "approve" && review.sha !== view.headRefOid;
@@ -1199,11 +1244,11 @@ export function mergeDecision(args: {
     : null;
   const qa = mergeQaHold(factory, pr, view.headRefOid, byLead);
   if (qa !== null) blockers.push(qa.reason);
-  const hint = [qa === null ? null : qa.next, reviewHint].filter((part) => part !== null).join(" ");
+  const hint = [baseHold === null ? null : baseHold.next, qa === null ? null : qa.next, reviewHint].filter((part) => part !== null).join(" ");
   let waiting: MergeWaiting = null;
   if (blockers.length > 0) {
-    if (qa !== null && onlyRunningSoFar && !reopened && !headMoved) waiting = "qa";
-    else if (qa === null && onlyRunningSoFar && !reopened && !headMoved) waiting = "running";
+    if (qa !== null && onlyRunningSoFar && !reopened && !headMoved && baseHold === null) waiting = "qa";
+    else if (qa === null && onlyRunningSoFar && !reopened && !headMoved && baseHold === null) waiting = "running";
     else waiting = "other";
   }
   return { blockers, hint, counted: sorted.counted, waiting };
@@ -7360,7 +7405,8 @@ ${sections.join("\n\n---\n\n")}`;
     return "error" in started ? started.error : null;
   }
 
-  type GhPr = { number: number; url: string; title: string; headRefName: string; headRefOid: string; isDraft: boolean; additions: number; deletions: number };
+  type GhPr = { number: number; url: string; title: string; headRefName: string; headRefOid: string; baseRefName?: string; isDraft: boolean; additions: number; deletions: number };
+  const normalizeBaseRef = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
 
   /**
    * How much review a PR's current diff needs. This decides who may merge, so it fails closed: an
@@ -7432,7 +7478,8 @@ ${sections.join("\n\n---\n\n")}`;
         risk: null,
         mergeSha: null,
         mergedAt: null,
-        baseBranch: null,
+        baseBranch: normalizeBaseRef(gp.baseRefName),
+        baseFollowUp: null,
         proofNoticeSha: null,
         postMergeCi: null,
         outcomes: [],
@@ -7449,9 +7496,9 @@ ${sections.join("\n\n---\n\n")}`;
     const { hostId, repo } = await projectHost(factory);
     if (repo === null) throw new PluginCliError("This factory has no GitHub repository.", { code: "no_repo" });
     const gp = z.object({
-      number: z.number(), url: z.string(), title: z.string(), headRefName: z.string(), headRefOid: z.string(),
+      number: z.number(), url: z.string(), title: z.string(), headRefName: z.string(), headRefOid: z.string(), baseRefName: z.string().optional(),
       isDraft: z.boolean(), additions: z.number(), deletions: z.number(), isCrossRepository: z.boolean(), state: z.string(),
-    }).parse(JSON.parse(await gh(hostId, ["pr", "view", String(number), "--repo", repo, "--json", "number,url,title,headRefName,headRefOid,isDraft,additions,deletions,isCrossRepository,state"])));
+    }).parse(JSON.parse(await gh(hostId, ["pr", "view", String(number), "--repo", repo, "--json", "number,url,title,headRefName,headRefOid,baseRefName,isDraft,additions,deletions,isCrossRepository,state"])));
     if (gp.isCrossRepository || gp.state !== "OPEN") throw new PluginCliError("Only open PRs from this repository can be tracked for review.", { code: "invalid_pr" });
     // A caller cannot attach an unrelated branch or fork to a trusted builder.
     const threads = await factoryThreads(factory);
@@ -7662,6 +7709,185 @@ ${sections.join("\n\n---\n\n")}`;
     });
   }
 
+  function baseChangeReviewMessage(args: { role: PrReviewRole; taskKey: string; prNumber: number; sha: string; from: string; to: string; evidenceContract?: boolean }): string {
+    const where = args.role === "shadow" ? "a new task comment (not on the PR)" : "a new PR comment";
+    const start = args.role === "shadow" ? `APPROVE or REQUEST CHANGES at ${args.sha.slice(0, 7)}` : "APPROVE or REQUEST CHANGES";
+    const coverage = args.evidenceContract && args.role !== "shadow" ? ` ${COVERAGE_FLAG}` : "";
+    const coverageNote = args.evidenceContract && args.role !== "shadow" ? ", listing any files you haven't accounted for yet" : "";
+    return `The base branch of PR #${args.prNumber} changed from \`${cleanCheckName(args.from)}\` to \`${cleanCheckName(args.to)}\` (head is \`${args.sha}\`). Re-review the full diff against \`${cleanCheckName(args.to)}\`, not just the latest commit. Post ${where} starting with ${start}, and record it with \`bb factory verdict ${args.taskKey} --role ${args.role} --verdict approve|changes${coverage} --sha ${args.sha}\`${coverageNote}.`;
+  }
+
+  async function onPrBaseChanged(factory: Factory, hostId: string, repo: string, gp: GhPr, pr: Pr): Promise<void> {
+    const nextBase = normalizeBaseRef(gp.baseRefName);
+    if (nextBase === null) return;
+    const { deep, shadow, files, truncated } = await classifyPr(hostId, repo, gp, factory);
+    const freshFactory = await findFactory(factory.prefix);
+    const freshPr = freshFactory.prs.find((candidate) => candidate.number === pr.number) ?? pr;
+    const platformUpdate = await computePrPlatformUpdate(freshFactory, pr.taskKey, freshPr.branch, files, truncated, freshPr.wrongMachine);
+    const { shadowMode } = (await effectiveSettings(freshFactory)).scalars;
+    await mutateFactory(factory.prefix, (current) => {
+      if (!platformSnapshotMatches(current, pr.taskKey, platformUpdate.snapshot)) {
+        throw new Error(`Platform changed while processing base-branch change on PR #${pr.number}; retrying on next pass.`);
+      }
+      if (platformUpdate.nextTaskPlatform !== undefined) {
+        current.taskPlatforms[pr.taskKey] = platformUpdate.nextTaskPlatform;
+      }
+      const target = current.prs.find((candidate) => candidate.number === pr.number);
+      if (target === undefined || target.baseBranch === null || target.baseBranch === nextBase) return;
+      const previousBase = target.baseBranch;
+      const raisedDeep = deep && !target.deep;
+      const previousQaVerdict = target.qa?.verdict ?? null;
+      const hadQa = previousQaVerdict !== "skipped" && qaStarted(current, pr.taskKey);
+      const restartQa = hadQa || target.baseFollowUp?.qa === true;
+      target.baseBranch = nextBase;
+      target.headSha = gp.headRefOid;
+      clearReadyAnnouncement(current.prefix, target);
+      target.readySha = null;
+      target.deep ||= deep;
+      target.shadow ||= shadow;
+      target.wrongMachine = platformUpdate.wrongMachine;
+      target.qa = null;
+      delete current.qaResults[pr.taskKey];
+      target.qaHoldNotifiedSha = null;
+      target.qaFailureNotifiedAt = null;
+      const roles = new Set<PrReviewRole>(target.baseFollowUp?.roles ?? []);
+      for (const role of requiredReviewRoles(target)) {
+        if (latestReview(target, role) !== null) roles.add(role);
+      }
+      const shadowReview = latestReview(target, "shadow");
+      if (shadowReview !== null && shadowReview.verdict !== "dismissed" && shadowContinues(target, shadowMode)) roles.add("shadow");
+      target.baseFollowUp = roles.size > 0 || restartQa
+        ? { from: previousBase, to: nextBase, sha: gp.headRefOid, roles: [...roles], qa: restartQa, raisedDeep: raisedDeep || (target.baseFollowUp?.raisedDeep ?? false), notified: false }
+        : null;
+    });
+    if (platformUpdate.cleared) wakePrWatch();
+    await finishBaseChange(factory.prefix, pr.number);
+  }
+
+  /** Complete any pending review/QA restarts and notifications after a PR's base branch changed. */
+  async function finishBaseChange(prefix: string, prNumber: number): Promise<void> {
+    const factory = await findFactory(prefix);
+    const pr = factory.prs.find((candidate) => candidate.number === prNumber);
+    const followUp = pr?.baseFollowUp ?? null;
+    if (pr === undefined || followUp === null || pr.wrongMachine !== null) return;
+    const sha = pr.headSha;
+    const { shadowBlocks, shadowMode } = (await effectiveSettings(factory)).scalars;
+    const matchesCurrent = (target: Pr | undefined) => target?.baseFollowUp?.from === followUp.from && target.baseFollowUp.to === followUp.to;
+    const removeRole = async (role: PrReviewRole, pendingThreadId: string | null) => {
+      await mutateFactory(prefix, (current) => {
+        const target = current.prs.find((candidate) => candidate.number === prNumber);
+        if (target === undefined || !matchesCurrent(target)) return;
+        if (pendingThreadId !== null) {
+          target.reviews.push({ role, threadId: pendingThreadId, sha, verdict: "pending", covered: [], at: new Date().toISOString() });
+          if (role === "shadow") target.shadowStallNotifiedAt = null;
+        }
+        if (target.baseFollowUp !== null) {
+          target.baseFollowUp.roles = target.baseFollowUp.roles.filter((candidate) => candidate !== role);
+        }
+      });
+    };
+    const safeFrom = cleanCheckName(followUp.from);
+    const safeTo = cleanCheckName(followUp.to);
+    let shadowStalled = false;
+    for (const role of followUp.roles) {
+      const review = latestReview(pr, role);
+      if (review === null) {
+        await removeRole(role, null);
+        continue;
+      }
+      if (role === "shadow" && (review.verdict === "dismissed" || !shadowContinues(pr, shadowMode))) {
+        await removeRole(role, null);
+        continue;
+      }
+      const message = baseChangeReviewMessage({ role, taskKey: pr.taskKey, prNumber: pr.number, sha, from: followUp.from, to: followUp.to, evidenceContract: factory.evidenceContract });
+      const instructions = `Base branch changed from ${safeFrom} to ${safeTo} (head is ${sha}). Review the full diff against ${safeTo}.`;
+      try {
+        const delivered = review.threadId !== null && (await tellThread(review.threadId, message));
+        if (delivered) {
+          await removeRole(role, review.threadId);
+          continue;
+        }
+        if (role === "shadow") {
+          await assign({ taskKey: pr.taskKey, role: "shadow", instructions, pr: { number: pr.number, url: pr.url, sha }, findings: null });
+          await removeRole(role, null);
+        } else {
+          await startPrReviewer(prefix, pr.number, role, null, instructions, sha);
+          await removeRole(role, null);
+        }
+      } catch (error) {
+        bb.log.warn(`could not restart ${role} review on PR #${pr.number} after base-branch change: ${String(error)}`);
+        if (role === "shadow" && !shadowBlocks) {
+          await removeRole(role, null);
+        } else if (role === "shadow") {
+          shadowStalled = true;
+        }
+      }
+    }
+    if (shadowStalled) await reportShadowCantStart(factory, pr);
+
+    if (followUp.qa) {
+      try {
+        await assign({
+          taskKey: pr.taskKey,
+          role: "qa",
+          pr: { number: pr.number, url: pr.url, sha },
+          instructions: `The base branch of PR #${pr.number} changed from ${safeFrom} to ${safeTo} (head is ${sha}). Re-run QA against the new base branch diff and record your verdict at \`${sha}\`.`,
+        });
+        await mutateFactory(prefix, (current) => {
+          const target = current.prs.find((candidate) => candidate.number === prNumber);
+          if (target?.baseFollowUp != null && matchesCurrent(target)) target.baseFollowUp.qa = false;
+        });
+      } catch (error) {
+        bb.log.warn(`could not restart QA on PR #${pr.number} after base-branch change: ${String(error)}`);
+      }
+    }
+
+    const after = (await findFactory(prefix)).prs.find((candidate) => candidate.number === prNumber);
+    const remaining = after?.baseFollowUp ?? null;
+    if (after === undefined || remaining === null || !matchesCurrent(after)) return;
+    if (!remaining.notified) {
+      const qaNote = remaining.qa
+        ? " QA could not restart automatically; assign QA again once ready."
+        : followUp.qa
+          ? " QA was restarted for the new diff."
+          : " Previous QA was cleared.";
+      const depthNote = remaining.raisedDeep ? " The new diff is large or sensitive, so Reviewer 2 is required too." : "";
+      const task = await getTaskByKey(pr.taskKey);
+      await comment(task.id, `[PR #${pr.number}](${pr.url}) base branch changed from \`${safeFrom}\` to \`${safeTo}\`. Reviews are restarting for the new diff.${depthNote}${qaNote}`);
+      await deliverThenMark(
+        factory,
+        pr.number,
+        `[factory] PR #${pr.number} (${pr.taskKey}) changed its base branch from \`${safeFrom}\` to \`${safeTo}\`. Merge is held while reviews restart for the new diff.${depthNote}${qaNote}`,
+        (target) => {
+          if (target.baseFollowUp != null && matchesCurrent(target)) target.baseFollowUp.notified = true;
+        },
+      );
+    }
+    await mutateFactory(prefix, (current) => {
+      const target = current.prs.find((candidate) => candidate.number === prNumber);
+      const currentFollowUp = target?.baseFollowUp ?? null;
+      if (target !== undefined && currentFollowUp !== null && matchesCurrent(target) && currentFollowUp.roles.length === 0 && !currentFollowUp.qa && currentFollowUp.notified) {
+        target.baseFollowUp = null;
+      }
+    });
+  }
+
+  /** Record the base branch on legacy open PRs, trigger base-branch restarts, or retry incomplete restarts. */
+  async function syncPrBase(factory: Factory, hostId: string, repo: string, gp: GhPr, known: Pr): Promise<Pr> {
+    const liveBase = normalizeBaseRef(gp.baseRefName);
+    if (known.baseBranch === null && liveBase !== null) {
+      await mutateFactory(factory.prefix, (current) => {
+        const target = current.prs.find((candidate) => candidate.number === known.number);
+        if (target !== undefined && target.baseBranch === null) target.baseBranch = liveBase;
+      });
+    } else if (known.baseBranch !== null && liveBase !== null && known.baseBranch !== liveBase) {
+      await onPrBaseChanged(factory, hostId, repo, gp, known);
+    } else if (known.baseFollowUp !== null) {
+      await finishBaseChange(factory.prefix, known.number);
+    }
+    return (await findFactory(factory.prefix)).prs.find((candidate) => candidate.number === known.number) ?? known;
+  }
+
   async function onScanFinished(factory: Factory, hostId: string, repo: string, pr: Pr, scan: Pr["scans"][number]): Promise<void> {
     const result = scan.scanId === null ? ({ status: "failed", error: scan.error ?? "unknown" } as const) : await rafterPoll(scan.scanId);
     if (result.status === "running") return;
@@ -7765,16 +7991,17 @@ ${sections.join("\n\n---\n\n")}`;
     }
     return overlaps;
   }
-  /** Whether this commit is the PR's head on GitHub, for a push the watcher hasn't reached yet. A failed lookup says no. */
-  async function liveHeadIs(factory: Factory, pr: Pr, sha: string): Promise<boolean> {
+  /** The PR's full live head hash on GitHub if it matches `sha`, for a push the watcher hasn't reached yet. A failed lookup returns null. */
+  async function liveHeadMatch(factory: Factory, pr: Pr, sha: string): Promise<string | null> {
     try {
       const { hostId, repo } = await projectHost(factory);
-      if (repo === null) return false;
+      if (repo === null) return null;
       const view = JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "headRefOid"])) as { headRefOid?: string };
-      return view.headRefOid?.startsWith(sha) === true;
+      const live = view.headRefOid?.toLowerCase();
+      return live !== undefined && live.startsWith(sha) ? live : null;
     } catch (error) {
       bb.log.warn(`could not read the head of PR #${pr.number}: ${String(error)}`);
-      return false;
+      return null;
     }
   }
   /**
@@ -8608,7 +8835,7 @@ ${sections.join("\n\n---\n\n")}`;
   function mergeCardDue(factory: Factory, pr: Pr): boolean {
     return factory.leadThreadId !== null && pr.state === "open" && !pr.isDraft && pr.merge === null && !leadMayMerge(factory, pr)
       && pr.approvedNotifiedSha === pr.headSha && pr.mergeCardDismissedSha !== pr.headSha && !riskPending(factory, pr)
-      && pr.wrongMachine === null;
+      && pr.wrongMachine === null && pr.baseFollowUp == null;
   }
 
   /**
@@ -8617,17 +8844,19 @@ ${sections.join("\n\n---\n\n")}`;
    */
   async function mergeCardPayload(factory: Factory, hostId: string, repo: string, pr: Pr): Promise<{ payload: MergeCardPayload } | { held: string; lasting: boolean }> {
     let view: {
-      title?: string; mergeable?: string; mergeStateStatus?: string | null; headRefOid?: string;
+      title?: string; mergeable?: string; mergeStateStatus?: string | null; headRefOid?: string; baseRefName?: string | null;
       files?: { path: string; additions?: number; deletions?: number }[];
       commits?: { oid: string }[];
       statusCheckRollup?: z.infer<typeof prMergeViewSchema>["statusCheckRollup"];
     } = {};
     try {
       // One read for everything on the card: the overlap check and the QA note reuse its files and commits.
-      view = JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "title,files,commits,headRefOid,statusCheckRollup,mergeable,mergeStateStatus"]));
+      view = JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "title,files,commits,headRefOid,baseRefName,statusCheckRollup,mergeable,mergeStateStatus"]));
     } catch (error) {
       bb.log.warn(`could not read PR #${pr.number} for its merge card: ${String(error)}`);
     }
+    const baseHold = baseBranchMismatch(pr, view);
+    if (baseHold !== null) return { held: baseHold.reason, lasting: false };
     // GitHub works this out again after every merge, so "unknown" is only a wait.
     if (view.mergeable === "CONFLICTING") return { held: "GitHub reports a conflict with the base branch", lasting: true };
     if (view.mergeable !== "MERGEABLE") return { held: "GitHub is still checking whether it can merge", lasting: false };
@@ -8867,7 +9096,7 @@ ${sections.join("\n\n---\n\n")}`;
 
   async function maybeMarkReady(factory: Factory, hostId: string, repo: string, pr: Pr): Promise<void> {
     if (await held(factory.prefix)) return;
-    if (!pr.isDraft || pr.readyRequested || pr.state !== "open") return;
+    if (!pr.isDraft || pr.readyRequested || pr.state !== "open" || pr.baseFollowUp != null) return;
     if (pr.scans.some((scan) => scan.status === "running")) return;
     const roles = requiredReviewRoles(pr);
     if (!approvalsCover(pr, pr.headSha)) return;
@@ -8984,7 +9213,13 @@ ${sections.join("\n\n---\n\n")}`;
           next: pr.wrongMachine.confirmed ? `Close PR #${pr.number} and assign a Builder on a Mac.` : "The factory keeps checking the Builder's machine.",
         }
       : null;
-    if (wrongMachineHold === null && !factory.evidenceContract) return false;
+    const baseChangeHold = pr.baseFollowUp != null
+      ? {
+          reason: `its base branch changed from ${cleanCheckName(pr.baseFollowUp.from)} to ${cleanCheckName(pr.baseFollowUp.to)} and needs re-review`,
+          next: "Wait for the factory to finish restarting reviews and QA for the new base branch.",
+        }
+      : null;
+    if (wrongMachineHold === null && baseChangeHold === null && !factory.evidenceContract) return false;
     const { shadowBlocks, shadowMode } = (await effectiveSettings(factory)).scalars;
     const qa = qaHold(factory, pr);
     // A shadow that hasn't answered is waiting, not blocking, so it's only a reason on a new commit.
@@ -8993,6 +9228,7 @@ ${sections.join("\n\n---\n\n")}`;
     // The next step goes with the reason, so someone reading only the PR knows what happens now.
     const hold =
       wrongMachineHold !== null ? wrongMachineHold
+      : baseChangeHold !== null ? baseChangeHold
       : requiredReviewRoles(pr).some((role) => latestReview(pr, role)?.verdict === "changes") ? { reason: "a reviewer requested changes", next: "The builder fixes what was requested, and the reviewers check it again." }
       : qa !== null ? { reason: qa, next: qaNextStep(factory, pr) }
       : shadowBlocked ? { reason: "the shadow reviewer's block is open", next: `The builder fixes what the shadow reviewer found, or the owner dismisses it from task ${pr.taskKey} on the Factory page.` }
@@ -9023,7 +9259,7 @@ ${sections.join("\n\n---\n\n")}`;
    * verdict changes nothing: the final scan's re-review of an announced commit isn't news.
    */
   async function maybeAnnounceReapproval(factory: Factory, hostId: string, repo: string, pr: Pr): Promise<void> {
-    if (pr.isDraft) return;
+    if (pr.isDraft || pr.baseFollowUp != null) return;
     // A running scan decides nothing yet. If it finds something, Security's verdict will say so.
     if (pr.scans.some((scan) => scan.status === "running")) return;
     const { shadowBlocks, shadowMode } = (await effectiveSettings(factory)).scalars;
@@ -9059,13 +9295,15 @@ ${sections.join("\n\n---\n\n")}`;
    * skip this PR and it counts toward the failure alert.
    */
   async function onPrUnlisted(factory: Factory, hostId: string, repo: string, pr: Pr): Promise<string | null> {
-    const view = JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "state,number,url,title,headRefName,headRefOid,isDraft,additions,deletions"])) as Partial<GhPr> & { state?: string };
+    const view = JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "state,number,url,title,headRefName,headRefOid,baseRefName,isDraft,additions,deletions"])) as Partial<GhPr> & { state?: string };
     const state = view.state === "MERGED" ? "merged" : view.state === "CLOSED" ? "closed" : "open";
     if (state === "open") {
       if (typeof view.headRefOid !== "string" || view.headRefOid === "") throw new Error(`GitHub didn't report a head for PR #${pr.number}`);
-      if (view.headRefOid !== pr.headSha) {
-        await onPrPushed(factory, hostId, repo, { number: pr.number, url: pr.url, title: view.title ?? "", headRefName: view.headRefName ?? pr.branch, headRefOid: view.headRefOid, isDraft: view.isDraft ?? pr.isDraft, additions: view.additions ?? 0, deletions: view.deletions ?? 0 }, pr);
-      } else if (pr.pushFollowUp !== null) {
+      const gp: GhPr = { number: pr.number, url: pr.url, title: view.title ?? "", headRefName: view.headRefName ?? pr.branch, headRefOid: view.headRefOid, baseRefName: view.baseRefName, isDraft: view.isDraft ?? pr.isDraft, additions: view.additions ?? 0, deletions: view.deletions ?? 0 };
+      const afterBase = await syncPrBase(factory, hostId, repo, gp, pr);
+      if (view.headRefOid !== afterBase.headSha) {
+        await onPrPushed(factory, hostId, repo, gp, afterBase);
+      } else if (afterBase.pushFollowUp !== null) {
         await finishPush(factory.prefix, pr.number);
       }
       return view.headRefOid;
@@ -9155,7 +9393,7 @@ ${sections.join("\n\n---\n\n")}`;
       return;
     }
 
-    const view = prMergeViewSchema.parse(JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup"])));
+    const view = prMergeViewSchema.parse(JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,statusCheckRollup"])));
     const required = await requiredChecks(hostId, repo, pr.number);
     const { shadowBlocks, shadowMode } = (await effectiveSettings(factory)).scalars;
 
@@ -9471,7 +9709,7 @@ ${sections.join("\n\n---\n\n")}`;
     const open = JSON.parse(
       await gh(hostId, [
         "pr", "list", "--repo", repo, "--state", "open", "--limit", "100", "--author", "@me",
-        "--json", "number,url,title,headRefName,headRefOid,isDraft,additions,deletions,isCrossRepository",
+        "--json", "number,url,title,headRefName,headRefOid,baseRefName,isDraft,additions,deletions,isCrossRepository",
       ]),
     ) as (GhPr & { isCrossRepository: boolean })[];
     // Never review a PR from a fork: its branch name can collide with a builder's
@@ -9499,8 +9737,9 @@ ${sections.join("\n\n---\n\n")}`;
           return;
         }
         if (known.state !== "open") await onPrReopened(factory, known);
-        if (known.headSha !== gp.headRefOid) await onPrPushed(factory, hostId, repo, gp, known);
-        else if (known.pushFollowUp !== null) await finishPush(prefix, known.number);
+        const afterBase = await syncPrBase(factory, hostId, repo, gp, known);
+        if (afterBase.headSha !== gp.headRefOid) await onPrPushed(factory, hostId, repo, gp, afterBase);
+        else if (afterBase.pushFollowUp !== null) await finishPush(prefix, afterBase.number);
         if (known.isDraft !== gp.isDraft) {
           const freshPr = (await findFactory(prefix)).prs.find((pr) => pr.number === gp.number);
           if (freshPr?.wrongMachine != null) return;
@@ -9831,7 +10070,7 @@ ${sections.join("\n\n---\n\n")}`;
     }
     const { hostId, repo } = await projectHost(initial);
     if (repo === null) throw new PluginCliError(`Factory ${initial.prefix} has no GitHub repository.`, { code: "no_repo" });
-    const view = prMergeViewSchema.parse(JSON.parse(await gh(hostId, ["pr", "view", String(initialPr.number), "--repo", repo, "--json", "state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup"])));
+    const view = prMergeViewSchema.parse(JSON.parse(await gh(hostId, ["pr", "view", String(initialPr.number), "--repo", repo, "--json", "state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,statusCheckRollup"])));
     // A card shows one commit, so a merge from it is for that commit only.
     if (args.expectedHead !== undefined && view.headRefOid !== args.expectedHead) {
       throw new PluginCliError(`PR #${initialPr.number} has new commits since this card was shown, so it wasn't merged. A new card comes once they're reviewed.`, { code: "merge_head_moved" });
@@ -11825,14 +12064,31 @@ ${findings}`;
             const onOpenPr = taskPrs.some((pr) => pr.state === "open" && prKnowsCommit(pr, sha));
             const closedOwner = input.options.pr === undefined && !onOpenPr ? taskPrs.filter((pr) => pr.state !== "open" && prKnowsCommit(pr, sha)).at(-1) ?? null : null;
             const open = closedOwner === null ? qaTargetPr(factory, task.key, input.options.pr, sha) : null;
-            if (open !== null && !prKnowsCommit(open, sha) && !(await liveHeadIs(factory, open, sha))) {
-              throw new PluginCliError(`${sha.slice(0, 7)} isn't a commit of PR #${open.number}.`, {
-                code: "qa_sha_unknown",
-                hint: "Pass git rev-parse HEAD from the builder's worktree. If a push just landed, try again in a few minutes. If it's on a branch whose PR isn't open yet, record the verdict once it is.",
-              });
-            }
             // Only a commit no PR has seen can wait for the next one.
             const owner = closedOwner ?? open;
+            let resolvedSha = sha;
+            if (owner !== null) {
+              const known = [...new Set([owner.headSha, ...owner.reviews.map((review) => review.sha)].map((commit) => commit.toLowerCase()))];
+              const matches = known.filter((commit) => commit.startsWith(sha));
+              if (matches.length > 1) {
+                throw new PluginCliError(`\`${sha}\` matches more than one commit on PR #${owner.number}.`, {
+                  code: "qa_sha_ambiguous",
+                  hint: `Pass the full commit hash with --sha (${matches.map((commit) => `\`${commit}\``).join(", ")}).`,
+                });
+              }
+              if (matches.length === 1) {
+                resolvedSha = matches[0]!;
+              } else {
+                const live = open === null ? null : await liveHeadMatch(factory, open, sha);
+                if (live === null) {
+                  throw new PluginCliError(`${sha.slice(0, 7)} isn't a commit of PR #${owner.number}.`, {
+                    code: "qa_sha_unknown",
+                    hint: "Pass git rev-parse HEAD from the builder's worktree. If a push just landed, try again in a few minutes. If it's on a branch whose PR isn't open yet, record the verdict once it is.",
+                  });
+                }
+                resolvedSha = live;
+              }
+            }
             const verdict = input.options.verdict as "pass" | "fail";
             const holdouts = factory.holdoutsEnabled ? factory.holdouts.find((entry) => entry.taskKey === task.key) : undefined;
             const writerRunning = verdict === "pass" ? await holdoutWriterRunning(holdouts) : false;
@@ -11845,10 +12101,10 @@ ${findings}`;
                 // The scenarios as they are now: the person may have changed them since the check above.
                 const latest = target.holdoutsEnabled ? target.holdouts.find((entry) => entry.taskKey === task.key) : undefined;
                 // A writer other than the one looked up above started meanwhile: its state is unknown, so wait.
-                const refusal = holdoutGate(latest, task.key, sha, latest?.writerThreadId === holdouts?.writerThreadId ? writerRunning : null);
+                const refusal = holdoutGate(latest, task.key, resolvedSha, latest?.writerThreadId === holdouts?.writerThreadId ? writerRunning : null);
                 if (refusal !== null) throw new PluginCliError(refusal, { code: "holdouts_open" });
               }
-              const result = { verdict, threadId, sha, at: new Date().toISOString() };
+              const result = { verdict, threadId, sha: resolvedSha, at: new Date().toISOString() };
               const pr = owner === null ? undefined : target.prs.find((candidate) => candidate.number === owner.number);
               if (owner !== null && pr?.state !== owner.state) {
                 throw new PluginCliError(`PR #${owner.number} changed while this was being recorded, so nothing was saved.`, {
@@ -11866,7 +12122,7 @@ ${findings}`;
               pr.qaHoldNotifiedSha = null;
             });
             const recorded = factory.holdoutsEnabled ? (await findFactory(factory.prefix)).holdouts.find((entry) => entry.taskKey === task.key) : undefined;
-            await comment(task.id, `**QA:** ${verdict === "pass" ? "PASS" : "FAIL"} at \`${sha.slice(0, 7)}\`${recorded === undefined || recorded.version === 0 ? "" : ` · ${holdoutLine(holdoutSummary(recorded, false, sha))}`}`);
+            await comment(task.id, `**QA:** ${verdict === "pass" ? "PASS" : "FAIL"} at \`${resolvedSha.slice(0, 7)}\`${recorded === undefined || recorded.version === 0 ? "" : ` · ${holdoutLine(holdoutSummary(recorded, false, resolvedSha))}`}`);
             wakePrWatch();
             return { exitCode: 0, stdout: `Recorded QA ${verdict} on ${task.key}.` };
           },
