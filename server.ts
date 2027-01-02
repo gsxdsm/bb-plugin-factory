@@ -5906,13 +5906,14 @@ export default async function plugin(bb: BbPluginApi) {
     }).catch((error: unknown) => bb.log.warn(`could not report ${taskKey}'s missing holdout scenarios: ${String(error)}`));
   }
 
+  const writerFailSending = new Set<string>();
   /**
    * Starts a Scenario writer for a task with holdouts on, no scenarios saved and no writer at work. Never
    * throws: on a failed start it records the failure, tells the Lead once and comments on the task. QA
    * passes without scenarios unless routing is on and a `scenarios` list is set (or an earlier hold stands).
    */
   async function startHoldoutWriter(prefix: string, taskKey: string): Promise<void> {
-    let hasScenariosList = false;
+    let hasScenariosList: boolean | null = null;
     let writerStarted = false;
     try {
       await withTaskLock(`holdouts:${taskKey}`, async () => {
@@ -5998,12 +5999,16 @@ export default async function plugin(bb: BbPluginApi) {
         let holdsQa = false;
         let alreadyTold = false;
         let saved = false;
+        let shouldSend = false;
+        const claimKey = () => `${prefix}:${taskKey}:${holdsQa ? "hold" : "open"}`;
         const now = new Date().toISOString();
         await mutateFactory(prefix, (current) => {
           const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
           if (set !== undefined && set.version > 0) return;
           const previous = set?.writerStartFailed ?? null;
-          holdsQa = hasScenariosList || previous?.holdsQa === true;
+          const emptyHoldsQa = set?.writerEmpty?.blocks === true && set.waived === null;
+          // If reading settings failed before we knew whether a scenarios list is set, fail closed.
+          holdsQa = hasScenariosList !== false || previous?.holdsQa === true || emptyHoldsQa;
           alreadyTold = previous?.notifiedAt != null && (previous.holdsQa ?? true) === holdsQa;
           const record = { reason, at: now, holdsQa, notifiedAt: alreadyTold ? previous!.notifiedAt : null };
           if (set === undefined) {
@@ -6011,21 +6016,34 @@ export default async function plugin(bb: BbPluginApi) {
           } else {
             set.writerStartFailed = record;
           }
+          if (!alreadyTold && !writerFailSending.has(claimKey())) {
+            writerFailSending.add(claimKey());
+            shouldSend = true;
+          }
           saved = true;
         });
         if (!saved) return;
-        if (!alreadyTold) {
-          const leadMessage = holdsQa
-            ? `[factory] ${taskKey}'s Scenario writer couldn't start: ${reason}. QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`
-            : `[factory] ${taskKey}'s Scenario writer couldn't start: ${reason}. QA can still pass without holdout scenarios. Assigning QA again tries a new writer.`;
-          if (await tellLead(factory, leadMessage)) {
-            const notifiedAt = new Date().toISOString();
-            await mutateFactory(prefix, (current) => {
-              const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
-              if (set !== undefined && set.version === 0 && set.writerStartFailed !== null && set.writerStartFailed.holdsQa === holdsQa) {
-                set.writerStartFailed.notifiedAt ??= notifiedAt;
-              }
-            });
+        if (shouldSend) {
+          const key = claimKey();
+          let delivered = false;
+          try {
+            const leadMessage = holdsQa
+              ? `[factory] ${taskKey}'s Scenario writer couldn't start: ${reason}. QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`
+              : `[factory] ${taskKey}'s Scenario writer couldn't start: ${reason}. QA can still pass without holdout scenarios. Assigning QA again tries a new writer.`;
+            delivered = await tellLead(factory, leadMessage);
+            if (delivered) {
+              const notifiedAt = new Date().toISOString();
+              await mutateFactory(prefix, (current) => {
+                const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
+                if (set !== undefined && set.version === 0 && set.writerStartFailed !== null && set.writerStartFailed.holdsQa === holdsQa) {
+                  set.writerStartFailed.notifiedAt ??= notifiedAt;
+                }
+              });
+            }
+          } finally {
+            writerFailSending.delete(key);
+          }
+          if (delivered) {
             try {
               const task = await getTaskByKey(taskKey);
               const taskComment = holdsQa
@@ -7232,7 +7250,10 @@ export default async function plugin(bb: BbPluginApi) {
       // task-comment failure must not leave a spawned reviewer outside the gate.
       if (pr !== null && (PR_REVIEW_ROLES as readonly string[]).includes(args.role)) {
         const target = current.prs.find((candidate) => candidate.number === pr.number);
-        target?.reviews.push({ role: args.role as PrReviewRole, threadId: thread.id, sha: prSha ?? target.headSha, verdict: "pending", covered: [], at: new Date().toISOString() });
+        if (target !== undefined) {
+          target.reviews.push({ role: args.role as PrReviewRole, threadId: thread.id, sha: prSha ?? target.headSha, verdict: "pending", covered: [], at: new Date().toISOString() });
+          if (args.role === "shadow") target.shadowStallNotifiedAt = null;
+        }
       }
     });
 
@@ -7409,9 +7430,11 @@ export default async function plugin(bb: BbPluginApi) {
         return { error: "Rafter scan quota is used up for this billing period" };
       }
       if (response.status === 403) return { error: "the Rafter API key lacks the Read & Scan scope" };
-      return { error: `Rafter answered ${response.status}: ${text.slice(0, 300)}` };
+      bb.log.warn(`Rafter scan start returned ${response.status} for ${repo}@${branch}`);
+      return { error: `Rafter answered ${response.status}` };
     } catch (error) {
-      return { error: `could not reach Rafter: ${String(error)}` };
+      bb.log.warn(`could not reach Rafter for ${repo}@${branch}: ${String(error)}`);
+      return { error: "could not reach Rafter" };
     }
   }
   async function rafterPoll(
@@ -7587,6 +7610,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (!slot.claimed) return;
       trialId = slot.trialId;
     }
+    let shadowStarted = false;
+    const hadShadow = latestReview(pr, "shadow") !== null;
     try {
       const reviewSha = sha ?? pr.headSha;
       const shadowModel = await agentLabel("shadow", factory);
@@ -7598,6 +7623,7 @@ export default async function plugin(bb: BbPluginApi) {
         findings,
         findingsSha: findings === null ? null : reviewSha,
       });
+      shadowStarted = true;
       await addTrialRun({
         prefix,
         pr: pr.number,
@@ -7609,6 +7635,10 @@ export default async function plugin(bb: BbPluginApi) {
         startedAt: new Date().toISOString(),
       }, trialId);
     } catch (error) {
+      if (shadowStarted || (!hadShadow && latestReview((await findFactory(prefix).catch(() => null))?.prs.find((candidate) => candidate.number === pr.number) ?? { reviews: [] }, "shadow") !== null)) {
+        bb.log.warn(`shadow reviewer started for PR #${pr.number}, but recording the trial run failed: ${String(error)}`);
+        return;
+      }
       bb.log.warn(`could not start the shadow reviewer for PR #${pr.number}: ${String(error)}`);
       if (shadowMode === "next") {
         await settingsService.refundShadowSlot(prefix, trialId);
@@ -9588,9 +9618,11 @@ ${sections.join("\n\n---\n\n")}`;
         target.isDraft = false;
       }
     });
-    let finalScanError: string | null = null;
     if ((await rafterEnabled(factory)) && !finalScanSpent(pr)) {
-      finalScanError = await startScan(factory.prefix, repo, pr.number, "ready");
+      const finalScanError = await startScan(factory.prefix, repo, pr.number, "ready");
+      if (finalScanError !== null) {
+        await tellLead(factory, `[factory] PR #${pr.number} (${pr.taskKey}) became ready, and the final Rafter scan couldn't start (${finalScanError}), so this commit has no final scan. To try again: bb factory rafter scan ${pr.taskKey}.`);
+      }
     }
     const labels = roles.map((role) => `${ROLES[role].label} ✓`).join(", ");
     // From what happened, not from having a key: a scan can fail to start, for one when the quota runs out.
@@ -9642,11 +9674,10 @@ ${sections.join("\n\n---\n\n")}`;
       || shadowHolds(latestPr, latestEff.shadowBlocks, latestEff.shadowMode)
       || qaHold(latestFactory, latestPr) !== null
     ) return;
-    const finalScanErrorNote = finalScanError === null ? "" : `The final Rafter scan couldn't start (${finalScanError}), so this commit has no final scan. To try again: bb factory rafter scan ${latestPr.taskKey}.`;
     await deliverThenMark(
       latestFactory,
       latestPr.number,
-      [`[factory] PR #${latestPr.number} (${latestPr.taskKey}) has every approval and is marked ready for review.`, finalScanErrorNote, readyOverlapNote, qaNote, scanning ? "A final security scan is running; you'll hear again when the PR can merge." : mergeInstruction(latestFactory, latestPr)].filter((part) => part !== "").join(" "),
+      [`[factory] PR #${latestPr.number} (${latestPr.taskKey}) has every approval and is marked ready for review.`, readyOverlapNote, qaNote, scanning ? "A final security scan is running; you'll hear again when the PR can merge." : mergeInstruction(latestFactory, latestPr)].filter((part) => part !== "").join(" "),
       (target) => {
         if (!scanning) target.approvedNotifiedSha = latestPr.headSha;
         markOverlapsNotified(target, overlaps);
@@ -10409,8 +10440,8 @@ ${sections.join("\n\n---\n\n")}`;
           : `Tell the person: \`bb plugin logs desvio-factory\` has the error.`;
         return tellLead(factory, `[factory] Automatic handling of PR #${number} has failed ${passes} passes in a row, so its reviews and gates aren't moving.${stepText} The factory keeps retrying. ${actionText}`);
       });
-      // If handling the PR itself failed, the shadow may not have been tried: keep its streak as it is.
-      if (!prFailed) {
+      // If handling the PR itself threw, the shadow may not have been tried: keep its streak as it is.
+      if (!failed.has(number)) {
         await recordFailureStreak(`${key}:shadow`, shadowFailed, async () => {
           const latestFactory = await findFactory(prefix);
           const latestPr = latestFactory.prs.find((candidate) => candidate.number === number);

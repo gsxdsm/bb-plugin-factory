@@ -509,7 +509,7 @@ Holdouts are on for new factories. Existing factories turn them on with
 `bb factory holdouts APP on`, or from **Settings** on the Factory page; turning them off
 is from your own terminal only. The Scenario writer seat in Agents defaults to QA's
 provider, Codex; if its provider isn't available, the writer runs on QA's and the task
-says so. A writer that can't start is reported to the Lead and on the task in both cases.
+says so. A writer that can't start is reported to the Lead and on the task, with or without a `scenarios` list.
 If a writer fails or saves nothing, the task isn't blocked: the Lead hears, and QA
 can still pass, with "Holdouts: none written" in its comment. The exception is when quota
 routing is on and a `scenarios` list is set in **Provider chains by role**: then QA can't
