@@ -76,6 +76,33 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
 const NATIVE_BANNER_TEXT = "bb\u2019s plugin settings still edit these same defaults. Reload this page to see changes made there.";
+// Slightly above the server's 15 s abort deadline so a dropped/hung request can never stick "Checking…".
+const QUOTA_CLIENT_TIMEOUT_MS = 18_000;
+
+function raceClientTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(message));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 export type SettingsPageProps = {
   scope: SettingsScopeInput;
@@ -414,12 +441,16 @@ export function SettingsPage({
     setCheckingHosts((prev) => ({ ...prev, [hostId]: true }));
     setHostQuotaErrors((prev) => ({ ...prev, [hostId]: null }));
     try {
-      const res = await rpc.call("settings_quota", {
-        hostId,
-        ...(options?.projectPrefix ? { prefix: options.projectPrefix } : {}),
-        ...(options?.refresh ? { refresh: true } : {}),
-        waitMs: 15_000,
-      });
+      const res = await raceClientTimeout(
+        rpc.call("settings_quota", {
+          hostId,
+          ...(options?.projectPrefix ? { prefix: options.projectPrefix } : {}),
+          ...(options?.refresh ? { refresh: true } : {}),
+          waitMs: 15_000,
+        }),
+        QUOTA_CLIENT_TIMEOUT_MS,
+        "Couldn\u2019t reach the server to check quota. It took too long to answer. Try again.",
+      );
       if (hostQuotaSeqRef.current[hostId] !== seq) return;
       if (!res || !Array.isArray(res.providers)) return;
       const receivedAtMs = Date.now();
@@ -476,6 +507,21 @@ export function SettingsPage({
     const timer = setInterval(() => setQuotaClockMs(Date.now()), 10_000);
     return () => clearInterval(timer);
   }, [activeSection]);
+
+  // When the browser comes back online, retry once for any selected machine whose quota check failed.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleOnline = () => {
+      if (activeSectionRef.current !== "quota") return;
+      const hid = nowHostIdRef.current ?? nowData?.hostId ?? snapshot?.hostId ?? snapshot?.machines[0]?.id;
+      if (!hid || quotaInFlightRef.current.has(hid)) return;
+      if (!hostQuotaErrors[hid]) return;
+      const prefix = scope.kind === "project" ? scope.prefix : undefined;
+      void loadHostQuota(hid, { refresh: true, ...(prefix ? { projectPrefix: prefix } : {}) });
+    };
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+  }, [hostQuotaErrors, nowData?.hostId, snapshot?.hostId, snapshot?.machines, scope, loadHostQuota]);
 
   useEffect(() => {
     setActionError(null);
@@ -886,6 +932,8 @@ export function SettingsPage({
             hostQuotaEntry={resolvedHostId ? (hostQuotaById[resolvedHostId] ?? null) : null}
             hostChecking={resolvedHostId ? Boolean(checkingHosts[resolvedHostId]) : false}
             hostQuotaError={resolvedHostId ? (hostQuotaErrors[resolvedHostId] ?? null) : null}
+            checkingHostsMap={checkingHosts}
+            hostQuotaErrorsMap={hostQuotaErrors}
             quotaClockMs={quotaClockMs}
             selectedHostId={resolvedHostId}
             onSelectHost={(hid) => setNowHostId(hid)}
@@ -2334,6 +2382,8 @@ function QuotaSection({
   hostQuotaEntry,
   hostChecking,
   hostQuotaError,
+  checkingHostsMap,
+  hostQuotaErrorsMap,
   quotaClockMs,
   selectedHostId,
   onSelectHost,
@@ -2354,6 +2404,8 @@ function QuotaSection({
   hostQuotaEntry: { data: SettingsHostQuotaDto; receivedAtMs: number } | null;
   hostChecking: boolean;
   hostQuotaError: string | null;
+  checkingHostsMap: Record<string, boolean>;
+  hostQuotaErrorsMap: Record<string, string | null>;
   quotaClockMs: number;
   selectedHostId: string | undefined;
   onSelectHost: (hostId: string) => void;
@@ -2393,9 +2445,9 @@ function QuotaSection({
   const displayReceivedAtMs = useNowData
     ? nowReceivedAtMs
     : (hostQuota ? hostQuota.receivedAtMs : quotaClockMs);
-  const isChecking = hostChecking
-    || (scope.kind === "project" && nowLoading)
-    || (selectedHostId !== undefined && nowData?.checkingHostIds?.includes(selectedHostId) === true);
+  // A machine counts as checking ONLY while a request for it is really running on this page.
+  // Never keep "Checking…" stuck because a failed request left an old host ID in nowData.checkingHostIds.
+  const isChecking = hostChecking || (scope.kind === "project" && nowLoading);
   const displayError = hostQuotaError ?? nowError;
   const canRefreshTop = isChecking
     || displayError !== null
@@ -2548,14 +2600,19 @@ function QuotaSection({
                 if (!trimmed) return ruleText;
                 return trimmed.includes(unknownQuotaRuleText(currentPolicy)) ? trimmed : `${trimmed} ${ruleText}`;
               };
+              const rowChecking = isChecking && p.checking === true;
               const notCurrent = p.status === "ok" && (
                 p.reused === true
-                || p.checking === true
+                || rowChecking
                 || isChecking
                 || (p.liveReason !== null && p.liveReason !== undefined)
                 || age.stale
               );
-              const rowCanRetry = !p.checking && !isChecking && (p.canRetry === true || (p.canRetry === undefined && (p.status === "error" || p.status === "timeout")));
+              const rowCanRetry = !rowChecking && !isChecking && (
+                p.canRetry === true
+                || (p.checking === true && !isChecking)
+                || (p.canRetry === undefined && (p.status === "error" || p.status === "timeout"))
+              );
               return (
                 <div key={p.providerId} className="space-y-2 p-4">
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
@@ -2600,8 +2657,12 @@ function QuotaSection({
                       ) : (p.status === "unknown" || p.windows.length === 0) ? (
                         <div className="space-y-1 text-xs">
                           <p className="text-muted-foreground">
-                            {p.checking ? (
+                            {rowChecking ? (
                               "Checking quota…"
+                            ) : p.checking ? (
+                              <span className="text-amber-700 dark:text-amber-400">
+                                {displayError ?? `Couldn\u2019t check ${p.providerName}\u2019s quota.`}
+                              </span>
                             ) : (
                               <>
                                 <strong className="text-foreground">Unknown</strong>{" "}
@@ -2609,6 +2670,11 @@ function QuotaSection({
                               </>
                             )}
                           </p>
+                          {p.checking && !rowChecking && rowCanRetry ? (
+                            <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" onClick={onRefreshNow}>
+                              Check again
+                            </Button>
+                          ) : null}
                         </div>
                       ) : (
                         <div className="space-y-2">
@@ -2724,8 +2790,20 @@ function QuotaSection({
                     )}
                   </div>
                   <div className="text-xs text-muted-foreground">
-                    {r.reason}
-                    {r.remedy ? ` ${r.remedy}` : ""}
+                    {(() => {
+                      const roleHostFailed = r.hostId !== null
+                        && !checkingHostsMap[r.hostId]
+                        && Boolean(hostQuotaErrorsMap[r.hostId]);
+                      const reasonText = roleHostFailed && /still checking/i.test(r.reason)
+                        ? r.reason.replace(/still checking/gi, "quota check failed")
+                        : r.reason;
+                      return (
+                        <>
+                          {reasonText}
+                          {r.remedy ? ` ${r.remedy}` : ""}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
               ))}

@@ -2297,4 +2297,252 @@ describe("SettingsPage UI", () => {
       vi.useRealTimers();
     }
   });
+
+  it("SF-56 QA: rejected settings_quota clears Checking…, replaces still checking, enables Check again, and retries once on online", async () => {
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    let failFirst = true;
+    let quotaCalls = 0;
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_now") {
+        return {
+          ...makeNowData(),
+          hostId: "h1",
+          checkingHostIds: failFirst ? ["h1"] : [],
+          providers: [
+            {
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              status: failFirst ? "unknown" : "ok",
+              freshness: failFirst ? "unavailable" : "fresh",
+              observedAtMs: failFirst ? null : Date.parse("2027-01-02T12:00:00Z"),
+              ageMs: failFirst ? null : 1_000,
+              remainingPercent: failFirst ? null : 64,
+              windows: failFirst
+                ? []
+                : [{ label: "Weekly limit", usedPercent: 36, remainingPercent: 64, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+              reasons: failFirst ? ["missing_usage"] : ["ok"],
+              sharedWithHosts: [],
+              note: failFirst ? "Checking quota…" : null,
+              checking: failFirst,
+              canRetry: !failFirst,
+            },
+          ],
+          roles: [
+            {
+              role: "build",
+              label: "Builder",
+              outcome: "start",
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              model: "opus",
+              reasoningLevel: "high",
+              hostId: "h1",
+              hostName: "Workshop",
+              quotaSource: null,
+              reason: failFirst
+                ? "First choice; unknown quota (still checking; a real start waits up to 5 s, then treats quota as unknown)."
+                : "First choice; 64% left.",
+              remedy: null,
+              ageMs: null,
+            },
+          ],
+        };
+      }
+      if (name === "settings_quota") {
+        quotaCalls += 1;
+        if (failFirst) {
+          throw new Error("Failed to fetch");
+        }
+        return {
+          hostId: "h1",
+          hostName: "Workshop",
+          observedAtMs: Date.parse("2027-01-02T12:00:00Z"),
+          checking: false,
+          providers: [
+            {
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              status: "ok",
+              freshness: "fresh",
+              observedAtMs: Date.parse("2027-01-02T12:00:00Z"),
+              ageMs: 1_000,
+              remainingPercent: 64,
+              windows: [{ label: "Weekly limit", usedPercent: 36, remainingPercent: 64, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+              reasons: ["ok"],
+              sharedWithHosts: [],
+              note: null,
+              canRetry: false,
+            },
+          ],
+          error: null,
+        };
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+
+    // After rejection: no stuck "Checking quota…", no "still checking", Check again is enabled!
+    await waitFor(() => {
+      expect(screen.queryByText("Checking quota…")).toBeNull();
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(/Couldn’t reach the server/i);
+    expect(screen.queryByText(/still checking/i)).toBeNull();
+    expect(screen.getByText(/quota check failed/i)).toBeInTheDocument();
+    const retryButtons = screen.getAllByRole("button", { name: "Check again" });
+    expect(retryButtons[0]).not.toBeDisabled();
+
+    // Check again recovers cleanly.
+    failFirst = false;
+    await userEvent.click(retryButtons[0]!);
+    expect(await screen.findByText("64% left")).toBeInTheDocument();
+    expect(quotaCalls).toBe(2);
+
+    // Online event triggers one automatic retry only when in error state.
+    failFirst = true;
+    await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/Couldn’t reach the server/i));
+    failFirst = false;
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+    });
+    expect(await screen.findByText("64% left")).toBeInTheDocument();
+  });
+
+  it("SF-56 QA: never-settling settings_quota clears at client deadline (18 s) and Check again works", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const snap = makeSnapshot({ scope: { kind: "defaults" } });
+      let hang = true;
+      rpcCallMock.mockImplementation(async (name: string) => {
+        if (name === "settings_read") return snap;
+        if (name === "settings_quota") {
+          if (hang) return new Promise(() => {}); // never settles
+          return {
+            hostId: "h1",
+            hostName: "Workshop",
+            observedAtMs: Date.now(),
+            checking: false,
+            providers: [
+              {
+                providerId: "claude-code",
+                providerName: "Claude Code",
+                status: "ok",
+                freshness: "fresh",
+                observedAtMs: Date.now(),
+                ageMs: 1_000,
+                remainingPercent: 77,
+                windows: [{ label: "Weekly limit", usedPercent: 23, remainingPercent: 77, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+                reasons: ["ok"],
+                sharedWithHosts: [],
+                note: null,
+                canRetry: false,
+              },
+            ],
+            error: null,
+          };
+        }
+        throw new Error(`unexpected ${name}`);
+      });
+
+      render(
+        <SettingsPage
+          scope={{ kind: "defaults" }}
+          section="quota"
+          onSelectScope={vi.fn()}
+          onSelectSection={vi.fn()}
+          onBackToBoard={vi.fn()}
+          onNewFactory={vi.fn()}
+        />,
+      );
+
+      expect(await screen.findByText("Checking quota readings…")).toBeInTheDocument();
+      await act(async () => {
+        vi.advanceTimersByTime(18_000);
+      });
+      await waitFor(() => {
+        expect(screen.getByRole("alert")).toHaveTextContent(/took too long to answer/i);
+      });
+      const btn = screen.getByRole("button", { name: "Check again" });
+      expect(btn).not.toBeDisabled();
+
+      hang = false;
+      btn.click();
+      expect(await screen.findByText("77% left")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("SF-56 QA: one machine failing does not affect the other machine answering, and Check again works on the failed machine", async () => {
+    const snap = makeSnapshot({ scope: { kind: "defaults" } });
+    let h1Fails = true;
+    rpcCallMock.mockImplementation(async (name: string, payload?: { hostId?: string }) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_quota") {
+        if (payload?.hostId === "h1" && h1Fails) throw new Error("Failed to fetch");
+        return {
+          hostId: payload?.hostId ?? "h1",
+          hostName: payload?.hostId === "h2" ? "Build box" : "Workshop",
+          observedAtMs: Date.now(),
+          checking: false,
+          providers: [
+            {
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              status: "ok",
+              freshness: "fresh",
+              observedAtMs: Date.now(),
+              ageMs: 1_000,
+              remainingPercent: payload?.hostId === "h2" ? 88 : 55,
+              windows: [{ label: "Weekly limit", usedPercent: payload?.hostId === "h2" ? 12 : 45, remainingPercent: payload?.hostId === "h2" ? 88 : 55, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+              reasons: ["ok"],
+              sharedWithHosts: [],
+              note: null,
+              canRetry: false,
+            },
+          ],
+          error: null,
+        };
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+
+    render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Couldn’t reach the server/i);
+    expect(screen.getByRole("button", { name: "Check again" })).not.toBeDisabled();
+
+    // Switching to h2 works cleanly with no error banner.
+    await userEvent.selectOptions(screen.getByLabelText("Quota machine"), "h2");
+    expect(await screen.findByText("88% left")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Switching back to h1 and clicking Check again recovers h1.
+    await userEvent.selectOptions(screen.getByLabelText("Quota machine"), "h1");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Couldn’t reach the server/i);
+    h1Fails = false;
+    await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(await screen.findByText("55% left")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });
