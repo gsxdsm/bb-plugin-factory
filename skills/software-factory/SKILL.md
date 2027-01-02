@@ -294,12 +294,13 @@ Recovery commands:
 
 `bb factory agents` shows the provider, model and reasoning level each agent
 runs on (every role plus the reviewer-trial comparison); the person changes them
-in the Agents section of the plugin settings, or with `bb factory agents set`. It and
+in the Agents section of the plugin settings, or with `bb factory agents set <agent> --provider … --model … --reasoning … [--confirm <token>]` (refused from an agent thread). It and
 `bb factory doctor` warn when the Builder, Reviewer 1 and Security share a provider, or
-a seat's provider isn't available.
+a seat's provider isn't available (and when a configured machine or listed provider is unknown).
 `bb factory agents preset balanced|lower-cost|max-depth` previews a roster
 preset: for each seat, the provider and reasoning level it proposes and why.
-Only the person applies one (`--apply`, refused from an agent thread). Reviewer
+Only the person applies one (`--apply [--confirm <token>]`, refused from an agent thread).
+When `agents set` or `agents preset --apply` creates or widens a Builder/Reviewer 1 overlap, it returns a confirmation token and only saves when re-run with `--confirm <token>`. Reviewer
 seats are applied only when the person names them. To suggest a preset, show the person the
 preview and let them apply it.
 An unset level follows the model's default. A level the model's catalog doesn't
