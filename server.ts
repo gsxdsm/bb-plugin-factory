@@ -9476,6 +9476,12 @@ ${findings}`;
     } catch (error) {
       return { ok: false, reason: asSentence(String(error), 160) };
     }
+    try {
+      await assertWorktreeMachine(factory, agent.role, agent.taskKey, old.environmentId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, reason: asSentence(message, 160) };
+    }
     const queue = await bb.sdk.threads.queuedMessages.list({ threadId });
     if (queue.length > 0) return { ok: false, reason: "thread has queued messages" };
     if (await hasProviderRetryDecision(threadId, record.requestId)) return { ok: false, reason: "BB retry pending" };
@@ -9485,12 +9491,6 @@ ${findings}`;
     }
     const current = await findFactory(factory.prefix);
     if (!currentAssignment(current, agent)) return { ok: false, reason: "assignment changed" };
-    try {
-      await assertWorktreeMachine(current, agent.role, agent.taskKey, old.environmentId);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return { ok: false, reason: asSentence(message, 160) };
-    }
     await bb.storage.kv.set("handoff:" + threadId, record.requestId);
     const shortError = asSentence(record.errorText, 240);
     const spawned = await spawnHandoffSuccessor({
@@ -9703,7 +9703,7 @@ ${findings}`;
           } else if (latest?.status === "completed" && latest.requestId !== null && latest.requestId !== existing.requestId) {
             // If a newer request already sits above turn/completed, keep existing.requestId so stepStartupRetry sees `newer` and cancels instead of blocking on the newer turn.
             // With a newer request on top, read the finished turn on its own. A turn past the event window did work.
-            const finished = newerRequestAboveDone ? analyzeIdleTurn(events.slice(doneIndex), lastAssistantText) : null;
+            const finished = doneIndex > 0 ? analyzeIdleTurn(events.slice(doneIndex), lastAssistantText) : null;
             const didWork = finished === null || (finished.kind === "completed" && finished.didWork);
             if (existing.status === "sent") return finishSentTurn(newerRequestAboveDone && (quick !== null || !didWork) ? existing.requestId : latest.requestId, didWork);
             await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
