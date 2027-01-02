@@ -1462,6 +1462,10 @@ const holdoutSetSchema = z.object({
   startedAt: z.string(),
   /** When the writer's turn ended, for views that can't look the thread up. The gate always looks it up. */
   writerEndedAt: z.string().nullable().default(null),
+  /** When the writer itself saved scenarios; kept even if the person later edits them. */
+  writerSavedAt: z.string().nullable().default(null),
+  /** When the finished writer's thread was archived (or found already archived/deleted). */
+  writerArchivedAt: z.string().nullable().default(null),
   version: z.number().default(0),
   scenarios: z.array(z.object({ id: z.string(), title: z.string(), body: z.string() })).default([]),
   /** Who saved the current version. page: the Factory page, which can't tell the person from an agent. */
@@ -4496,11 +4500,13 @@ export default async function plugin(bb: BbPluginApi) {
           });
           const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
           if (set === undefined) {
-            current.holdouts.push({ taskKey, writerThreadId: thread.id, startedAt: now, writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, waived: null });
+            current.holdouts.push({ taskKey, writerThreadId: thread.id, startedAt: now, writerEndedAt: null, writerSavedAt: null, writerArchivedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, waived: null });
           } else {
             set.writerThreadId = thread.id;
             set.startedAt = now;
             set.writerEndedAt = null;
+            set.writerSavedAt = null;
+            set.writerArchivedAt = null;
             set.writerStartFailed = null;
             set.waived = null;
           }
@@ -4533,7 +4539,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (set !== undefined && set.version > 0) return;
           const record = { reason, at: now, notifiedAt: alreadyTold ? set!.writerStartFailed!.notifiedAt : now };
           if (set === undefined) {
-            current.holdouts.push({ taskKey, writerThreadId: null, startedAt: now, writerEndedAt: now, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: record, waived: null });
+            current.holdouts.push({ taskKey, writerThreadId: null, startedAt: now, writerEndedAt: now, writerSavedAt: null, writerArchivedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: record, waived: null });
           } else {
             set.writerStartFailed = record;
           }
@@ -4569,7 +4575,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (set.version > 0) throw new PluginCliError(`${task.key}'s holdout scenarios are already saved. Only the person can change them now.`, { code: "scenarios_saved" });
       }
       if (set === undefined) {
-        set = { taskKey: task.key, writerThreadId: null, startedAt: now, writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, waived: null };
+        set = { taskKey: task.key, writerThreadId: null, startedAt: now, writerEndedAt: null, writerSavedAt: null, writerArchivedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, waived: null };
         current.holdouts.push(set);
       }
       ranBefore = set.version > 0 && set.results.some((entry) => entry.version === set!.version);
@@ -4577,6 +4583,7 @@ export default async function plugin(bb: BbPluginApi) {
       set.scenarios = scenarios;
       set.savedBy = by;
       set.savedAt = now;
+      if (by === "writer") set.writerSavedAt = now;
       version = set.version;
     });
     const count = `${scenarios.length} scenario${scenarios.length === 1 ? "" : "s"}`;
@@ -4588,6 +4595,50 @@ export default async function plugin(bb: BbPluginApi) {
     }
     bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
     return version;
+  }
+
+  const archivingHoldoutWriters = new Set<string>();
+  const holdoutArchiveWarned = new Set<string>();
+  function holdoutWriterArchivePending(set: HoldoutSet): boolean {
+    return set.writerThreadId !== null &&
+      set.version > 0 &&
+      (set.savedBy === "writer" || set.writerSavedAt !== null) &&
+      set.writerArchivedAt === null;
+  }
+  /** Archives a Scenario writer once it has saved its scenarios and finished idle, so it leaves Needs you. */
+  async function archiveHoldoutWriter(prefix: string, set: HoldoutSet, now = Date.now()): Promise<void> {
+    const threadId = set.writerThreadId;
+    if (threadId === null || !holdoutWriterArchivePending(set) || archivingHoldoutWriters.has(threadId)) return;
+    archivingHoldoutWriters.add(threadId);
+    try {
+      const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+      if (thread === null) return;
+      if (thread.deletedAt === null && thread.archivedAt === null) {
+        if (thread.status !== "idle" || thread.queuedMessageCount || thread.activeBackgroundAgentCount) return;
+        try {
+          await bb.sdk.threads.archive({ threadId });
+        } catch (error) {
+          if (!holdoutArchiveWarned.has(threadId)) bb.log.warn(`could not archive Scenario writer of ${set.taskKey}: ${String(error)}`);
+          holdoutArchiveWarned.add(threadId);
+          return;
+        }
+      }
+      const stamp = new Date(now).toISOString();
+      await mutateFactory(prefix, (current) => {
+        const target = current.holdouts.find((candidate) => candidate.taskKey === set.taskKey);
+        if (target === undefined || target.writerThreadId !== threadId) return;
+        target.writerEndedAt ??= stamp;
+        target.writerArchivedAt ??= stamp;
+      });
+    } finally {
+      archivingHoldoutWriters.delete(threadId);
+    }
+  }
+  async function maintainHoldoutWriters(prefix: string, now = Date.now()): Promise<void> {
+    const factory = await findFactory(prefix);
+    for (const set of factory.holdouts) {
+      if (holdoutWriterArchivePending(set)) await archiveHoldoutWriter(prefix, set, now);
+    }
   }
 
   async function recordDesignFindings(taskKey: string, commentId: string, threadId: string | null): Promise<{ lens: DesignLens; count: number }> {
@@ -8079,6 +8130,9 @@ ${findings}`;
           if (designPending) {
             await maintainDesignRounds(factory.prefix).catch((error: unknown) => bb.log.warn(`design review watch failed for ${factory.prefix}: ${String(error)}`));
           }
+          if (factory.holdouts.some(holdoutWriterArchivePending)) {
+            await maintainHoldoutWriters(factory.prefix).catch((error: unknown) => bb.log.warn(`Scenario writer watch failed for ${factory.prefix}: ${String(error)}`));
+          }
           // Questions for the person that didn't reach the Lead when the plan was marked ready.
           for (const plan of factory.plans) {
             if (plan.commentId !== null && plan.personQuestions.some((question) => question.notifiedAt === null && question.answer === null)) {
@@ -8375,10 +8429,19 @@ ${findings}`;
     if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.agent.role !== "scenarios" || entry.agent.taskKey === null) return;
     const taskKey = entry.agent.taskKey;
-    await mutateFactory(entry.factory.prefix, (current) => {
+    const savedSet = await mutateFactory(entry.factory.prefix, (current) => {
       const set = current.holdouts.find((candidate) => candidate.taskKey === taskKey);
       if (set !== undefined && set.writerThreadId === thread.id && set.writerEndedAt === null) set.writerEndedAt = new Date().toISOString();
-    }).catch((error: unknown) => bb.log.warn(`could not record that Scenario writer ${thread.id} finished: ${String(error)}`));
+      return current.archivedAt === null && set !== undefined ? { ...set } : undefined;
+    }).catch((error: unknown) => {
+      bb.log.warn(`could not record that Scenario writer ${thread.id} finished: ${String(error)}`);
+      return undefined;
+    });
+    if (savedSet !== undefined && savedSet.writerThreadId === thread.id && holdoutWriterArchivePending(savedSet)) {
+      await archiveHoldoutWriter(entry.factory.prefix, savedSet).catch((error: unknown) => {
+        bb.log.warn(`could not archive Scenario writer of ${taskKey}: ${String(error)}`);
+      });
+    }
     bb.realtime.publish(BOARD_CHANGED, { prefix: entry.factory.prefix });
   });
 

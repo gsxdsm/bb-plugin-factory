@@ -7131,6 +7131,114 @@ test('the Scenario writer is left out of status and the run ledger, where agents
   assert.ok(!runs.includes('thr_writer'));
 });
 
+test('a finished Scenario writer that saved its scenarios is archived on idle without leaking its thread or blocking QA', async t => {
+  const archived = [];
+  const fx = await holdoutFixture(t, {
+    initial: { agents: [builderAgent, leadAgent, qaAgent, writerAgent], prs: [prRecord({ headSha: SHA_A })], holdouts: [holdoutSet({ version: 0, scenarios: [], savedBy: null })] },
+    threads: {
+      archive: async ({ threadId }) => { archived.push(threadId); return {}; },
+    },
+  });
+  assert.equal((await fx.harness.behavior.runCli(['scenarios-set', 'TEST-1', '--text', SCENARIOS], { threadId: 'thr_writer' })).exitCode, 0);
+  assert.deepEqual(archived, [], 'not archived while still active in its turn');
+  await fx.harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_writer' }), lastAssistantText: 'Saved 2.' });
+  assert.deepEqual(archived, ['thr_writer']);
+  const set = (await storedFactory(fx.bb)).holdouts[0];
+  assert.notEqual(set.writerSavedAt, null);
+  assert.notEqual(set.writerEndedAt, null);
+  assert.notEqual(set.writerArchivedAt, null);
+  assert.ok(!fx.posted.some(body => body.includes('thr_writer')), 'no task comment names the writer thread');
+  assert.ok(!fx.messages.some(message => message.input[0].text.includes('thr_writer')), 'no Lead message names the writer thread');
+  assert.ok(!(await fx.harness.behavior.runCli(['status', 'TEST'])).stdout.includes('thr_writer'), 'status never names the writer thread');
+  assert.ok((await fx.harness.behavior.runCli(['scenarios', 'TEST-1'], { threadId: 'thr_qa' })).stdout.includes(HIDDEN), 'QA still reads scenarios');
+  assert.ok((await fx.harness.behavior.callRpc('task_scenarios_get', { taskKey: 'TEST-1' })).text.includes(HIDDEN), 'person view still reads scenarios');
+  assert.equal((await fx.harness.behavior.runCli(['scenario', 'TEST-1', 'S1', '--result', 'pass', '--sha', SHA_A], { threadId: 'thr_qa' })).exitCode, 0);
+  assert.equal((await fx.harness.behavior.runCli(['scenario', 'TEST-1', 'S2', '--result', 'pass', '--sha', SHA_A], { threadId: 'thr_qa' })).exitCode, 0);
+  assert.equal((await fx.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', SHA_A], { threadId: 'thr_qa' })).exitCode, 0, 'archived writer counts as finished for QA gate');
+});
+
+test('explore-watch archives already-finished Scenario writers, skips busy/failed/unsaved ones, and retries failed archives', async t => {
+  const archived = [];
+  const fetched = [];
+  let failArchiveOnce = true;
+  const states = {
+    thr_old_saved: makeThreadResponse({ id: 'thr_old_saved', status: 'idle' }),
+    thr_already_archived: makeThreadResponse({ id: 'thr_already_archived', status: 'idle', archivedAt: 1000 }),
+    thr_active: makeThreadResponse({ id: 'thr_active', status: 'active' }),
+    thr_queued: makeThreadResponse({ id: 'thr_queued', status: 'idle', queuedMessageCount: 1 }),
+    thr_bg: makeThreadResponse({ id: 'thr_bg', status: 'idle', activeBackgroundAgentCount: 1 }),
+    thr_error: makeThreadResponse({ id: 'thr_error', status: 'error' }),
+    thr_unsaved: makeThreadResponse({ id: 'thr_unsaved', status: 'idle' }),
+    thr_person_saved: makeThreadResponse({ id: 'thr_person_saved', status: 'idle' }),
+    thr_edited_after: makeThreadResponse({ id: 'thr_edited_after', status: 'idle' }),
+    thr_retry: makeThreadResponse({ id: 'thr_retry', status: 'idle' }),
+  };
+  const holdouts = [
+    holdoutSet({ taskKey: 'TEST-1', writerThreadId: 'thr_old_saved', writerEndedAt: '2026-12-01T00:00:00Z' }),
+    holdoutSet({ taskKey: 'TEST-2', writerThreadId: 'thr_already_archived' }),
+    holdoutSet({ taskKey: 'TEST-3', writerThreadId: 'thr_active' }),
+    holdoutSet({ taskKey: 'TEST-4', writerThreadId: 'thr_queued' }),
+    holdoutSet({ taskKey: 'TEST-5', writerThreadId: 'thr_bg' }),
+    holdoutSet({ taskKey: 'TEST-6', writerThreadId: 'thr_error' }),
+    holdoutSet({ taskKey: 'TEST-7', writerThreadId: 'thr_unsaved', version: 0, scenarios: [], savedBy: null }),
+    holdoutSet({ taskKey: 'TEST-8', writerThreadId: 'thr_person_saved', savedBy: 'person' }),
+    holdoutSet({ taskKey: 'TEST-9', writerThreadId: 'thr_edited_after', savedBy: 'person', writerSavedAt: '2026-12-01T00:00:00Z' }),
+    holdoutSet({ taskKey: 'TEST-10', writerThreadId: 'thr_retry' }),
+  ];
+  const fx = await holdoutFixture(t, {
+    initial: { agents: [builderAgent, leadAgent, qaAgent], holdouts },
+    threads: {
+      get: async ({ threadId }) => { fetched.push(threadId); return states[threadId]; },
+      archive: async ({ threadId }) => {
+        if (threadId === 'thr_retry' && failArchiveOnce) { failArchiveOnce = false; throw new Error('temporary error'); }
+        archived.push(threadId);
+        states[threadId] = { ...states[threadId], archivedAt: Date.now() };
+        return {};
+      },
+    },
+  });
+  const pass = async () => {
+    const service = fx.harness.behavior.runService('explore-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    service.controller.abort();
+    await service.done;
+  };
+  await pass();
+  assert.deepEqual([...archived].sort(), ['thr_edited_after', 'thr_old_saved']);
+  const after1 = Object.fromEntries((await storedFactory(fx.bb)).holdouts.map(entry => [entry.taskKey, entry]));
+  assert.notEqual(after1['TEST-1'].writerArchivedAt, null);
+  assert.notEqual(after1['TEST-2'].writerArchivedAt, null, 'already archived writer is recorded without calling archive');
+  assert.notEqual(after1['TEST-2'].writerEndedAt, null);
+  assert.notEqual(after1['TEST-9'].writerArchivedAt, null, 'writer that saved before person edited is still archived');
+  for (const key of ['TEST-3', 'TEST-4', 'TEST-5', 'TEST-6', 'TEST-7', 'TEST-8', 'TEST-10']) {
+    assert.equal(after1[key].writerArchivedAt, null, key);
+  }
+  fetched.length = 0;
+  await pass();
+  assert.deepEqual([...archived].sort(), ['thr_edited_after', 'thr_old_saved', 'thr_retry'], 'transient archive failure retries on next pass');
+  assert.ok(!fetched.includes('thr_old_saved') && !fetched.includes('thr_already_archived') && !fetched.includes('thr_edited_after'), 'archived writers are not polled again');
+  assert.ok(!fetched.includes('thr_unsaved') && !fetched.includes('thr_person_saved'), 'writers that did not save are not polled');
+  assert.equal(fx.posted.length, 0, 'no task comment added');
+  assert.equal(fx.messages.length, 0, 'no Lead message sent');
+});
+
+test('a writer that saved scenarios and then failed keeps its existing failure handling and is not archived', async t => {
+  const archived = [];
+  const fx = await holdoutFixture(t, {
+    initial: { agents: [builderAgent, leadAgent, writerAgent], holdouts: [holdoutSet()] },
+    threads: {
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadId === 'thr_writer' ? 'error' : 'idle' }),
+      archive: async ({ threadId }) => { archived.push(threadId); return {}; },
+    },
+  });
+  await fx.harness.behavior.emitThreadEvent('turn.failed', { ...failure('unauthorized'), threadId: 'thr_writer' });
+  await fx.harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_writer', status: 'error' }), lastAssistantText: '' });
+  assert.deepEqual(archived, []);
+  const told = fx.messages.filter(message => /Scenario writer for TEST-1 failed: unauthorized/.test(message.input[0].text));
+  assert.equal(told.length, 1);
+  assert.ok(!told[0].input[0].text.includes('thr_writer'));
+});
+
 // ----- Builder stop reports -----
 const { computeStopReportHealth, stopReportHealthLine } = await import('./server.ts');
 
