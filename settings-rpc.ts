@@ -220,7 +220,7 @@ export type SettingsNowWindowDto = z.infer<typeof settingsNowWindowSchema>;
 export const settingsNowProviderSchema = z.object({
   providerId: z.string(),
   providerName: z.string(),
-  status: z.enum(["ok", "unknown", "signed_out", "unavailable", "error"]),
+  status: z.enum(["ok", "unknown", "signed_out", "unavailable", "unsupported", "timeout", "error"]),
   freshness: z.enum(["fresh", "stale", "unavailable"]),
   observedAtMs: z.number().nullable(),
   ageMs: z.number().nullable(),
@@ -229,6 +229,10 @@ export const settingsNowProviderSchema = z.object({
   reasons: z.array(z.string()),
   sharedWithHosts: z.array(z.string()),
   note: z.string().nullable(),
+  checking: z.boolean().optional(),
+  reused: z.boolean().optional(),
+  canRetry: z.boolean().optional(),
+  liveReason: z.string().nullable().optional(),
 });
 export type SettingsNowProviderDto = z.infer<typeof settingsNowProviderSchema>;
 
@@ -259,8 +263,19 @@ export const settingsNowSchema = z.object({
   providers: z.array(settingsNowProviderSchema),
   roles: z.array(settingsNowRoleSchema),
   error: z.string().nullable(),
+  checkingHostIds: z.array(z.string()).optional(),
 });
 export type SettingsNowDto = z.infer<typeof settingsNowSchema>;
+
+export const settingsHostQuotaSchema = z.object({
+  hostId: z.string(),
+  hostName: z.string(),
+  observedAtMs: z.number(),
+  checking: z.boolean(),
+  providers: z.array(settingsNowProviderSchema),
+  error: z.string().nullable(),
+});
+export type SettingsHostQuotaDto = z.infer<typeof settingsHostQuotaSchema>;
 
 import { checkProviderPermissionMode, describeProviderReadiness } from "./settings-page-helpers";
 

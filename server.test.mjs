@@ -26225,6 +26225,291 @@ test('every merge hold has a way-out row or is cleared on GitHub', () => {
   assert.deepEqual([...new Set([...HOLD_ROWS.map(row => row.hold), ...CLEARED_ON_GITHUB])].sort(), [...MERGE_HOLDS].sort());
 });
 
+// ---------- SF-56: Slow quota readings, in-memory cache, shared in-flight reads, refusals, and parity ----------
+
+async function flushMicrotasks(count = 20) {
+  for (let i = 0; i < count; i++) await Promise.resolve();
+}
+
+async function waitForMicrotasks(predicate, maxTicks = 200) {
+  for (let i = 0; i < maxTicks; i++) {
+    if (predicate()) return;
+    await Promise.resolve();
+  }
+}
+
+const sf56HostRpc = async ({ method }) => {
+  if (method === 'inspect_repo') {
+    return { exists: true, isGitRepo: true, commitCount: 1, sourceDirs: [], detectedMode: 'brownfield', files: { agentsMd: null, constitution: null, specs: null, roadmap: null }, existingDocs: [], xcodeDirs: [] };
+  }
+  if (method === 'machine_check') {
+    return { platform: 'linux', problems: [] };
+  }
+  return {};
+};
+
+test('SF-56: slow 6s and 14s readings complete for settings_quota while real starts cap wait at 5s and share one read per machine', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2027-01-02T12:00:00.000Z') });
+  let calls = 0;
+  let aborted = false;
+  let delayMs = 6_000;
+  let currentUsage = {
+    codex: { status: 'ok', accountEmail: 'private@example.test', planLabel: 'SECRET_PLAN', windows: [{ label: 'Weekly', usedPercent: 25, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+    'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 40, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+  };
+  const { harness, logs } = await fixture(t, false, {}, {
+    hostRpc: sf56HostRpc,
+    settings: {
+      quotaPolicy: 'most_quota',
+      providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }),
+    },
+    projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+        usageLimits: ({ signal }) => {
+          calls += 1;
+          const snapUsage = currentUsage;
+          return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => resolve(snapUsage), delayMs);
+            signal?.addEventListener('abort', () => {
+              aborted = true;
+              clearTimeout(timer);
+              reject(new Error('aborted'));
+            }, { once: true });
+          });
+        },
+      },
+    },
+  });
+
+  // 1) 6s slow reading: settings_quota AND a concurrent real start share ONE usageLimits call.
+  let start1Done = false;
+  let q6Done = false;
+  const quotaPromise = harness.behavior.callRpc('settings_quota', { hostId: 'h1', waitMs: 15_000 }).finally(() => { q6Done = true; });
+  const startPromise = harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'], { threadId: 'thr_lead' }).finally(() => { start1Done = true; });
+  await waitForMicrotasks(() => calls >= 1);
+  // Let both callers attach to the shared in-flight read and arm their wait timers.
+  for (let i = 0; i < 6; i++) {
+    await flushMicrotasks(20);
+    await new Promise(r => setImmediate(r));
+  }
+  assert.equal(calls, 1, 'settings_quota and real start must share one in-flight read');
+
+  // At 5s, the real start stops waiting (unknown fallback, no recent reading yet) without aborting the shared read.
+  t.mock.timers.tick(5_000);
+  await waitForMicrotasks(() => start1Done);
+  assert.equal(start1Done, true, 'real start must settle at 5s');
+  assert.equal(q6Done, false, 'settings_quota must still be waiting at 5s');
+  const startRes = await startPromise;
+  assert.equal(startRes.exitCode, 0, startRes.stderr);
+  assert.equal(aborted, false, 'start timing out at 5s must NOT abort the shared 15s read');
+  assert.match(logs.join('\n'), /unknown fallback \(usage_timeout\)/);
+
+  // At 6s, settings_quota completes with the fresh reading.
+  t.mock.timers.tick(1_000);
+  await waitForMicrotasks(() => q6Done);
+  assert.equal(q6Done, true, 'settings_quota must settle at 6s');
+  const q6 = await quotaPromise;
+  assert.equal(q6.checking, false);
+  const codex6 = q6.providers.find(p => p.providerId === 'codex');
+  assert.equal(codex6.status, 'ok');
+  assert.equal(codex6.remainingPercent, 75);
+  assert.doesNotMatch(JSON.stringify(q6), /private@example\.test|SECRET_PLAN/);
+
+  // 2) Advance 2m (reading is now 2m old, within 10m ceiling) and make the next read take 14s.
+  t.mock.timers.tick(120_000);
+  delayMs = 14_000;
+  currentUsage = {
+    codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 50, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+    'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 40, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+  };
+  let start2Done = false;
+  let q14Done = false;
+  const q14Promise = harness.behavior.callRpc('settings_quota', { hostId: 'h1', refresh: true, waitMs: 15_000 }).finally(() => { q14Done = true; });
+  const start2Promise = harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'], { threadId: 'thr_lead' }).finally(() => { start2Done = true; });
+  await waitForMicrotasks(() => calls >= 2);
+  for (let i = 0; i < 6; i++) {
+    await flushMicrotasks(20);
+    await new Promise(r => setImmediate(r));
+  }
+  assert.equal(calls, 2, 'refresh and concurrent start share one read');
+
+  // At 5s, the start stops waiting and treats quota as unknown (no older reading reuse in this PR; SF-58).
+  t.mock.timers.tick(5_000);
+  await waitForMicrotasks(() => start2Done);
+  assert.equal(start2Done, true, 'second start must settle at 5s');
+  assert.equal(q14Done, false, '14s settings_quota must still be waiting at 5s');
+  const start2Res = await start2Promise;
+  assert.equal(start2Res.exitCode, 0, start2Res.stderr);
+  assert.doesNotMatch(logs.join('\n'), /reading 2m old/);
+
+  // At 14s, settings_quota completes with the new 14s reading!
+  t.mock.timers.tick(9_000);
+  await waitForMicrotasks(() => q14Done);
+  assert.equal(q14Done, true, '14s settings_quota must settle at 14s');
+  const q14 = await q14Promise;
+  assert.equal(q14.providers.find(p => p.providerId === 'codex').remainingPercent, 50);
+  assert.equal(aborted, false);
+});
+
+test('SF-56: never-answering read aborts at 15s, fast machine is never held up, and partial/signed-out/unsupported stay isolated', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2027-01-02T12:00:00.000Z') });
+  let slowAborted = false;
+  const { harness } = await fixture(t, false, {}, {
+    hostRpc: sf56HostRpc,
+    settings: {
+      quotaPolicy: 'balanced',
+      machinePool: 'h_fast,h_slow',
+      providerChains: JSON.stringify({ build: ['claude-code', 'codex'] }),
+    },
+    projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'h_fast', isDefault: true, path: '/r1' }, { hostId: 'h_slow', path: '/r2' }] }) },
+    routingSdk: {
+      hosts: {
+        list: async () => [
+          { id: 'h_fast', name: 'Fast box', status: 'connected', lifecycle: { phase: 'active' } },
+          { id: 'h_slow', name: 'Slow box', status: 'connected', lifecycle: { phase: 'active' } },
+        ],
+      },
+      system: {
+        providerStates: async ({ hostId }) => ({
+          providers: hostId === 'h_fast'
+            ? [
+                { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+                { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+                { providerId: 'acp-grok', displayName: 'Grok', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+                { providerId: 'acp-cursor', displayName: 'Cursor', status: 'unauthenticated', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              ]
+            : [
+                { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              ],
+        }),
+        usageLimits: ({ hostId, signal }) => {
+          if (hostId === 'h_fast') {
+            return Promise.resolve({
+              'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+              codex: { status: 'error', message: 'internal boom SECRET_ERR' },
+              'acp-grok': { status: 'error', message: "Error: `grok usage` can't show your plan's usage here yet. Run /usage inside grok instead." },
+              'acp-cursor': { status: 'unauthenticated' },
+            });
+          }
+          // h_slow never answers until aborted.
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              slowAborted = true;
+              reject(new Error('aborted'));
+            }, { once: true });
+          });
+        },
+      },
+    },
+  });
+
+  // settings_now with waitMs: 0 returns immediately without waiting for h_slow.
+  const immediate = await harness.behavior.callRpc('settings_now', { prefix: 'TEST', waitMs: 0 });
+  assert.ok(immediate.checkingHostIds.includes('h_slow'));
+  assert.ok(immediate.roles.length > 0, 'Who would start now is returned immediately');
+
+  // Fast machine finishes right away while slow machine is still hung.
+  const fastQ = await harness.behavior.callRpc('settings_quota', { hostId: 'h_fast', waitMs: 15_000 });
+  const claude = fastQ.providers.find(p => p.providerId === 'claude-code');
+  const codex = fastQ.providers.find(p => p.providerId === 'codex');
+  const grok = fastQ.providers.find(p => p.providerId === 'acp-grok');
+  const cursor = fastQ.providers.find(p => p.providerId === 'acp-cursor');
+  assert.equal(claude.status, 'ok');
+  assert.equal(claude.remainingPercent, 80);
+  assert.equal(codex.status, 'error');
+  assert.equal(codex.canRetry, true);
+  assert.equal(grok.status, 'unsupported');
+  assert.equal(grok.canRetry, false);
+  assert.match(grok.note, /doesn't report quota/i);
+  assert.equal(cursor.status, 'signed_out');
+  assert.equal(cursor.canRetry, false);
+  assert.doesNotMatch(JSON.stringify(fastQ), /SECRET_ERR|grok usage/);
+
+  // Slow machine is still not aborted before 15s, and aborts cleanly at 15s.
+  const slowQPromise = harness.behavior.callRpc('settings_quota', { hostId: 'h_slow', waitMs: 15_000 });
+  t.mock.timers.tick(14_999);
+  await flushMicrotasks(20);
+  assert.equal(slowAborted, false);
+  t.mock.timers.tick(1);
+  await flushMicrotasks(30);
+  assert.equal(slowAborted, true, 'never-answering read must abort at 15s');
+  const slowQ = await slowQPromise;
+  assert.equal(slowQ.providers[0].status, 'timeout');
+  assert.equal(slowQ.providers[0].canRetry, true);
+  assert.match(slowQ.providers[0].note, /too slow/i);
+});
+
+test('SF-56: settings_quota refuses unknown hostId, keeps lastGood past 10m, and Who would start now explains slow unknown', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2027-01-02T12:00:00.000Z') });
+  let shouldTimeout = false;
+  let usageCalls = 0;
+  const { harness } = await fixture(t, false, {}, {
+    hostRpc: sf56HostRpc,
+    settings: {
+      quotaPolicy: 'balanced',
+      providerChains: JSON.stringify({ build: ['codex'] }),
+    },
+    projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Workshop', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'acp-opencode', displayName: 'OpenCode', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+        usageLimits: ({ signal }) => {
+          usageCalls += 1;
+          if (!shouldTimeout) {
+            return Promise.resolve({
+              codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 42, resetsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+            });
+          }
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          });
+        },
+      },
+    },
+  });
+
+  // Unknown hostId must be rejected without calling usageLimits.
+  await assert.rejects(
+    harness.behavior.callRpc('settings_quota', { hostId: 'ghost_host' }),
+    /Unknown machine "ghost_host"/,
+  );
+  assert.equal(usageCalls, 0);
+
+  // Prime cache with codex 58% left; acp-opencode is missing from usage -> note explains what happened without rule text.
+  const firstNow = await harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  const opencode = firstNow.providers.find(p => p.providerId === 'acp-opencode');
+  assert.equal(opencode.status, 'unknown');
+  assert.equal(opencode.note, "OpenCode doesn't report its quota right now.");
+  assert.doesNotMatch(opencode.note, /Treated as having enough|Comes last/);
+
+  // Advance 12m (past 10m), make live reads hang: settings_quota keeps 58% left as lastGood (not current),
+  // and settings_now Who would start now explicitly says a real start wouldn't wait for the slow reading.
+  t.mock.timers.tick(12 * 60_000);
+  shouldTimeout = true;
+  const slowNow = await harness.behavior.callRpc('settings_now', { prefix: 'TEST', waitMs: 0 });
+  const codexSlow = slowNow.providers.find(p => p.providerId === 'codex');
+  assert.equal(codexSlow.remainingPercent, 58);
+  assert.equal(codexSlow.reused, true);
+  assert.equal(codexSlow.freshness, 'stale');
+  assert.match(codexSlow.note, /12m ago.*not current/i);
+  const buildRole = slowNow.roles.find(r => r.role === 'build');
+  assert.match(buildRole.reason, /still checking.*waits up to 5 s/i);
+});
+
 test('SF-50 #7: settings_apply sends change notice even when post-save listFactories read fails', async t => {
   const notices = [];
   let failOnListCall = 0;

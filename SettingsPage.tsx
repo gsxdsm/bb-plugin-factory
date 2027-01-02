@@ -10,6 +10,7 @@ import type {
   SettingsCatalogProvider,
   SettingsChallengeDto,
   SettingsErrorDto,
+  SettingsHostQuotaDto,
   SettingsImpactDto,
   SettingsNowDto,
   SettingsOutcomeDto,
@@ -75,6 +76,33 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
 const NATIVE_BANNER_TEXT = "bb\u2019s plugin settings still edit these same defaults. Reload this page to see changes made there.";
+// Slightly above the server's 15 s abort deadline so a dropped/hung request can never stick "Checking…".
+const QUOTA_CLIENT_TIMEOUT_MS = 18_000;
+
+function raceClientTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(message));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 export type SettingsPageProps = {
   scope: SettingsScopeInput;
@@ -328,9 +356,14 @@ export function SettingsPage({
     impact: SettingsImpactDto;
   } | null>(null);
   const [nowData, setNowData] = useState<SettingsNowDto | null>(null);
+  const [nowReceivedAtMs, setNowReceivedAtMs] = useState<number>(() => Date.now());
   const [nowLoading, setNowLoading] = useState(false);
   const [nowHostId, setNowHostId] = useState<string | undefined>(undefined);
   const [nowError, setNowError] = useState<string | null>(null);
+  const [hostQuotaById, setHostQuotaById] = useState<Record<string, { data: SettingsHostQuotaDto; receivedAtMs: number }>>({});
+  const [checkingHosts, setCheckingHosts] = useState<Record<string, boolean>>({});
+  const [hostQuotaErrors, setHostQuotaErrors] = useState<Record<string, string | null>>({});
+  const [quotaClockMs, setQuotaClockMs] = useState<number>(() => Date.now());
 
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
   const challengeRef = useRef<HTMLDivElement | null>(null);
@@ -341,10 +374,18 @@ export function SettingsPage({
   const prevBusyRef = useRef<string | null>(null);
   const readReqRef = useRef(0);
   const nowReqRef = useRef(0);
+  const snapshotReqRef = useRef(0);
+  const fullLoadGenRef = useRef(0);
   const saveReqRef = useRef(0);
+  const quotaInFlightRef = useRef<Set<string>>(new Set());
+  const hostQuotaSeqRef = useRef<Record<string, number>>({});
   const currentScopeKey = scopeKey(scope);
   const scopeKeyRef = useRef(currentScopeKey);
   scopeKeyRef.current = currentScopeKey;
+  const nowHostIdRef = useRef<string | undefined>(nowHostId);
+  nowHostIdRef.current = nowHostId;
+  const activeSectionRef = useRef<SettingsSection | null>(activeSection);
+  activeSectionRef.current = activeSection;
 
   const focusError = useCallback(() => {
     setTimeout(() => errorBannerRef.current?.focus(), 0);
@@ -370,22 +411,121 @@ export function SettingsPage({
     }
   }, [rpc]);
 
-  const loadNow = useCallback(async (prefix: string, hostId?: string) => {
+  const refreshNowSnapshotOnly = useCallback(async (prefix: string, hostId?: string) => {
+    const reqId = ++snapshotReqRef.current;
+    const genAtStart = fullLoadGenRef.current;
+    try {
+      const res = await rpc.call("settings_now", {
+        prefix,
+        ...(hostId ? { hostId } : {}),
+        waitMs: 0,
+        startReads: false,
+      });
+      // Never cancel or overwrite a newer full loadNow request.
+      if (snapshotReqRef.current !== reqId || fullLoadGenRef.current !== genAtStart) return;
+      const receivedAtMs = Date.now();
+      setNowData(res);
+      setNowReceivedAtMs(receivedAtMs);
+      setQuotaClockMs(receivedAtMs);
+      setNowError(res.error);
+    } catch (cause) {
+      if (snapshotReqRef.current !== reqId || fullLoadGenRef.current !== genAtStart) return;
+      setNowError(formatError(cause));
+    }
+  }, [rpc]);
+
+  const loadHostQuota = useCallback(async (
+    hostId: string,
+    options?: { refresh?: boolean; projectPrefix?: string },
+  ) => {
+    if (!options?.refresh && quotaInFlightRef.current.has(hostId)) return;
+    quotaInFlightRef.current.add(hostId);
+    const seq = (hostQuotaSeqRef.current[hostId] ?? 0) + 1;
+    hostQuotaSeqRef.current[hostId] = seq;
+    setCheckingHosts((prev) => ({ ...prev, [hostId]: true }));
+    setHostQuotaErrors((prev) => ({ ...prev, [hostId]: null }));
+    try {
+      const res = await raceClientTimeout(
+        rpc.call("settings_quota", {
+          hostId,
+          ...(options?.projectPrefix ? { prefix: options.projectPrefix } : {}),
+          ...(options?.refresh ? { refresh: true } : {}),
+          waitMs: 15_000,
+        }),
+        QUOTA_CLIENT_TIMEOUT_MS,
+        "Couldn\u2019t reach the server to check quota. It took too long to answer. Try again.",
+      );
+      if (hostQuotaSeqRef.current[hostId] !== seq) return;
+      if (!res || !Array.isArray(res.providers)) return;
+      const receivedAtMs = Date.now();
+      setHostQuotaById((prev) => ({ ...prev, [hostId]: { data: res, receivedAtMs } }));
+      setQuotaClockMs(receivedAtMs);
+      setHostQuotaErrors((prev) => ({ ...prev, [hostId]: res.error }));
+      if (options?.projectPrefix && activeSectionRef.current === "quota" && scopeKeyRef.current === `project:${options.projectPrefix}`) {
+        void refreshNowSnapshotOnly(options.projectPrefix, nowHostIdRef.current);
+      }
+    } catch (cause) {
+      if (hostQuotaSeqRef.current[hostId] !== seq) return;
+      setHostQuotaErrors((prev) => ({ ...prev, [hostId]: formatError(cause) }));
+    } finally {
+      if (hostQuotaSeqRef.current[hostId] === seq) {
+        quotaInFlightRef.current.delete(hostId);
+        setCheckingHosts((prev) => ({ ...prev, [hostId]: false }));
+      }
+    }
+  }, [rpc, refreshNowSnapshotOnly]);
+
+  const loadNow = useCallback(async (prefix: string, hostId?: string, options?: { refresh?: boolean }) => {
     const reqId = ++nowReqRef.current;
+    fullLoadGenRef.current += 1;
     setNowLoading(true);
     setNowError(null);
     try {
-      const res = await rpc.call("settings_now", { prefix, ...(hostId ? { hostId } : {}) });
+      const res = await rpc.call("settings_now", {
+        prefix,
+        ...(hostId ? { hostId } : {}),
+        waitMs: 0,
+        startReads: options?.refresh !== false,
+      });
       if (nowReqRef.current !== reqId) return;
+      const receivedAtMs = Date.now();
       setNowData(res);
+      setNowReceivedAtMs(receivedAtMs);
+      setQuotaClockMs(receivedAtMs);
       setNowError(res.error);
+      const pending = res.checkingHostIds ?? [];
+      for (const hid of pending) {
+        void loadHostQuota(hid, { projectPrefix: prefix });
+      }
     } catch (cause) {
       if (nowReqRef.current !== reqId) return;
       setNowError(formatError(cause));
     } finally {
       if (nowReqRef.current === reqId) setNowLoading(false);
     }
-  }, [rpc]);
+  }, [rpc, loadHostQuota]);
+
+  useEffect(() => {
+    if (activeSection !== "quota") return;
+    setQuotaClockMs(Date.now());
+    const timer = setInterval(() => setQuotaClockMs(Date.now()), 10_000);
+    return () => clearInterval(timer);
+  }, [activeSection]);
+
+  // When the browser comes back online, retry once for any selected machine whose quota check failed.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleOnline = () => {
+      if (activeSectionRef.current !== "quota") return;
+      const hid = nowHostIdRef.current ?? nowData?.hostId ?? snapshot?.hostId ?? snapshot?.machines[0]?.id;
+      if (!hid || quotaInFlightRef.current.has(hid)) return;
+      if (!hostQuotaErrors[hid]) return;
+      const prefix = scope.kind === "project" ? scope.prefix : undefined;
+      void loadHostQuota(hid, { refresh: true, ...(prefix ? { projectPrefix: prefix } : {}) });
+    };
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+  }, [hostQuotaErrors, nowData?.hostId, snapshot?.hostId, snapshot?.machines, scope, loadHostQuota]);
 
   useEffect(() => {
     setActionError(null);
@@ -405,9 +545,28 @@ export function SettingsPage({
   });
 
   useEffect(() => {
-    if (activeSection !== "quota" || scope.kind !== "project") return;
-    void loadNow(scope.prefix, nowHostId);
-  }, [activeSection, scope.kind, scope.kind === "project" ? scope.prefix : "", nowHostId, loadNow]);
+    if (activeSection !== "quota") return;
+    if (scope.kind === "project") {
+      void loadNow(scope.prefix, nowHostId);
+      return;
+    }
+    const defaultHost = nowHostId
+      ?? snapshot?.hostId
+      ?? snapshot?.machines.find((m) => m.connected)?.id
+      ?? snapshot?.machines[0]?.id;
+    if (defaultHost) {
+      void loadHostQuota(defaultHost);
+    }
+  }, [
+    activeSection,
+    scope.kind,
+    scope.kind === "project" ? scope.prefix : "",
+    nowHostId,
+    snapshot?.hostId,
+    snapshot?.machines.length ?? 0,
+    loadNow,
+    loadHostQuota,
+  ]);
 
   const projectNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -805,7 +964,13 @@ export function SettingsPage({
             onGoQuota={() => onSelectSection("quota")}
           />
         );
-      case "quota":
+      case "quota": {
+        const defaultDefaultsHost = snapshot.hostId
+          ?? snapshot.machines.find((m) => m.connected)?.id
+          ?? snapshot.machines[0]?.id;
+        const resolvedHostId = scope.kind === "project"
+          ? (nowHostId ?? nowData?.hostId ?? defaultDefaultsHost ?? undefined)
+          : (nowHostId ?? defaultDefaultsHost ?? undefined);
         return (
           <QuotaSection
             snapshot={snapshot}
@@ -814,16 +979,33 @@ export function SettingsPage({
             activeFactories={activeFactories}
             busy={busyKey !== null}
             nowData={nowData}
+            nowReceivedAtMs={nowReceivedAtMs}
             nowLoading={nowLoading}
             nowError={nowError}
-            selectedHostId={nowHostId ?? nowData?.hostId ?? undefined}
+            hostQuotaEntry={resolvedHostId ? (hostQuotaById[resolvedHostId] ?? null) : null}
+            hostChecking={resolvedHostId ? Boolean(checkingHosts[resolvedHostId]) : false}
+            hostQuotaError={resolvedHostId ? (hostQuotaErrors[resolvedHostId] ?? null) : null}
+            checkingHostsMap={checkingHosts}
+            hostQuotaErrorsMap={hostQuotaErrors}
+            quotaClockMs={quotaClockMs}
+            selectedHostId={resolvedHostId}
             onSelectHost={(hid) => setNowHostId(hid)}
-            onRefreshNow={() => scope.kind === "project" ? void loadNow(scope.prefix, nowHostId) : undefined}
+            onRefreshNow={() => {
+              if (!resolvedHostId) {
+                if (scope.kind === "project") void loadNow(scope.prefix, nowHostId);
+                return;
+              }
+              void loadHostQuota(resolvedHostId, {
+                refresh: true,
+                ...(scope.kind === "project" ? { projectPrefix: scope.prefix } : {}),
+              });
+            }}
             onApply={applyChange}
             onReset={handleResetKey}
             onSelectProject={(prefix) => onSelectScope({ kind: "project", prefix })}
           />
         );
+      }
       case "machines":
         return (
           <MachinesSection
@@ -2284,8 +2466,15 @@ function QuotaSection({
   activeFactories,
   busy,
   nowData,
+  nowReceivedAtMs,
   nowLoading,
   nowError,
+  hostQuotaEntry,
+  hostChecking,
+  hostQuotaError,
+  checkingHostsMap,
+  hostQuotaErrorsMap,
+  quotaClockMs,
   selectedHostId,
   onSelectHost,
   onRefreshNow,
@@ -2299,8 +2488,15 @@ function QuotaSection({
   activeFactories: SettingsSnapshotDto["factories"];
   busy: boolean;
   nowData: SettingsNowDto | null;
+  nowReceivedAtMs: number;
   nowLoading: boolean;
   nowError: string | null;
+  hostQuotaEntry: { data: SettingsHostQuotaDto; receivedAtMs: number } | null;
+  hostChecking: boolean;
+  hostQuotaError: string | null;
+  checkingHostsMap: Record<string, boolean>;
+  hostQuotaErrorsMap: Record<string, string | null>;
+  quotaClockMs: number;
   selectedHostId: string | undefined;
   onSelectHost: (hostId: string) => void;
   onRefreshNow: () => void;
@@ -2313,20 +2509,6 @@ function QuotaSection({
   const { mode, spare } = decomposeQuotaPolicy(currentPolicy);
   const spareOption = QUOTA_SPARE_OPTIONS.find((o) => o.value === spare) ?? QUOTA_SPARE_OPTIONS[2]!;
   const spareLinePercent = quotaSparePercent(currentPolicy);
-  const [clock, setClock] = useState(() => {
-    const now = Date.now();
-    return { nowMs: now, receivedAtMs: now };
-  });
-
-  useEffect(() => {
-    if (!nowData) return;
-    const received = Date.now();
-    setClock({ nowMs: received, receivedAtMs: received });
-    const timer = setInterval(() => {
-      setClock((prev) => ({ nowMs: Date.now(), receivedAtMs: prev.receivedAtMs }));
-    }, 10_000);
-    return () => clearInterval(timer);
-  }, [nowData]);
 
   const selectMode = (nextMode: QuotaMode) => {
     const nextPolicy: QuotaPolicy = nextMode === "off" ? "off" : nextMode === "most_quota" ? "most_quota" : spare;
@@ -2336,6 +2518,31 @@ function QuotaSection({
   const selectSpare = (nextSpare: QuotaSpare) => {
     void onApply({ kind: "set", key: "quotaPolicy", value: nextSpare });
   };
+
+  const quotaHosts = nowData && nowData.hosts.length > 0
+    ? nowData.hosts
+    : snapshot.machines.map((m) => ({ id: m.id, name: m.name, status: m.status }));
+  const hostQuota = hostQuotaEntry && hostQuotaEntry.data.hostId === selectedHostId ? hostQuotaEntry : null;
+  const nowMatchesHost = nowData !== null && nowData.hostId === selectedHostId;
+  // Show whichever answer is newer (by server observedAtMs) so returning to Quota never displays an older reading.
+  const useNowData = nowMatchesHost && (!hostQuota || nowData.observedAtMs > hostQuota.data.observedAtMs);
+  const displayProviders = useNowData
+    ? nowData.providers
+    : (hostQuota ? hostQuota.data.providers : []);
+  const displayObservedAtMs = useNowData
+    ? nowData.observedAtMs
+    : (hostQuota ? hostQuota.data.observedAtMs : quotaClockMs);
+  const displayReceivedAtMs = useNowData
+    ? nowReceivedAtMs
+    : (hostQuota ? hostQuota.receivedAtMs : quotaClockMs);
+  // A machine counts as checking ONLY while a request for it is really running on this page.
+  // Never keep "Checking…" stuck because a failed request left an old host ID in nowData.checkingHostIds.
+  const isChecking = hostChecking || (scope.kind === "project" && nowLoading);
+  const displayError = hostQuotaError ?? nowError;
+  const canRefreshTop = isChecking
+    || displayError !== null
+    || displayProviders.length === 0
+    || displayProviders.some((p) => p.status === "ok" || p.canRetry === true || p.status === "error" || p.status === "timeout");
 
   return (
     <div className="space-y-6">
@@ -2426,12 +2633,221 @@ function QuotaSection({
         </div>
       </div>
 
-      {/* Quota left & Who would start now */}
+      {/* Quota left (shown for both All projects and individual projects) */}
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-base font-semibold">Quota left</h2>
+            {isChecking && displayProviders.length > 0 ? (
+              <span className="text-xs text-muted-foreground">Checking…</span>
+            ) : null}
+          </div>
+          {canRefreshTop ? (
+            <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" disabled={isChecking} onClick={onRefreshNow}>
+              {isChecking ? "Checking…" : "Check again"}
+            </Button>
+          ) : null}
+        </div>
+        {quotaHosts.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <span>On</span>
+            <select
+              aria-label="Quota machine"
+              value={selectedHostId ?? quotaHosts[0]?.id ?? ""}
+              onChange={(e) => onSelectHost(e.target.value)}
+              className="min-h-10 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+            >
+              {quotaHosts.map((h) => (
+                <option key={h.id} value={h.id}>{h.name}</option>
+              ))}
+            </select>
+            {spareLinePercent !== null && spareLinePercent > 0 ? (
+              <span>The line marks your {spareLinePercent}% spare.</span>
+            ) : null}
+          </div>
+        ) : null}
+
+        {displayError ? (
+          <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
+            {displayError}
+          </div>
+        ) : null}
+
+        {isChecking && displayProviders.length === 0 ? (
+          <div className="rounded-lg border border-border p-4 text-xs text-muted-foreground">Checking quota readings…</div>
+        ) : displayProviders.length > 0 ? (
+          <div className="divide-y divide-border rounded-lg border border-border bg-card">
+            {displayProviders.map((p) => {
+              const serverAgeAtReceipt = p.ageMs ?? (p.observedAtMs !== null ? Math.max(0, displayObservedAtMs - p.observedAtMs) : null);
+              const liveAgeMs = serverAgeAtReceipt !== null
+                ? serverAgeAtReceipt + Math.max(0, quotaClockMs - displayReceivedAtMs)
+                : null;
+              const age = formatQuotaAge(liveAgeMs);
+              const belowSpare = spareLinePercent !== null && p.remainingPercent !== null && p.remainingPercent < spareLinePercent;
+              const ruleText = `${unknownQuotaRuleText(currentPolicy)}.`;
+              const formatWithRule = (note: string) => {
+                const trimmed = note.trim();
+                if (!trimmed) return ruleText;
+                return trimmed.includes(unknownQuotaRuleText(currentPolicy)) ? trimmed : `${trimmed} ${ruleText}`;
+              };
+              const rowChecking = isChecking && p.checking === true;
+              const notCurrent = p.status === "ok" && (
+                p.reused === true
+                || rowChecking
+                || isChecking
+                || (p.liveReason !== null && p.liveReason !== undefined)
+                || age.stale
+              );
+              const rowCanRetry = !rowChecking && !isChecking && (
+                p.canRetry === true
+                || (p.checking === true && !isChecking)
+                || (p.canRetry === undefined && (p.status === "error" || p.status === "timeout"))
+              );
+              return (
+                <div key={p.providerId} className="space-y-2 p-4">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium">{p.providerName}</span>
+                        {p.sharedWithHosts.length > 0 ? (
+                          <span className="text-xs text-muted-foreground">Shared account with {p.sharedWithHosts.join(", ")}</span>
+                        ) : null}
+                      </div>
+
+                      {p.status === "signed_out" ? (
+                        <p className="text-xs text-muted-foreground">{p.note ?? "Signed out."} Sign in on this machine to use it.</p>
+                      ) : p.status === "unavailable" ? (
+                        <p className="text-xs text-muted-foreground">{p.note ?? "Unavailable."}</p>
+                      ) : p.status === "unsupported" ? (
+                        <p className="text-xs text-muted-foreground">
+                          {formatWithRule(p.note ?? `${p.providerName} doesn\u2019t report quota here.`)}
+                        </p>
+                      ) : p.status === "timeout" ? (
+                        <div className="space-y-1 text-xs">
+                          <p className="text-amber-700 dark:text-amber-400">
+                            <strong className="text-foreground">Unknown</strong>{" "}
+                            {formatWithRule(p.note ?? `Checking ${p.providerName}\u2019s quota was too slow.`)}
+                          </p>
+                          {rowCanRetry ? (
+                            <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" onClick={onRefreshNow}>
+                              Check again
+                            </Button>
+                          ) : null}
+                        </div>
+                      ) : p.status === "error" ? (
+                        <div className="space-y-1 text-xs">
+                          <p className="text-amber-700 dark:text-amber-400">
+                            <strong className="text-foreground">Unknown</strong>{" "}
+                            {formatWithRule(p.note && /couldn.?t|fail|error|unable/i.test(p.note) ? p.note : `Couldn\u2019t check ${p.providerName}\u2019s quota.`)}
+                          </p>
+                          {rowCanRetry ? (
+                            <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" onClick={onRefreshNow}>
+                              Check again
+                            </Button>
+                          ) : null}
+                        </div>
+                      ) : (p.status === "unknown" || p.windows.length === 0) ? (
+                        <div className="space-y-1 text-xs">
+                          <p className="text-muted-foreground">
+                            {rowChecking ? (
+                              "Checking quota…"
+                            ) : p.checking ? (
+                              <span className="text-amber-700 dark:text-amber-400">
+                                {displayError ?? `Couldn\u2019t check ${p.providerName}\u2019s quota.`}
+                              </span>
+                            ) : (
+                              <>
+                                <strong className="text-foreground">Unknown</strong>{" "}
+                                {formatWithRule(p.note ?? `${p.providerName} doesn\u2019t report its quota right now.`)}
+                              </>
+                            )}
+                          </p>
+                          {p.checking && !rowChecking && rowCanRetry ? (
+                            <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" onClick={onRefreshNow}>
+                              Check again
+                            </Button>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {notCurrent && p.note ? (
+                            <p className="text-xs text-amber-700 dark:text-amber-400">{p.note}</p>
+                          ) : null}
+                          {p.windows.map((w, wi) => {
+                            const reset = formatResetTime(w.resetsAtMs, displayObservedAtMs);
+                            const wBelow = spareLinePercent !== null && w.remainingPercent < spareLinePercent;
+                            return (
+                              <div key={wi} className="space-y-1">
+                                <div className="flex items-baseline justify-between gap-2 text-xs">
+                                  <span className="min-w-0 truncate text-muted-foreground">
+                                    {w.label}{reset ? `, ${reset}` : ""}
+                                  </span>
+                                  <span className={cn("shrink-0 font-medium", wBelow ? "text-amber-700 dark:text-amber-400" : "text-foreground")}>
+                                    {w.remainingPercent}% left
+                                  </span>
+                                </div>
+                                <div className="relative h-2 w-full overflow-hidden rounded-full bg-muted">
+                                  <div
+                                    className="h-full rounded-full"
+                                    style={{
+                                      width: `${Math.max(0, Math.min(100, w.usedPercent))}%`,
+                                      backgroundColor: wBelow ? "var(--chart-4, #d97706)" : "var(--foreground)",
+                                    }}
+                                  />
+                                  {spareLinePercent !== null && spareLinePercent > 0 ? (
+                                    <div
+                                      aria-hidden="true"
+                                      className="absolute bottom-0 top-0 w-0.5"
+                                      style={{
+                                        left: `${100 - spareLinePercent}%`,
+                                        backgroundColor: "#b45309",
+                                      }}
+                                    />
+                                  ) : null}
+                                </div>
+                              </div>
+                            );
+                          })}
+                          {notCurrent && rowCanRetry ? (
+                            <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" onClick={onRefreshNow}>
+                              Check again
+                            </Button>
+                          ) : null}
+                        </div>
+                      )}
+                    </div>
+                    <div className="shrink-0 text-left text-xs sm:text-right">
+                      {p.observedAtMs !== null ? (
+                        <div className={cn((age.stale || notCurrent) ? "text-amber-700 dark:text-amber-400 font-medium" : "text-muted-foreground")}>
+                          {age.text}
+                        </div>
+                      ) : null}
+                      {notCurrent ? (
+                        <div className="text-amber-700 dark:text-amber-400">Not current</div>
+                      ) : null}
+                      {age.stale && p.status === "ok" ? (
+                        <div className="text-muted-foreground">May have changed</div>
+                      ) : null}
+                      {belowSpare && spareLinePercent !== null ? (
+                        <div className="text-amber-700 dark:text-amber-400">Below your {spareLinePercent}% spare</div>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="rounded-lg border border-border p-4 text-xs text-muted-foreground">No quota readings available.</div>
+        )}
+      </div>
+
+      {/* Who would start now (requires a project) */}
       {scope.kind === "defaults" ? (
         <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-4">
-          <h2 className="text-base font-semibold">Quota left and who would start now</h2>
+          <h2 className="text-base font-semibold">Who would start now</h2>
           <p className="text-xs text-muted-foreground">
-            Pick a project to see quota readings and who would start now, since machines and provider lists differ per project.
+            Pick a project to see who would start now, since machines and provider lists differ per project.
           </p>
           {activeFactories.length > 0 ? (
             <div className="flex flex-wrap gap-2 pt-1">
@@ -2444,179 +2860,52 @@ function QuotaSection({
           ) : null}
         </div>
       ) : (
-        <>
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-base font-semibold">Quota left</h2>
-              <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" disabled={nowLoading} onClick={onRefreshNow}>
-                {nowLoading ? "Checking…" : "Check again"}
-              </Button>
-            </div>
-            {nowData && nowData.hosts.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <span>On</span>
-                <select
-                  aria-label="Quota machine"
-                  value={selectedHostId ?? nowData.hostId ?? ""}
-                  onChange={(e) => onSelectHost(e.target.value)}
-                  className="min-h-10 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
-                >
-                  {nowData.hosts.map((h) => (
-                    <option key={h.id} value={h.id}>{h.name}</option>
-                  ))}
-                </select>
-                {spareLinePercent !== null && spareLinePercent > 0 ? (
-                  <span>The line marks your {spareLinePercent}% spare.</span>
-                ) : null}
-              </div>
-            ) : null}
-
-            {nowError ? (
-              <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
-                {nowError}
-              </div>
-            ) : null}
-
-            {nowLoading && nowData === null ? (
-              <div className="rounded-lg border border-border p-4 text-xs text-muted-foreground">Checking quota readings…</div>
-            ) : nowData && nowData.providers.length > 0 ? (
-              <div className="divide-y divide-border rounded-lg border border-border bg-card">
-                {nowData.providers.map((p) => {
-                  const elapsedMs = Math.max(0, clock.nowMs - clock.receivedAtMs);
-                  const liveAgeMs = p.ageMs !== null
-                    ? p.ageMs + elapsedMs
-                    : (p.observedAtMs !== null ? Math.max(0, clock.nowMs - p.observedAtMs) : null);
-                  const age = formatQuotaAge(liveAgeMs);
-                  const belowSpare = spareLinePercent !== null && p.remainingPercent !== null && p.remainingPercent < spareLinePercent;
-                  return (
-                    <div key={p.providerId} className="space-y-2 p-4">
-                      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                        <div className="min-w-0 flex-1 space-y-1.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-medium">{p.providerName}</span>
-                            {p.sharedWithHosts.length > 0 ? (
-                              <span className="text-xs text-muted-foreground">Shared account with {p.sharedWithHosts.join(", ")}</span>
-                            ) : null}
-                          </div>
-
-                          {p.status === "signed_out" ? (
-                            <p className="text-xs text-muted-foreground">{p.note ?? "Signed out."} Sign in on this machine to use it.</p>
-                          ) : p.status === "unavailable" ? (
-                            <p className="text-xs text-muted-foreground">{p.note ?? "Unavailable."}</p>
-                          ) : p.status === "error" ? (
-                            <div className="space-y-1 text-xs">
-                              <p className="text-amber-700 dark:text-amber-400">
-                                <strong className="text-foreground">Unknown</strong>{" "}
-                                {p.note && /couldn.?t|fail|error|unable/i.test(p.note) ? p.note : `Couldn\u2019t check ${p.providerName}\u2019s quota.`}{" "}
-                                {unknownQuotaRuleText(currentPolicy)}.
-                              </p>
-                              <Button type="button" size="sm" variant="outline" className="min-h-10 text-xs" onClick={onRefreshNow}>
-                                Check again
-                              </Button>
-                            </div>
-                          ) : p.status === "unknown" || p.windows.length === 0 ? (
-                            <p className="text-xs text-muted-foreground">
-                              <strong className="text-foreground">Unknown</strong>{" "}
-                              {p.providerName} doesn&apos;t report its quota right now. {unknownQuotaRuleText(currentPolicy)}.
-                            </p>
-                          ) : (
-                            <div className="space-y-2">
-                              {p.windows.map((w, wi) => {
-                                const reset = formatResetTime(w.resetsAtMs, nowData.observedAtMs);
-                                const wBelow = spareLinePercent !== null && w.remainingPercent < spareLinePercent;
-                                return (
-                                  <div key={wi} className="space-y-1">
-                                    <div className="flex items-baseline justify-between gap-2 text-xs">
-                                      <span className="min-w-0 truncate text-muted-foreground">
-                                        {w.label}{reset ? `, ${reset}` : ""}
-                                      </span>
-                                      <span className={cn("shrink-0 font-medium", wBelow ? "text-amber-700 dark:text-amber-400" : "text-foreground")}>
-                                        {w.remainingPercent}% left
-                                      </span>
-                                    </div>
-                                    <div className="relative h-2 w-full overflow-hidden rounded-full bg-muted">
-                                      <div
-                                        className="h-full rounded-full"
-                                        style={{
-                                          width: `${Math.max(0, Math.min(100, w.usedPercent))}%`,
-                                          backgroundColor: wBelow ? "var(--chart-4, #d97706)" : "var(--foreground)",
-                                        }}
-                                      />
-                                      {spareLinePercent !== null && spareLinePercent > 0 ? (
-                                        <div
-                                          aria-hidden="true"
-                                          className="absolute bottom-0 top-0 w-0.5"
-                                          style={{
-                                            left: `${100 - spareLinePercent}%`,
-                                            backgroundColor: "#b45309",
-                                          }}
-                                        />
-                                      ) : null}
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                        <div className="shrink-0 text-left text-xs sm:text-right">
-                          {p.observedAtMs !== null ? (
-                            <div className={cn(age.stale ? "text-amber-700 dark:text-amber-400 font-medium" : "text-muted-foreground")}>
-                              {age.text}
-                            </div>
-                          ) : null}
-                          {age.stale && p.status === "ok" ? (
-                            <div className="text-muted-foreground">May have changed</div>
-                          ) : null}
-                          {belowSpare && spareLinePercent !== null ? (
-                            <div className="text-amber-700 dark:text-amber-400">Below your {spareLinePercent}% spare</div>
-                          ) : null}
-                        </div>
+        <div className="space-y-2">
+          <div>
+            <h2 className="text-base font-semibold">Who would start now in {projectName ?? scope.prefix}</h2>
+            <p className="text-xs text-muted-foreground">If an agent started this minute. Checking doesn&apos;t start anything.</p>
+          </div>
+          {nowLoading && nowData === null ? (
+            <div className="rounded-lg border border-border p-4 text-xs text-muted-foreground">Checking roles…</div>
+          ) : nowData && nowData.roles.length > 0 ? (
+            <div className="divide-y divide-border rounded-lg border border-border bg-card">
+              {nowData.roles.map((r) => (
+                <div key={r.role} className="grid gap-1 p-3.5 text-sm sm:grid-cols-[8rem_10rem_1fr] sm:items-baseline sm:gap-3">
+                  <div className="font-medium">{r.label}</div>
+                  <div>
+                    {r.outcome === "cannot_start" ? (
+                      <span className="font-medium text-destructive">Can&apos;t start</span>
+                    ) : (
+                      <div>
+                        <div className="font-medium">{r.providerName ?? r.providerId}</div>
+                        {r.hostName ? <div className="text-xs text-muted-foreground">on {r.hostName}</div> : null}
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="rounded-lg border border-border p-4 text-xs text-muted-foreground">No quota readings available.</div>
-            )}
-          </div>
-
-          <div className="space-y-2">
-            <div>
-              <h2 className="text-base font-semibold">Who would start now in {projectName ?? scope.prefix}</h2>
-              <p className="text-xs text-muted-foreground">If an agent started this minute. Checking doesn&apos;t start anything.</p>
-            </div>
-            {nowLoading && nowData === null ? (
-              <div className="rounded-lg border border-border p-4 text-xs text-muted-foreground">Checking roles…</div>
-            ) : nowData && nowData.roles.length > 0 ? (
-              <div className="divide-y divide-border rounded-lg border border-border bg-card">
-                {nowData.roles.map((r) => (
-                  <div key={r.role} className="grid gap-1 p-3.5 text-sm sm:grid-cols-[8rem_10rem_1fr] sm:items-baseline sm:gap-3">
-                    <div className="font-medium">{r.label}</div>
-                    <div>
-                      {r.outcome === "cannot_start" ? (
-                        <span className="font-medium text-destructive">Can&apos;t start</span>
-                      ) : (
-                        <div>
-                          <div className="font-medium">{r.providerName ?? r.providerId}</div>
-                          {r.hostName ? <div className="text-xs text-muted-foreground">on {r.hostName}</div> : null}
-                        </div>
-                      )}
-                    </div>
-                    <div className="text-xs text-muted-foreground">
-                      {r.reason}
-                      {r.remedy ? ` ${r.remedy}` : ""}
-                    </div>
+                    )}
                   </div>
-                ))}
-              </div>
-            ) : null}
-            <p className="text-xs text-muted-foreground">
-              If a provider cuts off a running agent at its limit, a replacement continues on the next provider in the same worktree. It applies to the Lead, Planner, Builder, QA, Designer, Security and both reviewers.
-            </p>
-          </div>
-        </>
+                  <div className="text-xs text-muted-foreground">
+                    {(() => {
+                      const roleHostFailed = r.hostId !== null
+                        && !checkingHostsMap[r.hostId]
+                        && Boolean(hostQuotaErrorsMap[r.hostId]);
+                      const reasonText = roleHostFailed && /still checking/i.test(r.reason)
+                        ? r.reason.replace(/still checking/gi, "quota check failed")
+                        : r.reason;
+                      return (
+                        <>
+                          {reasonText}
+                          {r.remedy ? ` ${r.remedy}` : ""}
+                        </>
+                      );
+                    })()}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          <p className="text-xs text-muted-foreground">
+            If a provider cuts off a running agent at its limit, a replacement continues on the next provider in the same worktree. It applies to the Lead, Planner, Builder, QA, Designer, Security and both reviewers.
+          </p>
+        </div>
       )}
     </div>
   );

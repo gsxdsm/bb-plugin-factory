@@ -1651,6 +1651,7 @@ describe("SettingsPage UI", () => {
     qSnap.rows.find((r) => r.key === "quotaPolicy")!.effective = "off";
     rpcCallMock.mockImplementation(async (name: string, payload: { change?: { value?: string } }) => {
       if (name === "settings_read") return qSnap;
+      if (name === "settings_quota") return { hostId: "h1", hostName: "Workshop", observedAtMs: Date.now(), checking: false, providers: [], error: null };
       const next = structuredClone(qSnap);
       next.rows.find((r) => r.key === "quotaPolicy")!.effective = payload.change?.value ?? "off";
       qSnap = next;
@@ -1673,6 +1674,7 @@ describe("SettingsPage UI", () => {
     let callNum = 0;
     rpcCallMock.mockImplementation(async (name: string) => {
       if (name === "settings_read") return cSnap;
+      if (name === "settings_quota") return { hostId: "h1", hostName: "Workshop", observedAtMs: Date.now(), checking: false, providers: [], error: null };
       callNum += 1;
       if (callNum === 1) {
         return {
@@ -1822,6 +1824,488 @@ describe("SettingsPage UI", () => {
     expect(alerts[0]).not.toHaveTextContent(/originIndex|\$input|rpc input/i);
   });
 
+  it("SF-56: All projects shows Quota left with machine picker while only Who would start now needs a project", async () => {
+    const snap = makeSnapshot({ scope: { kind: "defaults" } });
+    rpcCallMock.mockImplementation(async (name: string, payload?: { hostId?: string }) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_quota") {
+        const hid = payload?.hostId ?? "h1";
+        return {
+          hostId: hid,
+          hostName: hid === "h2" ? "Build box" : "Workshop",
+          observedAtMs: Date.parse("2027-01-01T12:00:00Z"),
+          checking: false,
+          providers: [
+            {
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              status: "ok",
+              freshness: "fresh",
+              observedAtMs: Date.parse("2027-01-01T12:00:00Z"),
+              ageMs: 2_000,
+              remainingPercent: hid === "h2" ? 40 : 80,
+              windows: [{ label: "Weekly limit", usedPercent: hid === "h2" ? 60 : 20, remainingPercent: hid === "h2" ? 40 : 80, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+              reasons: ["ok"],
+              sharedWithHosts: [],
+              note: null,
+              canRetry: false,
+            },
+          ],
+          error: null,
+        };
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText("80% left")).toBeInTheDocument();
+    expect(screen.getByLabelText("Quota machine")).toHaveValue("h1");
+    expect(screen.getByText(/Pick a project to see who would start now/i)).toBeInTheDocument();
+    await userEvent.selectOptions(screen.getByLabelText("Quota machine"), "h2");
+    expect(await screen.findByText("40% left")).toBeInTheDocument();
+  });
+
+  it("SF-56: slow machine keeps fast machine and Who would start now unblocked, keeps last good reading with age, and shows Check again only where retrying helps", async () => {
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    let resolveSlowQuota!: (value: unknown) => void;
+    const slowQuotaPromise = new Promise((resolve) => { resolveSlowQuota = resolve; });
+
+    rpcCallMock.mockImplementation(async (name: string, payload?: { hostId?: string; startReads?: boolean }) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_now") {
+        return {
+          ...makeNowData(),
+          hostId: "h1",
+          checkingHostIds: payload?.startReads === false ? [] : ["h2"],
+          providers: [
+            {
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              status: "ok",
+              freshness: "stale",
+              observedAtMs: Date.parse("2027-01-01T11:58:00Z"),
+              ageMs: 120_000,
+              remainingPercent: 72,
+              windows: [{ label: "Weekly limit", usedPercent: 28, remainingPercent: 72, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+              reasons: ["ok", "usage_timeout"],
+              sharedWithHosts: [],
+              note: "Refresh was too slow. Showing last reading (2m ago), not current.",
+              checking: false,
+              reused: true,
+              canRetry: true,
+              liveReason: "usage_timeout",
+            },
+            {
+              providerId: "acp-grok",
+              providerName: "Grok",
+              status: "unsupported",
+              freshness: "fresh",
+              observedAtMs: Date.parse("2027-01-01T12:00:00Z"),
+              ageMs: 1_000,
+              remainingPercent: null,
+              windows: [],
+              reasons: ["unsupported_usage"],
+              sharedWithHosts: [],
+              note: "Grok doesn't report quota here.",
+              checking: false,
+              reused: false,
+              canRetry: false,
+            },
+            {
+              providerId: "acp-cursor",
+              providerName: "Cursor",
+              status: "signed_out",
+              freshness: "fresh",
+              observedAtMs: Date.parse("2027-01-01T12:00:00Z"),
+              ageMs: 1_000,
+              remainingPercent: null,
+              windows: [],
+              reasons: ["unauthenticated"],
+              sharedWithHosts: [],
+              note: "Signed out on Workshop.",
+              checking: false,
+              reused: false,
+              canRetry: false,
+            },
+          ],
+        };
+      }
+      if (name === "settings_quota" && payload?.hostId === "h2") {
+        return slowQuotaPromise;
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+
+    // Fast machine's readings and Who would start now appear immediately while h2 is still pending.
+    expect(await screen.findByText("72% left")).toBeInTheDocument();
+    expect(screen.getByText("Not current")).toBeInTheDocument();
+    expect(screen.getByText(/Refresh was too slow/i)).toBeInTheDocument();
+    expect(screen.getByText("Who would start now in Storefront")).toBeInTheDocument();
+
+    // Grok (unsupported) and Cursor (signed out) must NOT have Check again buttons inside their rows; Claude (reused after timeout) DOES.
+    const grokRow = screen.getByText("Grok").closest(".p-4") as HTMLElement;
+    const cursorRow = screen.getByText("Cursor").closest(".p-4") as HTMLElement;
+    const claudeRow = screen.getByText("Claude Code").closest(".p-4") as HTMLElement;
+    expect(within(grokRow).queryByRole("button", { name: "Check again" })).toBeNull();
+    expect(within(cursorRow).queryByRole("button", { name: "Check again" })).toBeNull();
+    expect(within(claudeRow).getByRole("button", { name: "Check again" })).toBeInTheDocument();
+
+    // Resolve slow machine and ensure it never crashed or blocked.
+    resolveSlowQuota({
+      hostId: "h2",
+      hostName: "Build box",
+      observedAtMs: Date.parse("2027-01-01T12:00:14Z"),
+      checking: false,
+      providers: [],
+      error: null,
+    });
+    await waitFor(() => expect(screen.getByText("72% left")).toBeInTheDocument());
+  });
+
+  it("SF-56: hides Check again completely when every provider is unsupported or signed out", async () => {
+    const snap = makeSnapshot({ scope: { kind: "defaults" } });
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_quota") {
+        return {
+          hostId: "h1",
+          hostName: "Workshop",
+          observedAtMs: Date.parse("2027-01-01T12:00:00Z"),
+          checking: false,
+          providers: [
+            {
+              providerId: "acp-grok",
+              providerName: "Grok",
+              status: "unsupported",
+              freshness: "fresh",
+              observedAtMs: Date.parse("2027-01-01T12:00:00Z"),
+              ageMs: 1_000,
+              remainingPercent: null,
+              windows: [],
+              reasons: ["unsupported_usage"],
+              sharedWithHosts: [],
+              note: "Grok doesn't report quota here.",
+              canRetry: false,
+            },
+            {
+              providerId: "acp-cursor",
+              providerName: "Cursor",
+              status: "signed_out",
+              freshness: "fresh",
+              observedAtMs: Date.parse("2027-01-01T12:00:00Z"),
+              ageMs: 1_000,
+              remainingPercent: null,
+              windows: [],
+              reasons: ["unauthenticated"],
+              sharedWithHosts: [],
+              note: "Signed out on Workshop.",
+              canRetry: false,
+            },
+          ],
+          error: null,
+        };
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText(/Grok doesn't report quota here/i)).toBeInTheDocument();
+    expect(screen.getByText(/Signed out on Workshop/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  });
+
+  it("SF-56 R2: shows newer settings_now over older hostQuota, recomputes age over time, marks Not current while checking, and never sticks Checking…", async () => {
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    const t0 = Date.parse("2027-01-02T12:00:00Z");
+    let nowObservedAt = t0;
+    let nowRemaining = 80;
+    let resolveHostB!: (v: unknown) => void;
+    let resolveLoadNowB!: (v: unknown) => void;
+    let settingsNowCalls = 0;
+
+    rpcCallMock.mockImplementation(async (name: string, payload?: { hostId?: string; startReads?: boolean }) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_quota" && payload?.hostId === "h1") {
+        return {
+          hostId: "h1",
+          hostName: "Workshop",
+          observedAtMs: t0,
+          checking: false,
+          providers: [
+            {
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              status: "ok",
+              freshness: "fresh",
+              observedAtMs: t0,
+              ageMs: 1_000,
+              remainingPercent: 80,
+              windows: [{ label: "Weekly limit", usedPercent: 20, remainingPercent: 80, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+              reasons: ["ok"],
+              sharedWithHosts: [],
+              note: null,
+              canRetry: false,
+            },
+          ],
+          error: null,
+        };
+      }
+      if (name === "settings_quota" && payload?.hostId === "h2") {
+        return new Promise((resolve) => { resolveHostB = resolve; });
+      }
+      if (name === "settings_now") {
+        settingsNowCalls += 1;
+        if (payload?.hostId === "h2" && payload?.startReads !== false) {
+          return new Promise((resolve) => { resolveLoadNowB = resolve; });
+        }
+        return {
+          ...makeNowData(),
+          hostId: payload?.hostId ?? "h1",
+          observedAtMs: nowObservedAt,
+          checkingHostIds: payload?.startReads === false ? [] : (settingsNowCalls === 1 ? ["h1", "h2"] : []),
+          providers: [
+            {
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              status: "ok",
+              freshness: "fresh",
+              observedAtMs: nowObservedAt,
+              ageMs: 1_000,
+              remainingPercent: nowRemaining,
+              windows: [{ label: "Weekly limit", usedPercent: 100 - nowRemaining, remainingPercent: nowRemaining, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+              reasons: ["ok"],
+              sharedWithHosts: [],
+              note: null,
+              canRetry: false,
+            },
+          ],
+        };
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+
+    const { rerender } = render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText("80% left")).toBeInTheDocument();
+
+    // Reviewer 2 #4 / Reviewer 1 #3: switch section and return when server has a newer 5% reading -> MUST show 5%, never stale 80%.
+    rerender(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    nowObservedAt = t0 + 60_000;
+    nowRemaining = 5;
+    rerender(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText("5% left")).toBeInTheDocument();
+    expect(screen.queryByText("80% left")).toBeNull();
+
+    // Reviewer 2 #5 / Reviewer 1 #4: switch to h2 while h2's quota check is pending; h2 finishes while loadNow is in flight.
+    // "Checking…" MUST clear once all requests finish!
+    await userEvent.selectOptions(screen.getByLabelText("Quota machine"), "h2");
+    resolveHostB({
+      hostId: "h2",
+      hostName: "Build box",
+      observedAtMs: t0 + 61_000,
+      checking: false,
+      providers: [
+        {
+          providerId: "claude-code",
+          providerName: "Claude Code",
+          status: "ok",
+          freshness: "fresh",
+          observedAtMs: t0 + 61_000,
+          ageMs: 1_000,
+          remainingPercent: 45,
+          windows: [{ label: "Weekly limit", usedPercent: 55, remainingPercent: 45, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+          reasons: ["ok"],
+          sharedWithHosts: [],
+          note: null,
+          canRetry: false,
+        },
+      ],
+      error: null,
+    });
+    await waitFor(() => expect(screen.getByText("45% left")).toBeInTheDocument());
+    resolveLoadNowB({
+      ...makeNowData(),
+      hostId: "h2",
+      observedAtMs: t0 + 61_000,
+      checkingHostIds: [],
+      providers: [
+        {
+          providerId: "claude-code",
+          providerName: "Claude Code",
+          status: "ok",
+          freshness: "fresh",
+          observedAtMs: t0 + 61_000,
+          ageMs: 1_000,
+          remainingPercent: 45,
+          windows: [{ label: "Weekly limit", usedPercent: 55, remainingPercent: 45, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+          reasons: ["ok"],
+          sharedWithHosts: [],
+          note: null,
+          canRetry: false,
+        },
+      ],
+    });
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: "Check again" });
+      expect(btn).not.toBeDisabled();
+    });
+  });
+
+  it("SF-56 R2: unknown row says what happened and states the rule once (no duplication)", async () => {
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_now") {
+        return {
+          ...makeNowData(),
+          checkingHostIds: [],
+          providers: [
+            {
+              providerId: "acp-opencode",
+              providerName: "OpenCode",
+              status: "unknown",
+              freshness: "fresh",
+              observedAtMs: Date.parse("2027-01-01T12:00:00Z"),
+              ageMs: 1_000,
+              remainingPercent: null,
+              windows: [],
+              reasons: ["missing_provider"],
+              sharedWithHosts: [],
+              note: "OpenCode doesn't report its quota right now.",
+              canRetry: false,
+            },
+          ],
+        };
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const line = await screen.findByText(/OpenCode doesn't report its quota right now/i);
+    const matches = (line.textContent ?? "").match(/Treated as having enough/g) ?? [];
+    expect(matches).toHaveLength(1);
+  });
+
+  it("SF-56 R2: marks kept reading Not current with updated age after time passes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const base = Date.parse("2027-01-02T12:00:00Z");
+      vi.setSystemTime(base);
+      const snap = makeSnapshot({ scope: { kind: "defaults" } });
+      rpcCallMock.mockImplementation(async (name: string) => {
+        if (name === "settings_read") return snap;
+        if (name === "settings_quota") {
+          return {
+            hostId: "h1",
+            hostName: "Workshop",
+            observedAtMs: base,
+            checking: false,
+            providers: [
+              {
+                providerId: "claude-code",
+                providerName: "Claude Code",
+                status: "ok",
+                freshness: "fresh",
+                observedAtMs: base,
+                ageMs: 1_000,
+                remainingPercent: 80,
+                windows: [{ label: "Weekly limit", usedPercent: 20, remainingPercent: 80, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+                reasons: ["ok"],
+                sharedWithHosts: [],
+                note: null,
+                canRetry: false,
+              },
+            ],
+            error: null,
+          };
+        }
+        throw new Error(`unexpected ${name}`);
+      });
+      render(
+        <SettingsPage
+          scope={{ kind: "defaults" }}
+          section="quota"
+          onSelectScope={vi.fn()}
+          onSelectSection={vi.fn()}
+          onBackToBoard={vi.fn()}
+          onNewFactory={vi.fn()}
+        />,
+      );
+      expect(await screen.findByText("Checked just now")).toBeInTheDocument();
+      expect(screen.queryByText("Not current")).toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(45_000);
+      });
+      // The 10s clock tick fires at 40s, updating age past the 30s fresh boundary.
+      expect(await screen.findByText(/Checked 4\ds ago/)).toBeInTheDocument();
+      expect(screen.getByText("Not current")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("SF-50: Risk reviewer is editable under Main agents", async () => {
     const user = userEvent.setup();
     const snap = makeSnapshot({ scope: { kind: "defaults" } });
@@ -1962,6 +2446,254 @@ describe("SettingsPage UI", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("SF-56 QA: rejected settings_quota clears Checking…, replaces still checking, enables Check again, and retries once on online", async () => {
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    let failFirst = true;
+    let quotaCalls = 0;
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_now") {
+        return {
+          ...makeNowData(),
+          hostId: "h1",
+          checkingHostIds: failFirst ? ["h1"] : [],
+          providers: [
+            {
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              status: failFirst ? "unknown" : "ok",
+              freshness: failFirst ? "unavailable" : "fresh",
+              observedAtMs: failFirst ? null : Date.parse("2027-01-02T12:00:00Z"),
+              ageMs: failFirst ? null : 1_000,
+              remainingPercent: failFirst ? null : 64,
+              windows: failFirst
+                ? []
+                : [{ label: "Weekly limit", usedPercent: 36, remainingPercent: 64, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+              reasons: failFirst ? ["missing_usage"] : ["ok"],
+              sharedWithHosts: [],
+              note: failFirst ? "Checking quota…" : null,
+              checking: failFirst,
+              canRetry: !failFirst,
+            },
+          ],
+          roles: [
+            {
+              role: "build",
+              label: "Builder",
+              outcome: "start",
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              model: "opus",
+              reasoningLevel: "high",
+              hostId: "h1",
+              hostName: "Workshop",
+              quotaSource: null,
+              reason: failFirst
+                ? "First choice; unknown quota (still checking; a real start waits up to 5 s, then treats quota as unknown)."
+                : "First choice; 64% left.",
+              remedy: null,
+              ageMs: null,
+            },
+          ],
+        };
+      }
+      if (name === "settings_quota") {
+        quotaCalls += 1;
+        if (failFirst) {
+          throw new Error("Failed to fetch");
+        }
+        return {
+          hostId: "h1",
+          hostName: "Workshop",
+          observedAtMs: Date.parse("2027-01-02T12:00:00Z"),
+          checking: false,
+          providers: [
+            {
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              status: "ok",
+              freshness: "fresh",
+              observedAtMs: Date.parse("2027-01-02T12:00:00Z"),
+              ageMs: 1_000,
+              remainingPercent: 64,
+              windows: [{ label: "Weekly limit", usedPercent: 36, remainingPercent: 64, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+              reasons: ["ok"],
+              sharedWithHosts: [],
+              note: null,
+              canRetry: false,
+            },
+          ],
+          error: null,
+        };
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+
+    // After rejection: no stuck "Checking quota…", no "still checking", Check again is enabled!
+    await waitFor(() => {
+      expect(screen.queryByText("Checking quota…")).toBeNull();
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(/Couldn’t reach the server/i);
+    expect(screen.queryByText(/still checking/i)).toBeNull();
+    expect(screen.getByText(/quota check failed/i)).toBeInTheDocument();
+    const retryButtons = screen.getAllByRole("button", { name: "Check again" });
+    expect(retryButtons[0]).not.toBeDisabled();
+
+    // Check again recovers cleanly.
+    failFirst = false;
+    await userEvent.click(retryButtons[0]!);
+    expect(await screen.findByText("64% left")).toBeInTheDocument();
+    expect(quotaCalls).toBe(2);
+
+    // Online event triggers one automatic retry only when in error state.
+    failFirst = true;
+    await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/Couldn’t reach the server/i));
+    failFirst = false;
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+    });
+    expect(await screen.findByText("64% left")).toBeInTheDocument();
+  });
+
+  it("SF-56 QA: never-settling settings_quota clears at client deadline (18 s) and Check again works", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const snap = makeSnapshot({ scope: { kind: "defaults" } });
+      let hang = true;
+      rpcCallMock.mockImplementation(async (name: string) => {
+        if (name === "settings_read") return snap;
+        if (name === "settings_quota") {
+          if (hang) return new Promise(() => {}); // never settles
+          return {
+            hostId: "h1",
+            hostName: "Workshop",
+            observedAtMs: Date.now(),
+            checking: false,
+            providers: [
+              {
+                providerId: "claude-code",
+                providerName: "Claude Code",
+                status: "ok",
+                freshness: "fresh",
+                observedAtMs: Date.now(),
+                ageMs: 1_000,
+                remainingPercent: 77,
+                windows: [{ label: "Weekly limit", usedPercent: 23, remainingPercent: 77, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+                reasons: ["ok"],
+                sharedWithHosts: [],
+                note: null,
+                canRetry: false,
+              },
+            ],
+            error: null,
+          };
+        }
+        throw new Error(`unexpected ${name}`);
+      });
+
+      render(
+        <SettingsPage
+          scope={{ kind: "defaults" }}
+          section="quota"
+          onSelectScope={vi.fn()}
+          onSelectSection={vi.fn()}
+          onBackToBoard={vi.fn()}
+          onNewFactory={vi.fn()}
+        />,
+      );
+
+      expect(await screen.findByText("Checking quota readings…")).toBeInTheDocument();
+      await act(async () => {
+        vi.advanceTimersByTime(18_000);
+      });
+      await waitFor(() => {
+        expect(screen.getByRole("alert")).toHaveTextContent(/took too long to answer/i);
+      });
+      const btn = screen.getByRole("button", { name: "Check again" });
+      expect(btn).not.toBeDisabled();
+
+      hang = false;
+      btn.click();
+      expect(await screen.findByText("77% left")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("SF-56 QA: one machine failing does not affect the other machine answering, and Check again works on the failed machine", async () => {
+    const snap = makeSnapshot({ scope: { kind: "defaults" } });
+    let h1Fails = true;
+    rpcCallMock.mockImplementation(async (name: string, payload?: { hostId?: string }) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_quota") {
+        if (payload?.hostId === "h1" && h1Fails) throw new Error("Failed to fetch");
+        return {
+          hostId: payload?.hostId ?? "h1",
+          hostName: payload?.hostId === "h2" ? "Build box" : "Workshop",
+          observedAtMs: Date.now(),
+          checking: false,
+          providers: [
+            {
+              providerId: "claude-code",
+              providerName: "Claude Code",
+              status: "ok",
+              freshness: "fresh",
+              observedAtMs: Date.now(),
+              ageMs: 1_000,
+              remainingPercent: payload?.hostId === "h2" ? 88 : 55,
+              windows: [{ label: "Weekly limit", usedPercent: payload?.hostId === "h2" ? 12 : 45, remainingPercent: payload?.hostId === "h2" ? 88 : 55, resetsAtMs: null, durationHours: 168, scope: "global", modelScope: null }],
+              reasons: ["ok"],
+              sharedWithHosts: [],
+              note: null,
+              canRetry: false,
+            },
+          ],
+          error: null,
+        };
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+
+    render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="quota"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Couldn’t reach the server/i);
+    expect(screen.getByRole("button", { name: "Check again" })).not.toBeDisabled();
+
+    // Switching to h2 works cleanly with no error banner.
+    await userEvent.selectOptions(screen.getByLabelText("Quota machine"), "h2");
+    expect(await screen.findByText("88% left")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Switching back to h1 and clicking Check again recovers h1.
+    await userEvent.selectOptions(screen.getByLabelText("Quota machine"), "h1");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Couldn’t reach the server/i);
+    h1Fails = false;
+    await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(await screen.findByText("55% left")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("SF-50: NumberSettingRow keeps draft on error and updates revision on conflict", async () => {

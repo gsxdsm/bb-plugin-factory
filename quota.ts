@@ -2,8 +2,15 @@
 // No SDK calls, no I/O, no ambient clock, and no raw account identifiers, messages, labels or
 // plan names in returned readings or diagnostics.
 
-export const QUOTA_USAGE_TIMEOUT_MS = 5_000;
+// Maximum time a shared background usageLimits read may run before aborting.
+// Live readings take 2-4.5 s normally and spike higher under load; 15 s lets slow answers
+// finish while ensuring abandoned reads never run without a limit.
+export const QUOTA_USAGE_TIMEOUT_MS = 15_000;
+// Maximum time a real start waits for an in-flight usageLimits read before treating quota
+// as unknown. Keeps starts at the existing 5 s wait.
+export const QUOTA_START_WAIT_MS = 5_000;
 export const QUOTA_CATALOG_TIMEOUT_MS = 2_000;
+// Maximum age for a reading to be considered fresh (current).
 export const QUOTA_MAX_AGE_MS = 30_000;
 
 export type QuotaFreshness = "fresh" | "stale" | "unavailable";
@@ -19,6 +26,7 @@ export type QuotaReasonCode =
   | "usage_error"
   | "usage_timeout"
   | "usage_failed"
+  | "unsupported_usage"
   | "empty_windows"
   | "no_live_windows"
   | "stale_observation"
@@ -853,4 +861,337 @@ export function normalizeLegacyWindows(
     });
   }
   return { valid, incomplete };
+}
+
+const UNSUPPORTED_USAGE_RE =
+  /can['’]t show (?:your )?plan['’]?s usage|does(?:n['’]t| not) (?:report|support) (?:plan )?usage|usage (?:is )?not (?:supported|available) (?:for|on|here)|no usage (?:endpoint|reporting)|run \/usage inside/i;
+const SIGNED_OUT_USAGE_RE =
+  /not (?:signed|logged) in|signed out|logged out|unauthenticated|auth(?:entication)? (?:required|expired|failed)|login required|please log ?in/i;
+
+/**
+ * Classify a provider's error message into a redacted reason code without ever exposing raw text.
+ */
+export function classifyUsageErrorMessage(message: unknown): "unauthenticated" | "unsupported_usage" | "usage_error" {
+  if (typeof message !== "string" || !message.trim()) return "usage_error";
+  if (SIGNED_OUT_USAGE_RE.test(message)) return "unauthenticated";
+  if (UNSUPPORTED_USAGE_RE.test(message)) return "unsupported_usage";
+  return "usage_error";
+}
+
+/** Compact age label for start logs and messages (e.g. "45s", "2m", "1h"). */
+export function formatQuotaAgeShort(ageMs: number | null | undefined): string {
+  if (ageMs === null || ageMs === undefined || !Number.isFinite(ageMs) || ageMs < 0) return "unknown age";
+  const secs = Math.floor(ageMs / 1000);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+export type CachedProviderUsage = {
+  readonly providerId: string;
+  readonly startedAtMs: number;
+  readonly completedAtMs: number;
+  readonly entry: Record<string, unknown>;
+};
+
+export type LastGoodQuotaDisplay = {
+  readonly observedAtMs: number;
+  readonly ageMs: number;
+  readonly remainingPercent: number | null;
+  readonly windows: readonly NormalizedQuotaWindow[];
+};
+
+export type ResolvedQuotaReading = QuotaReading & {
+  readonly ageMs: number | null;
+  readonly reused: boolean;
+  readonly checking: boolean;
+  readonly liveReason: QuotaReasonCode | null;
+  readonly canRetry: boolean;
+  /** Last good reading kept in memory for settings-page display at any age (never used for routing). */
+  readonly lastGood: LastGoodQuotaDisplay | null;
+};
+
+export type ResolveQuotaBatchInput = {
+  readonly liveObservations: readonly HostUsageObservation[];
+  readonly checkingHosts?: ReadonlySet<string>;
+  readonly cachedByHost?: ReadonlyMap<string, ReadonlyMap<string, CachedProviderUsage>>;
+  readonly candidates: readonly QuotaCandidateInput[];
+  readonly catalogs: ReadonlyMap<string, CatalogProjectionEntry>;
+  readonly nowMs: number;
+  readonly freshMaxAgeMs?: number;
+};
+
+export type ResolveQuotaBatchResult = {
+  readonly nowMs: number;
+  readonly freshMaxAgeMs: number;
+  readonly pools: readonly QuotaPool[];
+  readonly readings: readonly ResolvedQuotaReading[];
+};
+
+/**
+ * Inspect a raw provider entry and return it if it has at least one valid window suitable for
+ * in-memory display as a last-good reading on the settings page.
+ */
+function inspectGoodProviderEntry(
+  rawEntry: unknown,
+): Record<string, unknown> | null {
+  if (!isPlainRecord(rawEntry) || rawEntry.status !== "ok" || !Array.isArray(rawEntry.windows)) return null;
+  let validCount = 0;
+  for (const rawWin of rawEntry.windows) {
+    if (!isPlainRecord(rawWin)) continue;
+    const reset = parseResetMs(rawWin.resetsAt);
+    if (!reset.ok) continue;
+    if (!isValidUsedPercent(rawWin.usedPercent)) continue;
+    validCount += 1;
+  }
+  return validCount > 0 ? rawEntry : null;
+}
+
+/**
+ * Update a host's in-memory per-provider good-reading cache from a completed observation.
+ * Display-only: older entries are never used to choose a provider for starts.
+ */
+export function updateCachedProviderEntries(
+  cache: Map<string, CachedProviderUsage>,
+  obs: HostUsageObservation,
+  completedAtMs: number,
+  _nowMs: number,
+): { updatedProviders: string[]; clearedProviders: string[]; observedAtMs: number | null } {
+  const updatedProviders: string[] = [];
+  const clearedProviders: string[] = [];
+  if (obs.status !== "ok" || obs.startedAtMs === null || !Number.isFinite(obs.startedAtMs) || !isPlainRecord(obs.usage)) {
+    return { updatedProviders, clearedProviders, observedAtMs: null };
+  }
+  for (const [providerId, rawEntry] of Object.entries(obs.usage)) {
+    if (!isPlainRecord(rawEntry) || typeof rawEntry.status !== "string") continue;
+    if (rawEntry.status === "not_installed" || rawEntry.status === "unauthenticated" || rawEntry.status === "expired") {
+      if (cache.delete(providerId)) clearedProviders.push(providerId);
+      continue;
+    }
+    if (rawEntry.status === "error") {
+      if (classifyUsageErrorMessage(rawEntry.message) === "unauthenticated") {
+        if (cache.delete(providerId)) clearedProviders.push(providerId);
+      }
+      continue;
+    }
+    if (rawEntry.status !== "ok") continue;
+    const good = inspectGoodProviderEntry(rawEntry);
+    if (!good) continue;
+    const existing = cache.get(providerId);
+    if (existing && obs.startedAtMs < existing.startedAtMs) continue;
+    cache.set(providerId, {
+      providerId,
+      startedAtMs: obs.startedAtMs,
+      completedAtMs,
+      entry: good,
+    });
+    updatedProviders.push(providerId);
+  }
+  return { updatedProviders, clearedProviders, observedAtMs: obs.startedAtMs };
+}
+
+/**
+ * Build a display-only lastGood snapshot from a cached provider entry at ANY age.
+ * Never passed to routing or `quotaOK`.
+ */
+function buildLastGoodDisplay(
+  cached: CachedProviderUsage | null,
+  candidate: QuotaCandidateInput,
+  catalogs: ReadonlyMap<string, CatalogProjectionEntry>,
+  nowMs: number,
+): LastGoodQuotaDisplay | null {
+  if (!cached || !Number.isFinite(cached.startedAtMs)) return null;
+  const ageMs = Math.max(0, nowMs - cached.startedAtMs);
+  // Use a permissive maxAgeMs so the reading stays visible on the settings page at any age,
+  // and evaluate resets relative to the reading's own observation time so expired windows from
+  // before the last check are still dropped while the historical reading stays legible.
+  const displayMaxAgeMs = Math.max(QUOTA_MAX_AGE_MS, ageMs + 1);
+  const single = normalizeQuotaBatch({
+    observations: [
+      {
+        hostId: candidate.hostId,
+        startedAtMs: cached.startedAtMs,
+        status: "ok",
+        usage: { [candidate.providerId]: cached.entry },
+      },
+    ],
+    candidates: [candidate],
+    catalogs,
+    nowMs: cached.startedAtMs,
+    maxAgeMs: displayMaxAgeMs,
+  }).readings[0]!;
+  if (single.windows.length === 0) return null;
+  return {
+    observedAtMs: cached.startedAtMs,
+    ageMs,
+    remainingPercent: single.remainingPercent,
+    windows: single.windows,
+  };
+}
+
+/**
+ * Shared quota-reading rule for starts (`route()`) and the settings page (`settings_now`, `settings_quota`).
+ *
+ * - Routing fields (`state`, `remainingPercent`, `windows`, `reasons`, `freshness`, `observedAtMs`)
+ *   come strictly from `normalizeQuotaBatch` using the 30 s freshMaxAgeMs rule — identical to `desvio`.
+ * - Classifies signed-out and unsupported providers distinctly with `canRetry = false`.
+ * - Exposes `lastGood` (display-only, any age) while a read is checking, slow, or failed, so the
+ *   settings page keeps the last good reading visible with its age and never shows it as current.
+ * - Never returns raw account emails, plan names, or error messages.
+ */
+export function resolveQuotaBatch(input: ResolveQuotaBatchInput): ResolveQuotaBatchResult {
+  const freshMaxAgeMs = input.freshMaxAgeMs ?? QUOTA_MAX_AGE_MS;
+  const nowMs = input.nowMs;
+  const checkingHosts = input.checkingHosts ?? new Set<string>();
+  const cachedByHost = input.cachedByHost;
+
+  const liveByHost = new Map<string, HostUsageObservation>();
+  for (const obs of input.liveObservations) liveByHost.set(obs.hostId, obs);
+
+  const freshBatch = normalizeQuotaBatch({
+    observations: input.liveObservations,
+    candidates: input.candidates,
+    catalogs: input.catalogs,
+    nowMs,
+    maxAgeMs: freshMaxAgeMs,
+  });
+
+  const readings: ResolvedQuotaReading[] = input.candidates.map((candidate, index) => {
+    const base = freshBatch.readings[index]!;
+    const liveObs = liveByHost.get(candidate.hostId);
+    const liveState = evaluateHostObservation(liveObs, nowMs, freshMaxAgeMs);
+    const isChecking = checkingHosts.has(candidate.hostId);
+    const cached = cachedByHost?.get(candidate.hostId)?.get(candidate.providerId) ?? null;
+
+    // Case 1: Host observation is NOT fresh (checking, timeout, error, missing, stale, future, invalid).
+    // Routing fields stay exact `normalizeQuotaBatch` output (unknown); `lastGood` is display-only at any age.
+    if (liveState.freshness !== "fresh" || liveState.startedAtMs === null) {
+      const liveReason: QuotaReasonCode = liveState.unavailableReason ?? "missing_usage";
+      const liveRetryable = liveReason !== "missing_usage" || !isChecking;
+      return {
+        ...base,
+        ageMs: null,
+        reused: false,
+        checking: isChecking,
+        liveReason,
+        canRetry: isChecking ? false : liveRetryable,
+        lastGood: buildLastGoodDisplay(cached, candidate, input.catalogs, nowMs),
+      };
+    }
+
+    // Case 2: Host observation IS fresh — inspect this provider's raw entry.
+    const usageObj = liveState.usage;
+    const rawEntry = isPlainRecord(usageObj) && Object.prototype.hasOwnProperty.call(usageObj, candidate.providerId)
+      ? usageObj[candidate.providerId]
+      : undefined;
+
+    if (isPlainRecord(rawEntry) && typeof rawEntry.status === "string") {
+      if (rawEntry.status === "not_installed" || rawEntry.status === "unauthenticated" || rawEntry.status === "expired") {
+        return {
+          ...base,
+          ageMs: Math.max(0, nowMs - liveState.startedAtMs),
+          reused: false,
+          checking: false,
+          liveReason: null,
+          canRetry: false,
+          lastGood: null,
+        };
+      }
+      if (rawEntry.status === "error") {
+        const cls = classifyUsageErrorMessage(rawEntry.message);
+        if (cls === "unauthenticated") {
+          return {
+            ...base,
+            observedAtMs: liveState.startedAtMs,
+            freshness: "fresh",
+            reasons: Object.freeze(["unauthenticated"] as QuotaReasonCode[]),
+            state: "unknown",
+            remainingPercent: null,
+            hasIncompleteWindow: false,
+            windows: Object.freeze([]),
+            ageMs: Math.max(0, nowMs - liveState.startedAtMs),
+            reused: false,
+            checking: false,
+            liveReason: "unauthenticated",
+            canRetry: false,
+            lastGood: null,
+          };
+        }
+        if (cls === "unsupported_usage") {
+          return {
+            ...base,
+            observedAtMs: liveState.startedAtMs,
+            freshness: "fresh",
+            reasons: Object.freeze(["unsupported_usage"] as QuotaReasonCode[]),
+            state: "unknown",
+            remainingPercent: null,
+            hasIncompleteWindow: false,
+            windows: Object.freeze([]),
+            ageMs: Math.max(0, nowMs - liveState.startedAtMs),
+            reused: false,
+            checking: false,
+            liveReason: "unsupported_usage",
+            canRetry: false,
+            lastGood: null,
+          };
+        }
+        // Fresh provider-level error: routing keeps `base` (preserving shared_exhausted vetoes);
+        // `lastGood` keeps any prior good reading visible on the page with its age.
+        return {
+          ...base,
+          ageMs: base.observedAtMs !== null ? Math.max(0, nowMs - base.observedAtMs) : Math.max(0, nowMs - liveState.startedAtMs),
+          reused: false,
+          checking: false,
+          liveReason: "usage_error",
+          canRetry: true,
+          lastGood: buildLastGoodDisplay(cached, candidate, input.catalogs, nowMs),
+        };
+      }
+      if (rawEntry.status === "ok" && Array.isArray(rawEntry.windows) && rawEntry.windows.length === 0) {
+        return {
+          ...base,
+          ageMs: Math.max(0, nowMs - liveState.startedAtMs),
+          reused: false,
+          checking: false,
+          liveReason: null,
+          canRetry: false,
+          lastGood: null,
+        };
+      }
+      if (base.reasons.includes("malformed_provider_entry")) {
+        return {
+          ...base,
+          ageMs: Math.max(0, nowMs - liveState.startedAtMs),
+          reused: false,
+          checking: false,
+          liveReason: "malformed_provider_entry",
+          canRetry: true,
+          lastGood: buildLastGoodDisplay(cached, candidate, input.catalogs, nowMs),
+        };
+      }
+    }
+
+    const canRetry = base.reasons.some(
+      (r) => r === "no_live_windows" || r === "incomplete" || r === "usage_error" || r === "malformed_provider_entry",
+    );
+    return {
+      ...base,
+      ageMs: base.observedAtMs !== null ? Math.max(0, nowMs - base.observedAtMs) : Math.max(0, nowMs - liveState.startedAtMs),
+      reused: false,
+      checking: false,
+      liveReason: null,
+      canRetry,
+      lastGood: null,
+    };
+  });
+
+  return {
+    nowMs,
+    freshMaxAgeMs,
+    pools: freshBatch.pools,
+    readings: Object.freeze(readings),
+  };
 }
