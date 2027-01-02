@@ -180,6 +180,10 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
     }
   }, [error, notice]);
 
+  useEffect(() => {
+    if (!pending) inFlightRef.current = false;
+  }, [pending]);
+
   const submit = async () => {
     if (clearedUntilEditRef.current || inFlightRef.current) return;
     const currentText = textareaRef.current?.value ?? title;
@@ -215,7 +219,6 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
     } catch (cause) {
       setError(formatTaskCreateError(cause));
     } finally {
-      inFlightRef.current = false;
       setPending(false);
     }
   };
@@ -455,6 +458,10 @@ export function NewTaskDialog({
   }, [open, focusTitleIfReady]);
 
   useEffect(() => {
+    if (!pending) inFlightRef.current = false;
+  }, [pending]);
+
+  useEffect(() => {
     if (!pending && error !== null && focusAfterErrorRef.current) {
       focusAfterErrorRef.current = false;
       titleInputRef.current?.focus();
@@ -559,7 +566,6 @@ export function NewTaskDialog({
       focusAfterErrorRef.current = true;
       setError(formatTaskCreateError(cause));
     } finally {
-      inFlightRef.current = false;
       setPending(false);
     }
   };
