@@ -4,14 +4,13 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event";
 import "@testing-library/jest-dom/vitest";
 import {
+  buildDraftApplyPayload,
   buildRoleDraftFromRow,
-  buildRoleSavePayload,
   buildSettingsSubPath,
   decomposeQuotaPolicy,
   describeQuotaPolicy,
-  editDraftListRow,
+  editRoleDraft,
   parseFactorySubPath,
-  removeDraftListRow,
   safeReasoningForModel,
   terminalCommandForReset,
 } from "./settings-page-helpers";
@@ -657,6 +656,10 @@ describe("SettingsPage UI", () => {
     await user.click(within(card).getByRole("button", { name: "Edit" }));
     expect(await screen.findByLabelText("Quota source for Claude Code")).toHaveValue("codex");
     await user.selectOptions(screen.getByLabelText("Model for Claude Code"), "");
+    // Picking "Its default model" preserves quotaSource and refuses clearly until cleared explicitly.
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Row 1: Pick a model or explicitly clear the quota source/);
+    await user.selectOptions(screen.getByLabelText("Quota source for Claude Code"), "");
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => {
       expect(rpcCallMock).toHaveBeenCalledWith("settings_apply", expect.objectContaining({
@@ -874,29 +877,31 @@ describe("SettingsPage UI", () => {
           { effective: c.effective, effectiveChain: c.effectiveChain(policy) },
           policy,
         );
-        expect(draft.listRows.length, `${policy} / ${c.name}`).toBe(c.expectedLen(policy));
+        expect(draft.rows.length, `${policy} / ${c.name}`).toBe(c.expectedLen(policy));
         if (policy === "off" && c.expectSeparate) {
-          expect(draft.activeRow, `${policy} / ${c.name}`).not.toBeNull();
-          expect(draft.activeRow?.model).toBe("gpt-5-max");
-          expect(draft.listRows.every((r) => r.inactive)).toBe(true);
+          expect(draft.active, `${policy} / ${c.name}`).not.toBeNull();
+          expect(draft.active?.model).toBe("gpt-5-max");
         } else {
-          expect(draft.activeRow, `${policy} / ${c.name}`).toBeNull();
+          expect(draft.active, `${policy} / ${c.name}`).toBeNull();
           if (c.name.startsWith("R2-A")) {
             if (policy !== "off") {
-              expect(draft.listRows[1]).toMatchObject({ provider: "claude-code", model: "opus", reasoningLevel: "high" });
+              expect(draft.rows[1]).toMatchObject({ provider: "claude-code", model: "opus", reasoningLevel: "high" });
             } else {
-              expect(draft.listRows[0]).toMatchObject({ provider: "claude-code", model: "opus", reasoningLevel: "high" });
+              expect(draft.rows[0]).toMatchObject({ provider: "claude-code", model: "opus", reasoningLevel: "high" });
             }
           } else {
-            expect(draft.listRows[0], `${policy} / ${c.name}`).toMatchObject(c.expectedFirst);
+            expect(draft.rows[0], `${policy} / ${c.name}`).toMatchObject(c.expectedFirst);
           }
         }
         // Tail remove leaves active role tuple untouched.
-        if (draft.listRows.length >= 2) {
-          const payload = buildRoleSavePayload(removeDraftListRow(draft, draft.listRows.length - 1));
-          expect(payload.providerId).toBe(c.effective.providerId);
-          expect(payload.model).toBe(c.effective.model);
-          expect(payload.reasoningLevel).toBe(c.effective.reasoningLevel);
+        if (draft.rows.length >= 2) {
+          const packed = buildDraftApplyPayload(editRoleDraft(draft, ["remove", draft.rows.length - 1]), { role: "build" });
+          expect(packed.ok).toBe(true);
+          if (packed.ok) {
+            expect(packed.payload.providerId).toBe(c.effective.providerId);
+            expect(packed.payload.model).toBe(c.effective.model);
+            expect(packed.payload.reasoningLevel).toBe(c.effective.reasoningLevel);
+          }
         }
       }
     }
@@ -906,8 +911,11 @@ describe("SettingsPage UI", () => {
       { effective: { providerId: "codex", model: "gpt-5-max", reasoningLevel: "high", entries: ["codex", "claude-code"] }, effectiveChain: ["codex", "claude-code"] },
       "balanced",
     );
-    const clearedPayload = buildRoleSavePayload(editDraftListRow(bareDraft, 0, { model: null, reasoningLevel: null }));
-    expect(clearedPayload).toMatchObject({ providerId: "codex", model: null, reasoningLevel: null, entries: ["codex", "claude-code"], explicitList: true });
+    const clearedPayload = buildDraftApplyPayload(editRoleDraft(bareDraft, ["default", 0]), { role: "build" });
+    expect(clearedPayload.ok).toBe(true);
+    if (clearedPayload.ok) {
+      expect(clearedPayload.payload).toMatchObject({ providerId: "codex", model: null, reasoningLevel: null, entries: ["codex", "claude-code"], explicitList: true });
+    }
   });
 
   it("R1-1/R2-1: removing fallback on a bare-list role keeps its pinned model and reasoning level", async () => {

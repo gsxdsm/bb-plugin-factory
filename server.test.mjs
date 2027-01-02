@@ -17283,8 +17283,8 @@ test('SF-13 PR 2 round 2 (Security-1, R1-1, R1-5, mergePolicy reset): rejects ov
   assert.equal(fMap.get('P').mergeLarge, false, 'resetting mergePolicy override must clear mergeLarge');
 });
 
-test('SF-13 PR 2 round 3: real editor payload -> settings_apply -> settings_read -> task_assign parity across reported cases', async t => {
-  const { createRoleDraftState, editDraftListRow, moveDraftListRow, removeDraftListRow, buildRoleSavePayload } = await import('./role-ownership.ts');
+test('SF-13 PR 2 round 3 & 4: real editor payload -> settings_apply -> settings_read -> task_assign parity across reported cases', async t => {
+  const { openRoleDraft, editRoleDraft, buildDraftApplyPayload, row: mkRow } = await import('./role-ownership.ts');
   const modelsCatalog = {
     codex: [
       { id: 'default-x', model: 'default-x', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
@@ -17293,16 +17293,20 @@ test('SF-13 PR 2 round 3: real editor payload -> settings_apply -> settings_read
     ],
     'claude-code': [
       { id: 'claude-default', model: 'claude-default', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
-      { id: 'opus', model: 'opus', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+      { id: 'opus', model: 'opus', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+      { id: 'sonnet', model: 'sonnet', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
     ],
     'acp-cursor': [
       { id: 'cursor-default', model: 'cursor-default', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
     ],
+    'acp-antigravity': [
+      { id: 'gemini-4', model: 'gemini-4', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+    ],
   };
 
-  async function runScenario({ quotaPolicy, seedRole, seedChains, ready = { codex: true, 'claude-code': true, 'acp-cursor': true }, edit, expectedBefore, expectedAfter, expectInvalid }) {
+  async function runScenario({ role = 'build', quotaPolicy, seedRole, seedCustom = null, seedChains, ready = { codex: true, 'claude-code': true, 'acp-cursor': true, 'acp-antigravity': true }, edit, expectedBefore, expectedAfter, expectInvalid }) {
     const fx = await fixture(t, false, { agents: [] }, {
-      settings: { quotaPolicy, providerChains: seedChains === null ? '{}' : JSON.stringify({ build: seedChains }) },
+      settings: { quotaPolicy, providerChains: seedChains === null ? '{}' : JSON.stringify({ [role]: seedChains }) },
       hostRpc: async ({ method }) => {
         if (method === 'inspect_repo') {
           return {
@@ -17324,6 +17328,7 @@ test('SF-13 PR 2 round 3: real editor payload -> settings_apply -> settings_read
           { id: 'codex', available: true },
           { id: 'claude-code', available: true },
           { id: 'acp-cursor', available: true },
+          { id: 'acp-antigravity', available: true },
         ],
         models: async ({ providerId }) => ({ modelLoadError: null, models: modelsCatalog[providerId] ?? [], selectedOnlyModels: [] }),
       },
@@ -17332,7 +17337,7 @@ test('SF-13 PR 2 round 3: real editor payload -> settings_apply -> settings_read
         hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
         system: {
           providerStates: async () => ({
-            providers: ['codex', 'claude-code', 'acp-cursor'].map(pid => ({
+            providers: ['codex', 'claude-code', 'acp-cursor', 'acp-antigravity'].map(pid => ({
               providerId: pid,
               displayName: pid,
               status: ready[pid] ? 'ready' : 'unauthenticated',
@@ -17343,39 +17348,46 @@ test('SF-13 PR 2 round 3: real editor payload -> settings_apply -> settings_read
             codex: { status: 'ok', windows: [] },
             'claude-code': { status: 'ok', windows: [] },
             'acp-cursor': { status: 'ok', windows: [] },
+            'acp-antigravity': { status: 'ok', windows: [] },
           }),
         },
       },
     });
-    await fx.bb.storage.kv.set('agents', { roles: { build: seedRole }, shadowCustomModel: null });
-    if (expectedBefore) {
+    await fx.bb.storage.kv.set('agents', { roles: { [role]: seedRole }, shadowCustomModel: seedCustom });
+    if (expectedBefore && role === 'build') {
       await assignBuild(fx.harness);
       const s0 = fx.spawns[0];
       assert.deepEqual({ p: s0.providerId, m: s0.model ?? null, r: s0.reasoningLevel ?? null }, expectedBefore, 'before edit');
     }
     const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
-    const row = snap.rows.find(r => r.key === 'build');
-    const draft = createRoleDraftState({
-      role: 'build',
-      roleExec: row.effective,
-      rawEntries: row.effective.entries ?? null,
-      effectiveChain: row.effectiveChain ?? [],
-      quotaPolicy,
+    const roleRow = snap.rows.find(r => r.key === role);
+    const eff = roleRow.effective;
+    const draft = openRoleDraft({
+      role: mkRow(eff.providerId, eff.model, eff.reasoningLevel, null, role === 'shadow' ? (eff.shadowCustomModel ?? null) : null),
+      entries: eff.entries ?? null,
+      builtin: roleRow.effectiveChain ?? [],
+      off: quotaPolicy === 'off',
     });
     const nextDraft = edit(draft);
-    const payload = buildRoleSavePayload(nextDraft);
+    const built = buildDraftApplyPayload(nextDraft, { role });
+    if (!built.ok) {
+      if (expectInvalid) {
+        assert.match(`Row ${built.index + 1}: ${built.error}`, expectInvalid);
+        return built;
+      }
+      assert.fail(`unexpected refusal: Row ${built.index + 1}: ${built.error}`);
+    }
     const applied = await fx.harness.behavior.callRpc('settings_apply', {
       scope: { kind: 'defaults' },
       revision: snap.revision,
-      change: { kind: 'set', key: 'build', value: payload },
+      change: { kind: 'set', key: role, value: built.payload },
     }, { experimental_caller: { kind: 'client' } });
     if (expectInvalid) {
       assert.equal(applied.kind, 'invalid');
       assert.match(applied.errors[0].message, expectInvalid);
-      // Confirm nothing changed
       const reread = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
-      assert.deepEqual(reread.rows.find(r => r.key === 'build').effective.providerId, seedRole.providerId);
-      assert.deepEqual(reread.rows.find(r => r.key === 'build').effective.reasoningLevel, seedRole.reasoningLevel);
+      assert.deepEqual(reread.rows.find(r => r.key === role).effective.providerId, seedRole.providerId);
+      assert.deepEqual(reread.rows.find(r => r.key === role).effective.reasoningLevel, seedRole.reasoningLevel);
       return applied;
     }
     assert.equal(applied.kind, 'ok', JSON.stringify(applied));
@@ -17383,7 +17395,7 @@ test('SF-13 PR 2 round 3: real editor payload -> settings_apply -> settings_read
     const store = createFactoryStorage(fx.bb.storage, v => v);
     const curFactory = await store.read('TEST');
     await store.write({ ...curFactory, agents: [] });
-    if (expectedAfter) {
+    if (expectedAfter && role === 'build') {
       await assignBuild(fx.harness);
       const s1 = fx.spawns[afterStartIdx];
       assert.deepEqual({ p: s1.providerId, m: s1.model ?? null, r: s1.reasoningLevel ?? null }, expectedAfter, 'after edit');
@@ -17391,54 +17403,46 @@ test('SF-13 PR 2 round 3: real editor payload -> settings_apply -> settings_read
     return applied;
   }
 
-  // R1-1a: choosing "Its default model" on a saved bare list clears model and level
+  // Round 3 cases
   await runScenario({
     quotaPolicy: 'balanced',
     seedRole: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
     seedChains: ['codex', 'claude-code'],
-    edit: d => editDraftListRow(d, 0, { model: null, reasoningLevel: null }),
+    edit: d => editRoleDraft(d, ['default', 0]),
     expectedBefore: { p: 'codex', m: 'gpt-5-max', r: 'high' },
     expectedAfter: { p: 'codex', m: 'default-x', r: 'medium' },
   });
-
-  // R1-1b & R2-B: reasoning-only pin on bare built-in list preserved after removing Cursor
   await runScenario({
     quotaPolicy: 'balanced',
     seedRole: { providerId: 'codex', model: null, reasoningLevel: 'high' },
     seedChains: null,
-    edit: d => removeDraftListRow(d, 2),
+    edit: d => editRoleDraft(d, ['remove', 2]),
     expectedBefore: { p: 'codex', m: 'default-x', r: 'high' },
     expectedAfter: { p: 'codex', m: 'default-x', r: 'high' },
   });
-
-  // R2-A: non-first bare matching provider keeps opus/high after removing Cursor
   await runScenario({
     quotaPolicy: 'balanced',
     seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
     seedChains: null,
-    ready: { codex: false, 'claude-code': true, 'acp-cursor': true },
-    edit: d => removeDraftListRow(d, 2),
+    ready: { codex: false, 'claude-code': true, 'acp-cursor': true, 'acp-antigravity': true },
+    edit: d => editRoleDraft(d, ['remove', 2]),
     expectedBefore: { p: 'claude-code', m: 'opus', r: 'high' },
     expectedAfter: { p: 'claude-code', m: 'opus', r: 'high' },
   });
-
-  // R1-2: off policy with same provider, different model on saved list[0]
   await runScenario({
     quotaPolicy: 'off',
     seedRole: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
     seedChains: [{ provider: 'codex', model: 'gpt-5' }, 'claude-code'],
-    edit: d => removeDraftListRow(d, 1),
+    edit: d => editRoleDraft(d, ['remove', 1]),
     expectedBefore: { p: 'codex', m: 'gpt-5-max', r: 'high' },
     expectedAfter: { p: 'codex', m: 'gpt-5-max', r: 'high' },
   });
-
-  // Detached bare concrete pin moved to row 2 -> losslessly encoded as object
   const detached = await runScenario({
     quotaPolicy: 'balanced',
     seedRole: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
     seedChains: ['codex', 'claude-code'],
-    ready: { codex: true, 'claude-code': false, 'acp-cursor': true },
-    edit: d => moveDraftListRow(d, 1, -1),
+    ready: { codex: true, 'claude-code': false, 'acp-cursor': true, 'acp-antigravity': true },
+    edit: d => editRoleDraft(d, ['move', 1, 0]),
     expectedBefore: { p: 'codex', m: 'gpt-5-max', r: 'high' },
     expectedAfter: { p: 'codex', m: 'gpt-5-max', r: 'high' },
   });
@@ -17446,15 +17450,103 @@ test('SF-13 PR 2 round 3: real editor payload -> settings_apply -> settings_read
     detached.snapshot.rows.find(r => r.key === 'build').effective.entries,
     ['claude-code', { provider: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' }],
   );
-
-  // Impossible save: reasoning-only detached bare pin -> refused with row number and zero writes
   await runScenario({
     quotaPolicy: 'balanced',
     seedRole: { providerId: 'codex', model: null, reasoningLevel: 'high' },
     seedChains: ['codex', 'claude-code'],
-    edit: d => moveDraftListRow(d, 1, -1),
-    expectInvalid: /Row 2 \(codex\).*reasoning level \(high\)/,
+    edit: d => editRoleDraft(d, ['move', 1, 0]),
+    expectInvalid: /Row 2: Choose a concrete model or restore the matching role choice/,
   });
+
+  // Round 4 cases (R1-1, R1-2, R1-3, R1-4, R2 move-then-edit & swap-then-edit)
+  const r4SameProv = await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
+    seedChains: ['codex', { provider: 'codex', model: 'gpt-5' }],
+    edit: d => editRoleDraft(d, ['move', 1, 0]),
+    expectedBefore: { p: 'codex', m: 'gpt-5-max', r: 'high' },
+    expectedAfter: { p: 'codex', m: 'gpt-5', r: 'medium' },
+  });
+  assert.deepEqual(
+    r4SameProv.snapshot.rows.find(r => r.key === 'build').effective.entries,
+    [{ provider: 'codex', model: 'gpt-5' }, { provider: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' }],
+  );
+
+  // R1-2: off editing inactive row leaves active role opus untouched
+  await runScenario({
+    quotaPolicy: 'off',
+    seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    seedChains: ['codex', 'claude-code'],
+    edit: d => editRoleDraft(d, ['model', 1, 'sonnet']),
+    expectedBefore: { p: 'claude-code', m: 'opus', r: 'high' },
+    expectedAfter: { p: 'claude-code', m: 'opus', r: 'high' },
+  });
+
+  // R1-3: off without separate active row — move & remove row 1 change running provider
+  await runScenario({
+    quotaPolicy: 'off',
+    seedRole: { providerId: 'codex', model: null, reasoningLevel: null },
+    seedChains: ['codex', 'claude-code'],
+    edit: d => editRoleDraft(d, ['move', 1, 0]),
+    expectedBefore: { p: 'codex', m: 'default-x', r: 'medium' },
+    expectedAfter: { p: 'claude-code', m: 'claude-default', r: 'medium' },
+  });
+  await runScenario({
+    quotaPolicy: 'off',
+    seedRole: { providerId: 'codex', model: null, reasoningLevel: null },
+    seedChains: ['codex', 'claude-code'],
+    edit: d => editRoleDraft(d, ['remove', 0]),
+    expectedBefore: { p: 'codex', m: 'default-x', r: 'medium' },
+    expectedAfter: { p: 'claude-code', m: 'claude-default', r: 'medium' },
+  });
+
+  // R1-4: Shadow editing reasoning level keeps ordinary model opus and custom-sec-v1
+  const shRes = await runScenario({
+    role: 'shadow',
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    seedCustom: 'custom-sec-v1',
+    seedChains: ['claude-code', 'codex'],
+    edit: d => editRoleDraft(d, ['reasoningLevel', 0, 'low']),
+  });
+  const shEff = shRes.snapshot.rows.find(r => r.key === 'shadow').effective;
+  assert.equal(shEff.model, 'opus');
+  assert.equal(shEff.reasoningLevel, 'low');
+  assert.equal(shEff.shadowCustomModel, 'custom-sec-v1');
+
+  // R2: move codex up, then edit claude-code to sonnet / default
+  const r2MoveEdit = await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    seedChains: ['claude-code', 'codex'],
+    ready: { codex: false, 'claude-code': true, 'acp-cursor': true, 'acp-antigravity': true },
+    edit: d => editRoleDraft(editRoleDraft(d, ['move', 1, 0]), ['model', 1, 'sonnet']),
+    expectedBefore: { p: 'claude-code', m: 'opus', r: 'high' },
+    expectedAfter: { p: 'claude-code', m: 'sonnet', r: 'high' },
+  });
+  assert.equal(r2MoveEdit.snapshot.rows.find(r => r.key === 'build').effective.providerId, 'codex');
+
+  const r2MoveDefault = await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    seedChains: ['claude-code', 'codex'],
+    ready: { codex: false, 'claude-code': true, 'acp-cursor': true, 'acp-antigravity': true },
+    edit: d => editRoleDraft(editRoleDraft(d, ['move', 1, 0]), ['default', 1]),
+    expectedBefore: { p: 'claude-code', m: 'opus', r: 'high' },
+    expectedAfter: { p: 'claude-code', m: 'claude-default', r: 'medium' },
+  });
+  assert.equal(r2MoveDefault.snapshot.rows.find(r => r.key === 'build').effective.providerId, 'codex');
+
+  // R2: swap row 2 to antigravity gemini-4 keeps role claude-code opus high
+  const r2Swap = await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    seedChains: ['codex', 'claude-code'],
+    ready: { codex: false, 'claude-code': false, 'acp-cursor': false, 'acp-antigravity': true },
+    edit: d => editRoleDraft(editRoleDraft(d, ['provider', 1, 'acp-antigravity']), ['model', 1, 'gemini-4']),
+    expectedAfter: { p: 'acp-antigravity', m: 'gemini-4', r: 'medium' },
+  });
+  assert.equal(r2Swap.snapshot.rows.find(r => r.key === 'build').effective.providerId, 'claude-code');
 });
 
 test('SF-13 PR 2 round 3 (R1-3): settings_now placement parity matrix across pool/platform/fresh/policy/load', async t => {

@@ -10,242 +10,208 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 
 const {
-  addDraftListRow,
-  buildRoleSavePayload,
-  createRoleDraftState,
-  editDraftListRow,
-  editSeparateActiveRow,
-  moveDraftListRow,
-  projectRoleDraft,
-  reconcileExplicitRoleEdit,
-  removeDraftListRow,
+  buildDraftApplyPayload,
+  draftChoice,
+  editRoleDraft,
+  openRoleDraft,
+  packRoleDraft,
+  row,
 } = await import('./role-ownership.ts');
-const { normalizeChainEntry } = await import('./routing.ts');
 
-const toEntries = (raw) => raw.map((e) => (typeof e === 'string' ? { provider: e } : { ...e }));
+const c = 'codex';
+const a = 'claude-code';
+const g = 'acp-antigravity';
+const x = 'acp-cursor';
+const models = { [c]: ['gpt-5', 'gpt-5-max'], [a]: ['opus', 'sonnet'], [g]: ['gemini-4'], [x]: ['cursor-model'] };
+const providers = Object.keys(models);
+const pin = row(c, 'gpt-5-max', 'high');
+const opus = row(a, 'opus', 'high');
+const obj = { provider: c, model: 'gpt-5' };
+const builtin = [c, a, x];
 
-test('role-ownership pure matrix: projection, no-op, clear, change, remove, reorder across policies and shapes', () => {
-  const policies = ['off', 'balanced'];
-  const roleShapes = [
-    { name: 'unpinned', exec: { providerId: 'codex', model: null, reasoningLevel: null } },
-    { name: 'model+effort', exec: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' } },
-    { name: 'effort-only', exec: { providerId: 'codex', model: null, reasoningLevel: 'high' } },
-    { name: 'later-provider-pinned', exec: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' } },
-    { name: 'absent-provider-pinned', exec: { providerId: 'acp-antigravity', model: 'gem', reasoningLevel: 'low' } },
+const tuple = (r) => [r.provider, r.model, r.reasoningLevel, r.quotaSource, r.custom];
+const eq = (p, q) => p.every((v, i) => v === q[i]);
+function decode(s) {
+  const r = s.role;
+  return (s.entries ?? (s.off ? [r.provider] : s.builtin)).map((e) =>
+    typeof e === 'string'
+      ? (e === r.provider ? tuple(r) : [e, null, null, null, null])
+      : [e.provider, e.model, e.reasoningLevel ?? null, e.quotaSource ?? null, null]);
+}
+
+function* edits(d) {
+  const n = d.rows.length;
+  if (n < 8) for (const p of providers) yield ['add', n, p];
+  for (let i = d.active ? -1 : 0; i < n; i++) {
+    const r = i < 0 ? d.active : d.rows[i];
+    if (i >= 0) {
+      yield ['remove', i];
+      if (i > 0) yield ['move', i, i - 1];
+      if (i + 1 < n) yield ['move', i, i + 1];
+      for (const s of [null, r.provider, 'other-source']) {
+        if (s !== r.quotaSource) yield ['quotaSource', i, s];
+      }
+    }
+    for (const p of providers) if (p !== r.provider) yield ['provider', i, p];
+    for (const m of models[r.provider] ?? ['model']) if (m !== r.model) yield ['model', i, m];
+    for (const l of [null, 'low', 'high']) if (l !== r.reasoningLevel) yield ['reasoningLevel', i, l];
+    yield ['default', i];
+  }
+}
+
+function checkDraft(d, depth) {
+  const res = packRoleDraft(d);
+  if (!res.ok) {
+    assert.ok(Number.isInteger(res.index));
+    assert.ok(typeof res.error === 'string' && res.error.length > 0);
+    if (d.rows.length && d.rows.length <= 8) {
+      const role = !d.base.off && eq(tuple(d.rows[0]), tuple(d.base.rows[0]).map((v, i) => (i === 3 ? d.rows[0].quotaSource : v)))
+        ? d.base.role
+        : draftChoice(d);
+      const possible = d.rows.every((r) => {
+        const bare = r.provider === role.provider
+          ? [role.provider, role.model, role.reasoningLevel, null, role.custom]
+          : [r.provider, null, null, null, null];
+        const capacity = Number(eq(tuple(r), bare)) + Number(r.model !== null && r.custom === null);
+        return d.rows.filter((t) => eq(tuple(r), tuple(t))).length <= capacity;
+      });
+      assert.ok(!possible, `false refusal at depth ${depth}: ${res.error}`);
+    }
+    return false;
+  }
+  const s = res.stored;
+  const got = decode(s);
+  assert.equal(got.length, d.rows.length);
+  for (let i = 0; i < got.length; i++) assert.ok(eq(got[i], tuple(d.rows[i])));
+  const run = s.off ? tuple(s.role) : got[0];
+  assert.ok(eq(run, tuple(d.active ?? d.rows[0]).map((v, i) => (s.off && i === 3 ? null : v))));
+  if (depth === 0) assert.deepEqual(s.entries, d.base.entries);
+  return true;
+}
+
+// Fast bounded generator from Planner's check-rows.mjs: all 38 initial states × depths 0..2 (~1-2s).
+test('role-ownership generator: open -> edit -> pack matches independent decoder and feasibility check (depth 0..2)', () => {
+  const fixtures = [
+    [row('pi', 'glm'), [{ provider: 'pi', model: 'glm', quotaSource: 'spent-src' }, c]],
+    [pin, [c, obj]], [pin, [obj, c]], [pin, [obj, a]], [pin, [c, a]], [pin, null],
+    [pin, [{ ...obj, model: pin.model }, a]], [pin, [{ ...obj, reasoningLevel: 'low', quotaSource: c }, a]],
+    [opus, [a, c]], [opus, [c, a]], [opus, null], [opus, builtin],
+    [row(c, null, 'high'), null], [row(c, null, 'high'), [c, a]],
+    [row(a, null, 'high'), [c, a, x]], [row(c), builtin], [row(g, 'gemini-4', 'low'), [c, a]],
+    [row(a, 'opus', 'high', null, 'custom-sec-v1'), [a, c]],
+    [pin, [c, a, x, 'acp-opencode', 'acp-omp', 'p6', 'p7', 'p8']],
   ];
-  const lists = [
-    { name: 'builtin', raw: null, eff: ['codex', 'claude-code', 'acp-cursor'] },
-    { name: 'bare-saved', raw: ['codex', 'claude-code', 'acp-cursor'], eff: ['codex', 'claude-code', 'acp-cursor'] },
-    { name: 'object-same-diff-model', raw: [{ provider: 'codex', model: 'gpt-5', reasoningLevel: 'low', quotaSource: 'codex' }, 'claude-code'], eff: [{ provider: 'codex', model: 'gpt-5', reasoningLevel: 'low', quotaSource: 'codex' }, 'claude-code'] },
-    { name: 'object-equal-no-effort', raw: [{ provider: 'codex', model: 'gpt-5-max' }, 'claude-code'], eff: [{ provider: 'codex', model: 'gpt-5-max' }, 'claude-code'] },
-    { name: 'mixed-bare-and-object', raw: [{ provider: 'codex', model: 'gpt-5' }, 'codex', 'claude-code'], eff: [{ provider: 'codex', model: 'gpt-5' }, 'codex', 'claude-code'] },
-    { name: 'full-8', raw: ['codex', 'claude-code', 'acp-cursor', 'acp-opencode', 'acp-omp', 'p6', 'p7', 'p8'], eff: ['codex', 'claude-code', 'acp-cursor', 'acp-opencode', 'acp-omp', 'p6', 'p7', 'p8'] },
-  ];
-
-  let checked = 0;
-  for (const policy of policies) {
-    for (const r of roleShapes) {
-      for (const l of lists) {
-        const state = createRoleDraftState({
-          role: 'build',
-          roleExec: r.exec,
-          rawEntries: l.raw,
-          effectiveChain: l.eff,
-          quotaPolicy: policy,
-        });
-        const label = `${policy} / ${r.name} / ${l.name}`;
-
-        // 1. Projection invariants
-        if (policy === 'off') {
-          const listToCheck = l.raw ?? [r.exec.providerId];
-          assert.equal(state.listRows.length, listToCheck.length, `${label}: raw list count preserved`);
-          if (state.activeRow !== null) {
-            assert.equal(state.activeRow.separateActiveRow, true, label);
-            assert.equal(state.activeRow.originalIndex, -1, label);
-            assert.equal(state.activeRow.model, r.exec.model, label);
-            assert.equal(state.activeRow.reasoningLevel, r.exec.reasoningLevel, label);
-            assert.ok(state.listRows.every((row) => row.inactive), `${label}: all list rows inactive behind separate active row`);
-          } else {
-            assert.equal(state.listRows[0].inactive, false, label);
-            assert.ok(state.listRows.slice(1).every((row) => row.inactive), label);
-          }
-        } else {
-          assert.equal(state.activeRow, null, label);
-          assert.ok(state.listRows.every((row) => !row.inactive), label);
-        }
-
-        // Object entries NEVER inherit roster effort; every bare matching provider DOES inherit role model+level.
-        for (const row of state.listRows) {
-          if (row.origin === 'object') {
-            assert.equal(row.model, row.raw.model, `${label}: object owns model`);
-            assert.equal(row.reasoningLevel, row.raw.reasoningLevel ?? null, `${label}: object never overlays roster effort`);
-            assert.equal(row.quotaSource, row.raw.quotaSource ?? null, `${label}: object owns quotaSource`);
-          } else if (row.origin === 'role-bare') {
-            assert.equal(row.model, r.exec.model, `${label}: matching bare row inherits role model`);
-            assert.equal(row.reasoningLevel, r.exec.reasoningLevel, `${label}: matching bare row inherits role level`);
-          } else {
-            assert.equal(row.model, null, `${label}: non-matching bare row stays default`);
-            assert.equal(row.reasoningLevel, null, `${label}: non-matching bare row stays default`);
+  let saved = 0;
+  let rejected = 0;
+  for (const [role, entries] of fixtures) {
+    for (const off of [false, true]) {
+      const start = openRoleDraft({ role, entries, builtin, off });
+      let frontier = [start];
+      for (let depth = 0; depth <= 2; depth++) {
+        const next = new Map();
+        for (const draft of frontier) {
+          if (checkDraft(draft, depth)) saved += 1;
+          else rejected += 1;
+          if (depth === 2) continue;
+          for (const op of edits(draft)) {
+            const t = editRoleDraft(draft, op);
+            const k = JSON.stringify([t.active, t.rows]);
+            if (!next.has(k)) next.set(k, t);
           }
         }
-
-        // 2. Removing the last row never changes the role tuple when length >= 2 (tail edit).
-        if (state.listRows.length >= 2) {
-          const tailRemoved = removeDraftListRow(state, state.listRows.length - 1);
-          const payload = buildRoleSavePayload(tailRemoved);
-          assert.deepEqual(
-            { providerId: payload.providerId, model: payload.model, reasoningLevel: payload.reasoningLevel },
-            r.exec,
-            `${label}: tail remove must leave role tuple untouched`,
-          );
-          if (payload.entries) {
-            const reconciled = reconcileExplicitRoleEdit({
-              role: 'build',
-              currentExec: r.exec,
-              currentCustomModel: null,
-              currentEntries: l.raw ? toEntries(l.raw) : null,
-              incomingExec: { providerId: payload.providerId, model: payload.model, reasoningLevel: payload.reasoningLevel },
-              incomingEntries: toEntries(payload.entries),
-              incomingCustomModel: { present: false, value: null },
-            });
-            assert.equal(reconciled.ok, true, `${label}: tail remove reconciles cleanly`);
-            assert.deepEqual(reconciled.exec, r.exec, `${label}: reconciled exec unchanged`);
-          }
-        }
-
-        // 3. Reordering below index 0 leaves the role tuple untouched.
-        if (state.listRows.length >= 3) {
-          const movedTail = moveDraftListRow(state, 2, -1);
-          const payload = buildRoleSavePayload(movedTail);
-          assert.deepEqual(
-            { providerId: payload.providerId, model: payload.model, reasoningLevel: payload.reasoningLevel },
-            r.exec,
-            `${label}: tail reorder must leave role tuple untouched`,
-          );
-        }
-
-        // 4. Separate active row edit under off never touches the inactive saved list.
-        if (state.activeRow !== null && l.raw !== null) {
-          const editedActive = editSeparateActiveRow(state, { model: 'new-model', reasoningLevel: 'medium' });
-          const payload = buildRoleSavePayload(editedActive);
-          assert.equal(payload.entries, undefined, `${label}: editing separate active row must omit inactive list`);
-          assert.equal(payload.model, 'new-model', label);
-        }
-
-        // 5. Deliberate clear on a bare matching row clears model+level even if wire string is unchanged.
-        const matchingBareIdx = state.listRows.findIndex((row) => row.origin === 'role-bare');
-        if (matchingBareIdx >= 0 && (r.exec.model !== null || r.exec.reasoningLevel !== null)) {
-          const cleared = editDraftListRow(state, matchingBareIdx, { model: null, reasoningLevel: null });
-          const payload = buildRoleSavePayload(cleared);
-          assert.equal(payload.model, null, `${label}: clear sets model null`);
-          assert.equal(payload.reasoningLevel, null, `${label}: clear sets reasoningLevel null`);
-          if (payload.entries) {
-            const reconciled = reconcileExplicitRoleEdit({
-              role: 'build',
-              currentExec: r.exec,
-              currentCustomModel: null,
-              currentEntries: l.raw ? toEntries(l.raw) : null,
-              incomingExec: { providerId: payload.providerId, model: null, reasoningLevel: null },
-              incomingEntries: toEntries(payload.entries),
-              incomingCustomModel: { present: false, value: null },
-            });
-            assert.equal(reconciled.ok, true, `${label}: clear reconciles cleanly`);
-            assert.equal(reconciled.exec.model, null, `${label}: reconciled clear persists null model`);
-            assert.equal(reconciled.exec.reasoningLevel, null, `${label}: reconciled clear persists null level`);
-          }
-        }
-
-        // 6. Quota-source-only edit leaves role tuple untouched.
-        if (state.listRows.length >= 1) {
-          const srcEdit = editDraftListRow(state, 0, { quotaSource: 'other-src' });
-          const payload = buildRoleSavePayload(srcEdit);
-          assert.deepEqual(
-            { providerId: payload.providerId, model: payload.model, reasoningLevel: payload.reasoningLevel },
-            r.exec,
-            `${label}: quotaSource-only edit leaves role tuple untouched`,
-          );
-        }
-
-        // 7. Full-8 list with separate active row never drops an entry or counts active row toward 8.
-        if (l.name === 'full-8') {
-          assert.equal(state.listRows.length, 8, label);
-          const plusCheck = addDraftListRow(state, 'extra');
-          assert.equal(plusCheck.listRows.length, 9, label);
-        }
-
-        checked += 1;
+        frontier = next.values();
       }
     }
   }
-  assert.equal(checked, policies.length * roleShapes.length * lists.length);
+  assert.ok(saved > 1000 && rejected > 1000, `expected broad coverage, got saved=${saved} rejected=${rejected}`);
 });
 
-test('reconcileExplicitRoleEdit: lossless object encoding, impossible save refusals, and shadow custom precedence', () => {
-  // Detached bare concrete pin -> encoded losslessly as object entry
-  const moved = reconcileExplicitRoleEdit({
-    role: 'build',
-    currentExec: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
-    currentCustomModel: null,
-    currentEntries: [{ provider: 'codex' }, { provider: 'claude-code' }],
-    incomingExec: { providerId: 'claude-code', model: null, reasoningLevel: null },
-    incomingEntries: [{ provider: 'claude-code' }, { provider: 'codex' }],
-    incomingCustomModel: { present: false, value: null },
-  });
-  assert.equal(moved.ok, true);
-  assert.deepEqual(moved.exec, { providerId: 'claude-code', model: null, reasoningLevel: null });
-  assert.deepEqual(moved.entries, [
-    { provider: 'claude-code' },
-    { provider: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
-  ]);
-  assert.equal(moved.displaced.length, 0);
+test('role-ownership literal review cases (rounds 2-4): reorder, inactive edits, off first-choice, shadow custom, move-then-edit, source preservation', () => {
+  const scenario = (role, entries, off, ...ops) => {
+    let d = openRoleDraft({ role, entries, builtin, off });
+    for (const op of ops) d = editRoleDraft(d, op);
+    return packRoleDraft(d);
+  };
+  const up = ['move', 1, 0];
+  const max = { provider: c, model: 'gpt-5-max', reasoningLevel: 'high' };
 
-  // Detached bare reasoning-only pin -> refused naming row and remedy
-  const impossibleLevel = reconcileExplicitRoleEdit({
-    role: 'build',
-    currentExec: { providerId: 'codex', model: null, reasoningLevel: 'high' },
-    currentCustomModel: null,
-    currentEntries: [{ provider: 'codex' }, { provider: 'claude-code' }],
-    incomingExec: { providerId: 'claude-code', model: null, reasoningLevel: null },
-    incomingEntries: [{ provider: 'claude-code' }, { provider: 'codex' }],
-    incomingCustomModel: { present: false, value: null },
-  });
-  assert.equal(impossibleLevel.ok, false);
-  assert.match(impossibleLevel.error, /Row 2 \(codex\)/);
-  assert.match(impossibleLevel.error, /reasoning level \(high\)/);
+  for (const off of [false, true]) {
+    // R1-1 (round 4): move object same-provider up preserves gpt-5-max
+    const reorder = scenario(pin, [c, obj], off, up);
+    assert.equal(reorder.ok, true);
+    assert.deepEqual(reorder.stored.entries, [obj, max]);
+    assert.equal(reorder.stored.role.model, 'gpt-5');
 
-  // Non-first bare default would silently inherit a new pin -> refused naming row and remedy
-  const impossibleInherit = reconcileExplicitRoleEdit({
-    role: 'build',
-    currentExec: { providerId: 'codex', model: null, reasoningLevel: null },
-    currentCustomModel: null,
-    currentEntries: [{ provider: 'codex' }, { provider: 'claude-code' }],
-    incomingExec: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
-    incomingEntries: [{ provider: 'acp-cursor' }, { provider: 'claude-code' }],
-    incomingCustomModel: { present: false, value: null },
-  });
-  assert.equal(impossibleInherit.ok, false);
-  assert.match(impossibleInherit.error, /Row 2 \(claude-code\)/);
-  assert.match(impossibleInherit.error, /inherit/);
+    // Adding a bare default codex beside pinned object refuses clearly naming row 3
+    const addDup = scenario(pin, [obj, a], off, ['add', 2, c]);
+    assert.equal(addDup.ok, false);
+    assert.equal(addDup.index, 2);
 
-  // Shadow custom model precedence in projection without clobbering ordinary model
-  const shadowDraft = createRoleDraftState({
-    role: 'shadow',
-    roleExec: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', shadowCustomModel: 'custom-sec-v1' },
-    rawEntries: ['claude-code', 'codex'],
-    effectiveChain: ['claude-code', 'codex'],
-    quotaPolicy: 'balanced',
-  });
-  assert.equal(shadowDraft.listRows[0].display.model, 'custom-sec-v1');
-  assert.equal(shadowDraft.activeExec.model, 'opus');
-  const shadowPayload = buildRoleSavePayload(removeDraftListRow(shadowDraft, 1), {
-    role: 'shadow',
-    shadowCustomModel: 'custom-sec-v1',
-    firstProviderChanged: false,
-  });
-  assert.equal(shadowPayload.model, 'opus');
-  assert.equal(shadowPayload.shadowCustomModel, 'custom-sec-v1');
-  assert.deepEqual(shadowPayload.entries, ['claude-code']);
+    // R1-4 (round 4): Shadow editing reasoning level keeps ordinary model opus and custom-sec-v1
+    const shadow = row(a, 'opus', 'high', null, 'custom-sec-v1');
+    const shEdit = scenario(shadow, [a, c], off, ['reasoningLevel', 0, 'low']);
+    assert.equal(shEdit.ok, true);
+    assert.deepEqual(shEdit.stored.role, { ...shadow, reasoningLevel: 'low' });
+    const shBounce = scenario(shadow, [a, c], off, up, up);
+    assert.equal(shBounce.ok, true);
+    assert.deepEqual(shBounce.stored.role, shadow);
 
-  // Normalize sanity check (no unused import)
-  assert.deepEqual(normalizeChainEntry('codex'), { provider: 'codex' });
+    // R2 (round 4): move codex up, then edit claude-code row to sonnet / low / default
+    for (const [action, m, l] of [[['model', 1, 'sonnet'], 'sonnet', 'high'], [['reasoningLevel', 1, 'low'], 'opus', 'low'], [['default', 1], null, null]]) {
+      const result = scenario(opus, [a, c], off, up, action);
+      assert.equal(result.ok, true);
+      assert.deepEqual(result.stored.role, row(c));
+      assert.deepEqual(decode(result.stored)[1], [a, m, l, null, null]);
+    }
+
+    // R2 (round 4): swap row 2 to Antigravity gemini-4 leaves role opus intact
+    const swap = scenario(opus, [c, a], off, ['provider', 1, g], ['model', 1, 'gemini-4']);
+    assert.equal(swap.ok, true);
+    assert.deepEqual(swap.stored.role, opus);
+    assert.deepEqual(decode(swap.stored)[1], [g, 'gemini-4', null, null, null]);
+
+    // R1-1 (round 3): deliberate default clears model on bare saved list
+    assert.equal(scenario(pin, [c, a], off, ['default', 0]).stored.role.model, null);
+    // R1-1 / R2-B (round 3): reasoning-only survives removing fallback
+    assert.equal(scenario(row(c, null, 'high'), [c, a], off, ['remove', 1]).stored.role.reasoningLevel, 'high');
+  }
+
+  // R1-1 (round 4): changing reasoning level of row 1 object in [{codex, gpt-5}, 'codex'] preserves gpt-5-max
+  const levelEdit = scenario(pin, [obj, c], false, ['reasoningLevel', 0, 'low']);
+  assert.equal(levelEdit.ok, true);
+  assert.deepEqual(levelEdit.stored.entries, [{ ...obj, reasoningLevel: 'low' }, max]);
+
+  // R1-2 (round 4): off editing inactive row leaves active role opus untouched
+  const inactive = scenario(opus, [c, a], true, ['model', 1, 'sonnet']);
+  assert.equal(inactive.ok, true);
+  assert.deepEqual(inactive.stored.role, opus);
+  assert.deepEqual(decode(inactive.stored)[1], [a, 'sonnet', 'high', null, null]);
+
+  // R1-3 (round 4): off without separate active row — move/remove row 1 updates the running role
+  for (const op of [up, ['remove', 0]]) {
+    assert.deepEqual(scenario(pin, [c, a], true, op).stored.role, row(a));
+    // With separate active row — move/remove row 1 leaves active role intact
+    assert.deepEqual(scenario(opus, [c, a], true, op).stored.role, opus);
+  }
+
+  // Explicit "Its default model" preserves quotaSource and refuses until cleared
+  for (const off of [false, true]) {
+    const pi = row('pi', 'glm');
+    const raw = [{ provider: 'pi', model: 'glm', quotaSource: 'spent-src' }, c];
+    const changed = editRoleDraft(openRoleDraft({ role: pi, entries: raw, builtin, off }), ['default', 0]);
+    assert.equal(changed.rows[0].quotaSource, 'spent-src');
+    const refused = packRoleDraft(changed);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.index, 0);
+    assert.match(refused.error, /quota source/);
+    const cleared = packRoleDraft(editRoleDraft(changed, ['quotaSource', 0, null]));
+    assert.equal(cleared.ok, true);
+    assert.deepEqual(cleared.stored.entries, ['pi', c]);
+  }
+
+  // Payload carries independent draft values
+  const d = openRoleDraft({ role: opus, entries: [a, c], builtin, off: false });
+  const built = buildDraftApplyPayload(d, { role: 'build' });
+  assert.equal(built.ok, true);
+  assert.equal(built.payload.draftRows.length, 2);
 });

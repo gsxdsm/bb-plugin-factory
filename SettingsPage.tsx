@@ -30,15 +30,14 @@ import {
   SETTINGS_NAV_ITEMS,
   SHADOW_MODE_LABELS,
   TRIAL_ROLES,
-  addDraftListRow,
   auxiliaryFallbackHint,
+  buildDraftApplyPayload,
   buildRoleDraftFromRow,
-  buildRoleSavePayload,
   countSectionOverrides,
   decomposeQuotaPolicy,
   describeQuotaPolicy,
-  editDraftListRow,
-  editSeparateActiveRow,
+  draftChoice,
+  editRoleDraft,
   formatChainSummary,
   formatQuotaAge,
   formatResetTime,
@@ -46,12 +45,10 @@ import {
   getEffectiveDisplayEntries,
   getRow,
   isSingleProviderChain,
-  moveDraftListRow,
   normalizeRoleEntries,
   providerDisplayName,
   providerInitial,
   quotaSparePercent,
-  removeDraftListRow,
   roleDisplayLabel,
   safeReasoningForModel,
   sectionSummaryText,
@@ -62,8 +59,8 @@ import {
   type NormalizedDisplayEntry,
   type QuotaMode,
   type QuotaSpare,
-  type RoleDraftRow,
-  type RoleDraftState,
+  type RoleDraft,
+  type RoleRowValue,
 } from "./settings-page-helpers";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -1259,10 +1256,8 @@ function RoleEditDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
-  const initialCustomModel = initialValue.shadowCustomModel ?? "";
-  const [draft, setDraft] = useState<RoleDraftState>(initialDraft);
-  const entries = draft.listRows;
-  const [customModel, setCustomModel] = useState<string>(initialCustomModel);
+  const [draft, setDraft] = useState<RoleDraft>(initialDraft);
+  const entries = draft.rows;
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1271,20 +1266,29 @@ function RoleEditDialog({
   const errorRef = useRef<HTMLDivElement | null>(null);
   const upRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const downRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const customOwnerIdx = draft.active
+    ? (draft.active.custom !== null ? -1 : (draft.rows.findIndex((r) => r.custom !== null) >= 0 ? draft.rows.findIndex((r) => r.custom !== null) : -1))
+    : (draft.rows.findIndex((r) => r.custom !== null) >= 0 ? draft.rows.findIndex((r) => r.custom !== null) : 0);
+  const customModel = (customOwnerIdx === -1 ? draft.active?.custom : draft.rows[customOwnerIdx]?.custom) ?? "";
+  const currentChoice = draftChoice(draft);
   const firstProviderChanged = role === "shadow"
     && (initialValue.shadowCustomModel ?? null) !== null
-    && draft.activeExec.providerId !== initialValue.providerId;
+    && currentChoice?.provider !== initialValue.providerId;
 
   const focusErr = () => setTimeout(() => errorRef.current?.focus(), 0);
+
+  const applyDraftEdit = (next: (prev: RoleDraft) => RoleDraft) => {
+    setDraft(next);
+    setDirty(true);
+    setChallenge(null);
+    setError(null);
+  };
 
   const moveEntry = (idx: number, delta: -1 | 1) => {
     const nextIdx = idx + delta;
     if (nextIdx < 0 || nextIdx >= entries.length) return;
     const total = entries.length;
-    setDraft((prev) => moveDraftListRow(prev, idx, delta));
-    setDirty(true);
-    setChallenge(null);
-    setError(null);
+    applyDraftEdit((prev) => editRoleDraft(prev, ["move", idx, nextIdx]));
     // Keep focus on the moved row; never focus a newly disabled button at an end of the list.
     setTimeout(() => {
       if (delta === -1) {
@@ -1296,10 +1300,7 @@ function RoleEditDialog({
   };
 
   const removeEntry = (idx: number) => {
-    setDraft((prev) => removeDraftListRow(prev, idx));
-    setDirty(true);
-    setChallenge(null);
-    setError(null);
+    applyDraftEdit((prev) => editRoleDraft(prev, ["remove", idx]));
   };
 
   const addProvider = () => {
@@ -1308,43 +1309,17 @@ function RoleEditDialog({
       ?? snapshot.catalog.providers.find((p) => p.available)
       ?? snapshot.catalog.providers[0];
     if (!candidate) return;
-    setDraft((prev) => addDraftListRow(prev, candidate.id));
-    setDirty(true);
-    setChallenge(null);
-    setError(null);
+    applyDraftEdit((prev) => editRoleDraft(prev, ["add", prev.rows.length, candidate.id]));
   };
 
-  const updateEntry = (idx: number, patch: { provider?: string; model?: string | null; reasoningLevel?: string | null; quotaSource?: string | null }) => {
-    setDraft((prev) => editDraftListRow(prev, idx, patch));
-    setDirty(true);
-    setChallenge(null);
+  const save = async (nextDraft: RoleDraft = draft, confirm?: string, revision?: string) => {
     setError(null);
-  };
-
-  const updateActiveRow = (patch: { provider?: string; model?: string | null; reasoningLevel?: string | null }) => {
-    setDraft((prev) => editSeparateActiveRow(prev, patch));
-    setDirty(true);
-    setChallenge(null);
-    setError(null);
-  };
-
-  const buildRolePayload = (nextDraft: RoleDraftState) =>
-    buildRoleSavePayload(nextDraft, {
-      role,
-      shadowCustomModel: customModel,
-      firstProviderChanged: role === "shadow"
-        && (initialValue.shadowCustomModel ?? null) !== null
-        && nextDraft.activeExec.providerId !== initialValue.providerId,
-    });
-
-  const save = async (nextDraft: RoleDraftState = draft, confirm?: string, revision?: string) => {
-    setError(null);
-    if (nextDraft.listRows.length === 0) {
+    if (nextDraft.rows.length === 0) {
       setError(`Add at least one provider. ${roleDisplayLabel(role)} can\u2019t start without one. To go back to the default list, choose Use default.`);
       focusErr();
       return;
     }
-    const unknown = nextDraft.listRows.find((e) => !snapshot.catalog.providers.some((p) => p.id === e.provider));
+    const unknown = nextDraft.rows.find((e) => !snapshot.catalog.providers.some((p) => p.id === e.provider));
     if (unknown) {
       setError(`Remove ${unknown.provider} before saving. It was saved earlier and is no longer installed.`);
       focusErr();
@@ -1354,10 +1329,16 @@ function RoleEditDialog({
       onClose();
       return;
     }
+    const packed = buildDraftApplyPayload(nextDraft, { role });
+    if (!packed.ok) {
+      setError(`Row ${packed.index + 1}: ${packed.error}`);
+      focusErr();
+      return;
+    }
     setSaving(true);
     try {
       const result = await onApply(
-        { kind: "set", key: role, value: buildRolePayload(nextDraft) },
+        { kind: "set", key: role, value: packed.payload },
         { ...(confirm ? { confirm } : {}), revision: revision ?? openedRevisionRef.current, ownedByDialog: true },
       );
       if (result.ok) {
@@ -1398,12 +1379,12 @@ function RoleEditDialog({
   const removeSharedProviderAndSave = () => {
     if (!challenge?.sharedProvider) return;
     const shared = challenge.sharedProvider;
-    const indices = draft.listRows
+    const indices = draft.rows
       .map((e, i) => (e.provider === shared ? i : -1))
       .filter((i) => i >= 0)
       .reverse();
     let nextDraft = draft;
-    for (const i of indices) nextDraft = removeDraftListRow(nextDraft, i);
+    for (const i of indices) nextDraft = editRoleDraft(nextDraft, ["remove", i]);
     setDraft(nextDraft);
     setChallenge(null);
     void save(nextDraft);
@@ -1412,12 +1393,12 @@ function RoleEditDialog({
   const scopeTitle = scope.kind === "defaults" ? `${roleDisplayLabel(role)} default` : `${roleDisplayLabel(role)} in ${projectName ?? scope.prefix}`;
 
   const renderModelAndReasoning = (
-    entry: RoleDraftRow,
+    entry: RoleRowValue,
+    rowIndex: number,
     pName: string,
     models: SettingsSnapshotDto["catalog"]["providers"][number]["models"],
     modelsStatus: "ok" | "unavailable" | undefined,
     isUnknown: boolean,
-    onPatch: (patch: { model?: string | null; reasoningLevel?: string | null }) => void,
     labelSuffix = "",
   ) => {
     const selectedModel = models.find((m) => m.id === entry.model || m.model === entry.model);
@@ -1444,11 +1425,15 @@ function RoleEditDialog({
             value={entry.model ?? ""}
             onChange={(e) => {
               const nextModelId = e.target.value || null;
+              if (nextModelId === null) {
+                applyDraftEdit((prev) => editRoleDraft(prev, ["default", rowIndex]));
+                return;
+              }
               const modelMeta = models.find((m) => m.id === nextModelId || m.model === nextModelId);
-              onPatch({
-                model: nextModelId,
-                reasoningLevel: nextModelId === null ? null : safeReasoningForModel(modelMeta, entry.reasoningLevel),
-              });
+              applyDraftEdit((prev) => editRoleDraft(
+                editRoleDraft(prev, ["model", rowIndex, nextModelId]),
+                ["reasoningLevel", rowIndex, safeReasoningForModel(modelMeta, entry.reasoningLevel)],
+              ));
             }}
             className="min-h-10 w-full rounded-md border border-input bg-background px-2 text-xs"
           >
@@ -1465,7 +1450,7 @@ function RoleEditDialog({
           <select
             aria-label={`Reasoning level for ${pName}${labelSuffix}`}
             value={entry.reasoningLevel ?? selectedModel?.defaultReasoningEffort ?? ""}
-            onChange={(e) => onPatch({ reasoningLevel: e.target.value || null })}
+            onChange={(e) => applyDraftEdit((prev) => editRoleDraft(prev, ["reasoningLevel", rowIndex, e.target.value || null]))}
             className="min-h-10 w-full rounded-md border border-input bg-background px-2 text-xs"
           >
             <option value="">Default reasoning</option>
@@ -1480,16 +1465,16 @@ function RoleEditDialog({
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto bg-background sm:max-w-lg">
+      <DialogContent className="max-h-[90vh] overflow-y-auto bg-background text-foreground shadow-lg sm:max-w-lg max-sm:fixed max-sm:inset-x-0 max-sm:bottom-0 max-sm:top-auto max-sm:max-h-[85dvh] max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:rounded-t-2xl max-sm:border-t max-sm:border-border">
         <DialogHeader>
           <DialogTitle>{scopeTitle}</DialogTitle>
           <DialogDescription>Tried from top to bottom. Nothing is saved until you click Save.</DialogDescription>
         </DialogHeader>
 
         <div className="space-y-3">
-          {draft.activeRow ? (
+          {draft.active ? (
             (() => {
-              const active = draft.activeRow;
+              const active = draft.active;
               const prov = snapshot.catalog.providers.find((p) => p.id === active.provider);
               const isUnknown = !prov;
               const pName = providerDisplayName(active.provider, snapshot.catalog.providers);
@@ -1502,7 +1487,7 @@ function RoleEditDialog({
                     <select
                       aria-label={`Active provider for ${roleDisplayLabel(role)}`}
                       value={active.provider}
-                      onChange={(e) => updateActiveRow({ provider: e.target.value, model: null, reasoningLevel: null })}
+                      onChange={(e) => applyDraftEdit((prev) => editRoleDraft(prev, ["provider", -1, e.target.value]))}
                       className="min-h-10 w-full rounded-md border border-input bg-background px-2.5 text-sm font-medium"
                     >
                       {snapshot.catalog.providers.map((p) => (
@@ -1512,7 +1497,7 @@ function RoleEditDialog({
                       ))}
                     </select>
                   )}
-                  {renderModelAndReasoning(active, pName, prov?.models ?? [], prov?.modelsStatus, isUnknown, (patch) => updateActiveRow(patch), " (active)")}
+                  {renderModelAndReasoning(active, -1, pName, prov?.models ?? [], prov?.modelsStatus, isUnknown, " (active)")}
                   <p className="text-[11px] text-muted-foreground">The saved list below is inactive while fallback is off.</p>
                 </div>
               );
@@ -1528,9 +1513,10 @@ function RoleEditDialog({
                 const isUnknown = !prov;
                 const pName = providerDisplayName(entry.provider, snapshot.catalog.providers);
                 const models = prov?.models ?? [];
+                const isInactive = draft.base.off && (draft.active !== null || idx > 0);
 
                 return (
-                  <div key={`${entry.provider}-${entry.originalIndex}-${idx}`} className="space-y-2 p-3">
+                  <div key={`${entry.provider}-${idx}`} className="space-y-2 p-3">
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
                       <div className="flex min-w-0 flex-1 items-start gap-2.5">
                         <span className="mt-1 w-4 shrink-0 text-xs font-medium text-muted-foreground">{idx + 1}</span>
@@ -1544,10 +1530,7 @@ function RoleEditDialog({
                             <select
                               aria-label={`Provider ${idx + 1} for ${roleDisplayLabel(role)}`}
                               value={entry.provider}
-                              onChange={(e) => {
-                                const nextProvId = e.target.value;
-                                updateEntry(idx, { provider: nextProvId, model: null, reasoningLevel: null, quotaSource: null });
-                              }}
+                              onChange={(e) => applyDraftEdit((prev) => editRoleDraft(prev, ["provider", idx, e.target.value]))}
                               className="min-h-10 w-full rounded-md border border-input bg-background px-2.5 text-sm font-medium"
                             >
                               {snapshot.catalog.providers.map((p) => (
@@ -1557,11 +1540,14 @@ function RoleEditDialog({
                               ))}
                             </select>
                           )}
-                          {entry.inactive ? (
+                          {isInactive ? (
                             <p className="text-[11px] text-muted-foreground">Inactive while fallback is off</p>
                           ) : null}
+                          {entry.custom !== null ? (
+                            <p className="text-[11px] text-muted-foreground">Custom model: {entry.custom} (separate from catalog model)</p>
+                          ) : null}
 
-                          {renderModelAndReasoning(entry, pName, models, prov?.modelsStatus, isUnknown, (patch) => updateEntry(idx, patch))}
+                          {renderModelAndReasoning(entry, idx, pName, models, prov?.modelsStatus, isUnknown)}
 
                           {!isUnknown && (entry.quotaSource || (entry.model !== null && snapshot.catalog.providers.length > 1)) ? (
                             <label className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
@@ -1569,7 +1555,7 @@ function RoleEditDialog({
                               <select
                                 aria-label={`Quota source for ${pName}`}
                                 value={entry.quotaSource ?? ""}
-                                onChange={(e) => updateEntry(idx, { quotaSource: e.target.value || null })}
+                                onChange={(e) => applyDraftEdit((prev) => editRoleDraft(prev, ["quotaSource", idx, e.target.value || null]))}
                                 className="min-h-10 rounded-md border border-input bg-background px-2 text-xs text-foreground"
                               >
                                 <option value="">Same as {pName}</option>
@@ -1646,7 +1632,10 @@ function RoleEditDialog({
                 <Input
                   value={customModel}
                   maxLength={200}
-                  onChange={(e) => { setCustomModel(e.target.value); setDirty(true); }}
+                  onChange={(e) => {
+                    const nextVal = e.target.value.trim() === "" ? null : e.target.value;
+                    applyDraftEdit((prev) => editRoleDraft(prev, ["custom", customOwnerIdx, nextVal]));
+                  }}
                   placeholder="Overrides the ordinary model for the trial reviewer only"
                   disabled={saving || firstProviderChanged}
                   className="min-h-10 text-xs"
@@ -1683,7 +1672,6 @@ function RoleEditDialog({
                   const latestQuotaPolicy = (getRow(conflictLatest, "quotaPolicy")?.effective as QuotaPolicy | undefined) ?? quotaPolicy;
                   if (latestRow) {
                     setDraft(buildRoleDraftFromRow(role, latestRow, latestQuotaPolicy));
-                    setCustomModel((latestRow.effective as SettingsPageRoleValue).shadowCustomModel ?? "");
                   }
                   openedRevisionRef.current = conflictLatest.revision;
                   setDirty(false);

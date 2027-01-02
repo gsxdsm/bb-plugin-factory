@@ -3,32 +3,32 @@
 import { AGENT_KEYS, AGENT_LABELS, type AgentKey } from "./roster";
 import { MERGE_CHOICES, MERGE_POLICIES } from "./roles";
 import {
-  addDraftListRow,
-  buildRoleSavePayload,
-  createRoleDraftState,
-  editDraftListRow,
-  editSeparateActiveRow,
-  moveDraftListRow,
-  projectRoleDraft,
-  removeDraftListRow,
+  buildDraftApplyPayload,
+  draftChoice,
+  editRoleDraft,
+  openRoleDraft,
+  packRoleDraft,
+  roleRowFromExec,
+  type DraftRow,
   type RawWireEntry,
-  type RoleDraftRow,
-  type RoleDraftState,
+  type RoleDraft,
+  type RoleDraftEdit,
+  type RoleRowValue,
 } from "./role-ownership";
 import type { QuotaPolicy, SettingsSection } from "./settings";
 
 export {
-  addDraftListRow,
-  buildRoleSavePayload,
-  createRoleDraftState,
-  editDraftListRow,
-  editSeparateActiveRow,
-  moveDraftListRow,
-  projectRoleDraft,
-  removeDraftListRow,
+  buildDraftApplyPayload,
+  draftChoice,
+  editRoleDraft,
+  openRoleDraft,
+  packRoleDraft,
+  roleRowFromExec,
+  type DraftRow,
   type RawWireEntry,
-  type RoleDraftRow,
-  type RoleDraftState,
+  type RoleDraft,
+  type RoleDraftEdit,
+  type RoleRowValue,
 };
 import type { SettingsCatalogProvider, SettingsMachineDto, SettingsPageRoleValue, SettingsRowDto, SettingsSnapshotDto } from "./settings-rpc";
 
@@ -283,25 +283,19 @@ export function getEffectiveDisplayEntries(
 }
 
 /**
- * Build a draft state from a settings row using the shared projection rule (`role-ownership.ts`).
+ * Open an independent RoleDraft from a settings row using the shared `openRoleDraft` rule.
  */
 export function buildRoleDraftFromRow(
   role: AgentKey,
   row: Pick<SettingsRowDto, "effective" | "effectiveChain">,
   quotaPolicy: QuotaPolicy,
-): RoleDraftState {
+): RoleDraft {
   const val = row.effective as SettingsPageRoleValue;
-  return createRoleDraftState({
-    role,
-    roleExec: {
-      providerId: val.providerId,
-      model: val.model,
-      reasoningLevel: val.reasoningLevel,
-      shadowCustomModel: val.shadowCustomModel ?? null,
-    },
-    rawEntries: val.entries ?? null,
-    effectiveChain: row.effectiveChain ?? [],
-    quotaPolicy,
+  return openRoleDraft({
+    role: roleRowFromExec(role, { providerId: val.providerId, model: val.model, reasoningLevel: val.reasoningLevel }, val.shadowCustomModel ?? null),
+    entries: val.entries ?? null,
+    builtin: row.effectiveChain ?? [],
+    off: quotaPolicy === "off",
   });
 }
 

@@ -1,5 +1,7 @@
+import { z } from "zod";
 import { AGENT_KEYS, AGENT_LABELS, computePreset, sameExec, type AgentKey, type Exec, type PresetSeat, type RosterCatalog, type RosterPreset } from "./roster";
-import { type ChainEntry } from "./routing";
+import { defaultChain, type ChainEntry } from "./routing";
+import { execFromRoleRow, openRoleDraft, packRoleDraft, roleRowFromExec, wireToChainEntries, type DraftRow, type RoleRowValue } from "./role-ownership";
 import {
   SETTINGS_REGISTRY,
   INITIAL_FACTORY_DEFAULTS,
@@ -234,59 +236,110 @@ function buildChallenge(
   };
 }
 
+const draftRowInputSchema = z.object({
+  provider: z.string().trim().min(1).max(100),
+  model: z.string().trim().min(1).max(200).nullable(),
+  reasoningLevel: z.string().trim().min(1).max(100).nullable(),
+  quotaSource: z.string().trim().min(1).max(100).nullable(),
+  custom: z.string().trim().min(1).max(200).nullable(),
+  preferObject: z.boolean().optional(),
+});
+
 /** Derive next role exec, entries, shadowCustomModel, and displaced choices from a raw role edit value. */
 function deriveRoleUpdate(
   role: AgentKey,
   currentRole: ResolvedRole,
   val: Record<string, unknown>,
+  context?: { quotaPolicy: string; builtin: ChainEntry[] },
 ): { ok: true; exec: Exec; entries: ChainEntry[] | null; entriesChanged: boolean; shadowCustomModel: string | null; displaced: string[] } | { ok: false; code: string; message: string } {
   const displaced: string[] = [];
+
+  // Security check: validate shadowCustomModel strictly (no String() coercion, max 200 chars) on every path.
+  let checkedShadowCustom: { present: boolean; value: string | null } = { present: false, value: null };
+  if (role === "shadow" && "shadowCustomModel" in val && typeof val.shadowCustomModel !== "undefined") {
+    if (val.shadowCustomModel !== null && typeof val.shadowCustomModel !== "string") {
+      return { ok: false, code: "invalid_value", message: "Custom model ID must be text or null." };
+    }
+    const trimmed = val.shadowCustomModel === null ? null : val.shadowCustomModel.trim() || null;
+    const checkedCustom = roleValueSchema.shape.shadowCustomModel.safeParse(trimmed);
+    if (!checkedCustom.success) {
+      return { ok: false, code: "invalid_value", message: checkedCustom.error.issues[0]?.message ?? "Custom model ID is invalid (max 200 characters)." };
+    }
+    checkedShadowCustom = { present: true, value: checkedCustom.data ?? null };
+  }
+
+  // Independent-row page draft path: run the shared open -> pack round-trip check against the revision-checked snapshot.
+  if ("draftRows" in val && Array.isArray(val.draftRows)) {
+    const parsedRows = z.array(draftRowInputSchema).safeParse(val.draftRows);
+    if (!parsedRows.success) {
+      return { ok: false, code: "invalid_value", message: parsedRows.error.issues[0]?.message ?? "Invalid role draft rows." };
+    }
+    let parsedActive: RoleRowValue | null = null;
+    if (val.draftActive !== null && val.draftActive !== undefined) {
+      const activeRes = draftRowInputSchema.omit({ preferObject: true }).safeParse(val.draftActive);
+      if (!activeRes.success) {
+        return { ok: false, code: "invalid_value", message: activeRes.error.issues[0]?.message ?? "Invalid active role choice." };
+      }
+      parsedActive = activeRes.data;
+    }
+    if (role !== "shadow" && (parsedActive?.custom != null || parsedRows.data.some((r) => r.custom !== null))) {
+      return { ok: false, code: "invalid_value", message: "Only Shadow security supports a custom model ID." };
+    }
+    const baseRole = roleRowFromExec(role, currentRole.exec, currentRole.shadowCustomModel);
+    const baseEntries = currentRole.explicitEntries === null ? null : toWireChainEntries(currentRole.explicitEntries);
+    const builtin = toWireChainEntries(context?.builtin ?? defaultChain(role, currentRole.exec.providerId));
+    const off = (context?.quotaPolicy ?? "off") === "off";
+    const base = openRoleDraft({ role: baseRole, entries: baseEntries, builtin, off }).base;
+    const packed = packRoleDraft({ base, rows: parsedRows.data as DraftRow[], active: parsedActive });
+    if (!packed.ok) {
+      return { ok: false, code: "invalid_chain", message: `Row ${packed.index + 1}: ${packed.error}` };
+    }
+    const nextExec = execFromRoleRow(packed.stored.role);
+    const nextCustom = role === "shadow"
+      ? (checkedShadowCustom.present ? checkedShadowCustom.value : packed.stored.role.custom)
+      : null;
+    const nextEntries = wireToChainEntries(packed.stored.entries);
+    const entriesChanged = stableJson(baseEntries) !== stableJson(packed.stored.entries);
+
+    if (nextExec.providerId !== currentRole.exec.providerId) {
+      if (currentRole.exec.model !== null) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.model}`);
+      if (currentRole.exec.reasoningLevel !== null) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.reasoningLevel} (reasoning level)`);
+      if (role === "shadow" && currentRole.shadowCustomModel !== null && nextCustom === null) {
+        displaced.push(`${currentRole.exec.providerId}/${currentRole.shadowCustomModel} (custom shadow model)`);
+      }
+    } else {
+      if (currentRole.exec.model !== null && nextExec.model === null) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.model}`);
+      if (currentRole.exec.reasoningLevel !== null && nextExec.reasoningLevel === null) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.reasoningLevel} (reasoning level)`);
+      if (role === "shadow" && currentRole.shadowCustomModel !== null && nextCustom === null) {
+        displaced.push(`${currentRole.exec.providerId}/${currentRole.shadowCustomModel} (custom shadow model)`);
+      }
+    }
+    const nextKeys = new Set((nextEntries ?? []).map((e) => JSON.stringify([e.provider, e.model ?? null, e.reasoningLevel ?? null, e.quotaSource ?? null])));
+    for (const prev of currentRole.explicitEntries ?? []) {
+      if (prev.model !== undefined) {
+        const k = JSON.stringify([prev.provider, prev.model ?? null, prev.reasoningLevel ?? null, prev.quotaSource ?? null]);
+        if (!nextKeys.has(k)) {
+          const label = `${prev.provider}/${prev.model}${prev.reasoningLevel ? ` reasoning=${prev.reasoningLevel}` : ""}${prev.quotaSource ? ` quota=${prev.quotaSource}` : ""}`;
+          if (!displaced.includes(label)) displaced.push(label);
+        }
+      }
+    }
+
+    return { ok: true, exec: nextExec, entries: nextEntries, entriesChanged, shadowCustomModel: nextCustom, displaced };
+  }
+
   if ("entries" in val && val.entries !== null && val.entries !== undefined) {
-    const explicitPageEdit = val.explicitList === true;
-    let incomingExec: Exec | undefined;
-    let incomingCustomModel: { present: boolean; value: string | null } = { present: false, value: null };
-    if (explicitPageEdit) {
-      const execParsed = roleExecValueSchema.safeParse({
-        providerId: val.providerId ?? currentRole.exec.providerId,
-        model: val.model === undefined ? currentRole.exec.model : val.model,
-        reasoningLevel: val.reasoningLevel === undefined ? currentRole.exec.reasoningLevel : val.reasoningLevel,
-      });
-      if (!execParsed.success) {
-        return { ok: false, code: "invalid_value", message: execParsed.error.issues[0]?.message ?? "Invalid role settings." };
-      }
-      incomingExec = {
-        providerId: execParsed.data.providerId,
-        model: execParsed.data.model,
-        reasoningLevel: execParsed.data.reasoningLevel,
-      };
-    }
-    if (role === "shadow" && "shadowCustomModel" in val && typeof val.shadowCustomModel !== "undefined") {
-      if (val.shadowCustomModel !== null && typeof val.shadowCustomModel !== "string") {
-        return { ok: false, code: "invalid_value", message: "Custom model ID must be text or null." };
-      }
-      const trimmed = val.shadowCustomModel === null ? null : val.shadowCustomModel.trim() || null;
-      const checkedCustom = roleValueSchema.shape.shadowCustomModel.safeParse(trimmed);
-      if (!checkedCustom.success) {
-        return { ok: false, code: "invalid_value", message: checkedCustom.error.issues[0]?.message ?? "Custom model ID is invalid (max 200 characters)." };
-      }
-      incomingCustomModel = { present: true, value: checkedCustom.data ?? null };
-    }
-    const preserveBareShorthand = explicitPageEdit ? false : undefined;
+    const preserveBareShorthand = val.explicitList === true ? false : undefined;
     const applied = applyChainWithRoster(
       role,
       currentRole.exec,
       currentRole.shadowCustomModel,
       currentRole.explicitEntries,
       val.entries,
-      {
-        ...(preserveBareShorthand === undefined ? {} : { preserveBareShorthand }),
-        ...(explicitPageEdit ? { explicitPageEdit: true, incomingExec, incomingCustomModel } : {}),
-      },
+      preserveBareShorthand === undefined ? undefined : { preserveBareShorthand },
     );
     if (!applied.ok) return { ok: false, code: "invalid_chain", message: applied.error };
-    const shadowCustomModel = explicitPageEdit
-      ? applied.shadowCustomModel
-      : (incomingCustomModel.present ? incomingCustomModel.value : applied.shadowCustomModel);
+    const shadowCustomModel = checkedShadowCustom.present ? checkedShadowCustom.value : applied.shadowCustomModel;
     return { ok: true, exec: applied.exec, entries: applied.entries, entriesChanged: true, shadowCustomModel, displaced: applied.displaced };
   }
   const parsed = roleValueSchema.safeParse({
@@ -862,7 +915,10 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       } else {
         const val = change.value as Record<string, unknown>;
         if (!val || typeof val !== "object" || Array.isArray(val)) return { ok: false, errors: [{ field: role, code: "invalid_value", message: `Expected a role object for ${role}.` }] };
-        const derived = deriveRoleUpdate(role, currentSnapshot.resolved.roles[role], val);
+        const derived = deriveRoleUpdate(role, currentSnapshot.resolved.roles[role], val, {
+          quotaPolicy: currentSnapshot.resolved.scalars.quotaPolicy,
+          builtin: defaultChain(role, currentSnapshot.resolved.roles[role].exec.providerId),
+        });
         if (!derived.ok) return { ok: false, errors: [{ field: role, code: derived.code, message: derived.message }] };
         entriesChanged = derived.entriesChanged;
         displacedChoices.push(...derived.displaced);
