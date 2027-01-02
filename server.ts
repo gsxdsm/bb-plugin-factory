@@ -2218,6 +2218,7 @@ const liveThreadSchema = z.object({
   id: z.string(),
   status: z.string(),
   runtimeStatus: z.string().nullable().default(null),
+  statusChangedAt: z.number().nullable().default(null),
   hasPendingInteraction: z.boolean(),
   displayTitle: z.string(),
   latestAttentionAt: z.number(),
@@ -5100,10 +5101,12 @@ export default async function plugin(bb: BbPluginApi) {
         const agent = byId.get(thread.id);
         if (agent === undefined || thread.archivedAt !== null || thread.deletedAt !== null) continue;
         const hasPendingInteraction = thread.hasPendingInteraction === true;
+        const rawStatusChangedAt = (thread as { statusChangedAt?: unknown }).statusChangedAt;
         found.push({
           id: thread.id,
           status: thread.status,
           runtimeStatus: (thread as { runtimeStatus?: string | null }).runtimeStatus ?? null,
+          statusChangedAt: typeof rawStatusChangedAt === "number" && rawStatusChangedAt > 0 ? rawStatusChangedAt : null,
           hasPendingInteraction,
           displayTitle: thread.title ?? thread.titleFallback ?? ROLES[agent.role].label,
           latestAttentionAt: typeof thread.latestAttentionAt === "number" ? thread.latestAttentionAt : 0,
@@ -11710,7 +11713,7 @@ ${findings}`;
   bb.events.on("thread.archived", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id, true); });
   bb.events.on("thread.unarchived", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
   bb.events.on("thread.deleted", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id, true); });
-  bb.events.on("interaction.pending", ({ thread }) => { publishAgentBoardChanged(thread.id); });
+  bb.events.on("interaction.pending", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
   bb.events.on("turn.failed", (event) => { releaseReservationForThread(event.threadId); publishAgentBoardChanged(event.threadId); });
 
   // ----- Recovery for provider startup/connection errors reported as completed turns -----

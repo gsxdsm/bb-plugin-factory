@@ -8311,10 +8311,12 @@ test('SF-38: board-changed is published on agent lifecycle events and watch visi
   await fx.harness.behavior.emitThreadEvent('thread.active', { thread: threads.thr_lead });
   await fx.harness.behavior.emitThreadEvent('thread.idle', { thread: threads.thr_lead, lastAssistantText: 'ok' });
   assert.equal(signals().length - beforeLead, 0, 'routine Lead turns do not publish board-changed');
+  await fx.harness.behavior.emitThreadEvent('interaction.pending', { thread: threads.thr_lead, interaction: { id: 'ask_lead' } });
+  assert.equal(signals().length - beforeLead, 1, 'Lead interaction.pending publishes board-changed');
   await fx.harness.behavior.emitThreadEvent('thread.archived', { thread: threads.thr_lead });
   await fx.harness.behavior.emitThreadEvent('thread.unarchived', { thread: threads.thr_lead });
   await fx.harness.behavior.emitThreadEvent('thread.deleted', { thread: threads.thr_lead });
-  assert.equal(signals().length - beforeLead, 3, 'Lead archive, unarchive and delete publish board-changed');
+  assert.equal(signals().length - beforeLead, 4, 'Lead interaction.pending, archive, unarchive and delete publish board-changed');
 
   const beforeScenarios = signals().length;
   await fx.harness.behavior.emitThreadEvent('thread.active', { thread: threads.thr_secret_writer });
@@ -8360,8 +8362,8 @@ test('SF-38: factory_board fetches hidden unarchived agents by threadIds, exclud
         assert.ok(!threadIds.includes('thr_secret_writer'), 'never queries scenario writer thread');
         if (failList) throw new Error('bb unavailable');
         return [
-          makeThreadResponse({ id: 'thr_lead', visibility: 'visible', status: 'idle', title: 'Lead' }),
-          makeThreadResponse({ id: 'thr_builder', visibility: 'hidden', status: 'active', title: 'Builder' }),
+          makeThreadResponse({ id: 'thr_lead', visibility: 'visible', status: 'idle', title: 'Lead', statusChangedAt: 0 }),
+          makeThreadResponse({ id: 'thr_builder', visibility: 'hidden', status: 'active', title: 'Builder', statusChangedAt: 1700000000000 }),
           makeThreadResponse({ id: 'thr_hidden_qa', visibility: 'hidden', status: 'error', title: 'QA', hasPendingInteraction: true }),
           makeThreadResponse({ id: 'thr_arch_agent', visibility: 'hidden', status: 'idle', archivedAt: 100 }),
           makeThreadResponse({ id: 'thr_secret_writer', visibility: 'hidden', status: 'active', title: 'Scenario writer' }),
@@ -8374,6 +8376,8 @@ test('SF-38: factory_board fetches hidden unarchived agents by threadIds, exclud
   const ids = board.liveThreads.map(entry => entry.id).sort();
   assert.deepEqual(ids, ['thr_builder', 'thr_hidden_qa', 'thr_lead']);
   assert.equal(board.liveThreads.find(e => e.id === 'thr_builder').status, 'active');
+  assert.equal(board.liveThreads.find(e => e.id === 'thr_builder').statusChangedAt, 1700000000000);
+  assert.equal(board.liveThreads.find(e => e.id === 'thr_lead').statusChangedAt, null);
   assert.equal(board.liveThreads.find(e => e.id === 'thr_hidden_qa').indicator, 'waiting-for-input');
 
   failList = true;

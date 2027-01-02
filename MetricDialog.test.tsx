@@ -16,11 +16,18 @@ const providersState = {
 };
 
 vi.mock("@get-bb/plugin-sdk/app", () => ({
+  definePluginApp: (fn: unknown) => fn,
+  Markdown: ({ content }: { content: string }) => <div>{content}</div>,
+  useRpc: () => ({ call: vi.fn() }),
+  useRealtime: () => undefined,
   useBbNavigate: () => ({
     toThread: toThreadMock,
     openUrl: openUrlMock,
+    toPluginPanel: vi.fn(),
   }),
   experimental_useProviders: () => providersState,
+  experimental_useSidebarThreads: () => ({ status: "ready", threads: [], projects: [], sections: [], experimental_archived: null }),
+  experimental_ProviderIcon: () => null,
   experimental_ThreadStatusGlyph: ({ indicator }: { indicator: string }) => (
     <span data-testid={`glyph-${indicator}`} aria-hidden="true" />
   ),
@@ -30,35 +37,15 @@ vi.mock("@/components/ui/icon", () => ({
   Icon: ({ name }: { name: string }) => <span data-testid={`icon-${name}`} aria-hidden="true" />,
 }));
 
+import { Metrics, agentState } from "./app";
 import {
-  CLICKABLE_METRICS,
   MetricDialog,
   buildMetricViews,
   formatElapsed,
-  type MetricAgentState,
   type MetricKey,
   type MetricLiveAgent,
   type MetricLiveThread,
 } from "./MetricDialog";
-
-function testAgentState(thread: MetricLiveThread): MetricAgentState {
-  if (thread.hasPendingInteraction || thread.indicator === "waiting-for-input") {
-    return { label: "Needs you", tone: "attention" };
-  }
-  if (thread.status === "error" || thread.runtimeStatus === "error" || thread.indicator === "unread-error") {
-    return { label: "Error", tone: "error" };
-  }
-  if (
-    thread.status === "active" ||
-    thread.status === "starting" ||
-    thread.status === "pending" ||
-    thread.runtimeStatus === "provisioning"
-  ) {
-    return { label: "Working", tone: "working" };
-  }
-  if (thread.indicator === "unread-success") return { label: "Finished", tone: "idle" };
-  return { label: "Idle", tone: "idle" };
-}
 
 function makeTask(overrides: Partial<BoardTask> = {}): BoardTask {
   return {
@@ -96,6 +83,7 @@ function makeThread(overrides: Partial<MetricLiveThread> & { id: string }): Metr
   return {
     status: overrides.status ?? "active",
     runtimeStatus: overrides.runtimeStatus ?? null,
+    statusChangedAt: overrides.statusChangedAt ?? null,
     hasPendingInteraction: overrides.hasPendingInteraction ?? false,
     displayTitle: overrides.displayTitle ?? "Agent thread",
     latestAttentionAt: overrides.latestAttentionAt ?? 0,
@@ -142,34 +130,21 @@ function TestHarness({
     tasks,
     live,
     doctor,
-    getAgentState: testAgentState,
+    getAgentState: agentState,
   });
   const active = views.find((view) => view.key === openKey) ?? null;
 
   return (
     <CompactViewportOverrideProvider isCompactViewport={compact}>
       <div>
-        {views.map((view) =>
-          CLICKABLE_METRICS.has(view.key) ? (
-            <button
-              key={view.key}
-              ref={(el) => {
-                triggerRefs.current[view.key] = el;
-              }}
-              type="button"
-              aria-haspopup="dialog"
-              aria-expanded={openKey === view.key}
-              aria-label={`${view.count} ${view.label}. Show details`}
-              onClick={() => setOpenKey(view.key)}
-            >
-              {view.count} {view.label}
-            </button>
-          ) : (
-            <span key={view.key}>
-              {view.count} {view.label}
-            </span>
-          ),
-        )}
+        <Metrics
+          items={views}
+          openMetric={openKey}
+          onOpenMetric={setOpenKey}
+          registerTrigger={(key, el) => {
+            triggerRefs.current[key] = el;
+          }}
+        />
         <MetricDialog
           metric={active}
           showFactory={showFactory}
@@ -197,13 +172,164 @@ describe("formatElapsed", () => {
 });
 
 describe("buildMetricViews", () => {
-  it("builds consistent counts and rows for all metrics", () => {
+  it("uses statusChangedAt as working time and sorts longest working first", () => {
     const tasks: BoardTask[] = [
       makeTask({ id: "t1", key: "APP-1", title: "Build header", column: "in_progress" }),
+    ];
+    const live: MetricLiveAgent[] = [
+      {
+        agent: makeAgent({
+          threadId: "th_old_lead_recent_work",
+          role: "lead",
+          taskKey: null,
+          createdAt: "2026-12-30T10:00:00.000Z", // 3 days old
+        }),
+        thread: makeThread({
+          id: "th_old_lead_recent_work",
+          status: "active",
+          statusChangedAt: Date.parse("2027-01-02T10:14:00.000Z"), // working 1 min
+          displayTitle: "Lead",
+        }),
+      },
+      {
+        agent: makeAgent({
+          threadId: "th_new_build_longer_work",
+          role: "build",
+          taskKey: "APP-1",
+          createdAt: "2027-01-02T09:50:00.000Z",
+        }),
+        thread: makeThread({
+          id: "th_new_build_longer_work",
+          status: "active",
+          statusChangedAt: Date.parse("2027-01-02T10:00:00.000Z"), // working 15 min
+          displayTitle: "Builder",
+        }),
+      },
+      {
+        agent: makeAgent({
+          threadId: "th_no_status_changed",
+          role: "qa",
+          taskKey: "APP-1",
+          createdAt: "2027-01-02T09:00:00.000Z",
+        }),
+        thread: makeThread({
+          id: "th_no_status_changed",
+          status: "active",
+          statusChangedAt: null,
+          displayTitle: "QA",
+        }),
+      },
+    ];
+
+    const views = buildMetricViews({
+      factory: { name: "Demo App", prefix: "APP" },
+      tasks,
+      live,
+      doctor: null,
+      getAgentState: agentState,
+    });
+    const working = views.find((view) => view.key === "working")!;
+    expect(working.count).toBe(3);
+    expect(working.rows.map((r) => r.key)).toEqual([
+      "th_new_build_longer_work",
+      "th_old_lead_recent_work",
+      "th_no_status_changed",
+    ]);
+    const [builderRow, leadRow, qaRow] = working.rows;
+    expect(builderRow.kind === "agent" && builderRow.sinceKind).toBe("working");
+    expect(leadRow.kind === "agent" && leadRow.sinceKind).toBe("working");
+    expect(qaRow.kind === "agent" && qaRow.sinceKind).toBe("started");
+  });
+
+  it("ignores stale doctor waiting entries older than the current wait and uses actionable fallbacks", () => {
+    const live: MetricLiveAgent[] = [
+      {
+        agent: makeAgent({ threadId: "th_lead", role: "lead", taskKey: null }),
+        thread: makeThread({
+          id: "th_lead",
+          status: "idle",
+          hasPendingInteraction: true,
+          indicator: "waiting-for-input",
+          indicatorLabel: "Thread needs user input",
+          displayTitle: "Lead",
+          latestAttentionAt: Date.parse("2027-01-02T10:14:00.000Z"), // new question 1 min ago
+        }),
+      },
+      {
+        agent: makeAgent({ threadId: "th_fresh", role: "qa", taskKey: "APP-2", pr: 42 }),
+        thread: makeThread({
+          id: "th_fresh",
+          status: "idle",
+          hasPendingInteraction: true,
+          indicator: "waiting-for-input",
+          indicatorLabel: "Thread needs user input",
+          displayTitle: "QA",
+          latestAttentionAt: Date.parse("2027-01-02T10:10:00.000Z"),
+        }),
+      },
+      {
+        agent: makeAgent({ threadId: "th_generic", role: "build", taskKey: null }),
+        thread: makeThread({
+          id: "th_generic",
+          status: "idle",
+          hasPendingInteraction: true,
+          displayTitle: "Builder",
+          latestAttentionAt: Date.parse("2027-01-02T10:12:00.000Z"),
+        }),
+      },
+    ];
+    const doctor = makeDoctor([
+      {
+        threadId: "th_lead",
+        taskKey: null,
+        role: "Lead",
+        state: "waiting",
+        since: "2027-01-02T09:15:00.000Z", // stale: 60 min ago, before latestAttentionAt
+        last: "Merge PR #10?",
+      },
+      {
+        threadId: "th_fresh",
+        taskKey: "APP-2",
+        role: "QA",
+        state: "waiting",
+        since: "2027-01-02T10:10:00.000Z", // matches current wait
+        last: "Approve smoke test skip?",
+      },
+      {
+        threadId: "th_generic",
+        taskKey: null,
+        role: "Builder",
+        state: "waiting",
+        since: "2027-01-02T10:12:00.000Z",
+        last: "a question",
+      },
+    ]);
+
+    const views = buildMetricViews({
+      factory: { name: "Demo App", prefix: "APP" },
+      tasks: [],
+      live,
+      doctor,
+      getAgentState: agentState,
+    });
+    const attention = views.find((view) => view.key === "attention")!;
+    const leadRow = attention.rows.find((r) => r.key === "th_lead");
+    const freshRow = attention.rows.find((r) => r.key === "th_fresh");
+    const genericRow = attention.rows.find((r) => r.key === "th_generic");
+
+    expect(leadRow?.kind === "agent" && leadRow.attentionReason).toBe("Open the thread to answer or approve");
+    expect(leadRow?.kind === "agent" && leadRow.sinceMs).toBe(Date.parse("2027-01-02T10:14:00.000Z"));
+    expect(freshRow?.kind === "agent" && freshRow.attentionReason).toBe("Waiting for your answer: Approve smoke test skip?");
+    expect(genericRow?.kind === "agent" && genericRow.attentionReason).toBe("Open the thread to answer the agent's question");
+  });
+
+  it("in-flight excludes factory-started roles and prefers working, then waiting, then newest with state", () => {
+    const tasks: BoardTask[] = [
+      makeTask({ id: "t1", key: "APP-1", title: "Shadow active", column: "in_review" }),
       makeTask({
         id: "t2",
         key: "APP-2",
-        title: "Review footer",
+        title: "Waiting QA",
         column: "in_review",
         pr: {
           number: 42,
@@ -216,210 +342,80 @@ describe("buildMetricViews", () => {
           risk: null,
         } as unknown as BoardTask["pr"],
       }),
-      makeTask({ id: "t3", key: "APP-3", title: "No agents here", column: "in_progress" }),
-      makeTask({ id: "t4", key: "APP-4", title: "Blocked item", column: "blocked" }),
-      makeTask({ id: "t5", key: "APP-5", title: "Done item", column: "done" }),
+      makeTask({ id: "t3", key: "APP-3", title: "All idle", column: "in_progress" }),
+      makeTask({ id: "t4", key: "APP-4", title: "Only factory-started", column: "in_review" }),
+      makeTask({ id: "t5", key: "APP-5", title: "Blocked item", column: "blocked" }),
+      makeTask({ id: "t6", key: "APP-6", title: "Done item", column: "done" }),
     ];
 
     const live: MetricLiveAgent[] = [
       {
-        agent: makeAgent({
-          threadId: "th_old_build",
-          role: "build",
-          taskKey: "APP-1",
-          providerId: "claude-code",
-          model: "sonnet-4",
-          createdAt: "2027-01-02T09:00:00.000Z",
-          machine: { id: "m1", name: "linux-box", platform: "linux", why: "default" },
-        }),
-        thread: makeThread({ id: "th_old_build", status: "active", displayTitle: "Builder APP-1" }),
+        agent: makeAgent({ threadId: "th_build", role: "build", taskKey: "APP-1", createdAt: "2027-01-02T08:00:00.000Z" }),
+        thread: makeThread({ id: "th_build", status: "active", displayTitle: "Builder" }),
       },
       {
-        agent: makeAgent({
-          threadId: "th_lead",
-          role: "lead",
-          taskKey: null,
-          providerId: "codex",
-          createdAt: "2027-01-02T08:00:00.000Z",
-        }),
-        thread: makeThread({
-          id: "th_lead",
-          status: "idle",
-          hasPendingInteraction: true,
-          indicator: "waiting-for-input",
-          displayTitle: "Factory Lead",
-          latestAttentionAt: Date.parse("2027-01-02T09:50:00.000Z"),
-          host: { id: "m2", name: "studio" },
-        }),
+        agent: makeAgent({ threadId: "th_shadow", role: "shadow", taskKey: "APP-1", createdAt: "2027-01-02T09:50:00.000Z" }),
+        thread: makeThread({ id: "th_shadow", status: "active", displayTitle: "Shadow" }),
       },
       {
-        agent: makeAgent({
-          threadId: "th_qa_wait",
-          role: "qa",
-          taskKey: "APP-2",
-          pr: 42,
-          providerId: "codex",
-          createdAt: "2027-01-02T09:30:00.000Z",
-        }),
-        thread: makeThread({
-          id: "th_qa_wait",
-          status: "idle",
-          hasPendingInteraction: true,
-          indicator: "waiting-for-input",
-          indicatorLabel: "Thread needs user input",
-          displayTitle: "QA APP-2",
-        }),
+        agent: makeAgent({ threadId: "th_risk", role: "risk", taskKey: "APP-1", createdAt: "2027-01-02T09:55:00.000Z" }),
+        thread: makeThread({ id: "th_risk", status: "active", displayTitle: "Risk" }),
       },
       {
-        agent: makeAgent({
-          threadId: "th_rev_idle_old",
-          role: "review1",
-          taskKey: "APP-2",
-          createdAt: "2027-01-02T09:10:00.000Z",
-        }),
-        thread: makeThread({ id: "th_rev_idle_old", status: "idle", displayTitle: "Reviewer 1 APP-2" }),
+        agent: makeAgent({ threadId: "th_qa_wait", role: "qa", taskKey: "APP-2", pr: 42, createdAt: "2027-01-02T09:10:00.000Z" }),
+        thread: makeThread({ id: "th_qa_wait", status: "idle", hasPendingInteraction: true, indicator: "waiting-for-input", displayTitle: "QA" }),
       },
       {
-        agent: makeAgent({
-          threadId: "th_rev_idle_new",
-          role: "review2",
-          taskKey: "APP-2",
-          createdAt: "2027-01-02T09:40:00.000Z",
-        }),
-        thread: makeThread({ id: "th_rev_idle_new", status: "idle", displayTitle: "Reviewer 2 APP-2" }),
+        agent: makeAgent({ threadId: "th_rev_idle", role: "review2", taskKey: "APP-2", createdAt: "2027-01-02T09:40:00.000Z" }),
+        thread: makeThread({ id: "th_rev_idle", status: "idle", displayTitle: "Reviewer 2" }),
+      },
+      {
+        agent: makeAgent({ threadId: "th_r1", role: "review1", taskKey: "APP-3", createdAt: "2027-01-02T09:00:00.000Z" }),
+        thread: makeThread({ id: "th_r1", status: "idle", displayTitle: "R1" }),
+      },
+      {
+        agent: makeAgent({ threadId: "th_r2", role: "review2", taskKey: "APP-3", createdAt: "2027-01-02T09:30:00.000Z" }),
+        thread: makeThread({ id: "th_r2", status: "idle", indicator: "unread-success", displayTitle: "R2" }),
+      },
+      {
+        agent: makeAgent({ threadId: "th_only_shadow", role: "shadow", taskKey: "APP-4", createdAt: "2027-01-02T09:30:00.000Z" }),
+        thread: makeThread({ id: "th_only_shadow", status: "active", displayTitle: "Shadow only" }),
       },
     ];
 
-    const doctor = makeDoctor([
-      {
-        threadId: "th_lead",
-        taskKey: null,
-        role: "Lead",
-        state: "waiting",
-        since: "2027-01-02T09:50:00.000Z",
-        last: "Approve merge card for PR #42",
-      },
-    ]);
-
-    const views = buildMetricViews({
-      factory: { name: "Demo App", prefix: "APP" },
-      tasks,
-      live,
-      doctor,
-      getAgentState: testAgentState,
-    });
-    const byKey = Object.fromEntries(views.map((view) => [view.key, view]));
-
-    expect(byKey.working.count).toBe(1);
-    expect(byKey.working.rows).toHaveLength(1);
-    const workingRow = byKey.working.rows[0];
-    expect(workingRow.kind).toBe("agent");
-    if (workingRow.kind === "agent") {
-      expect(workingRow.roleLabel).toBe("Builder");
-      expect(workingRow.taskKey).toBe("APP-1");
-      expect(workingRow.taskTitle).toBe("Build header");
-      expect(workingRow.machineName).toBe("linux-box");
-      expect(workingRow.model).toBe("sonnet-4");
-      expect(workingRow.target).toEqual({ kind: "thread", threadId: "th_old_build", note: "Opens thread" });
-    }
-
-    expect(byKey.attention.count).toBe(2);
-    expect(byKey.attention.rows).toHaveLength(2);
-    const leadWait = byKey.attention.rows.find((row) => row.key === "th_lead");
-    expect(leadWait?.kind).toBe("agent");
-    if (leadWait?.kind === "agent") {
-      expect(leadWait.attentionReason).toBe("Waiting for your answer: Approve merge card for PR #42");
-      expect(leadWait.machineName).toBe("studio");
-    }
-    const qaWait = byKey.attention.rows.find((row) => row.key === "th_qa_wait");
-    expect(qaWait?.kind).toBe("agent");
-    if (qaWait?.kind === "agent") {
-      expect(qaWait.prNumber).toBe(42);
-      expect(qaWait.attentionReason).toBe("Thread needs user input");
-    }
-
-    expect(byKey.in_flight.count).toBe(3);
-    expect(byKey.in_flight.rows).toHaveLength(3);
-    const app1 = byKey.in_flight.rows.find((row) => row.key === "t1");
-    expect(app1?.target).toEqual({
-      kind: "thread",
-      threadId: "th_old_build",
-      note: "Opens Builder thread",
-    });
-    const app2 = byKey.in_flight.rows.find((row) => row.key === "t2");
-    expect(app2?.target).toEqual({
-      kind: "thread",
-      threadId: "th_rev_idle_new",
-      note: "Opens Reviewer 2 thread (newest)",
-    });
-    const app3 = byKey.in_flight.rows.find((row) => row.key === "t3");
-    expect(app3?.target).toEqual({
-      kind: "task",
-      taskId: "t3",
-      note: "No active thread · opens task",
-    });
-
-    expect(byKey.blocked.count).toBe(1);
-    expect(byKey.done.count).toBe(1);
-  });
-
-  it("prefers a working agent over a newer idle agent on in-flight tasks", () => {
-    const tasks = [makeTask({ id: "t1", key: "APP-1", title: "Work", column: "in_progress" })];
-    const live: MetricLiveAgent[] = [
-      {
-        agent: makeAgent({ threadId: "th_work", role: "build", taskKey: "APP-1", createdAt: "2027-01-02T08:00:00.000Z" }),
-        thread: makeThread({ id: "th_work", status: "active", displayTitle: "Builder" }),
-      },
-      {
-        agent: makeAgent({ threadId: "th_idle", role: "qa", taskKey: "APP-1", createdAt: "2027-01-02T10:00:00.000Z" }),
-        thread: makeThread({ id: "th_idle", status: "idle", displayTitle: "QA" }),
-      },
-    ];
     const views = buildMetricViews({
       factory: { name: "Demo App", prefix: "APP" },
       tasks,
       live,
       doctor: null,
-      getAgentState: testAgentState,
+      getAgentState: agentState,
     });
-    const inFlight = views.find((view) => view.key === "in_flight")!;
-    expect(inFlight.rows[0].target).toEqual({
-      kind: "thread",
-      threadId: "th_work",
-      note: "Opens Builder thread (working now)",
-    });
-  });
+    const byKey = Object.fromEntries(views.map((view) => [view.key, view]));
 
-  it("uses plain fallback wording when quietAgents says 'a question' or has no entry", () => {
-    const live: MetricLiveAgent[] = [
-      {
-        agent: makeAgent({ threadId: "th_q", role: "build", taskKey: null }),
-        thread: makeThread({ id: "th_q", status: "idle", hasPendingInteraction: true, displayTitle: "Q" }),
-      },
-      {
-        agent: makeAgent({ threadId: "th_i", role: "qa", taskKey: null }),
-        thread: makeThread({ id: "th_i", status: "idle", hasPendingInteraction: false, indicator: "waiting-for-input", displayTitle: "I" }),
-      },
-    ];
-    const doctor = makeDoctor([
-      { threadId: "th_q", taskKey: null, role: "Builder", state: "waiting", since: "2027-01-02T09:50:00.000Z", last: "a question" },
-    ]);
-    const views = buildMetricViews({
-      factory: { name: "Demo", prefix: "APP" },
-      tasks: [],
-      live,
-      doctor,
-      getAgentState: testAgentState,
-    });
-    const attention = views.find((view) => view.key === "attention")!;
-    const qRow = attention.rows.find((row) => row.key === "th_q");
-    const iRow = attention.rows.find((row) => row.key === "th_i");
-    expect(qRow?.kind === "agent" && qRow.attentionReason).toBe("Waiting for your answer to a question");
-    expect(iRow?.kind === "agent" && iRow.attentionReason).toBe("Waiting for your input");
+    const app1 = byKey.in_flight.rows.find((row) => row.key === "t1");
+    expect(app1?.target).toEqual({ kind: "thread", threadId: "th_build", note: "Opens Builder thread (working)" });
+    expect(app1?.kind === "task" && app1.agentSummary).toBe("Builder (working)");
+
+    const app2 = byKey.in_flight.rows.find((row) => row.key === "t2");
+    expect(app2?.target).toEqual({ kind: "thread", threadId: "th_qa_wait", note: "Opens QA thread (needs you)" });
+    expect(app2?.kind === "task" && app2.agentSummary).toBe("QA (needs you · 2 threads)");
+
+    const app3 = byKey.in_flight.rows.find((row) => row.key === "t3");
+    expect(app3?.target).toEqual({ kind: "thread", threadId: "th_r2", note: "Opens Reviewer 2 thread (newest)" });
+    expect(app3?.kind === "task" && app3.agentSummary).toBe("Reviewer 2 (finished · newest of 2 threads)");
+
+    const app4 = byKey.in_flight.rows.find((row) => row.key === "t4");
+    expect(app4?.target).toEqual({ kind: "task", taskId: "t4", note: "No active thread · opens task" });
+    expect(app4?.kind === "task" && app4.agentSummary).toBe("No active agent");
+
+    expect(byKey.blocked.count).toBe(1);
+    expect(byKey.blocked.rows).toHaveLength(0);
+    expect(byKey.done.count).toBe(1);
+    expect(byKey.done.rows).toHaveLength(0);
   });
 });
 
-describe("MetricDialog", () => {
+describe("Metrics + MetricDialog", () => {
   beforeEach(() => {
     toThreadMock.mockReset();
     openUrlMock.mockReset();
@@ -430,7 +426,7 @@ describe("MetricDialog", () => {
     vi.useRealTimers();
   });
 
-  it("opens all three lists, shows expected details, and hides/shows factory name based on showFactory", async () => {
+  it("renders real Metrics buttons, shows working for / waiting for durations, hides/shows factory name, and restores focus", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.setSystemTime(new Date("2027-01-02T10:15:00.000Z"));
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
@@ -444,10 +440,15 @@ describe("MetricDialog", () => {
           taskKey: "APP-1",
           providerId: "claude-code",
           model: "claude-sonnet-4",
-          createdAt: "2027-01-02T10:00:00.000Z",
+          createdAt: "2027-01-01T10:00:00.000Z", // created yesterday
           machine: { id: "m1", name: "worker-1", platform: "linux", why: "pool" },
         }),
-        thread: makeThread({ id: "th_b", status: "active", displayTitle: "Builder thread" }),
+        thread: makeThread({
+          id: "th_b",
+          status: "active",
+          statusChangedAt: Date.parse("2027-01-02T10:00:00.000Z"), // working for 15 min
+          displayTitle: "Builder thread",
+        }),
       },
       {
         agent: makeAgent({
@@ -455,13 +456,23 @@ describe("MetricDialog", () => {
           role: "lead",
           taskKey: null,
           providerId: "codex",
-          createdAt: "2027-01-02T09:00:00.000Z",
+          createdAt: "2027-01-01T09:00:00.000Z",
         }),
-        thread: makeThread({ id: "th_w", status: "idle", hasPendingInteraction: true, displayTitle: "Lead thread" }),
+        thread: makeThread({
+          id: "th_w",
+          status: "idle",
+          hasPendingInteraction: true,
+          latestAttentionAt: Date.parse("2027-01-02T10:10:00.000Z"), // waiting for 5 min
+          displayTitle: "Lead thread",
+        }),
       },
     ];
 
     const { rerender } = render(<TestHarness tasks={tasks} live={live} showFactory={false} />);
+
+    // Blocked and done stay non-button spans
+    expect(screen.queryByRole("button", { name: /blocked/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /done/i })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "1 agents working. Show details" }));
     const dialog = screen.getByRole("dialog", { name: /Agents working/ });
@@ -470,7 +481,7 @@ describe("MetricDialog", () => {
     expect(within(dialog).getByText("Ship dialog")).toBeInTheDocument();
     expect(within(dialog).getByText("worker-1")).toBeInTheDocument();
     expect(within(dialog).getByText(/Claude Code · claude-sonnet-4/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/started 15 min ago/)).toBeInTheDocument();
+    expect(within(dialog).getByText("working for 15 min")).toBeInTheDocument();
     expect(within(dialog).queryByText("Demo App (APP)")).not.toBeInTheDocument();
 
     rerender(<TestHarness tasks={tasks} live={live} showFactory={true} />);
@@ -482,7 +493,8 @@ describe("MetricDialog", () => {
 
     await user.click(screen.getByRole("button", { name: "1 need you. Show details" }));
     const needDialog = screen.getByRole("dialog", { name: /Need you/ });
-    expect(within(needDialog).getByText("Waiting for your approval or answer")).toBeInTheDocument();
+    expect(within(needDialog).getByText("Open the thread to answer or approve")).toBeInTheDocument();
+    expect(within(needDialog).getByText("waiting for 5 min")).toBeInTheDocument();
     expect(within(needDialog).getByText("Demo App (APP)")).toBeInTheDocument();
 
     await user.keyboard("{Escape}");
@@ -493,7 +505,8 @@ describe("MetricDialog", () => {
     const flightDialog = screen.getByRole("dialog", { name: /In flight/ });
     expect(within(flightDialog).getByText("APP-1")).toBeInTheDocument();
     expect(within(flightDialog).getByText("In progress")).toBeInTheDocument();
-    expect(within(flightDialog).getByText("Opens Builder thread")).toBeInTheDocument();
+    expect(within(flightDialog).getByText("Builder (working)")).toBeInTheDocument();
+    expect(within(flightDialog).getByText("Opens Builder thread (working)")).toBeInTheDocument();
   });
 
   it("shows short empty messages when count is zero", async () => {

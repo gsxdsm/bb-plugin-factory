@@ -82,9 +82,12 @@ function errorText(cause: unknown): string {
 
 type AgentState = { label: string; tone: "working" | "attention" | "error" | "idle" };
 
-type LiveThreadView = Omit<LiveThread, "indicator"> & { indicator: PluginSidebarThread["indicator"] };
+export type LiveThreadView = Omit<LiveThread, "indicator" | "statusChangedAt"> & {
+  indicator: PluginSidebarThread["indicator"];
+  statusChangedAt?: number | null;
+};
 
-function agentState(thread: LiveThreadView): AgentState {
+export function agentState(thread: LiveThreadView): AgentState {
   if (thread.hasPendingInteraction || thread.indicator === "waiting-for-input") {
     return { label: "Needs you", tone: "attention" };
   }
@@ -115,7 +118,16 @@ function useLiveAgents(agents: Agent[], fallbackThreads: LiveThread[]) {
   const { threads } = experimental_useSidebarThreads();
   return useMemo(() => {
     const byId = new Map<string, LiveThreadView>(fallbackThreads.map((thread) => [thread.id, thread]));
-    for (const thread of threads) byId.set(thread.id, thread);
+    for (const thread of threads) {
+      const fallback = byId.get(thread.id);
+      byId.set(thread.id, {
+        ...thread,
+        statusChangedAt:
+          fallback !== undefined && fallback.status === thread.status
+            ? (fallback.statusChangedAt ?? null)
+            : null,
+      });
+    }
     return agents
       .map((agent) => ({ agent, thread: byId.get(agent.threadId) }))
       .filter((entry): entry is { agent: Agent; thread: LiveThreadView } => entry.thread !== undefined);
@@ -601,18 +613,25 @@ function useBoard(prefix: string) {
   const rpc = useRpc<typeof rpcContract>();
   const [board, setBoard] = useState<BoardData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
   const refetch = useCallback(() => {
     rpc.call("factory_board", { prefix }).then(
       (result) => {
         setBoard(result);
         setError(null);
+        setReadError(null);
       },
-      (cause) => setError(errorText(cause)),
+      (cause) => {
+        const message = errorText(cause);
+        setError(message);
+        setReadError(message);
+      },
     );
   }, [rpc, prefix]);
   // Clear the board only when switching factories; a new rpc client must not blank the page.
   useEffect(() => {
     setBoard(null);
+    setReadError(null);
   }, [prefix]);
   useEffect(() => {
     refetch();
@@ -621,7 +640,7 @@ function useBoard(prefix: string) {
     const changed = (payload as { prefix?: string } | null)?.prefix;
     if (changed === undefined || changed === prefix) refetch();
   });
-  return { board, setBoard, error, setError, refetch };
+  return { board, setBoard, error, setError, readError, refetch };
 }
 
 function useDoctor(prefix: string) {
@@ -948,7 +967,7 @@ function DeleteFactoryDialog({
 
 function FactoryView({ prefix, showFactory }: { prefix: string; showFactory: boolean }) {
   const rpc = useRpc<typeof rpcContract>();
-  const { board, setBoard, error, setError, refetch } = useBoard(prefix);
+  const { board, setBoard, error, setError, readError, refetch } = useBoard(prefix);
   const { doctor, setDoctor, refetchDoctor } = useDoctor(prefix);
   const live = useLiveAgents(board?.agents ?? EMPTY_AGENTS, board?.liveThreads ?? EMPTY_LIVE_THREADS);
   const navigate = useBbNavigate();
@@ -973,6 +992,45 @@ function FactoryView({ prefix, showFactory }: { prefix: string; showFactory: boo
     [board, live, doctor],
   );
   const openMetric = metricViews.find((view) => view.key === openMetricKey) ?? null;
+
+  const workingIdsKey = useMemo(
+    () =>
+      live
+        .filter((entry) => agentState(entry.thread).tone === "working")
+        .map((entry) => entry.agent.threadId)
+        .sort()
+        .join(","),
+    [live],
+  );
+  const waitingRefreshKey = useMemo(
+    () =>
+      live
+        .filter((entry) => agentState(entry.thread).tone === "attention")
+        .map((entry) => `${entry.agent.threadId}:${entry.thread.latestAttentionAt}`)
+        .sort()
+        .join(","),
+    [live],
+  );
+  const prevWaitingKeyRef = useRef(waitingRefreshKey);
+  const lastWorkingRefetchRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (openMetricKey !== "working") {
+      lastWorkingRefetchRef.current = null;
+      return;
+    }
+    if (lastWorkingRefetchRef.current === workingIdsKey) return;
+    lastWorkingRefetchRef.current = workingIdsKey;
+    refetch();
+  }, [openMetricKey, workingIdsKey, refetch]);
+
+  useEffect(() => {
+    const waitingChanged = prevWaitingKeyRef.current !== waitingRefreshKey;
+    prevWaitingKeyRef.current = waitingRefreshKey;
+    if (waitingChanged || openMetricKey === "attention") {
+      refetchDoctor();
+    }
+  }, [openMetricKey, waitingRefreshKey, refetchDoctor]);
 
   const move = useCallback(
     (taskId: string, column: Column) => {
@@ -1046,7 +1104,7 @@ function FactoryView({ prefix, showFactory }: { prefix: string; showFactory: boo
         metric={openMetric}
         showFactory={showFactory}
         liveThreadsError={board.liveThreadsError === true}
-        boardError={error}
+        boardError={readError}
         onOpenTask={setOpenTaskId}
         onClose={() => setOpenMetricKey(null)}
         getTriggerElement={(key) => metricTriggerRefs.current[key] ?? null}
@@ -2112,7 +2170,7 @@ function AlignmentDialog({
   );
 }
 
-function Metrics({
+export function Metrics({
   items,
   openMetric,
   onOpenMetric,

@@ -28,6 +28,7 @@ export type MetricLiveThread = {
   id: string;
   status: string;
   runtimeStatus: string | null;
+  statusChangedAt?: number | null;
   hasPendingInteraction: boolean;
   displayTitle: string;
   latestAttentionAt: number;
@@ -45,8 +46,7 @@ export type MetricLiveAgent = {
 
 export type MetricTarget =
   | { kind: "thread"; threadId: string; note: string }
-  | { kind: "task"; taskId: string; note: string }
-  | { kind: "pr"; url: string; note: string };
+  | { kind: "task"; taskId: string; note: string };
 
 export type MetricAgentRow = {
   kind: "agent";
@@ -64,7 +64,7 @@ export type MetricAgentRow = {
   state: MetricAgentState;
   attentionReason: string | null;
   sinceMs: number | null;
-  sinceKind: "started" | "waiting" | null;
+  sinceKind: "working" | "waiting" | "started" | null;
   indicator: PluginSidebarThread["indicator"];
   target: MetricTarget;
 };
@@ -80,11 +80,7 @@ export type MetricTaskRow = {
   columnLabel: string;
   factoryLabel: string;
   agentSummary: string;
-  selectedAgent: {
-    roleLabel: string;
-    indicator: PluginSidebarThread["indicator"];
-    state: MetricAgentState;
-  } | null;
+  selectedAgentIndicator: PluginSidebarThread["indicator"] | null;
   target: MetricTarget;
 };
 
@@ -148,6 +144,12 @@ export function formatElapsed(ms: number): string {
   return remHours === 0 ? `${days} d` : `${days} d ${remHours} h`;
 }
 
+function formatSinceLabel(sinceKind: MetricAgentRow["sinceKind"], elapsed: string): string {
+  if (sinceKind === "working") return `working for ${elapsed}`;
+  if (sinceKind === "waiting") return `waiting for ${elapsed}`;
+  return `started ${elapsed} ago`;
+}
+
 function prStateLabel(pr: PrSummary): string {
   if (pr.state === "merged") return "merged";
   if (pr.state === "closed") return "closed";
@@ -169,6 +171,16 @@ function compareNewestAgent(a: MetricLiveAgent, b: MetricLiveAgent): number {
   return a.agent.threadId.localeCompare(b.agent.threadId);
 }
 
+function compareWorkingRows(a: MetricAgentRow, b: MetricAgentRow): number {
+  const aExact = a.sinceKind === "working" ? 0 : 1;
+  const bExact = b.sinceKind === "working" ? 0 : 1;
+  if (aExact !== bExact) return aExact - bExact;
+  const aTime = a.sinceMs ?? Number.MAX_SAFE_INTEGER;
+  const bTime = b.sinceMs ?? Number.MAX_SAFE_INTEGER;
+  if (aTime !== bTime) return aTime - bTime;
+  return a.key.localeCompare(b.key);
+}
+
 function compareOldestRow(a: MetricAgentRow, b: MetricAgentRow): number {
   const aTime = a.sinceMs ?? Number.MAX_SAFE_INTEGER;
   const bTime = b.sinceMs ?? Number.MAX_SAFE_INTEGER;
@@ -183,14 +195,14 @@ function waitingReason(
   if (quiet !== undefined) {
     const trimmed = quiet.last.trim();
     if (trimmed === "" || trimmed.toLowerCase() === "a question") {
-      return "Waiting for your answer to a question";
+      return "Open the thread to answer the agent's question";
     }
     return `Waiting for your answer: ${trimmed}`;
   }
-  const label = entry.thread.indicatorLabel?.trim();
-  if (label !== undefined && label !== "") return label;
-  if (entry.thread.hasPendingInteraction) return "Waiting for your approval or answer";
-  return "Waiting for your input";
+  if (entry.thread.hasPendingInteraction) {
+    return "Open the thread to answer or approve";
+  }
+  return "Open the thread to respond";
 }
 
 export function buildMetricViews({
@@ -230,14 +242,37 @@ export function buildMetricViews({
   const toAgentRow = (entry: MetricLiveAgent, mode: "working" | "attention"): MetricAgentRow => {
     const state = getAgentState(entry.thread);
     const task = entry.agent.taskKey === null ? undefined : tasksByKey.get(entry.agent.taskKey);
-    const quiet = mode === "attention" ? quietWaitingByThread.get(entry.agent.threadId) : undefined;
     const createdMs = parseTimeMs(entry.agent.createdAt) ?? parseTimeMs(entry.thread.createdAt);
-    const waitMs =
-      mode === "attention"
-        ? (parseTimeMs(quiet?.since) ?? parseTimeMs(entry.thread.latestAttentionAt))
-        : null;
-    const sinceMs = mode === "attention" ? (waitMs ?? createdMs) : createdMs;
-    const sinceKind = sinceMs === null ? null : waitMs !== null ? "waiting" : "started";
+
+    let quiet: { last: string; since: string } | undefined;
+    let sinceMs: number | null;
+    let sinceKind: MetricAgentRow["sinceKind"];
+    if (mode === "working") {
+      const workingSinceMs = parseTimeMs(entry.thread.statusChangedAt);
+      if (workingSinceMs !== null) {
+        sinceMs = workingSinceMs;
+        sinceKind = "working";
+      } else {
+        sinceMs = createdMs;
+        sinceKind = createdMs === null ? null : "started";
+      }
+    } else {
+      const candidate = quietWaitingByThread.get(entry.agent.threadId);
+      const candidateMs = parseTimeMs(candidate?.since);
+      const latestAttentionMs = parseTimeMs(entry.thread.latestAttentionAt);
+      // Never show a question recorded before the current wait began.
+      if (
+        candidate !== undefined &&
+        candidateMs !== null &&
+        (latestAttentionMs === null || candidateMs >= latestAttentionMs)
+      ) {
+        quiet = candidate;
+      }
+      const waitMs = parseTimeMs(quiet?.since) ?? latestAttentionMs;
+      sinceMs = waitMs ?? createdMs;
+      sinceKind = sinceMs === null ? null : waitMs !== null ? "waiting" : "started";
+    }
+
     return {
       kind: "agent",
       key: entry.agent.threadId,
@@ -265,14 +300,20 @@ export function buildMetricViews({
   };
 
   const toTaskRow = (task: BoardTask): MetricTaskRow => {
-    const taskAgents = agentsByTask.get(task.key) ?? [];
-    const workingAgents = taskAgents.filter((entry) => getAgentState(entry.thread).tone === "working");
+    const eligibleAgents = (agentsByTask.get(task.key) ?? []).filter(
+      (entry) => !ROLES[entry.agent.role].factoryStarted,
+    );
+    const workingAgents = eligibleAgents.filter((entry) => getAgentState(entry.thread).tone === "working");
+    const waitingAgents = eligibleAgents.filter((entry) => getAgentState(entry.thread).tone === "attention");
     const hasWorking = workingAgents.length > 0;
+    const hasWaiting = !hasWorking && waitingAgents.length > 0;
     const chosen = hasWorking
       ? [...workingAgents].sort(compareNewestAgent)[0]
-      : taskAgents.length > 0
-        ? [...taskAgents].sort(compareNewestAgent)[0]
-        : undefined;
+      : hasWaiting
+        ? [...waitingAgents].sort(compareNewestAgent)[0]
+        : eligibleAgents.length > 0
+          ? [...eligibleAgents].sort(compareNewestAgent)[0]
+          : undefined;
     const chosenState = chosen === undefined ? null : getAgentState(chosen.thread);
     const chosenRole = chosen === undefined ? null : ROLES[chosen.agent.role].label;
 
@@ -283,22 +324,34 @@ export function buildMetricViews({
       note: "No active thread · opens task",
     };
     if (chosen !== undefined && chosenState !== null && chosenRole !== null) {
-      if (taskAgents.length === 1) {
-        agentSummary = `${chosenRole} (${chosenState.label.toLowerCase()})`;
+      const stateWord = chosenState.label.toLowerCase();
+      if (eligibleAgents.length === 1) {
+        agentSummary = `${chosenRole} (${stateWord})`;
         target = {
           kind: "thread",
           threadId: chosen.agent.threadId,
-          note: `Opens ${chosenRole} thread`,
+          note: hasWorking
+            ? `Opens ${chosenRole} thread (working)`
+            : hasWaiting
+              ? `Opens ${chosenRole} thread (needs you)`
+              : `Opens ${chosenRole} thread`,
         };
       } else if (hasWorking) {
-        agentSummary = `${chosenRole} (working now · ${taskAgents.length} threads)`;
+        agentSummary = `${chosenRole} (${stateWord} · ${eligibleAgents.length} threads)`;
         target = {
           kind: "thread",
           threadId: chosen.agent.threadId,
-          note: `Opens ${chosenRole} thread (working now)`,
+          note: `Opens ${chosenRole} thread (working)`,
+        };
+      } else if (hasWaiting) {
+        agentSummary = `${chosenRole} (${stateWord} · ${eligibleAgents.length} threads)`;
+        target = {
+          kind: "thread",
+          threadId: chosen.agent.threadId,
+          note: `Opens ${chosenRole} thread (needs you)`,
         };
       } else {
-        agentSummary = `${chosenRole} (newest of ${taskAgents.length} threads)`;
+        agentSummary = `${chosenRole} (${stateWord} · newest of ${eligibleAgents.length} threads)`;
         target = {
           kind: "thread",
           threadId: chosen.agent.threadId,
@@ -318,10 +371,7 @@ export function buildMetricViews({
       columnLabel: COLUMN_LABELS[task.column],
       factoryLabel,
       agentSummary,
-      selectedAgent:
-        chosen === undefined || chosenState === null || chosenRole === null
-          ? null
-          : { roleLabel: chosenRole, indicator: chosen.thread.indicator, state: chosenState },
+      selectedAgentIndicator: chosen === undefined ? null : chosen.thread.indicator,
       target,
     };
   };
@@ -329,7 +379,7 @@ export function buildMetricViews({
   const workingRows = live
     .filter((entry) => getAgentState(entry.thread).tone === "working")
     .map((entry) => toAgentRow(entry, "working"))
-    .sort(compareOldestRow);
+    .sort(compareWorkingRows);
 
   const attentionRows = live
     .filter((entry) => getAgentState(entry.thread).tone === "attention")
@@ -340,8 +390,8 @@ export function buildMetricViews({
     .filter((task) => task.column === "in_progress" || task.column === "in_review")
     .map(toTaskRow);
 
-  const blockedRows = tasks.filter((task) => task.column === "blocked").map(toTaskRow);
-  const doneRows = tasks.filter((task) => task.column === "done").map(toTaskRow);
+  const blockedCount = tasks.filter((task) => task.column === "blocked").length;
+  const doneCount = tasks.filter((task) => task.column === "done").length;
 
   return [
     {
@@ -383,9 +433,9 @@ export function buildMetricViews({
       description: "Tasks currently marked blocked.",
       emptyMessage: "No tasks are blocked.",
       usesLiveThreads: false,
-      count: blockedRows.length,
-      tone: blockedRows.length > 0 ? "text-destructive" : undefined,
-      rows: blockedRows,
+      count: blockedCount,
+      tone: blockedCount > 0 ? "text-destructive" : undefined,
+      rows: [],
     },
     {
       key: "done",
@@ -394,8 +444,8 @@ export function buildMetricViews({
       description: "Completed tasks on this board.",
       emptyMessage: "No tasks are done yet.",
       usesLiveThreads: false,
-      count: doneRows.length,
-      rows: doneRows,
+      count: doneCount,
+      rows: [],
     },
   ];
 }
@@ -459,10 +509,8 @@ export function MetricDialog({
     onClose();
     if (target.kind === "thread") {
       navigate.toThread(target.threadId, { split: true });
-    } else if (target.kind === "task") {
-      onOpenTask(target.taskId);
     } else {
-      navigate.openUrl(target.url);
+      onOpenTask(target.taskId);
     }
   };
 
@@ -585,9 +633,7 @@ export function MetricDialog({
                               {row.model === null ? "" : ` · ${row.model}`}
                             </span>
                             {row.sinceMs === null ? null : (
-                              <span>
-                                {row.sinceKind === "waiting" ? "waiting" : "started"} {formatElapsed(nowMs - row.sinceMs)} ago
-                              </span>
+                              <span>{formatSinceLabel(row.sinceKind, formatElapsed(nowMs - row.sinceMs))}</span>
                             )}
                           </div>
 
@@ -621,8 +667,8 @@ export function MetricDialog({
                           </div>
 
                           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                            {row.selectedAgent === null ? null : (
-                              <ThreadStatusGlyph indicator={row.selectedAgent.indicator} size="compact" />
+                            {row.selectedAgentIndicator === null ? null : (
+                              <ThreadStatusGlyph indicator={row.selectedAgentIndicator} size="compact" />
                             )}
                             <span>{row.agentSummary}</span>
                             {showFactory ? <span>· {row.factoryLabel}</span> : null}
