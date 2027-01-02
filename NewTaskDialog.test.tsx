@@ -344,6 +344,22 @@ describe("QuickAdd", () => {
     await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(1));
   });
 
+  it("allows Option+Return on Mac to insert a newline without beforeinput submitting", () => {
+    render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    fireEvent.change(input, { target: { value: "Line 1" } });
+
+    fireEvent.keyDown(input, { key: "Enter", altKey: true });
+    const altBreak = new InputEvent("beforeinput", {
+      inputType: "insertLineBreak",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(altBreak);
+    expect(altBreak.defaultPrevented).toBe(false);
+    expect(rpcCallMock).not.toHaveBeenCalled();
+  });
+
   it("ignores whitespace-only submissions", () => {
     render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
     const input = screen.getByRole("textbox", { name: "New task title" });
@@ -508,6 +524,38 @@ describe("NewTaskDialog", () => {
       title: "Add dialog",
       description: "Detailed acceptance criteria",
       priority: "high",
+    });
+    expect(onCreated).toHaveBeenCalledWith(task);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("submits from the Title field on auto-caps Enter (shiftKey=true)", async () => {
+    const task = createdTask({ title: "Fix this." });
+    rpcCallMock.mockResolvedValueOnce(task);
+    const onCreated = vi.fn();
+    const onClose = vi.fn();
+
+    render(
+      <NewTaskDialog
+        open
+        prefix="DEMO"
+        projectName="Demo Project"
+        onCreated={onCreated}
+        onClose={onClose}
+      />,
+    );
+
+    const title = await screen.findByLabelText(/Title/i);
+    fireEvent.change(title, { target: { value: "Fix this. " } });
+    fireEvent.keyDown(title, { key: "Enter", shiftKey: true });
+    fireEvent.submit(title.closest("form")!);
+
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(1));
+    expect(rpcCallMock).toHaveBeenCalledWith("task_create", {
+      prefix: "DEMO",
+      title: "Fix this.",
+      description: "",
+      priority: "none",
     });
     expect(onCreated).toHaveBeenCalledWith(task);
     expect(onClose).toHaveBeenCalledTimes(1);

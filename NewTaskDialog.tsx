@@ -162,7 +162,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   // Track real hardware Shift presses: iOS Safari reports shiftKey=true on Enter
   // whenever auto-capitalization lights the on-screen Shift key (e.g. after ". ").
   const shiftKeyDownRef = useRef(false);
-  const shiftEnterRef = useRef(false);
+  const allowLineBreakRef = useRef(false);
   const suppressBreakRef = useRef(false);
   const submitRef = useRef<() => Promise<void>>(async () => {});
   const errorId = useId();
@@ -207,8 +207,8 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
         event.inputType === "insertParagraph" ||
         (event.inputType === "insertText" && event.data === "\n");
       if (!isLineBreak) return;
-      if (shiftEnterRef.current) {
-        shiftEnterRef.current = false;
+      if (allowLineBreakRef.current) {
+        allowLineBreakRef.current = false;
         return;
       }
       if (suppressBreakRef.current) {
@@ -235,18 +235,19 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
       return;
     }
     if (event.key !== "Enter") {
-      shiftEnterRef.current = false;
+      allowLineBreakRef.current = false;
       suppressBreakRef.current = false;
       return;
     }
-    if (event.shiftKey && shiftKeyDownRef.current) {
-      shiftEnterRef.current = true;
+    // Real hardware Shift+Enter and Mac Option+Return insert a newline.
+    if ((event.shiftKey && shiftKeyDownRef.current) || event.altKey) {
+      allowLineBreakRef.current = true;
       suppressBreakRef.current = false;
       return;
     }
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.ctrlKey || event.metaKey) return;
     if (composingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
-    shiftEnterRef.current = false;
+    allowLineBreakRef.current = false;
     suppressBreakRef.current = true;
     event.preventDefault();
     void submit();
@@ -255,18 +256,18 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   const handleKeyUp = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Shift") {
       shiftKeyDownRef.current = false;
-      shiftEnterRef.current = false;
+      allowLineBreakRef.current = false;
       return;
     }
     if (event.key === "Enter") {
       suppressBreakRef.current = false;
-      shiftEnterRef.current = false;
+      allowLineBreakRef.current = false;
     }
   };
 
   const handleBlur = () => {
     shiftKeyDownRef.current = false;
-    shiftEnterRef.current = false;
+    allowLineBreakRef.current = false;
     suppressBreakRef.current = false;
   };
 
