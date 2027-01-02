@@ -1999,15 +1999,19 @@ export const rpcContract = defineRpcContract({
     input: z.object({ preset: z.enum(ROSTER_PRESETS) }),
     output: presetPreviewSchema,
   },
-  agents_preset_apply: {
+    agents_preset_apply: {
     /** Each seat the person ticked, with the proposal they saw: a different one now is refused. */
-    input: z.object({ preset: z.enum(ROSTER_PRESETS), seats: z.array(z.object({ key: z.enum(AGENT_KEYS), proposed: agentExecSchema })).min(1).max(20) }),
+    input: z.object({
+      preset: z.enum(ROSTER_PRESETS),
+      seats: z.array(z.object({ key: z.enum(AGENT_KEYS), proposed: agentExecSchema })).min(1).max(20),
+      confirm: z.string().optional(),
+    }),
     output: agentsViewSchema,
   },
   agent_set: {
     input: z.discriminatedUnion("kind", [
-      z.object({ kind: z.literal("exec"), key: z.enum(AGENT_KEYS), exec: agentExecSchema }),
-      z.object({ kind: z.literal("shadowCustomModel"), model: z.string().trim().min(1).max(200).nullable() }),
+      z.object({ kind: z.literal("exec"), key: z.enum(AGENT_KEYS), exec: agentExecSchema, confirm: z.string().optional() }),
+      z.object({ kind: z.literal("shadowCustomModel"), model: z.string().trim().min(1).max(200).nullable(), confirm: z.string().optional() }),
     ]),
     output: agentsViewSchema,
   },
@@ -2432,11 +2436,11 @@ export default async function plugin(bb: BbPluginApi) {
   async function effectiveSettings(factory?: Factory): Promise<ResolvedSettings> {
     return factory === undefined ? settingsService.effectiveDefaults() : settingsService.effectiveFor(factory);
   }
-  async function permissionMode(factory?: Factory): Promise<"auto" | "accept-edits" | "full"> {
+  async function permissionMode(factory: Factory): Promise<"auto" | "accept-edits" | "full"> {
     const mode = (await effectiveSettings(factory)).scalars.agentPermissions;
     return mode === "full" || mode === "accept-edits" ? mode : "auto";
   }
-  async function permissionModeFor(providerId: string, factory?: Factory): Promise<"auto" | "accept-edits" | "full"> {
+  async function permissionModeFor(providerId: string, factory: Factory): Promise<"auto" | "accept-edits" | "full"> {
     const mode = await permissionMode(factory);
     // Cursor offers only accept-edits and full.
     return providerId === "acp-cursor" && mode === "auto" ? "accept-edits" : mode;
@@ -2817,23 +2821,16 @@ export default async function plugin(bb: BbPluginApi) {
    * applied unseen. Proposals come from the catalog, so they need no separate check against it.
    * The person only: the callers check.
    */
-  async function applyPreset(preset: RosterPreset, chosen: readonly { key: string; proposed: AgentExec }[], catalog?: RosterCatalog): Promise<string[]> {
-    const agents = await readAgents();
-    const fresh = computePreset(preset, agents.roles, catalog ?? (await rosterCatalog()));
-    const stale = () => new PluginCliError("The roster or the providers changed since this preview, so nothing was applied.", { code: "preset_stale", hint: "Look at the preset again and apply what it shows now." });
-    const seats = chosen.map(({ key, proposed }) => {
-      const seat = fresh.find((entry) => entry.key === key);
-      if (seat === undefined) throw new PluginCliError(`Not a preset seat: ${key}.`, { code: "preset_seat_unknown", hint: `Seats: ${PRESET_SEATS.join(", ")}.` });
-      if (!sameExec(seat.proposed, proposed)) throw stale();
-      return seat;
-    }).filter((seat) => seat.changed);
-    if (seats.length > 0) {
-      await writeAgents((current) => {
-        if (seats.some((seat) => !sameExec(current.roles[seat.key as AgentKey], seat.current))) throw stale();
-        for (const seat of seats) current.roles[seat.key as AgentKey] = seat.proposed;
-      });
-    }
-    return seats.map((seat) => seat.key);
+  async function applyPreset(preset: RosterPreset, chosen: readonly { key: string; proposed: AgentExec }[], catalog?: RosterCatalog, caller: SettingsCaller = { kind: "page" }, confirm?: string): Promise<string[]> {
+    const outcome = await applySettingChange(
+      { kind: "defaults" },
+      { kind: "preset", preset, seats: chosen.map(({ key, proposed }) => ({ key: key as AgentKey, proposed })) },
+      caller,
+      confirm,
+      catalog === undefined ? undefined : { catalog },
+    );
+    const proposals = outcome.impact.presetProposals ?? [];
+    return proposals.filter((seat) => seat.changed).map((seat) => seat.key);
   }
   /** What the Agents settings section shows: the saved choice and, for unset fields, the provider's defaults. */
   async function agentsView() {
@@ -3076,7 +3073,7 @@ export default async function plugin(bb: BbPluginApi) {
   let settingsServiceReady = false;
   function hydrateFactory(factory: Factory): Factory {
     if (!settingsServiceReady || factory.settingsOverrides?.initialized !== true) return factory;
-    const eff = settingsService.effectiveForSync(factory).scalars;
+    const eff = settingsService.resolveRecordSync(factory).scalars;
     factory.mergePolicy = eff.mergePolicy;
     factory.evidenceContract = eff.evidenceContract;
     factory.tracksEnabled = eff.tracksEnabled;
@@ -3804,7 +3801,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function startLead(
     factory: Factory,
     goal: string | null,
-    options?: { projectMode?: ProjectMode; initSpecs?: boolean },
+    options?: { projectMode?: ProjectMode; initSpecs?: boolean; caller?: SettingsCaller },
   ): Promise<string> {
     assertActive(factory);
     if (factory.leadThreadId !== null) {
@@ -3817,11 +3814,13 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
     let currentFactory = factory;
-    if (options?.projectMode !== undefined && options.projectMode !== factory.projectMode) {
-      currentFactory = await mutateFactory(factory.prefix, (current) => {
-        current.projectMode = options.projectMode!;
-        return current;
-      });
+    if (options?.projectMode !== undefined) {
+      await applySettingChange(
+        { kind: "project", prefix: factory.prefix },
+        { kind: "set", key: "projectMode", value: options.projectMode },
+        options.caller ?? { kind: "cli-person" },
+      );
+      currentFactory = await findFactory(factory.prefix);
     }
     if (options?.initSpecs) {
       const modeOverride =
@@ -5543,7 +5542,7 @@ ${sections.join("\n\n---\n\n")}`;
     const thread = await bb.sdk.threads.spawn({
       projectId: factory.bbProjectId,
       ...execution,
-      permissionMode: await permissionModeFor(execution.providerId),
+      permissionMode: await permissionModeFor(execution.providerId, factory),
       environment: {
         type: "host",
         hostId: (await projectHost(factory)).hostId,
@@ -7703,7 +7702,9 @@ ${findings}`;
       while (!signal.aborted) {
         prWatchWakeRequested = false;
         let anyPrReviews = false;
-        for (const factory of await listFactories()) {
+        for (const listed of await listFactories()) {
+          if (listed.archivedAt !== null) continue;
+          const factory = await findFactory(listed.prefix);
           if (factory.archivedAt !== null) continue;
           const eff = await effectiveSettings(factory);
           if (!eff.scalars.prReviews) continue;
@@ -8131,7 +8132,7 @@ ${findings}`;
       },
     );
     const { execution, quotaSource } = routed;
-    const permissionMode = await permissionModeFor(execution.providerId);
+    const permissionMode = await permissionModeFor(execution.providerId, factory);
     const decision = await retryDecision(event);
     if (!decision) return;
     const queue = await bb.sdk.threads.queuedMessages.list({ threadId });
@@ -8640,10 +8641,11 @@ ${findings}`;
     factory_health: async ({ prefix, since, before }) => healthFor(await findFactory(prefix), since ?? null, before ?? null),
     factory_doctor: async ({ prefix }) => computeDoctorReport(await findFactory(prefix)),
     factory_set_mode: async ({ prefix, projectMode }, ctx) => {
-      const factory = await findFactory(prefix);
-      const caller: SettingsCaller = ctx.experimental_caller?.kind === "client" ? { kind: "page" } : { kind: "cli-person" };
-      await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "projectMode", value: projectMode }, caller);
-      return computeDoctorReport(await findFactory(factory.prefix));
+      return pageAction(ctx, "Only the Factory page can change a factory's mode this way.", async () => {
+        const factory = await findFactory(prefix);
+        await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "projectMode", value: projectMode }, { kind: "page" });
+        return computeDoctorReport(await findFactory(factory.prefix));
+      }, () => null);
     },
     factory_set_option: async ({ prefix, change }, ctx) => {
       // It only tightens a guard, or switches tracks or automatic PR actions, which remove no check: no notice.
@@ -8691,8 +8693,12 @@ ${findings}`;
       const factory = await findFactory(prefix);
       return reconcileFactory(factory, notifyLead === true);
     },
-    lead_start: async ({ prefix, goal, projectMode, initSpecs }) => ({
-      threadId: await startLead(await findFactory(prefix), goal, { projectMode, initSpecs }),
+    lead_start: async ({ prefix, goal, projectMode, initSpecs }, ctx) => ({
+      threadId: await startLead(await findFactory(prefix), goal, {
+        projectMode,
+        initSpecs,
+        caller: ctx.experimental_caller?.kind === "client" ? { kind: "page" } : { kind: "cli-person" },
+      }),
     }),
     task_create: async ({ prefix, title }) => {
       const factory = await findFactory(prefix);
@@ -8808,8 +8814,8 @@ ${findings}`;
     },
     agents_get: async () => agentsView(),
     agents_preset_preview: async ({ preset }) => presetPreview(preset),
-    agents_preset_apply: async ({ preset, seats }, ctx) => {
-      await pageAction(ctx, "Only the plugin settings page can apply a preset.", () => applyPreset(preset, seats), (applied) => applied.length === 0 ? null : {
+    agents_preset_apply: async ({ preset, seats, confirm }, ctx) => {
+      await pageAction(ctx, "Only the plugin settings page can apply a preset.", () => applyPreset(preset, seats, undefined, { kind: "page" }, confirm), (applied) => applied.length === 0 ? null : {
         title: "Factory agents changed",
         body: `The ${ROSTER_PRESET_LABELS[preset]} preset was applied on the settings page to ${applied.map((key) => roleName(key)).join(", ")}.`,
         threadId: null,
@@ -8820,14 +8826,10 @@ ${findings}`;
       // Only the settings page may change which model an agent runs on; other plugins may not.
       await pageAction(ctx, "Only the plugin settings page can change agents.", async () => {
         if (input.kind === "exec") {
-          await validateExec(input.key, input.exec);
-          await writeAgents((agents) => {
-            agents.roles[input.key] = input.exec;
-          });
+          await applySettingChange({ kind: "defaults" }, { kind: "set", key: input.key, value: input.exec }, { kind: "page" }, input.confirm);
         } else {
-          await writeAgents((agents) => {
-            agents.shadowCustomModel = input.model;
-          });
+          const current = (await readAgents()).roles.shadow;
+          await applySettingChange({ kind: "defaults" }, { kind: "set", key: "shadow", value: { ...current, shadowCustomModel: input.model } }, { kind: "page" }, input.confirm);
         }
       }, () => ({
         title: "Factory agents changed",
@@ -8845,9 +8847,10 @@ ${findings}`;
     change: SettingsChange,
     caller: SettingsCaller,
     confirm?: string,
+    options?: { catalog?: RosterCatalog },
   ) {
     const snap = await settingsService.read(scope);
-    const outcome = await settingsService.apply(snap, change, caller, confirm);
+    const outcome = await settingsService.apply(snap, change, caller, confirm, options);
     if (outcome.kind === "invalid") {
       const first = outcome.errors[0];
       throw new PluginCliError(first?.message ?? "Invalid setting change.", {
@@ -8861,7 +8864,7 @@ ${findings}`;
     if (outcome.kind === "preview" && outcome.challenge) {
       throw new PluginCliError(outcome.challenge.reasons.join(" "), {
         code: "settings_confirm_required",
-        hint: outcome.challenge.suggestions.join(" "),
+        hint: `${outcome.challenge.suggestions.join(" ")} To confirm, re-run with --confirm ${outcome.challenge.token}.`.trim(),
       });
     }
     return outcome;
@@ -8990,6 +8993,7 @@ ${findings}`;
           options: {
             apply: { type: "boolean", description: "Apply the ticked seats: every changed seat except the reviewers" },
             seats: { type: "string", description: "With --apply: a comma-separated list of seats to apply instead, such as review1,security" },
+            confirm: { type: "string", description: "Confirmation token for an overlapping Builder/Reviewer 1 change" },
             json,
           },
           async run(input, ctx) {
@@ -9017,7 +9021,7 @@ ${findings}`;
             const unknown = (named ?? []).filter((key) => !preview.seats.some((seat) => seat.key === key));
             if (unknown.length > 0) throw new PluginCliError(`Not a preset seat: ${unknown.join(", ")}.`, { code: "preset_seat_unknown", hint: `Seats: ${preview.seats.map((seat) => seat.key).join(", ")}.` });
             const chosen = preview.seats.filter((seat) => (named === undefined ? seat.ticked : named.includes(seat.key)));
-            const applied = await applyPreset(preset.data, chosen, catalog);
+            const applied = await applyPreset(preset.data, chosen, catalog, callerForCli(ctx), input.options.confirm);
             return { exitCode: 0, stdout: applied.length === 0 ? "Nothing changed: those seats already match the preset." : `Applied the ${preview.label} preset to ${applied.map((key) => AGENT_LABELS[key as AgentKey]).join(", ")}.` };
           },
         }),
@@ -9029,6 +9033,7 @@ ${findings}`;
             model: { type: "string", description: "Model id from `bb provider models <provider>`, or default" },
             reasoning: { type: "enum", values: ["default", ...REASONING_LEVELS], description: "Reasoning level, or default" },
             "custom-model": { type: "string", description: "Shadow only: a model id sent as-is, for models the list doesn't show; none clears it" },
+            confirm: { type: "string", description: "Confirmation token for an overlapping Builder/Reviewer 1 change" },
           },
           async run(input, ctx) {
             // Agents read untrusted PR content; a prompt-injected agent must not move the Security
@@ -9060,11 +9065,10 @@ ${findings}`;
               model: model === undefined ? (providerId === current.providerId ? current.model : null) : model.trim() === "default" ? null : model.trim(),
               reasoningLevel: reasoning === undefined ? current.reasoningLevel : reasoning === "default" ? null : (reasoning as ReasoningLevel),
             };
-            await validateExec(key, exec);
-            await writeAgents((agents) => {
-              agents.roles[key] = exec;
-              if (custom !== undefined) agents.shadowCustomModel = custom.trim() === "none" || custom.trim() === "" ? null : custom.trim();
-            });
+            const value = custom !== undefined
+              ? { ...exec, shadowCustomModel: custom.trim() === "none" || custom.trim() === "" ? null : custom.trim() }
+              : exec;
+            await applySettingChange({ kind: "defaults" }, { kind: "set", key, value }, callerForCli(ctx), input.options.confirm);
             return { exitCode: 0, stdout: `${AGENT_LABELS[key]} now runs on ${await agentLabel(key)}, reasoning ${exec.reasoningLevel ?? "default"}.` };
           },
         }),
@@ -9153,11 +9157,12 @@ ${findings}`;
             },
             json,
           },
-          async run(input) {
+          async run(input, ctx) {
             const factory = await findFactory(input.positionals.factory);
             const threadId = await startLead(factory, input.options.goal ?? null, {
               projectMode: input.options.mode as ProjectMode | undefined,
               initSpecs: input.options["init-specs"] === true,
+              caller: callerForCli(ctx),
             });
             return {
               exitCode: 0,

@@ -9710,15 +9710,19 @@ test('SF-13 PR 1: per-project prReviews override runs only that project inside p
 
 test('SF-13 PR 1: native settings.onChange wakes listeners and refreshes synchronous instructions cache', async t => {
   const { bb, harness } = await fixture(t, false, {
+    evidenceContract: false,
     leadThreadId: 'thr_lead_sync',
     agents: [{ threadId: 'thr_lead_sync', role: 'lead', taskKey: null, providerId: 'claude-code', createdAt: '', pr: null }],
   });
   await harness.behavior.setSettings({ quotaPolicy: 'balanced' });
-  const factory = await createFactoryStorage(bb.storage, value => value).read('TEST');
-  assert.equal(factory.settingsOverrides?.initialized, true);
-  // Synchronous instructions still resolve cleanly after native settings change.
-  const msg = harness.registrations.instructionProvider({ threadId: 'thr_lead_sync', projectId: 'proj_test' });
-  assert.ok(typeof msg === 'string' && msg.includes('TEST'));
+  // Trigger a guard change through the CLI and assert the synchronous instructions reflect it immediately.
+  const before = harness.registrations.instructionProvider({ threadId: 'thr_lead_sync', projectId: 'proj_test' });
+  assert.equal((await harness.behavior.runCli(['evidence-contract', 'TEST', 'on'])).exitCode, 0);
+  const after = harness.registrations.instructionProvider({ threadId: 'thr_lead_sync', projectId: 'proj_test' });
+  assert.notEqual(after, before);
+  assert.match(after, /evidence/i);
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(stored.settingsOverrides?.values?.evidenceContract, true);
 });
 
 test('SF-13 PR 1: opposite project role overrides survive restart and keep independent routing', async t => {
@@ -9739,9 +9743,37 @@ test('SF-13 PR 1: opposite project role overrides survive restart and keep indep
   // Assign build on TEST -> picks overridden codex even though default roster build is claude-code.
   await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
   assert.equal(spawns[0].providerId, 'codex');
-  // Persist and verify reload preserves the override.
-  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
-  assert.equal(stored.settingsOverrides?.roles?.build?.providerId, 'codex');
+
+  // Actually restart plugin(bb) on the same storage and verify override survives and still routes to codex.
+  const restartedSpawns = [];
+  const restarted = createFakePluginHost({
+    pluginId: 'desvio',
+    settings: { superviseAgents: true },
+    sdk: {
+      projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: null }] }) },
+      providers: {
+        list: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: true }],
+        models: async () => ({ models: [] }),
+      },
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }),
+        list: async () => [],
+        send: async () => ({}),
+        spawn: async args => { restartedSpawns.push(args); return makeThreadResponse({ id: `thr_re_${restartedSpawns.length}` }); },
+      },
+      plugins: { callRpc: async ({ method, input }) => {
+        if (method === 'getTaskByKey') return { task: { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: 'Two', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' } };
+        if (method === 'listComments') return { comments: [] };
+        if (method === 'createComment') return { comment: { id: 'c_re', kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
+        throw new Error(`Unexpected Tasks RPC: ${method}`);
+      } },
+    },
+  });
+  t.after(() => restarted.harness.lifecycle.dispose());
+  Object.defineProperty(restarted.bb, 'storage', { value: bb.storage });
+  await plugin(restarted.bb);
+  await restarted.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(restartedSpawns[0].providerId, 'codex');
 });
 
 test('SF-13 PR 1: private trialId never clones shared shadowPrs budget and stays isolated', async t => {
@@ -9757,11 +9789,202 @@ test('SF-13 PR 1: private trialId never clones shared shadowPrs budget and stays
   const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
   assert.equal(stored.settingsOverrides?.trialId, 7);
   assert.equal(stored.settingsOverrides?.values?.shadowPrs, undefined);
-  // Shared shadowPrs remains untouched at 9.
-  assert.equal((await harness.behavior.getSettings?.())?.shadowPrs ?? 9, 9);
-  // Private trial row is readable independently from trial 0.
+  // Verify the shared shadowPrs trial table and private trial table remain isolated.
   const store = createFactoryStorage(bb.storage, value => value);
   await store.writeTrial({ runs: [], comparisonThreadId: null, comparedRuns: 0 }, null, 7);
   const privateTrial = await store.readTrial(7);
   assert.deepEqual(privateTrial.runs, []);
+  const sharedTrial = await store.readTrial(0);
+  assert.deepEqual(sharedTrial.runs, []);
+  assert.equal(harness.registrations.instructionProvider !== null, true);
+});
+
+// ----- PR #7 round 2 regression tests -----
+
+test('R2-1a: overlapping merge-policy tightening cannot be undone by an in-flight stale merge', async t => {
+  let merges = 0;
+  let releaseDraft;
+  let draftStarted;
+  const draftWait = new Promise(resolve => { draftStarted = resolve; });
+  const draftHold = new Promise(resolve => { releaseDraft = resolve; });
+  let isDraft = true;
+  const sha = 'a'.repeat(40);
+  const pr = {
+    number: 7, url: 'https://github.com/owner/repo/pull/7', taskKey: 'TEST-1', branch: 'feat/test', headSha: sha,
+    isDraft: true, state: 'open', deep: false,
+    reviews: [
+      { role: 'review1', threadId: 'thr_r1', sha, verdict: 'approve', covered: [], at: '' },
+      { role: 'security', threadId: 'thr_sec', sha, verdict: 'approve', covered: [], at: '' },
+    ],
+    scans: [], readyRequested: true, merge: null, openedAt: '', readyAt: '', closedAt: null,
+    approvedNotifiedSha: null, readySha: sha, qaHoldNotifiedSha: null,
+    qa: { verdict: 'pass', sha, threadId: 'thr_qa', commentId: 'c1', at: '' },
+    draftNotice: null, qaFailureNotifiedAt: null, overlapNotified: [], mergeCardDismissedSha: null,
+    mergeCardHeldNotice: null, mergeNotifiedSha: null, pushFollowUp: null, shadow: false,
+    shadowStallNotifiedAt: null, roundNotifiedSha: null, risk: null, mergeSha: null, mergedAt: null,
+    baseBranch: null, proofNoticeSha: null, postMergeCi: null, outcomes: [],
+  };
+  const { harness } = await fixture(t, false, { mergePolicy: 'when-green', prs: [pr] }, {
+    hostRpc: async ({ method, input }) => {
+      if (method === 'gh' && input.args?.[1] === 'view') {
+        if (isDraft) { draftStarted(); await draftHold; }
+        return { code: 0, stdout: JSON.stringify({ state: 'OPEN', isDraft, headRefOid: sha, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [] }), stderr: '' };
+      }
+      if (method === 'gh' && input.args?.[1] === 'merge') { merges++; return { code: 0, stdout: '', stderr: '' }; }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+  });
+  const first = harness.behavior.runCli(['merge', 'TEST-1']);
+  await draftWait;
+  assert.equal((await harness.behavior.runCli(['merge-policy', 'TEST', 'person'])).exitCode, 0);
+  assert.match((await harness.behavior.runCli(['merge-policy', 'TEST'])).stdout, /person/);
+  releaseDraft();
+  const firstRes = await first;
+  assert.notEqual(firstRes.exitCode, 0);
+  assert.match(firstRes.stderr, /draft/);
+  assert.match((await harness.behavior.runCli(['merge-policy', 'TEST'])).stdout, /person/);
+  isDraft = false;
+  const leadRes = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(leadRes.exitCode, 0);
+  assert.match(leadRes.stderr, /merge policy is person/);
+  assert.equal(merges, 0);
+});
+
+test('R2-1b: pausing the second factory while pr-watch processes the first skips the second factory', async t => {
+  const hostsCalled = [];
+  let releaseFirst;
+  let firstStarted;
+  const firstWait = new Promise(resolve => { firstStarted = resolve; });
+  const firstHold = new Promise(resolve => { releaseFirst = resolve; });
+  const { bb, harness } = await fixture(t, false, { name: 'First', bbProjectId: 'proj_first', trackerProjectId: 'tr_first', repo: 'owner/first' }, {
+    settings: { prReviews: true },
+    projects: { get: async ({ projectId }) => ({ name: projectId, gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: projectId === 'proj_first' ? 'host_first' : 'host_second', isDefault: true, path: null }] }) },
+    hostRpc: async ({ hostId }) => {
+      hostsCalled.push(hostId);
+      if (hostId === 'host_first' && hostsCalled.filter(h => h === 'host_first').length === 1) {
+        firstStarted();
+        await firstHold;
+      }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+  });
+  await createFactoryStorage(bb.storage, value => value).write({
+    prefix: 'SECOND', name: 'Second', bbProjectId: 'proj_second', trackerProjectId: 'tr_second', blockedLabelId: 'blocked',
+    leadThreadId: 'thr_lead2', agents: [], createdAt: '2027-01-02T00:00:00Z', repo: 'owner/second', prs: [], plans: [], archivedAt: null,
+  });
+  const service = harness.behavior.runService('pr-watch');
+  await firstWait;
+  assert.equal((await harness.behavior.runCli(['reviews', 'pause', 'SECOND'])).exitCode, 0);
+  releaseFirst();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  service.controller.abort();
+  await service.done;
+  assert.equal(hostsCalled.includes('host_second'), false, `SECOND must not be polled after pause; saw ${hostsCalled.join(',')}`);
+});
+
+test('R2-2: quota handoff and trial comparison honor project agentPermissions override', async t => {
+  const sendAt = Date.now() + 3600_000;
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const { bb, harness, spawns } = await fixture(t, false, {
+    settingsOverrides: { initialized: true, values: { agentPermissions: 'auto', quotaPolicy: 'balanced' } },
+  }, routed({
+    settings: { agentPermissions: 'full', quotaPolicy: 'balanced', prReviews: false },
+    extra: {
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' }),
+        output: async () => ({ output: 'APPROVE' }),
+        events: { list: async () => [{ data: { requestId: 'req' } }] },
+        queuedMessages: { list: async () => queue, delete: async ({ queuedMessageId }) => { assert.equal(queuedMessageId, 'retry'); queue.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await harness.behavior.emitThreadEvent('turn.failed', {
+    ...failure('rate-limit'), threadId: 'thr_builder', requestId: 'req',
+    rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'codex', windows: [] },
+  });
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].permissionMode, 'auto');
+
+  // Private trial comparison also uses the project's permissionMode ('auto'), not default ('full').
+  const store = createFactoryStorage(bb.storage, value => value);
+  const f = await store.read('TEST');
+  f.settingsOverrides = { ...f.settingsOverrides, values: { ...f.settingsOverrides.values, prReviews: true, shadowMode: 'sensitive' }, trialId: 3 };
+  await store.write(f);
+  await store.writeTrial({
+    runs: [{ prefix: 'TEST', pr: 1, url: 'https://github.com/owner/repo/pull/1', taskKey: 'TEST-1', securityThreadId: 't_sec', shadowThreadId: 't_sh', shadowModel: 'm', startedAt: '' }],
+    comparisonThreadId: null, comparedRuns: 0,
+  }, null, 3);
+  const cmp = await harness.behavior.runCli(['shadow', 'compare', '--now']);
+  assert.equal(cmp.exitCode, 0, cmp.stderr);
+  assert.ok(spawns.length >= 2, `expected comparison spawn; stdout=${cmp.stdout} stderr=${cmp.stderr}`);
+  assert.equal(spawns[1].permissionMode, 'auto');
+});
+
+test('R2-3: project plain provider list persists through real storage and plugin starts cleanly', async t => {
+  const { bb, harness } = await fixture(t, false, {
+    settingsOverrides: {
+      initialized: true,
+      roles: { qa: { providerId: 'codex', model: null, reasoningLevel: null, entries: ['codex', 'claude-code'] } },
+    },
+  });
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.deepEqual(stored.settingsOverrides.roles.qa.entries, ['codex', 'claude-code']);
+  const restarted = createFakePluginHost({ pluginId: 'desvio', settings: { superviseAgents: true } });
+  t.after(() => restarted.harness.lifecycle.dispose());
+  Object.defineProperty(restarted.bb, 'storage', { value: bb.storage });
+  await plugin(restarted.bb);
+  assert.equal((await restarted.harness.behavior.runCli(['list'])).exitCode, 0);
+  assert.ok(harness);
+});
+
+test('R2-5: start --mode persists projectMode override and factory_set_mode rejects non-page callers', async t => {
+  const { bb, harness } = await fixture(t, false, { leadThreadId: null, agents: [] }, {
+    providers: { list: async () => [{ id: 'claude-code', available: true }], models: async () => ({ models: [] }) },
+  });
+  const res = await harness.behavior.runCli(['start', 'TEST', '--mode', 'greenfield']);
+  assert.equal(res.exitCode, 0, res.stderr);
+  const list = JSON.parse((await harness.behavior.runCli(['list', '--json'])).stdout);
+  assert.equal(list.find(f => f.prefix === 'TEST').projectMode, 'greenfield');
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(stored.settingsOverrides?.values?.projectMode, 'greenfield');
+
+  await assert.rejects(
+    harness.behavior.callRpc('factory_set_mode', { prefix: 'TEST', projectMode: 'brownfield' }, { experimental_caller: { kind: 'plugin', pluginId: 'other' } }),
+    /Only the Factory page/,
+  );
+});
+
+test('R2-6: agent_set and agents set route through settingsService and challenge Builder/Reviewer 1 overlap', async t => {
+  const { harness } = await fixture(t, false, {}, {
+    providers: {
+      list: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: true }],
+      models: async () => ({ models: [] }),
+    },
+  });
+  // Default build is claude-code, review1 is codex; setting review1 to claude-code must challenge!
+  await assert.rejects(
+    harness.behavior.callRpc('agent_set', { kind: 'exec', key: 'review1', exec: { providerId: 'claude-code', model: null, reasoningLevel: null } }),
+    /overlap|both run on claude-code/i,
+  );
+  const cliBlocked = await harness.behavior.runCli(['agents', 'set', 'review1', '--provider', 'claude-code']);
+  assert.notEqual(cliBlocked.exitCode, 0);
+  assert.match(cliBlocked.stderr, /both run on claude-code/i);
+});
+
+test('R2-10: legacy pr-watch-paused flag on an initialized factory still stops pr-watch', async t => {
+  let calls = 0;
+  const { bb, harness } = await fixture(t, false, {
+    repo: 'owner/repo',
+    settingsOverrides: { initialized: true },
+  }, {
+    settings: { prReviews: true },
+    hostRpc: async () => { calls++; return { code: 0, stdout: '[]', stderr: '' }; },
+  });
+  await bb.storage.kv.set('pr-watch-paused:TEST', true);
+  const service = harness.behavior.runService('pr-watch');
+  await new Promise(resolve => setTimeout(resolve, 60));
+  service.controller.abort();
+  await service.done;
+  assert.equal(calls, 0);
 });

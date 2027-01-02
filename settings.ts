@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { MERGE_POLICIES, PROJECT_MODES } from "./roles";
 import { AGENT_KEYS, AGENT_LABELS, type AgentKey, type Exec } from "./roster";
-import { chainEntrySchema, defaultChain, parseProviderChains, validateChainEntries, type ChainEntry } from "./routing";
+import { chainEntrySchema, dedupeChainEntries, defaultChain, normalizeChainEntry, parseProviderChains, validateChainEntries, type ChainEntry } from "./routing";
 
 export const QUOTA_POLICIES = ["off", "most_quota", "exhausted", "balanced", "save_quota", "critical_ops"] as const;
 export type QuotaPolicy = (typeof QUOTA_POLICIES)[number];
@@ -122,13 +122,28 @@ export type RoleValue = {
   shadowCustomModel?: string | null;
 };
 
-export const roleOverrideSchema = z.object({
-  providerId: z.string().trim().min(1).max(100),
-  model: z.string().trim().min(1).max(200).nullable(),
-  reasoningLevel: z.string().trim().min(1).max(100).nullable(),
-  entries: z.array(chainEntrySchema).min(1).max(8).nullable(),
-  shadowCustomModel: z.string().trim().min(1).max(200).nullable().optional(),
-});
+export type WireChainEntry = string | {
+  provider: string;
+  model: string;
+  reasoningLevel?: string;
+  quotaSource?: string;
+};
+
+/** Convert normalized ChainEntry objects into SF-25 strict wire form (bare string when model is omitted). */
+export function toWireChainEntries(entries: readonly ChainEntry[]): WireChainEntry[] {
+  return entries.map((entry) =>
+    entry.model === undefined
+      ? entry.provider
+      : {
+        provider: entry.provider,
+        model: entry.model,
+        ...(entry.reasoningLevel === undefined ? {} : { reasoningLevel: entry.reasoningLevel }),
+        ...(entry.quotaSource === undefined ? {} : { quotaSource: entry.quotaSource }),
+      },
+  );
+}
+
+export const roleOverrideSchema = roleValueSchema;
 export type RoleOverride = RoleValue;
 
 /** Defaults seeded from createFactory (server.ts), NOT old factorySchema missing-field defaults. */
@@ -739,11 +754,12 @@ export function resolveEffectiveSettings(input: {
 
   for (const key of INHERITABLE_SCALAR_KEYS) {
     if (key === "prReviews") {
-      if (values.prReviews !== undefined) {
-        scalars.prReviews = values.prReviews;
-        sources.prReviews = "project";
-      } else if (!initialized && legacyPaused) {
+      // Honor the legacy pr-watch-paused flag even on initialized records (e.g. pause during downgrade).
+      if (legacyPaused) {
         scalars.prReviews = false;
+        sources.prReviews = "project";
+      } else if (values.prReviews !== undefined) {
+        scalars.prReviews = values.prReviews;
         sources.prReviews = "project";
       } else {
         scalars.prReviews = defaults.prReviews;
@@ -786,7 +802,7 @@ export function resolveEffectiveSettings(input: {
         quotaPolicy: scalars.quotaPolicy,
         rosterExec: { providerId: override.providerId, model: override.model, reasoningLevel: override.reasoningLevel },
         shadowCustomModel: role === "shadow" ? (override.shadowCustomModel ?? null) : null,
-        explicitEntries: override.entries,
+        explicitEntries: override.entries === null ? null : override.entries.map((entry) => normalizeChainEntry(entry as Parameters<typeof normalizeChainEntry>[0])),
         source: "project",
         explicitSource: override.entries === null ? "default" : "project",
         chainWarning: null,
@@ -914,7 +930,7 @@ export function applyChainWithRoster(
       previousByProvider.set(prev.provider, prev);
     }
   }
-  const entries = nextEntries.map((entry) => {
+  const entries = dedupeChainEntries(nextEntries.map((entry) => {
     if (entry.model !== undefined) return entry;
     const retained = previousByProvider.get(entry.provider);
     if (retained && retained.model !== undefined) {
@@ -926,7 +942,7 @@ export function applyChainWithRoster(
       };
     }
     return entry;
-  });
+  }));
 
   const first = entries[0]!;
   let exec: Exec;
@@ -1095,6 +1111,38 @@ export function checkTransitionAuthority(args: {
   }
 
   return { allowed: true };
+}
+
+/**
+ * Check authority for every effective scalar setting whose value changes between `before` and `after`.
+ * Catches side-effect transitions such as starting a private trial dropping shadowPrs to 0.
+ */
+export function checkAllEffectiveTransitions(args: {
+  caller: SettingsCaller;
+  before: Pick<ResolvedSettings, "scalars">;
+  after: Pick<ResolvedSettings, "scalars">;
+  scope: SettingsScope;
+}): { allowed: true; confirmReasons: string[] } | { allowed: false; key: InheritableScalarKey; reason: string; command: string } {
+  const { caller, before, after, scope } = args;
+  const confirmReasons: string[] = [];
+  for (const key of INHERITABLE_SCALAR_KEYS) {
+    const prev = before.scalars[key];
+    const next = after.scalars[key];
+    if (JSON.stringify(prev) === JSON.stringify(next)) continue;
+    const auth = checkTransitionAuthority({
+      caller,
+      key,
+      prev,
+      next,
+      scope,
+      effectiveShadowMode: before.scalars.shadowMode,
+    });
+    if (!auth.allowed) return { allowed: false, key, reason: auth.reason, command: auth.command };
+    if (auth.requiresConfirm && !confirmReasons.includes(auth.requiresConfirm)) {
+      confirmReasons.push(auth.requiresConfirm);
+    }
+  }
+  return { allowed: true, confirmReasons };
 }
 
 /** Deterministic canonical JSON for revision and confirmation token hashing. */

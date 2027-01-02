@@ -106,11 +106,11 @@ function makeMemoryService(options = {}) {
   const factories = new Map((options.factories ?? []).map((f) => [f.prefix, structuredClone(f)]));
   let nextTrialId = 1;
   const changed = [];
-  const providers = options.providers ?? [
+  const providers = options.providers === undefined ? [
     { id: 'claude-code', available: true },
     { id: 'codex', available: true },
     { id: 'acp-cursor', available: true },
-  ];
+  ] : options.providers;
   const models = options.models ?? {
     'claude-code': [
       { id: 'claude-sonnet-4', model: 'claude-sonnet-4', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
@@ -506,4 +506,191 @@ test('pool validation rejects incompatible active inheritor and ignores archived
 
   const good = await service.apply(snap, { kind: 'set', key: 'machinePool', value: ['host-a'] }, { kind: 'page' });
   assert.equal(good.kind, 'ok');
+});
+
+// ----- PR #7 round 2 regression tests -----
+
+test('R2-1: effectiveFor with a stale factory copy never reverts the shared cache', async () => {
+  const { service, factories } = makeMemoryService({
+    factories: [makeFactory('APP', { evidenceContract: false })],
+  });
+  await service.initializeExistingFactories();
+  const stale = structuredClone(factories.get('APP'));
+  const snap = await service.read({ kind: 'project', prefix: 'APP' });
+  const updated = await service.apply(snap, { kind: 'set', key: 'evidenceContract', value: true }, { kind: 'cli-person' });
+  assert.equal(updated.kind, 'ok');
+  // Calling effectiveFor with the stale object must not poison effectiveForSync cache.
+  const fromStale = await service.effectiveFor(stale);
+  assert.equal(fromStale.scalars.evidenceContract, false);
+  assert.equal(service.effectiveForSync(factories.get('APP')).scalars.evidenceContract, true);
+});
+
+test('R2-3: saving a plain provider list stores valid wire entries that parse back cleanly', async () => {
+  const { factorySettingsOverridesSchema } = await import('./settings.ts');
+  const { service, factories } = makeMemoryService({ factories: [makeFactory('APP')] });
+  await service.initializeExistingFactories();
+  const snap = await service.read({ kind: 'project', prefix: 'APP' });
+  const res = await service.apply(snap, {
+    kind: 'set',
+    key: 'qa',
+    value: { providerId: 'codex', model: null, reasoningLevel: null, entries: ['codex', 'claude-code'] },
+  }, { kind: 'page' });
+  assert.equal(res.kind, 'ok');
+  const stored = factories.get('APP').settingsOverrides;
+  const parsed = factorySettingsOverridesSchema.safeParse(stored);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+});
+
+test('R2-4: page trial override that drops shared shadowPrs from 9 to 0 is rejected as terminal_only', async () => {
+  const { service } = makeMemoryService({
+    native: { shadowMode: 'next', shadowPrs: 9, shadowBlocks: false },
+    factories: [makeFactory('APP')],
+  });
+  await service.initializeExistingFactories();
+  const snap = await service.read({ kind: 'project', prefix: 'APP' });
+  const byScalar = await service.apply(snap, { kind: 'set', key: 'shadowBlocks', value: true }, { kind: 'page' });
+  assert.equal(byScalar.kind, 'invalid');
+  assert.equal(byScalar.errors[0].code, 'terminal_only');
+
+  const byRole = await service.apply(snap, {
+    kind: 'set',
+    key: 'shadow',
+    value: { providerId: 'codex', model: null, reasoningLevel: null, entries: null },
+  }, { kind: 'page' });
+  assert.equal(byRole.kind, 'invalid');
+  assert.equal(byRole.errors[0].code, 'terminal_only');
+});
+
+test('R2-6: single writeRoster readback mismatch restores the original roster and fails loudly', async () => {
+  let reads = 0;
+  const orig = baseRoster();
+  let current = structuredClone(orig);
+  const service = createSettingsService({
+    pluginId: 'desvio-factory',
+    readNativeRaw: async () => ({ quotaPolicy: 'off', providerChains: '{}', machinePool: '', agentPermissions: 'auto', prReviews: true, deepReviewLines: 300, rafterScans: true, mergeCards: true, superviseAgents: false, nightlyChecks: true, leadCompactAtTokens: 300_000, shadowMode: 'off', shadowBlocks: false, shadowPrs: 0, migrationHold: '', migrationReview: '', allowFactoryStage: false }),
+    writeNative: async (p) => p,
+    readRoster: async () => {
+      reads++;
+      // Call 1: read(), Call 2: apply() loadState, Call 3: pre-write check, Call 4: post-write readback!
+      if (reads === 4) return { ...structuredClone(current), roles: { ...structuredClone(current.roles), qa: { providerId: 'corrupted', model: null, reasoningLevel: null } } };
+      return structuredClone(current);
+    },
+    writeRoster: async (next) => { current = structuredClone(next); return structuredClone(current); },
+    readKv: async () => undefined,
+    writeKv: async () => {},
+    deleteKv: async () => {},
+    listFactories: async () => [],
+    findFactory: async () => { throw new Error('none'); },
+    mutateFactory: async () => { throw new Error('none'); },
+    onFactoriesChanged: () => {},
+    listProviders: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: true }],
+    providerModels: async () => [],
+  });
+  const snap = await service.read({ kind: 'defaults' });
+  await assert.rejects(
+    service.apply(snap, { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null, entries: null } }, { kind: 'page' }),
+    /FAILED:/,
+  );
+  assert.deepEqual(current, orig);
+});
+
+test('R2-7: editing one role preserves malformed and unknown entries for other roles, and refuses invalid JSON', async () => {
+  const raw = JSON.stringify({ build: ['codex'], qa: [], unknown: ['x'] });
+  const { service, nativeRaw } = makeMemoryService({
+    native: { providerChains: raw },
+    factories: [makeFactory('APP')],
+  });
+  await service.initializeExistingFactories();
+  const snap = await service.read({ kind: 'defaults' });
+  const res = await service.apply(snap, {
+    kind: 'set',
+    key: 'shadow',
+    value: { providerId: 'codex', model: null, reasoningLevel: null, entries: ['codex'] },
+  }, { kind: 'page' });
+  assert.equal(res.kind, 'ok');
+  const after = JSON.parse(nativeRaw.providerChains);
+  assert.deepEqual(after.build, ['codex']);
+  assert.deepEqual(after.qa, []);
+  assert.deepEqual(after.unknown, ['x']);
+  assert.deepEqual(after.shadow, ['codex']);
+
+  const { service: badSvc, nativeRaw: badRaw } = makeMemoryService({
+    native: { providerChains: '{not-json' },
+    factories: [makeFactory('APP')],
+  });
+  await badSvc.initializeExistingFactories();
+  const badSnap = await badSvc.read({ kind: 'defaults' });
+  const badRes = await badSvc.apply(badSnap, {
+    kind: 'set',
+    key: 'shadow',
+    value: { providerId: 'codex', model: null, reasoningLevel: null, entries: ['codex'] },
+  }, { kind: 'page' });
+  assert.equal(badRes.kind, 'invalid');
+  assert.equal(badRaw.providerChains, '{not-json');
+});
+
+test('R2-8: preset promotion preserves provider-bound model and avoids duplicate chain entries', async () => {
+  const chains = JSON.stringify({
+    build: ['claude-code'],
+    review1: ['codex'],
+    plan: [{ provider: 'claude-code', model: 'claude-opus-4' }],
+  });
+  const { service, nativeRaw } = makeMemoryService({
+    native: { quotaPolicy: 'balanced', providerChains: chains },
+    factories: [makeFactory('APP')],
+  });
+  await service.initializeExistingFactories();
+  const snap = await service.read({ kind: 'defaults' });
+  const res = await service.apply(snap, {
+    kind: 'preset',
+    preset: 'max-depth',
+    seats: [{ key: 'plan', proposed: { providerId: 'claude-code', model: null, reasoningLevel: 'high' } }],
+  }, { kind: 'page' });
+  assert.equal(res.kind, 'ok');
+  const after = JSON.parse(nativeRaw.providerChains);
+  assert.equal(after.plan.length, 1);
+  assert.equal(after.plan[0].provider, 'claude-code');
+  assert.equal(after.plan[0].model, 'claude-opus-4');
+});
+
+test('R2-9: unreadable provider or model catalog rejects role changes with catalog_unavailable', async () => {
+  const { service } = makeMemoryService({
+    providers: null,
+    factories: [makeFactory('APP')],
+  });
+  await service.initializeExistingFactories();
+  const snap = await service.read({ kind: 'defaults' });
+  const res = await service.apply(snap, {
+    kind: 'set',
+    key: 'qa',
+    value: { providerId: 'no-such-provider', model: null, reasoningLevel: null, entries: null },
+  }, { kind: 'page' });
+  assert.equal(res.kind, 'invalid');
+  assert.equal(res.errors[0].code, 'catalog_unavailable');
+
+  const { service: s2 } = makeMemoryService({
+    models: {},
+    factories: [makeFactory('APP')],
+  });
+  await s2.initializeExistingFactories();
+  const snap2 = await s2.read({ kind: 'defaults' });
+  const res2 = await s2.apply(snap2, {
+    kind: 'set',
+    key: 'qa',
+    value: { providerId: 'codex', model: 'gpt-5-codex', reasoningLevel: null, entries: null },
+  }, { kind: 'page' });
+  assert.equal(res2.kind, 'invalid');
+  assert.equal(res2.errors[0].code, 'catalog_unavailable');
+});
+
+test('R2-10: legacy pr-watch-paused flag pauses even an initialized factory record', () => {
+  const resolved = resolveEffectiveSettings({
+    native: baseNative({ prReviews: true }),
+    factoryDefaults: INITIAL_FACTORY_DEFAULTS,
+    roster: baseRoster(),
+    factory: makeFactory('APP', { settingsOverrides: { initialized: true } }),
+    legacyPaused: true,
+  });
+  assert.equal(resolved.scalars.prReviews, false);
+  assert.equal(resolved.sources.prReviews, 'project');
 });
