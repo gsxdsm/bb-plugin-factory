@@ -42,6 +42,7 @@ import {
   type SettingsCaller,
   type SettingsScope,
   type ValueSource,
+  type WireChainEntry,
 } from "./settings";
 
 export const FACTORY_DEFAULTS_KV = "factory-defaults";
@@ -63,6 +64,10 @@ export type SettingsRow = {
   allowedActions: string[];
   warning: string | null;
   affectedProjects: string[];
+  effectiveChain?: WireChainEntry[];
+  defaultEffectiveChain?: WireChainEntry[];
+  chainSource?: "default" | "explicit" | "project" | "builtin";
+  routesViaChain?: boolean;
 };
 
 export type SettingsSnapshot = {
@@ -235,9 +240,20 @@ function deriveRoleUpdate(
 ): { ok: true; exec: Exec; entries: ChainEntry[] | null; entriesChanged: boolean; shadowCustomModel: string | null; displaced: string[] } | { ok: false; code: string; message: string } {
   const displaced: string[] = [];
   if ("entries" in val && val.entries !== null && val.entries !== undefined) {
-    const applied = applyChainWithRoster(role, currentRole.exec, currentRole.shadowCustomModel, currentRole.explicitEntries, val.entries);
+    const preserveBareShorthand = val.explicitList === true ? false : undefined;
+    const applied = applyChainWithRoster(
+      role,
+      currentRole.exec,
+      currentRole.shadowCustomModel,
+      currentRole.explicitEntries,
+      val.entries,
+      preserveBareShorthand === undefined ? undefined : { preserveBareShorthand },
+    );
     if (!applied.ok) return { ok: false, code: "invalid_chain", message: applied.error };
-    return { ok: true, exec: applied.exec, entries: applied.entries, entriesChanged: true, shadowCustomModel: applied.shadowCustomModel, displaced: applied.displaced };
+    const shadowCustomModel = role === "shadow" && "shadowCustomModel" in val && typeof val.shadowCustomModel !== "undefined"
+      ? (val.shadowCustomModel === null ? null : String(val.shadowCustomModel).trim() || null)
+      : applied.shadowCustomModel;
+    return { ok: true, exec: applied.exec, entries: applied.entries, entriesChanged: true, shadowCustomModel, displaced: applied.displaced };
   }
   const parsed = roleValueSchema.safeParse({
     providerId: val.providerId ?? currentRole.exec.providerId,
@@ -414,12 +430,17 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       ...AGENT_KEYS.map((role) => {
         const reg = SETTINGS_REGISTRY[role];
         const eff = resolved.roles[role];
+        const def = resolved.defaultRoles[role];
         return {
           key: role, section: reg.section, label: reg.label, explanation: reg.explanation,
-          effective: toRoleWire(eff), default: toRoleWire(resolved.defaultRoles[role]), source: eff.source,
+          effective: toRoleWire(eff), default: toRoleWire(def), source: eff.source,
           allowedActions: ["edit", ...(scope.kind === "project" && eff.source === "project" ? ["reset"] : [])],
           warning: eff.warning ?? eff.inactiveChoice ?? null,
           affectedProjects: inheritorsFor(role),
+          effectiveChain: toWireChainEntries(eff.effectiveChain),
+          defaultEffectiveChain: toWireChainEntries(def.effectiveChain),
+          chainSource: eff.chainSource,
+          routesViaChain: eff.routesViaChain,
         };
       }),
       ...(["rafterApiKey", "rafterGithubToken"] as const).map((key) => {

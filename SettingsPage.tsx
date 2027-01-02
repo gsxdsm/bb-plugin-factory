@@ -4,6 +4,7 @@ import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
 import type { AgentKey, RosterPreset } from "./roster";
 import { ROSTER_PRESETS, ROSTER_PRESET_LABELS, ROSTER_PRESET_NOTES, showExec } from "./roster";
+import { MERGE_POLICIES } from "./roles";
 import type { QuotaPolicy, SettingsSection } from "./settings";
 import type {
   SettingsCatalogProvider,
@@ -37,6 +38,7 @@ import {
   formatQuotaAge,
   formatResetTime,
   formatScalarValueForReset,
+  getEffectiveDisplayEntries,
   getRow,
   isSingleProviderChain,
   normalizeRoleEntries,
@@ -47,7 +49,9 @@ import {
   safeReasoningForModel,
   sectionSummaryText,
   terminalCommandForReset,
+  terminalHelpForSet,
   unknownQuotaRuleText,
+  type MergePolicy,
   type NormalizedDisplayEntry,
   type QuotaMode,
   type QuotaSpare,
@@ -138,9 +142,10 @@ function SourceBadge({ scope, source, projectName }: { scope: SettingsScopeInput
   return <span className="text-xs text-muted-foreground">Default</span>;
 }
 
-function CommandBox({ command, reason }: { command: string; reason: string }) {
+function CommandBox({ command, reason }: { command: string | null; reason: string }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
+    if (!command) return;
     void navigator.clipboard?.writeText(command).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
@@ -149,17 +154,19 @@ function CommandBox({ command, reason }: { command: string; reason: string }) {
   return (
     <div className="mt-2 space-y-1.5">
       <p className="text-xs text-muted-foreground">{reason}</p>
-      <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5">
-        <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-xs">{command}</code>
-        <Button type="button" size="sm" variant="outline" className="min-h-10 shrink-0 px-3 text-xs" onClick={copy}>
-          {copied ? "Copied" : "Copy"}
-        </Button>
-      </div>
+      {command ? (
+        <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5">
+          <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-xs">{command}</code>
+          <Button type="button" size="sm" variant="outline" className="min-h-10 shrink-0 px-3 text-xs" onClick={copy}>
+            {copied ? "Copied" : "Copy"}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }
 
-function CollapsibleCommand({ label, command, reason }: { label: string; command: string; reason: string }) {
+function CollapsibleCommand({ label, command, reason }: { label: string; command: string | null; reason: string }) {
   const [open, setOpen] = useState(false);
   if (open) return <CommandBox command={command} reason={reason} />;
   return (
@@ -232,7 +239,7 @@ function ResetRowControl({
   if (blocked !== null) {
     return (
       <CollapsibleCommand
-        label="Show the command to use the default"
+        label="Why can’t this use the default here?"
         command={blocked.command}
         reason={blocked.reason}
       />
@@ -382,7 +389,7 @@ export function SettingsPage({
 
   const applyChange = useCallback(async (
     change: ChangePayload,
-    options?: { confirm?: string; revision?: string },
+    options?: { confirm?: string; revision?: string; ownedByDialog?: boolean },
   ): Promise<SaveResult> => {
     if (!snapshot) return { ok: false, kind: "error", message: "Settings are still loading." };
     const reqId = ++saveReqRef.current;
@@ -404,7 +411,7 @@ export function SettingsPage({
       }
       if (outcome.kind === "ok") {
         setSnapshot(outcome.snapshot);
-        setPendingChallenge(null);
+        if (!options?.ownedByDialog) setPendingChallenge(null);
         const msg = formatImpactNotice(outcome.impact, projectNames);
         if (msg) setNotice(msg);
         if (activeSection === "quota" && scope.kind === "project") {
@@ -413,21 +420,21 @@ export function SettingsPage({
         return { ok: true, impact: outcome.impact };
       }
       if (outcome.kind === "preview") {
-        if (outcome.challenge) {
+        if (outcome.challenge && !options?.ownedByDialog) {
           setPendingChallenge({ change, challenge: outcome.challenge, impact: outcome.impact });
         }
         return { ok: false, kind: "preview", impact: outcome.impact, challenge: outcome.challenge };
       }
       if (outcome.kind === "invalid") {
-        setPendingChallenge(null);
-        const msg = outcome.errors.map((e) => e.message).join(" ");
+        if (!options?.ownedByDialog) setPendingChallenge(null);
+        const msg = outcome.errors.map((e) => (e.command ? `${e.message} Run: ${e.command}` : e.message)).join(" ");
         setActionError(msg);
         focusError();
         return { ok: false, kind: "invalid", errors: outcome.errors };
       }
       // Conflict: retain draft in callers and show fresh snapshot.
       setSnapshot(outcome.latest);
-      setPendingChallenge(null);
+      if (!options?.ownedByDialog) setPendingChallenge(null);
       setActionError("Settings changed elsewhere while you were editing. Your draft was kept; check the updated values and save again.");
       focusError();
       return { ok: false, kind: "conflict", latest: outcome.latest };
@@ -444,8 +451,8 @@ export function SettingsPage({
     }
   }, [rpc, snapshot, scope, projectNames, activeSection, loadNow, nowHostId, focusError]);
 
-  const handleScalarChange = useCallback(async (key: string, value: unknown) => {
-    await applyChange({ kind: "set", key, value });
+  const handleScalarChange = useCallback(async (key: string, value: unknown, revision?: string) => {
+    await applyChange({ kind: "set", key, value }, revision ? { revision } : undefined);
   }, [applyChange]);
 
   const handleResetKey = useCallback(async (key: string) => {
@@ -723,35 +730,72 @@ export function SettingsPage({
     }
   };
 
-  const resetAllSafeOverrides = useCallback(async () => {
-    if (!snapshot || scope.kind !== "project") return;
-    const resettable = snapshot.rows.filter((row) =>
-      row.source === "project" && terminalCommandForReset(row, scope) === null,
-    );
-    const blocked = snapshot.rows.filter((row) =>
-      row.source === "project" && terminalCommandForReset(row, scope) !== null,
-    );
+  const [confirmSectionReset, setConfirmSectionReset] = useState(false);
+
+  const sectionOverrides = useMemo(() => {
+    if (!snapshot || scope.kind !== "project" || activeSection === null) return [];
+    return snapshot.rows.filter((row) => row.section === activeSection && row.source === "project");
+  }, [snapshot, scope.kind, activeSection]);
+
+  const resetSectionOverrides = useCallback(async () => {
+    if (!snapshot || scope.kind !== "project" || activeSection === null) return;
+    const targetScopeKey = scopeKey(scope);
+    const sectionRows = snapshot.rows.filter((row) => row.section === activeSection && row.source === "project");
+    const resettable = sectionRows.filter((row) => terminalCommandForReset(row, scope) === null);
+    const blocked = sectionRows.filter((row) => terminalCommandForReset(row, scope) !== null);
+    setConfirmSectionReset(false);
     let rev = snapshot.revision;
-    let count = 0;
+    let resetCount = 0;
+    let failedLabel: string | null = null;
+    let failedReason: string | null = null;
     for (const row of resettable) {
+      if (scopeKeyRef.current !== targetScopeKey) return;
       const res = await applyChange({ kind: "reset", key: row.key }, { revision: rev });
-      if (!res.ok) break;
-      count += 1;
-      // Refresh revision from RPC before next sequential reset.
-      const next = await rpc.call("settings_read", { scope });
-      rev = next.revision;
-      setSnapshot(next);
+      if (scopeKeyRef.current !== targetScopeKey) return;
+      if (!res.ok) {
+        failedLabel = row.label;
+        failedReason = res.kind === "invalid"
+          ? res.errors.map((e) => e.message).join(" ")
+          : res.kind === "error"
+            ? res.message
+            : res.kind === "conflict"
+              ? "settings changed while resetting"
+              : "needs confirmation before resetting";
+        break;
+      }
+      resetCount += 1;
+      try {
+        const next = await rpc.call("settings_read", { scope });
+        if (scopeKeyRef.current !== targetScopeKey) return;
+        rev = next.revision;
+        setSnapshot(next);
+      } catch (cause) {
+        if (scopeKeyRef.current !== targetScopeKey) return;
+        failedLabel = row.label;
+        failedReason = formatError(cause);
+        break;
+      }
+    }
+    if (scopeKeyRef.current !== targetScopeKey) return;
+    if (failedLabel !== null) {
+      const remaining = resettable.length - resetCount;
+      setNotice(null);
+      setActionError(
+        `Reset ${resetCount} setting${resetCount === 1 ? "" : "s"}. Stopped at ${failedLabel}: ${failedReason ?? "failed"}. ${remaining} setting${remaining === 1 ? " was" : "s were"} not reset.`,
+      );
+      focusError();
+      return;
     }
     if (blocked.length > 0) {
-      setNotice(`Reset ${count} setting${count === 1 ? "" : "s"}. ${blocked.length} protected override${blocked.length === 1 ? "" : "s"} must be reset from your own terminal.`);
-    } else if (count > 0) {
-      setNotice(`All ${count} setting${count === 1 ? "" : "s"} now use the defaults.`);
+      setNotice(`Reset ${resetCount} setting${resetCount === 1 ? "" : "s"} in this section. ${blocked.length} protected override${blocked.length === 1 ? "" : "s"} cannot be reset from the page.`);
+    } else if (resetCount > 0) {
+      setNotice(`All ${resetCount} setting${resetCount === 1 ? "" : "s"} in this section now use the defaults.`);
     }
-  }, [snapshot, scope, applyChange, rpc]);
+  }, [snapshot, scope, activeSection, applyChange, rpc, focusError]);
 
   const showPhoneList = isCompact && section === null;
   const activeNavMeta = SETTINGS_NAV_ITEMS.find((item) => item.slug === activeSection);
-  const hasProjectOverrides = scope.kind === "project" && (snapshot?.rows.some((r) => r.source === "project") ?? false);
+  const hasSectionOverrides = scope.kind === "project" && sectionOverrides.length > 0;
 
   return (
     <div className="mx-auto w-full max-w-6xl space-y-4 px-4 py-4 md:px-6 md:py-5 overflow-x-hidden">
@@ -821,6 +865,16 @@ export function SettingsPage({
         </div>
       ) : null}
 
+      {/* Load error when older values are still on screen */}
+      {loadError !== null && snapshot !== null ? (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3.5 py-2.5 text-sm text-destructive">
+          <span>Couldn&apos;t refresh settings: {loadError}. Showing the last loaded values.</span>
+          <Button type="button" size="sm" variant="outline" className="min-h-10" onClick={() => void loadSnapshot(scope)}>
+            Try again
+          </Button>
+        </div>
+      ) : null}
+
       {/* Feedback banners */}
       {actionError === null ? null : (
         <div
@@ -868,16 +922,35 @@ export function SettingsPage({
           {isCompact ? null : navList}
           <div className="min-w-0 flex-1 space-y-5">
             {renderSectionContent()}
-            {scope.kind === "project" && hasProjectOverrides && activeSection === "providers" ? (
+            {scope.kind === "project" && hasSectionOverrides && activeSection === "providers" ? (
               <div className="pt-2">
-                <button
-                  type="button"
-                  disabled={busyKey !== null}
-                  onClick={() => void resetAllSafeOverrides()}
-                  className="min-h-10 text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                >
-                  Use the defaults for everything here
-                </button>
+                {confirmSectionReset ? (
+                  <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-3 text-xs">
+                    <div className="font-medium">
+                      Reset {sectionOverrides.length} setting{sectionOverrides.length === 1 ? "" : "s"} in Providers and fallback to the defaults?
+                    </div>
+                    <p className="text-muted-foreground">
+                      {sectionOverrides.map((row) => row.label).join(", ")}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <Button type="button" size="sm" className="min-h-10" disabled={busyKey !== null} onClick={() => void resetSectionOverrides()}>
+                        Reset {sectionOverrides.length} setting{sectionOverrides.length === 1 ? "" : "s"}
+                      </Button>
+                      <Button type="button" size="sm" variant="outline" className="min-h-10" onClick={() => setConfirmSectionReset(false)}>
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busyKey !== null}
+                    onClick={() => setConfirmSectionReset(true)}
+                    className="min-h-10 text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                  >
+                    Use the defaults for this section
+                  </button>
+                )}
               </div>
             ) : null}
           </div>
@@ -928,14 +1001,16 @@ function ProvidersSection({
     if (!row) return null;
     const value = row.effective as SettingsPageRoleValue;
     const defaultValue = row.default as SettingsPageRoleValue;
-    const entries = quotaPolicy === "off"
-      ? [{ provider: value.providerId, model: value.model, reasoningLevel: value.reasoningLevel, quotaSource: null }]
-      : normalizeRoleEntries(value);
-    const singleProvider = isSingleProviderChain(value, quotaPolicy);
+    const entries = getEffectiveDisplayEntries(row, quotaPolicy);
+    const singleProvider = isSingleProviderChain(value, quotaPolicy, row.effectiveChain);
     const overlapFlag = (role === "build" || role === "review1") && snapshot.overlap.overlaps;
-    const defaultSummary = formatChainSummary(defaultValue, snapshot.catalog.providers, { quotaPolicy });
+    const defaultSummary = formatChainSummary(defaultValue, snapshot.catalog.providers, {
+      quotaPolicy,
+      effectiveChain: row.defaultEffectiveChain,
+    });
     const otherRole = role === "build" ? "Reviewer 1" : "Builder";
     const hostName = snapshot.machines.find((m) => m.id === snapshot.hostId)?.name ?? snapshot.hostId ?? "this machine";
+    const hasSignedOutEntry = entries.some((e) => snapshot.catalog.providers.find((p) => p.id === e.provider)?.signedOut === true);
 
     return (
       <div key={role} className="border-b border-border p-4 last:border-b-0">
@@ -991,6 +1066,16 @@ function ProvidersSection({
                 <span className="text-xs text-muted-foreground">{auxiliaryFallbackHint(role)}</span>
               ) : null}
             </div>
+
+            {quotaPolicy !== "off" && row.chainSource === "builtin" && !isHelper ? (
+              <p className="text-xs text-muted-foreground">Built-in fallback list (not customized yet).</p>
+            ) : null}
+
+            {hasSignedOutEntry ? (
+              <p className="text-xs text-muted-foreground">
+                Signed-out providers are skipped until you sign in on {hostName} (Settings &rarr; Providers).
+              </p>
+            ) : null}
 
             {singleProvider && !isHelper ? (
               <p className="text-xs text-amber-700 dark:text-amber-400">
@@ -1153,17 +1238,22 @@ function RoleEditDialog({
   projectName: string | null;
   snapshot: SettingsSnapshotDto;
   onClose: () => void;
-  onApply: (change: ChangePayload, options?: { confirm?: string; revision?: string }) => Promise<SaveResult>;
+  onApply: (change: ChangePayload, options?: { confirm?: string; revision?: string; ownedByDialog?: boolean }) => Promise<SaveResult>;
   onReset: (key: string) => void;
 }) {
   const row = getRow(snapshot, role)!;
+  const quotaPolicy = (getRow(snapshot, "quotaPolicy")?.effective as QuotaPolicy | undefined) ?? "off";
   const initialValue = row.effective as SettingsPageRoleValue;
+  const openedRevisionRef = useRef(snapshot.revision);
   const initialEntries = useMemo(
-    () => normalizeRoleEntries(initialValue),
-    [initialValue],
+    () => getEffectiveDisplayEntries(row, quotaPolicy),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
   );
+  const initialCustomModel = initialValue.shadowCustomModel ?? "";
   const [entries, setEntries] = useState<NormalizedDisplayEntry[]>(initialEntries);
-  const [customModel, setCustomModel] = useState<string>(initialValue.shadowCustomModel ?? "");
+  const [customModel, setCustomModel] = useState<string>(initialCustomModel);
+  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [challenge, setChallenge] = useState<{ token: string; reasons: string[]; suggestions: string[]; sharedProvider: string | null } | null>(null);
@@ -1188,6 +1278,7 @@ function RoleEditDialog({
       copy.splice(nextIdx, 0, item!);
       return copy;
     });
+    setDirty(true);
     setChallenge(null);
     setError(null);
     // Keep focus on the moved row; never focus a newly disabled button at an end of the list.
@@ -1202,6 +1293,7 @@ function RoleEditDialog({
 
   const removeEntry = (idx: number) => {
     setEntries((prev) => prev.filter((_, i) => i !== idx));
+    setDirty(true);
     setChallenge(null);
     setError(null);
   };
@@ -1213,12 +1305,14 @@ function RoleEditDialog({
       ?? snapshot.catalog.providers[0];
     if (!candidate) return;
     setEntries((prev) => [...prev, { provider: candidate.id, model: null, reasoningLevel: null, quotaSource: null }]);
+    setDirty(true);
     setChallenge(null);
     setError(null);
   };
 
   const updateEntry = (idx: number, patch: Partial<NormalizedDisplayEntry>) => {
     setEntries((prev) => prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
+    setDirty(true);
     setChallenge(null);
     setError(null);
   };
@@ -1240,6 +1334,7 @@ function RoleEditDialog({
       model: first.model && first.model.trim() !== "" ? first.model.trim() : null,
       reasoningLevel: first.reasoningLevel ?? null,
       entries: wireEntries,
+      explicitList: true,
       ...(role === "shadow"
         ? { shadowCustomModel: firstProviderChanged ? null : (customModel.trim() || null) }
         : {}),
@@ -1259,11 +1354,15 @@ function RoleEditDialog({
       focusErr();
       return;
     }
+    if (!dirty && confirm === undefined && revision === undefined) {
+      onClose();
+      return;
+    }
     setSaving(true);
     try {
       const result = await onApply(
         { kind: "set", key: role, value: buildRolePayload(list) },
-        { ...(confirm ? { confirm } : {}), ...(revision ? { revision } : {}) },
+        { ...(confirm ? { confirm } : {}), revision: revision ?? openedRevisionRef.current, ownedByDialog: true },
       );
       if (result.ok) {
         onClose();
@@ -1348,7 +1447,7 @@ function RoleEditDialog({
                               value={entry.provider}
                               onChange={(e) => {
                                 const nextProvId = e.target.value;
-                                updateEntry(idx, { provider: nextProvId, model: null, reasoningLevel: null });
+                                updateEntry(idx, { provider: nextProvId, model: null, reasoningLevel: null, quotaSource: null });
                               }}
                               className="min-h-10 w-full rounded-md border border-input bg-background px-2.5 text-sm font-medium"
                             >
@@ -1395,6 +1494,23 @@ function RoleEditDialog({
                             </div>
                           ) : !isUnknown && prov?.modelsStatus === "unavailable" ? (
                             <p className="text-xs text-amber-700 dark:text-amber-400">Couldn&apos;t load models for {pName}.</p>
+                          ) : null}
+
+                          {!isUnknown && (entry.quotaSource || (entry.model !== null && snapshot.catalog.providers.length > 1)) ? (
+                            <label className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                              <span>Quota source</span>
+                              <select
+                                aria-label={`Quota source for ${pName}`}
+                                value={entry.quotaSource ?? ""}
+                                onChange={(e) => updateEntry(idx, { quotaSource: e.target.value || null })}
+                                className="min-h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                              >
+                                <option value="">Same as {pName}</option>
+                                {snapshot.catalog.providers.map((p) => (
+                                  <option key={p.id} value={p.id}>{p.name}</option>
+                                ))}
+                              </select>
+                            </label>
                           ) : null}
                         </div>
                       </div>
@@ -1462,7 +1578,7 @@ function RoleEditDialog({
                 <span className="font-medium">Custom model ID (optional)</span>
                 <Input
                   value={customModel}
-                  onChange={(e) => setCustomModel(e.target.value)}
+                  onChange={(e) => { setCustomModel(e.target.value); setDirty(true); }}
                   placeholder="Overrides the ordinary model for the trial reviewer only"
                   disabled={saving || firstProviderChanged}
                   className="min-h-10 text-xs"
@@ -1510,6 +1626,7 @@ function RoleEditDialog({
                 disabled={saving}
                 onClick={() => {
                   const rev = conflictLatest.revision;
+                  openedRevisionRef.current = rev;
                   setConflictLatest(null);
                   void save(entries, undefined, rev);
                 }}
@@ -1580,7 +1697,7 @@ function PresetDialog({
   projectName: string | null;
   snapshot: SettingsSnapshotDto;
   onClose: () => void;
-  onApply: (change: ChangePayload, options?: { confirm?: string; revision?: string }) => Promise<SaveResult>;
+  onApply: (change: ChangePayload, options?: { confirm?: string; revision?: string; ownedByDialog?: boolean }) => Promise<SaveResult>;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [preview, setPreview] = useState<SettingsPresetPreviewDto | null>(null);
@@ -1628,7 +1745,7 @@ function PresetDialog({
         .map((s) => ({ key: s.key, proposed: s.proposed }));
       const result = await onApply(
         { kind: "preset", preset: preview.preset, seats },
-        { revision: preview.revision, ...(confirm ? { confirm } : {}) },
+        { revision: preview.revision, ...(confirm ? { confirm } : {}), ownedByDialog: true },
       );
       if (result.ok) {
         setChallenge(null);
@@ -1863,10 +1980,12 @@ function QuotaSection({
             </div>
           </label>
 
-          <div className="flex flex-wrap items-center gap-2 px-4 py-3">
-            <SourceBadge scope={scope} source={row.source} projectName={projectName} />
-            <ResetRowControl row={row} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />
-          </div>
+          {scope.kind === "project" ? (
+            <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+              <SourceBadge scope={scope} source={row.source} projectName={projectName} />
+              <ResetRowControl row={row} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -2175,12 +2294,10 @@ function MachinesSection({
               <option value="full">Never ask</option>
             </select>
           </div>
-          {blockedPerm !== null ? (
-            <CommandBox
-              reason={`Loosening agent permissions (${PERMISSION_LABELS[currentPerm]} → ${PERMISSION_LABELS[blockedPerm]}) must be done from your own terminal.`}
-              command={`bb factory settings set agentPermissions ${blockedPerm} ${scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`}`}
-            />
-          ) : null}
+          {blockedPerm !== null ? (() => {
+            const help = terminalHelpForSet("agentPermissions", blockedPerm, scope);
+            return <CommandBox reason={help.reason} command={help.command} />;
+          })() : null}
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <SourceBadge scope={scope} source={permRow.source} projectName={projectName} />
             <ResetRowControl row={permRow} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />
@@ -2203,8 +2320,8 @@ function GuardBoolRow({
   busy,
   onSet,
   onReset,
-  turnOffCommand,
-  turnOnCommand,
+  turnOffHelp,
+  turnOnHelp,
   terminalOnly,
 }: {
   snapshot: SettingsSnapshotDto;
@@ -2213,16 +2330,16 @@ function GuardBoolRow({
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
-  onSet: (key: string, value: unknown) => Promise<void>;
+  onSet: (key: string, value: unknown, revision?: string) => Promise<void>;
   onReset: (key: string) => void;
-  turnOffCommand?: string;
-  turnOnCommand?: string;
+  turnOffHelp?: { reason: string; command: string | null };
+  turnOnHelp?: { reason: string; command: string | null };
   terminalOnly?: boolean;
 }) {
   const row = getRow(snapshot, rowKey);
   if (!row) return null;
   const val = row.effective === true;
-  const cannotToggle = busy || terminalOnly === true || (val && turnOffCommand !== undefined);
+  const cannotToggle = busy || terminalOnly === true || (val && turnOffHelp !== undefined);
   return (
     <div className="space-y-2 p-4">
       <div className="flex items-start justify-between gap-3">
@@ -2239,15 +2356,15 @@ function GuardBoolRow({
       </div>
       {terminalOnly ? (
         <CollapsibleCommand
-          label={val ? "Show the command to turn it off" : "Show the command to turn it on"}
-          command={val ? (turnOffCommand ?? "") : (turnOnCommand ?? "")}
-          reason="This setting is changed only from your own terminal."
+          label={val ? "Why can\u2019t I turn this off here?" : "Why can\u2019t I turn this on here?"}
+          command={val ? (turnOffHelp?.command ?? null) : (turnOnHelp?.command ?? null)}
+          reason={val ? (turnOffHelp?.reason ?? "This setting is changed only from your own terminal.") : (turnOnHelp?.reason ?? "This setting is changed only from your own terminal.")}
         />
-      ) : val && turnOffCommand ? (
+      ) : val && turnOffHelp ? (
         <CollapsibleCommand
-          label="Show the command to turn it off"
-          command={turnOffCommand}
-          reason="Turning this off removes a check, so it\u2019s done from your own terminal."
+          label={turnOffHelp.command ? "Show the command to turn it off" : "Why can\u2019t I turn this off here?"}
+          command={turnOffHelp.command}
+          reason={turnOffHelp.reason}
         />
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
@@ -2282,27 +2399,49 @@ function NumberSettingRow({
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
-  onSet: (key: string, value: unknown) => Promise<void>;
+  onSet: (key: string, value: unknown, revision?: string) => Promise<void>;
   onReset: (key: string) => void;
   tightenOnlyIncreaseBlocked?: boolean;
 }) {
   const row = getRow(snapshot, rowKey);
   const current = Number(row?.effective ?? min);
   const [draft, setDraft] = useState(String(current));
-  const [blockedCmd, setBlockedCmd] = useState<string | null>(null);
-  useEffect(() => { setDraft(String(current)); }, [current]);
+  const [dirty, setDirty] = useState(false);
+  const [draftError, setDraftError] = useState<string | null>(null);
+  const [blockedHelp, setBlockedHelp] = useState<{ reason: string; command: string | null } | null>(null);
+  const draftRevisionRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!dirty) {
+      setDraft(String(current));
+      draftRevisionRef.current = null;
+    }
+  }, [current, dirty]);
+
   if (!row) return null;
 
   const commit = () => {
-    const num = Number(draft);
-    if (!Number.isInteger(num) || num < min || num > max || num === current) return;
-    if (tightenOnlyIncreaseBlocked && num > current) {
-      const target = scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`;
-      setBlockedCmd(`bb factory settings set ${rowKey} ${num} ${target}`);
+    const trimmed = draft.trim();
+    const num = trimmed === "" ? Number.NaN : Number(trimmed);
+    if (!Number.isInteger(num) || num < min || num > max) {
+      setDraftError(`Enter a whole number between ${min.toLocaleString()} and ${max.toLocaleString()}.`);
       return;
     }
-    setBlockedCmd(null);
-    void onSet(rowKey, num);
+    setDraftError(null);
+    if (num === current) {
+      setDirty(false);
+      draftRevisionRef.current = null;
+      return;
+    }
+    if (tightenOnlyIncreaseBlocked && num > current) {
+      setBlockedHelp(terminalHelpForSet(rowKey, num, scope));
+      return;
+    }
+    setBlockedHelp(null);
+    const rev = draftRevisionRef.current ?? snapshot.revision;
+    setDirty(false);
+    draftRevisionRef.current = null;
+    void onSet(rowKey, num, rev);
   };
 
   return (
@@ -2318,9 +2457,19 @@ function NumberSettingRow({
             min={min}
             max={max}
             aria-label={row.label}
+            aria-invalid={draftError !== null || undefined}
             value={draft}
             disabled={busy}
-            onChange={(e) => { setDraft(e.target.value); setBlockedCmd(null); }}
+            onFocus={() => {
+              if (draftRevisionRef.current === null) draftRevisionRef.current = snapshot.revision;
+            }}
+            onChange={(e) => {
+              if (draftRevisionRef.current === null) draftRevisionRef.current = snapshot.revision;
+              setDraft(e.target.value);
+              setDirty(true);
+              setDraftError(null);
+              setBlockedHelp(null);
+            }}
             onBlur={commit}
             onKeyDown={(e) => { if (e.key === "Enter") commit(); }}
             className="min-h-10 w-24 text-right text-sm"
@@ -2328,8 +2477,11 @@ function NumberSettingRow({
           <span className="text-xs text-muted-foreground">{unit}</span>
         </div>
       </div>
-      {blockedCmd ? (
-        <CommandBox command={blockedCmd} reason="Increasing this threshold weakens the check, so it\u2019s done from your own terminal." />
+      {draftError ? (
+        <div role="alert" className="text-xs text-destructive">{draftError}</div>
+      ) : null}
+      {blockedHelp ? (
+        <CommandBox command={blockedHelp.command} reason={blockedHelp.reason} />
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
         <SourceBadge scope={scope} source={row.source} projectName={projectName} />
@@ -2349,15 +2501,13 @@ function ReviewsSection(props: {
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
-  onSet: (key: string, value: unknown) => Promise<void>;
+  onSet: (key: string, value: unknown, revision?: string) => Promise<void>;
   onReset: (key: string) => void;
 }) {
   const { snapshot, scope, busy, onSet, onReset, projectName, projectNames } = props;
-  const target = scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`;
-  const cmdFor = (alias: string, val: string) =>
-    scope.kind === "project" ? `bb factory ${alias} ${scope.prefix} ${val}` : `bb factory settings set ${alias} ${val} ${target}`;
   const mergeRow = getRow(snapshot, "mergePolicy")!;
-  const mergeVal = String(mergeRow.effective ?? "person");
+  const mergeVal = (mergeRow.effective ?? "person") as MergePolicy;
+  const delegateHelp = terminalHelpForSet("mergePolicy", "when-green", scope);
 
   return (
     <div className="space-y-6">
@@ -2366,9 +2516,9 @@ function ReviewsSection(props: {
         <div className="divide-y divide-border rounded-lg border border-border bg-card">
           <GuardBoolRow {...props} rowKey="prReviews" />
           <NumberSettingRow {...props} rowKey="deepReviewLines" unit="changed lines" min={1} max={100_000} tightenOnlyIncreaseBlocked />
-          <GuardBoolRow {...props} rowKey="evidenceContract" turnOffCommand={cmdFor("evidence-contract", "off")} />
-          <GuardBoolRow {...props} rowKey="visualProofEnabled" turnOffCommand={cmdFor("visual-proof", "off")} />
-          <GuardBoolRow {...props} rowKey="rafterScans" turnOffCommand={`bb factory settings set rafterScans off ${target}`} />
+          <GuardBoolRow {...props} rowKey="evidenceContract" turnOffHelp={terminalHelpForSet("evidenceContract", false, scope)} />
+          <GuardBoolRow {...props} rowKey="visualProofEnabled" turnOffHelp={terminalHelpForSet("visualProofEnabled", false, scope)} />
+          <GuardBoolRow {...props} rowKey="rafterScans" turnOffHelp={terminalHelpForSet("rafterScans", false, scope)} />
         </div>
       </div>
       <div className="space-y-2">
@@ -2385,19 +2535,26 @@ function ReviewsSection(props: {
               <select
                 aria-label="Who merges"
                 value={mergeVal}
-                disabled={busy || mergeVal === "person"}
-                onChange={(e) => void onSet("mergePolicy", e.target.value)}
-                className="min-h-10 rounded-md border border-input bg-background px-2.5 text-sm"
+                disabled={busy}
+                onChange={(e) => {
+                  const next = e.target.value as MergePolicy;
+                  if (mergeVal === "person" && next !== "person") return;
+                  void onSet("mergePolicy", next);
+                }}
+                className="min-h-10 w-auto rounded-md border border-input bg-background px-2.5 text-sm"
               >
-                <option value="person">You</option>
-                <option value="green">The Lead when green</option>
+                {MERGE_POLICIES.map((policy) => (
+                  <option key={policy} value={policy} disabled={mergeVal === "person" && policy !== "person"}>
+                    {MERGE_POLICY_LABELS[policy]}
+                  </option>
+                ))}
               </select>
             </div>
             {mergeVal === "person" ? (
               <CollapsibleCommand
-                label="Show the command to let the Lead merge"
-                command={cmdFor("merge-policy", "green")}
-                reason="Letting the Lead merge is set only from your own terminal."
+                label={delegateHelp.command ? "Show the command to let the Lead merge" : "Why can\u2019t I let the Lead merge here?"}
+                command={delegateHelp.command}
+                reason={delegateHelp.reason}
               />
             ) : null}
             <div className="flex flex-wrap items-center gap-2">
@@ -2407,7 +2564,7 @@ function ReviewsSection(props: {
             <InheritorHint row={mergeRow} scope={scope} projectNames={projectNames} />
           </div>
           <GuardBoolRow {...props} rowKey="mergeCards" />
-          <GuardBoolRow {...props} rowKey="riskSummaryEnabled" turnOffCommand={cmdFor("risk-summary", "off")} />
+          <GuardBoolRow {...props} rowKey="riskSummaryEnabled" turnOffHelp={terminalHelpForSet("riskSummaryEnabled", false, scope)} />
         </div>
       </div>
     </div>
@@ -2422,13 +2579,10 @@ function PlanningSection(props: {
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
-  onSet: (key: string, value: unknown) => Promise<void>;
+  onSet: (key: string, value: unknown, revision?: string) => Promise<void>;
   onReset: (key: string) => void;
 }) {
   const { snapshot, scope, busy, onSet, onReset, projectName, projectNames } = props;
-  const target = scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`;
-  const cmdFor = (alias: string, val: string) =>
-    scope.kind === "project" ? `bb factory ${alias} ${scope.prefix} ${val}` : `bb factory settings set ${alias} ${val} ${target}`;
   const modeRow = getRow(snapshot, "projectMode")!;
   const modeVal = String(modeRow.effective ?? "auto");
 
@@ -2437,15 +2591,15 @@ function PlanningSection(props: {
       <h2 className="text-base font-semibold">Planning</h2>
       <div className="divide-y divide-border rounded-lg border border-border bg-card">
         <GuardBoolRow {...props} rowKey="tracksEnabled" />
-        <GuardBoolRow {...props} rowKey="designReviewEnabled" turnOffCommand={cmdFor("design-review", "off")} />
+        <GuardBoolRow {...props} rowKey="designReviewEnabled" turnOffHelp={terminalHelpForSet("designReviewEnabled", false, scope)} />
         <GuardBoolRow
           {...props}
           rowKey="designFixChecksEnabled"
           terminalOnly
-          turnOnCommand={cmdFor("design-fix-checks", "on")}
-          turnOffCommand={cmdFor("design-fix-checks", "off")}
+          turnOnHelp={terminalHelpForSet("designFixChecksEnabled", true, scope)}
+          turnOffHelp={terminalHelpForSet("designFixChecksEnabled", false, scope)}
         />
-        <GuardBoolRow {...props} rowKey="holdoutsEnabled" turnOffCommand={cmdFor("holdouts", "off")} />
+        <GuardBoolRow {...props} rowKey="holdoutsEnabled" turnOffHelp={terminalHelpForSet("holdoutsEnabled", false, scope)} />
         <div className="space-y-2 p-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
@@ -2483,19 +2637,17 @@ function UpkeepSection(props: {
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
-  onSet: (key: string, value: unknown) => Promise<void>;
+  onSet: (key: string, value: unknown, revision?: string) => Promise<void>;
   onReset: (key: string) => void;
 }) {
   const { scope } = props;
-  const target = scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`;
-  const outcomeOff = scope.kind === "project" ? `bb factory outcomes ${scope.prefix} off` : `bb factory settings set outcomes off ${target}`;
   return (
     <div className="space-y-2">
       <h2 className="text-base font-semibold">Upkeep</h2>
       <div className="divide-y divide-border rounded-lg border border-border bg-card">
         <GuardBoolRow {...props} rowKey="superviseAgents" />
         <GuardBoolRow {...props} rowKey="nightlyChecks" />
-        <GuardBoolRow {...props} rowKey="outcomesEnabled" turnOffCommand={outcomeOff} />
+        <GuardBoolRow {...props} rowKey="outcomesEnabled" turnOffHelp={terminalHelpForSet("outcomesEnabled", false, scope)} />
         <GuardBoolRow {...props} rowKey="taskCleanupEnabled" />
         <NumberSettingRow {...props} rowKey="leadCompactAtTokens" unit="tokens" min={0} max={2_000_000} />
       </div>
@@ -2511,12 +2663,11 @@ function TrialSection(props: {
   projectName: string | null;
   projectNames: Map<string, string>;
   busy: boolean;
-  onApply: (change: ChangePayload, options?: { confirm?: string }) => Promise<SaveResult>;
-  onSet: (key: string, value: unknown) => Promise<void>;
+  onApply: (change: ChangePayload, options?: { confirm?: string; revision?: string; ownedByDialog?: boolean }) => Promise<SaveResult>;
+  onSet: (key: string, value: unknown, revision?: string) => Promise<void>;
   onReset: (key: string) => void;
 }) {
   const { snapshot, scope, projectName, projectNames, busy, onApply, onSet, onReset } = props;
-  const target = scope.kind === "defaults" ? "--defaults" : `--factory ${scope.prefix}`;
   const modeRow = getRow(snapshot, "shadowMode")!;
   const modeVal = String(modeRow.effective ?? "off") as "off" | "next" | "sensitive";
   const shadowRank: Record<string, number> = { off: 0, next: 1, sensitive: 2 };
@@ -2562,12 +2713,10 @@ function TrialSection(props: {
               <option value="sensitive">{SHADOW_MODE_LABELS.sensitive}</option>
             </select>
           </div>
-          {blockedMode !== null ? (
-            <CommandBox
-              reason="Reducing shadow security reviewer coverage is done from your own terminal."
-              command={`bb factory settings set shadowMode ${blockedMode} ${target}`}
-            />
-          ) : null}
+          {blockedMode !== null ? (() => {
+            const help = terminalHelpForSet("shadowMode", blockedMode, scope);
+            return <CommandBox reason={help.reason} command={help.command} />;
+          })() : null}
           <div className="flex flex-wrap items-center gap-2">
             <SourceBadge scope={scope} source={modeRow.source} projectName={projectName} />
             <ResetRowControl row={modeRow} scope={scope} snapshot={snapshot} busy={busy} onReset={onReset} />
@@ -2576,7 +2725,7 @@ function TrialSection(props: {
         </div>
 
         <NumberSettingRow {...props} rowKey="shadowPrs" unit="PRs" min={0} max={50} />
-        <GuardBoolRow {...props} rowKey="shadowBlocks" turnOffCommand={`bb factory settings set shadowBlocks off ${target}`} />
+        <GuardBoolRow {...props} rowKey="shadowBlocks" turnOffHelp={terminalHelpForSet("shadowBlocks", false, scope)} />
 
         {TRIAL_ROLES.map((role) => {
           const row = getRow(snapshot, role);

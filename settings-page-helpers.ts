@@ -1,6 +1,7 @@
 // Pure helpers for SF-13 Factory settings screen: route parsing, plain-language quota labels,
 // age/reset formatting, provider/chain display, and section summaries.
 import { AGENT_KEYS, AGENT_LABELS, type AgentKey } from "./roster";
+import { MERGE_POLICIES } from "./roles";
 import type { QuotaPolicy, SettingsSection } from "./settings";
 import type { SettingsCatalogProvider, SettingsMachineDto, SettingsPageRoleValue, SettingsRowDto, SettingsSnapshotDto } from "./settings-rpc";
 
@@ -170,9 +171,10 @@ export const SHADOW_MODE_LABELS: Record<"off" | "next" | "sensitive", string> = 
   sensitive: "Sensitive pull requests only",
 };
 
-export const MERGE_POLICY_LABELS: Record<string, string> = {
+export type MergePolicy = (typeof MERGE_POLICIES)[number];
+export const MERGE_POLICY_LABELS: Record<MergePolicy, string> = {
   person: "You",
-  green: "The Lead when all checks pass",
+  "when-green": "The Lead when all checks pass",
 };
 
 export const PROJECT_MODE_LABELS: Record<string, string> = {
@@ -207,38 +209,73 @@ export type NormalizedDisplayEntry = {
   quotaSource: string | null;
 };
 
+export function normalizeChainList(
+  entries: ReadonlyArray<string | { provider: string; model: string; reasoningLevel?: string; quotaSource?: string }>,
+): NormalizedDisplayEntry[] {
+  return entries.map((entry) =>
+    typeof entry === "string"
+      ? { provider: entry, model: null, reasoningLevel: null, quotaSource: null }
+      : {
+        provider: entry.provider,
+        model: entry.model,
+        reasoningLevel: entry.reasoningLevel ?? null,
+        quotaSource: entry.quotaSource ?? null,
+      },
+  );
+}
+
 export function normalizeRoleEntries(role: SettingsPageRoleValue): NormalizedDisplayEntry[] {
   if (role.entries && role.entries.length > 0) {
-    return role.entries.map((entry) =>
-      typeof entry === "string"
-        ? { provider: entry, model: null, reasoningLevel: null, quotaSource: null }
-        : {
-          provider: entry.provider,
-          model: entry.model,
-          reasoningLevel: entry.reasoningLevel ?? null,
-          quotaSource: entry.quotaSource ?? null,
-        },
-    );
+    return normalizeChainList(role.entries);
   }
   return [{ provider: role.providerId, model: role.model, reasoningLevel: role.reasoningLevel, quotaSource: null }];
+}
+
+/**
+ * Return the list actually used for display, "No fallback" checks, and the editor's starting rows.
+ * Uses the server-supplied `effectiveChain` (including built-in lists) when quota rules are on.
+ */
+export function getEffectiveDisplayEntries(
+  row: Pick<SettingsRowDto, "effective" | "effectiveChain">,
+  quotaPolicy: QuotaPolicy,
+): NormalizedDisplayEntry[] {
+  const val = row.effective as SettingsPageRoleValue;
+  if (quotaPolicy === "off") {
+    return [{ provider: val.providerId, model: val.model, reasoningLevel: val.reasoningLevel, quotaSource: null }];
+  }
+  if (row.effectiveChain && row.effectiveChain.length > 0) {
+    return normalizeChainList(row.effectiveChain);
+  }
+  return normalizeRoleEntries(val);
 }
 
 export function formatChainSummary(
   role: SettingsPageRoleValue,
   providers: ReadonlyArray<Pick<SettingsCatalogProvider, "id" | "name">>,
-  options?: { quotaPolicy?: QuotaPolicy },
+  options?: {
+    quotaPolicy?: QuotaPolicy;
+    effectiveChain?: SettingsRowDto["effectiveChain"];
+  },
 ): string {
   const entries = options?.quotaPolicy === "off"
     ? [{ provider: role.providerId, model: role.model, reasoningLevel: role.reasoningLevel, quotaSource: null }]
-    : normalizeRoleEntries(role);
+    : options?.effectiveChain && options.effectiveChain.length > 0
+      ? normalizeChainList(options.effectiveChain)
+      : normalizeRoleEntries(role);
   const names = entries.map((e) => providerDisplayName(e.provider, providers));
   if (names.length === 1) return `${names[0]}, no fallback`;
   return names.join(", then ");
 }
 
-export function isSingleProviderChain(role: SettingsPageRoleValue, quotaPolicy: QuotaPolicy): boolean {
+export function isSingleProviderChain(
+  role: SettingsPageRoleValue,
+  quotaPolicy: QuotaPolicy,
+  effectiveChain?: SettingsRowDto["effectiveChain"],
+): boolean {
   if (quotaPolicy === "off") return true;
-  const entries = normalizeRoleEntries(role);
+  const entries = effectiveChain && effectiveChain.length > 0
+    ? normalizeChainList(effectiveChain)
+    : normalizeRoleEntries(role);
   return new Set(entries.map((e) => e.provider)).size <= 1;
 }
 
@@ -252,7 +289,7 @@ export function formatScalarValueForReset(key: string, value: unknown, machines:
     return SHADOW_MODE_LABELS[value as keyof typeof SHADOW_MODE_LABELS] ?? value;
   }
   if (key === "mergePolicy" && typeof value === "string") {
-    return MERGE_POLICY_LABELS[value] ?? value;
+    return MERGE_POLICY_LABELS[value as MergePolicy] ?? value;
   }
   if (key === "projectMode" && typeof value === "string") {
     return PROJECT_MODE_LABELS[value] ?? value;
@@ -283,7 +320,7 @@ export function sectionSummaryText(snapshot: SettingsSnapshotDto | null, section
       const noFallback = MAIN_AGENT_ROLES.filter((role) => {
         const row = getRow(snapshot, role);
         const val = row?.effective as SettingsPageRoleValue | undefined;
-        return val ? isSingleProviderChain(val, quotaPolicy) : false;
+        return row && val ? isSingleProviderChain(val, quotaPolicy, row.effectiveChain) : false;
       }).length;
       return `${MAIN_AGENT_ROLES.length} roles, ${noFallback} without a fallback`;
     }
@@ -352,66 +389,125 @@ export function auxiliaryFallbackHint(role: AgentKey): string {
   return "";
 }
 
+export type TerminalNotice = {
+  reason: string;
+  /** Working CLI command today, or null when no CLI command exists yet (arrives in PR 3). */
+  command: string | null;
+};
+
+/**
+ * Return working CLI guidance for a protected change made from the page.
+ * Never prints unimplemented `bb factory settings ...` commands (PR 3).
+ */
+export function terminalHelpForSet(
+  key: string,
+  nextValue: unknown,
+  scope: { kind: "defaults" } | { kind: "project"; prefix: string },
+): TerminalNotice {
+  const noCmdSuffix = "No terminal command exists for this setting yet (coming in the CLI update).";
+  if (scope.kind === "defaults") {
+    return {
+      reason: `This change weakens a default guard or permission, so it cannot run from the page. ${noCmdSuffix} You can edit Defaults in bb\u2019s plugin settings where available.`,
+      command: null,
+    };
+  }
+  const p = scope.prefix;
+  if (key === "mergePolicy") {
+    return {
+      reason: "Letting the Lead merge is set only from your own terminal.",
+      command: `bb factory merge-policy ${p} ${String(nextValue)}`,
+    };
+  }
+  if (key === "designFixChecksEnabled") {
+    return {
+      reason: "Shorter plan reviews from round 3 is changed only from your own terminal.",
+      command: `bb factory design-fix-checks ${p} ${nextValue ? "on" : "off"}`,
+    };
+  }
+  const guardAlias: Record<string, { label: string; alias: string }> = {
+    evidenceContract: { label: "evidence contract", alias: "evidence-contract" },
+    designReviewEnabled: { label: "design review", alias: "design-review" },
+    holdoutsEnabled: { label: "hidden checks", alias: "holdouts" },
+    riskSummaryEnabled: { label: "merge risk summary", alias: "risk-summary" },
+    outcomesEnabled: { label: "outcome signals", alias: "outcomes" },
+    visualProofEnabled: { label: "screenshots of UI changes", alias: "visual-proof" },
+  };
+  const info = guardAlias[key];
+  if (info) {
+    return {
+      reason: `Turning ${info.label} off removes a check, so it is done from your own terminal.`,
+      command: `bb factory ${info.alias} ${p} off`,
+    };
+  }
+  return {
+    reason: `This change weakens a guard or loosens permissions, so it requires your own terminal. ${noCmdSuffix}`,
+    command: null,
+  };
+}
+
 /**
  * Determine whether resetting a project override back to its default is a weakening transition
- * that requires the terminal-only command on the page.
+ * that requires the terminal on the page. Never prints non-existent `settings reset` commands
+ * and never labels a pinning command as "use the default".
  */
 export function terminalCommandForReset(
   row: SettingsRowDto,
   scope: { kind: "defaults" } | { kind: "project"; prefix: string },
-): { reason: string; command: string } | null {
+): TerminalNotice | null {
   if (scope.kind !== "project" || row.source !== "project") return null;
-  const target = `--factory ${scope.prefix}`;
   const prev = row.effective;
   const next = row.default;
   if (JSON.stringify(prev) === JSON.stringify(next)) return null;
+  const noResetNote = "Going back to the default requires your own terminal, and there is no reset command yet (coming in the CLI update).";
   const permRank: Record<string, number> = { auto: 0, "accept-edits": 1, full: 2 };
   if (row.key === "agentPermissions" && (permRank[String(next)] ?? 0) > (permRank[String(prev)] ?? 0)) {
     return {
-      reason: `Going back to default (${PERMISSION_LABELS[next as keyof typeof PERMISSION_LABELS] ?? String(next)}) loosens agent permissions.`,
-      command: `bb factory settings reset ${row.key} ${target}`,
+      reason: `Going back to default (${PERMISSION_LABELS[next as keyof typeof PERMISSION_LABELS] ?? String(next)}) loosens agent permissions. ${noResetNote}`,
+      command: null,
     };
   }
   if (row.key === "designFixChecksEnabled") {
     return {
-      reason: "Shorter plan reviews from round 3 is changed only from your own terminal.",
+      reason: `Shorter plan reviews from round 3 is changed only from your own terminal. ${noResetNote} To pin the same value explicitly today, run:`,
       command: `bb factory design-fix-checks ${scope.prefix} ${next ? "on" : "off"}`,
     };
   }
   if (row.key === "mergePolicy" && prev === "person" && next !== "person") {
     return {
-      reason: "Going back to default lets the Lead merge pull requests.",
+      reason: `Going back to default lets the Lead merge pull requests. ${noResetNote} To pin that value explicitly today, run:`,
       command: `bb factory merge-policy ${scope.prefix} ${String(next)}`,
     };
   }
-  const guardMap: Record<string, { label: string; cmd?: string }> = {
-    evidenceContract: { label: "evidence contract", cmd: `bb factory evidence-contract ${scope.prefix} off` },
-    designReviewEnabled: { label: "design review", cmd: `bb factory design-review ${scope.prefix} off` },
-    holdoutsEnabled: { label: "hidden checks", cmd: `bb factory holdouts ${scope.prefix} off` },
-    riskSummaryEnabled: { label: "merge risk summary", cmd: `bb factory risk-summary ${scope.prefix} off` },
-    outcomesEnabled: { label: "outcome signals", cmd: `bb factory outcomes ${scope.prefix} off` },
-    visualProofEnabled: { label: "screenshots of UI changes", cmd: `bb factory visual-proof ${scope.prefix} off` },
+  const guardMap: Record<string, { label: string; pinCmd?: string }> = {
+    evidenceContract: { label: "evidence contract", pinCmd: `bb factory evidence-contract ${scope.prefix} off` },
+    designReviewEnabled: { label: "design review", pinCmd: `bb factory design-review ${scope.prefix} off` },
+    holdoutsEnabled: { label: "hidden checks", pinCmd: `bb factory holdouts ${scope.prefix} off` },
+    riskSummaryEnabled: { label: "merge risk summary", pinCmd: `bb factory risk-summary ${scope.prefix} off` },
+    outcomesEnabled: { label: "outcome signals", pinCmd: `bb factory outcomes ${scope.prefix} off` },
+    visualProofEnabled: { label: "screenshots of UI changes", pinCmd: `bb factory visual-proof ${scope.prefix} off` },
     rafterScans: { label: "Rafter scans" },
     shadowBlocks: { label: "shadow reviewer blocking" },
   };
   if (row.key in guardMap && prev === true && next === false) {
     const info = guardMap[row.key]!;
     return {
-      reason: `Going back to default turns ${info.label} off.`,
-      command: info.cmd ?? `bb factory settings reset ${row.key} ${target}`,
+      reason: info.pinCmd
+        ? `Going back to default turns ${info.label} off. ${noResetNote} To pin it off explicitly today (keeps it overridden), run:`
+        : `Going back to default turns ${info.label} off. ${noResetNote}`,
+      command: info.pinCmd ?? null,
     };
   }
   if (row.key === "deepReviewLines" && typeof prev === "number" && typeof next === "number" && next > prev) {
     return {
-      reason: `Going back to default raises the Reviewer 2 threshold from ${prev} to ${next}.`,
-      command: `bb factory settings reset deepReviewLines ${target}`,
+      reason: `Going back to default raises the Reviewer 2 threshold from ${prev} to ${next}. ${noResetNote}`,
+      command: null,
     };
   }
   const shadowRank: Record<string, number> = { off: 0, next: 1, sensitive: 2 };
   if (row.key === "shadowMode" && (shadowRank[String(next)] ?? 0) < (shadowRank[String(prev)] ?? 0)) {
     return {
-      reason: `Going back to default reduces shadow security coverage (${SHADOW_MODE_LABELS[prev as keyof typeof SHADOW_MODE_LABELS] ?? String(prev)} → ${SHADOW_MODE_LABELS[next as keyof typeof SHADOW_MODE_LABELS] ?? String(next)}).`,
-      command: `bb factory settings reset shadowMode ${target}`,
+      reason: `Going back to default reduces shadow security coverage (${SHADOW_MODE_LABELS[prev as keyof typeof SHADOW_MODE_LABELS] ?? String(prev)} → ${SHADOW_MODE_LABELS[next as keyof typeof SHADOW_MODE_LABELS] ?? String(next)}). ${noResetNote}`,
+      command: null,
     };
   }
   return null;

@@ -14638,3 +14638,91 @@ test('SF-13 PR 2: platform refusal does not list an unknown machine twice', asyn
   const matches = res.stderr.match(/ghost-mac/g) ?? [];
   assert.equal(matches.length, 1, `expected ghost-mac once in refusal, got: ${res.stderr}`);
 });
+
+test('SF-13 PR 2 R1: settings_read exposes built-in effectiveChain, explicitList clears saved model, and role/preset/permission changes notify', async t => {
+  const notices = [];
+  const { harness } = await fixture(t, false, {}, {
+    settings: { quotaPolicy: 'balanced', providerChains: '{}' },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+      return undefined;
+    },
+    providers: {
+      list: async () => [
+        { id: 'claude-code', available: true },
+        { id: 'codex', available: true },
+        { id: 'acp-cursor', available: true },
+      ],
+      models: async () => ({
+        modelLoadError: null,
+        models: [{ id: 'opus', model: 'opus', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+      }),
+    },
+  });
+
+  const snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const buildRow = snap.rows.find(r => r.key === 'build');
+  assert.equal(buildRow.chainSource, 'builtin');
+  assert.deepEqual(buildRow.effectiveChain, ['codex', 'claude-code', 'acp-cursor']);
+
+  // Set Designer to claude-code/opus, then clear model using explicitList: true.
+  const setRes = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: snap.revision,
+    change: {
+      kind: 'set',
+      key: 'design',
+      value: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', entries: [{ provider: 'claude-code', model: 'opus', reasoningLevel: 'high' }], explicitList: true },
+    },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(setRes.kind, 'ok');
+  assert.equal(setRes.snapshot.rows.find(r => r.key === 'design').effective.model, 'opus');
+  assert.ok(notices.some(n => /Factory agents changed/i.test(n.title) && /Designer/.test(n.body) && /Defaults/.test(n.body)), `expected role set notice, got ${JSON.stringify(notices)}`);
+
+  const clearRes = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: setRes.snapshot.revision,
+    change: {
+      kind: 'set',
+      key: 'design',
+      value: { providerId: 'claude-code', model: null, reasoningLevel: null, entries: ['claude-code'], explicitList: true },
+    },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(clearRes.kind, 'ok');
+  assert.equal(clearRes.snapshot.rows.find(r => r.key === 'design').effective.model, null, 'explicitList must clear saved model');
+
+  // Role reset and agentPermissions reset notify too.
+  const projSnap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  const projRole = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: projSnap.revision,
+    change: { kind: 'set', key: 'security', value: { providerId: 'claude-code', model: null, reasoningLevel: null, entries: ['claude-code'], explicitList: true } },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(projRole.kind, 'ok');
+  const projReset = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: projRole.snapshot.revision,
+    change: { kind: 'reset', key: 'security' },
+  }, { experimental_caller: { kind: 'client' } });
+  assert.equal(projReset.kind, 'ok');
+  assert.ok(notices.some(n => /Security/.test(n.body) && /TEST/.test(n.body) && /reset/i.test(n.body)), `expected role reset notice, got ${JSON.stringify(notices)}`);
+
+  // Missing revision on explicit projectMode must be refused.
+  await assert.rejects(
+    harness.behavior.callRpc('factory_create', {
+      bbProjectId: 'proj_test',
+      prefix: 'NOREV',
+      name: 'No Rev',
+      projectMode: 'brownfield',
+    }),
+    /Settings changed/,
+  );
+  await assert.rejects(
+    harness.behavior.callRpc('lead_start', {
+      prefix: 'TEST',
+      goal: 'hi',
+      projectMode: 'brownfield',
+    }, { experimental_caller: { kind: 'client' } }),
+    /Settings changed/,
+  );
+});

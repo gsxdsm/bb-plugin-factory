@@ -9,7 +9,6 @@ import {
   Markdown,
   definePluginApp,
   experimental_ProviderIcon as ProviderIcon,
-  experimental_ProviderModelPicker as ProviderModelPicker,
   experimental_ThreadStatusGlyph as ThreadStatusGlyph,
   experimental_useProviders,
   experimental_useSidebarThreads,
@@ -17,12 +16,9 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import type { ExperimentalProviderModelPickerValue, PluginPendingInteractionProps, PluginSidebarThread } from "@get-bb/plugin-sdk/app";
+import type { PluginPendingInteractionProps, PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 import type {
   Agent,
-  AgentExec,
-  AgentsView,
-  PresetPreview,
   BoardTask,
   Column,
   FactoryDoctorReport,
@@ -40,22 +36,11 @@ import type {
 import { describeClearedBlocker } from "./blockers";
 import { describeQuietAgent, quietKey, type QuietAgent } from "./silence";
 import type { RepoInspection } from "./host-contract";
-import { DESIGN_LENS_LABELS, MERGE_POLICIES, ROLES, TRACKS, WORKER_ROLE_IDS, type AssignableRoleId, type ProjectMode, type Track } from "./roles";
-import { ROSTER_PRESETS, ROSTER_PRESET_LABELS, ROSTER_PRESET_NOTES, rosterWarnings, showExec, type RosterPreset } from "./roster";
+import { DESIGN_LENS_LABELS, ROLES, TRACKS, WORKER_ROLE_IDS, type AssignableRoleId, type ProjectMode, type Track } from "./roles";
 import { TOKEN_OUTCOME_LABELS, shareBarWidth, sharePercent } from "./token-profile";
 import { holdoutCounts, holdoutPassRate } from "./holdout-text";
 import { SettingsPage } from "./SettingsPage";
 import { buildSettingsSubPath, parseFactorySubPath } from "./settings-page-helpers";
-import {
-  acceptPickerChange,
-  armPickerFromKeyDown,
-  armPickerFromNativeChange,
-  armPickerFromPointerDown,
-  armPickerFromTouchStart,
-  createPickerGuard,
-  resetPickerGuard,
-  type PickerGuard,
-} from "./picker-guard";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -731,10 +716,14 @@ function FactoryPage({ subPath }: { subPath: string }) {
       </Frame>
     );
   }
+  const currentScopeKey = parsedRoute.kind === "settings"
+    ? (parsedRoute.scope.kind === "defaults" ? "defaults" : `project:${parsedRoute.scope.prefix}`)
+    : "";
   if (parsedRoute.kind === "settings" && !creating) {
     return (
       <div className="flex h-full min-h-0 flex-1 flex-col overflow-y-auto">
         <SettingsPage
+          key={currentScopeKey}
           scope={parsedRoute.scope}
           section={parsedRoute.section}
           onSelectScope={(nextScope) =>
@@ -1389,238 +1378,6 @@ function TokenProfileView({ profile, windowed }: { profile: TokenProfile; window
   );
 }
 
-// ---------- Per-factory settings ----------
-
-/** A CLI command on its own line: tapping the text selects all of it, and the button copies it. */
-function CopyCommand({ command }: { command: string }) {
-  const [copied, setCopied] = useState<"yes" | "failed" | null>(null);
-  const copy = async () => {
-    let ok = false;
-    try {
-      await navigator.clipboard.writeText(command);
-      ok = true;
-    } catch {
-      // No clipboard permission here: copy through a selection instead.
-      const area = document.createElement("textarea");
-      area.value = command;
-      area.setAttribute("readonly", "");
-      area.style.position = "fixed";
-      area.style.opacity = "0";
-      document.body.appendChild(area);
-      area.select();
-      try {
-        ok = document.execCommand("copy");
-      } catch {
-        ok = false;
-      }
-      area.remove();
-    }
-    setCopied(ok ? "yes" : "failed");
-    setTimeout(() => setCopied(null), 2500);
-  };
-  return (
-    // Inside a label, a click would otherwise go to the label's checkbox.
-    <span className="mt-1 flex items-center gap-2 rounded-md border border-border bg-muted/40 py-1.5 pl-2.5 pr-1.5" onClick={(event) => event.preventDefault()}>
-      <code className="min-w-0 flex-1 select-all break-words font-mono text-xs text-foreground">{command}</code>
-      <Button type="button" size="sm" variant="outline" className="h-7 shrink-0 gap-1 px-2" aria-label={`Copy the command ${command}`} onClick={() => void copy()}>
-        <Icon name={copied === "yes" ? "Check" : "Copy"} className="size-3.5" />
-        {copied === "yes" ? "Copied" : copied === "failed" ? "Select the text" : "Copy"}
-      </Button>
-    </span>
-  );
-}
-
-/**
- * A factory's own settings in one place on the Factory page. The page can turn a guard on, but taking
- * one away (design review or the evidence contract off, the Lead merging) stays with the CLI: the
- * server can't tell this page from an agent making the same call.
- */
-function SettingsDialog({
-  open,
-  factory,
-  onClose,
-  onChanged,
-}: {
-  open: boolean;
-  factory: FactorySummary;
-  onClose: () => void;
-  onChanged: (summary: FactorySummary) => void;
-}) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [pending, setPending] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  // The discriminated change payload the factory_set_option RPC accepts.
-  type FactoryOptionChange = Parameters<typeof rpc.call<"factory_set_option">>[1]["change"];
-
-  const apply = useCallback(
-    async (id: string, change: FactoryOptionChange) => {
-      setPending(id);
-      setError(null);
-      try {
-        onChanged(await rpc.call("factory_set_option", { prefix: factory.prefix, change }));
-      } catch (cause) {
-        setError(errorText(cause));
-      } finally {
-        setPending(null);
-      }
-    },
-    [rpc, factory.prefix, onChanged],
-  );
-
-  // Each toggle reads as a positive ("on" means the feature runs); the Automatic PR actions
-  // toggle is positive too, so a change sends paused = !checked.
-  // offCommand: a guard the page can turn on but not off, with the command that turns it off.
-  const toggles: { id: string; label: string; note: string; checked: boolean; offCommand?: string; change: (next: boolean) => FactoryOptionChange }[] = [
-    {
-      id: "tracks",
-      label: "Tracks and the Explorer",
-      note: "Lets the Lead route each task as direct, plan or explore, and adds the report-only Explorer for spikes.",
-      checked: factory.tracksEnabled,
-      change: (next) => ({ kind: "tracks", enabled: next }),
-    },
-    {
-      id: "designReview",
-      label: "Design review",
-      note: "Fresh reviewers read each READY plan before any Builder starts; the Planner resolves their findings.",
-      checked: factory.designReviewEnabled,
-      offCommand: `bb factory design-review ${factory.prefix} off`,
-      change: (next) => ({ kind: "designReview", enabled: next }),
-    },
-    {
-      id: "evidenceContract",
-      label: "Evidence and review contract",
-      note: "Requires a blocking QA verdict, per-file review coverage and the set finding format.",
-      checked: factory.evidenceContract,
-      offCommand: `bb factory evidence-contract ${factory.prefix} off`,
-      change: (next) => ({ kind: "evidenceContract", enabled: next }),
-    },
-    {
-      id: "holdouts",
-      label: "Holdout scenarios",
-      note: "A Scenario writer drafts end-to-end checks from each request, which only QA and you can read. QA can't pass a task until it has run them.",
-      checked: factory.holdoutsEnabled,
-      offCommand: `bb factory holdouts ${factory.prefix} off`,
-      change: (next) => ({ kind: "holdouts", enabled: next }),
-    },
-    {
-      id: "riskSummary",
-      label: "Merge-risk summary",
-      note: "Each ready PR gets Impact, Rollback, Verification and Error detection on its merge card and as a PR comment, with a Risk reviewer when something is flagged. It doesn't change who may merge.",
-      checked: factory.riskSummaryEnabled,
-      offCommand: `bb factory risk-summary ${factory.prefix} off`,
-      change: (next) => ({ kind: "riskSummary", enabled: next }),
-    },
-    {
-      id: "visualProof",
-      label: "Visual proof",
-      note: "QA screenshots UI changes and attaches them to the task. The merge card shows them, and asks you to confirm before merging a UI change without any. It never blocks QA.",
-      checked: factory.visualProofEnabled,
-      offCommand: `bb factory visual-proof ${factory.prefix} off`,
-      change: (next) => ({ kind: "visualProof", enabled: next }),
-    },
-    {
-      id: "outcomes",
-      label: "Outcome signals",
-      note: "For 14 days after each merge, the factory looks for a revert and checks CI on the base branch. A revert opens a Backlog task and notifies you; a CI failure only notifies you. Health counts them by merge risk.",
-      checked: factory.outcomesEnabled,
-      offCommand: `bb factory outcomes ${factory.prefix} off`,
-      change: (next) => ({ kind: "outcomes", enabled: next }),
-    },
-    {
-      id: "taskCleanup",
-      label: "Clean up finished tasks",
-      note: "When a task is Done or Canceled, its worktrees' caches and build output are deleted. A day later its agent threads there are archived, so bb removes the worktrees. A worktree with your own thread in it is left alone.",
-      checked: factory.taskCleanupEnabled,
-      change: (next) => ({ kind: "taskCleanup", enabled: next }),
-    },
-    {
-      id: "reviewsPaused",
-      label: "Automatic PR actions",
-      note: "When off, the factory stops starting reviewers and marking PRs ready; assignments and verdict recording still work.",
-      checked: !factory.reviewsPaused,
-      change: (next) => ({ kind: "reviewsPaused", paused: !next }),
-    },
-  ];
-
-  return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
-      <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{factory.prefix} settings</DialogTitle>
-          <DialogDescription>
-            Per-factory switches. Changes apply to work from now on; agents already running keep their first brief and pick up new standing rules on their next turn.
-          </DialogDescription>
-        </DialogHeader>
-        <div className="space-y-1">
-          {toggles.map((toggle) => {
-            const locked = toggle.checked && toggle.offCommand !== undefined;
-            return (
-              <label
-                key={toggle.id}
-                className={cn(
-                  "flex items-start gap-3 rounded-md px-2 py-2.5",
-                  locked ? null : "cursor-pointer hover:bg-state-hover",
-                  pending === toggle.id && "opacity-60",
-                )}
-              >
-                <Checkbox
-                  checked={toggle.checked}
-                  disabled={pending !== null || locked}
-                  onCheckedChange={(next) => void apply(toggle.id, toggle.change(next === true))}
-                  className="mt-0.5"
-                />
-                <span className="space-y-0.5">
-                  <span className="block text-sm font-medium">{toggle.label}</span>
-                  <span className="block text-xs text-muted-foreground">{toggle.note}</span>
-                  {locked ? (
-                    <span className="block pt-1 text-xs text-muted-foreground">
-                      To turn it off, run this in your own terminal:
-                      <CopyCommand command={toggle.offCommand!} />
-                    </span>
-                  ) : null}
-                </span>
-              </label>
-            );
-          })}
-          <div className="flex items-start gap-3 rounded-md px-2 py-2.5">
-            <div className="space-y-1.5">
-              <span className="block text-sm font-medium">Who merges pull requests</span>
-              <span className="block text-xs text-muted-foreground">
-                Person: the factory never merges; it tells you when a PR is ready. When green: the Lead merges once approvals, QA, CI and scans pass on the exact head.
-              </span>
-              <div className="flex gap-1.5 pt-0.5">
-                {MERGE_POLICIES.map((policy) => (
-                  <Button
-                    key={policy}
-                    size="sm"
-                    variant="outline"
-                    aria-pressed={factory.mergePolicy === policy}
-                    disabled={factory.mergePolicy === policy ? false : pending !== null || policy !== "person"}
-                    onClick={() => { if (factory.mergePolicy !== policy) void apply("mergePolicy", { kind: "mergePolicy", policy }); }}
-                    className={cn(factory.mergePolicy === policy && "cursor-default border-foreground bg-foreground text-background hover:bg-foreground hover:text-background")}
-                  >
-                    {policy === "person" ? "Person" : "When green"}
-                  </Button>
-                ))}
-              </div>
-              {factory.mergePolicy === "person" ? (
-                <span className="block pt-1 text-xs text-muted-foreground">
-                  Now: the person merges. To let the Lead merge, run this in your own terminal:
-                  <CopyCommand command={`bb factory merge-policy ${factory.prefix} when-green`} />
-                </span>
-              ) : null}
-            </div>
-          </div>
-        </div>
-        {error === null ? null : <Alert>{error}</Alert>}
-        <p className="text-xs text-muted-foreground">
-          The agent roster (provider, model and reasoning) is in the plugin&apos;s Agents settings, and Project mode is in the Alignment panel.
-        </p>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
 // ---------- Run ledger ----------
 
 const TOKENS = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
@@ -1812,14 +1569,18 @@ function StartLead({
   const [projectMode, setProjectMode] = useState<ProjectMode>(factory.projectMode ?? "auto");
   const [modeTouched, setModeTouched] = useState(false);
   const [settingsRev, setSettingsRev] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    let cancelled = false;
-    rpc.call("settings_read", { scope: { kind: "project", prefix: factory.prefix } }).then(
-      (snap) => { if (!cancelled) setSettingsRev(snap.revision); },
-      () => undefined,
-    );
-    return () => { cancelled = true; };
+  const refreshRev = useCallback(async (): Promise<string | undefined> => {
+    try {
+      const snap = await rpc.call("settings_read", { scope: { kind: "project", prefix: factory.prefix }, includeCatalog: false });
+      setSettingsRev(snap.revision);
+      return snap.revision;
+    } catch {
+      return undefined;
+    }
   }, [rpc, factory.prefix]);
+  useEffect(() => {
+    void refreshRev();
+  }, [refreshRev]);
   const missingAnySpec =
     doctor !== null &&
     (doctor.files.agentsMd === null ||
@@ -1836,17 +1597,32 @@ function StartLead({
   const start = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setPending(true);
+    setError(null);
     try {
+      let revisionToUse = settingsRev;
+      if (modeTouched && revisionToUse === undefined) {
+        revisionToUse = await refreshRev();
+        if (revisionToUse === undefined) {
+          setError("Couldn\u2019t check current settings before saving the project type. Try again.");
+          return;
+        }
+      }
       const { threadId } = await rpc.call("lead_start", {
         prefix: factory.prefix,
         goal: goal.trim() || null,
-        ...(modeTouched ? { projectMode, ...(settingsRev ? { revision: settingsRev } : {}) } : {}),
+        ...(modeTouched ? { projectMode, revision: revisionToUse } : {}),
         initSpecs: initSpecs && (missingAnySpec || doctor === null),
       });
       onStarted();
       navigate.toThread(threadId, { split: true });
     } catch (cause) {
-      setError(errorText(cause));
+      const msg = errorText(cause);
+      if (/Settings changed/i.test(msg)) {
+        await refreshRev();
+        setError("Settings changed while you were editing. The latest revision is loaded; click Start Lead again to retry.");
+      } else {
+        setError(msg);
+      }
     } finally {
       setPending(false);
     }
@@ -2765,14 +2541,18 @@ function CreateFactory({
   const [projectMode, setProjectMode] = useState<ProjectMode>("auto");
   const [modeTouched, setModeTouched] = useState(false);
   const [defaultsRev, setDefaultsRev] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    let cancelled = false;
-    rpc.call("settings_read", { scope: { kind: "defaults" } }).then(
-      (snap) => { if (!cancelled) setDefaultsRev(snap.revision); },
-      () => undefined,
-    );
-    return () => { cancelled = true; };
+  const refreshDefaultsRev = useCallback(async (): Promise<string | undefined> => {
+    try {
+      const snap = await rpc.call("settings_read", { scope: { kind: "defaults" }, includeCatalog: false });
+      setDefaultsRev(snap.revision);
+      return snap.revision;
+    } catch {
+      return undefined;
+    }
   }, [rpc]);
+  useEffect(() => {
+    void refreshDefaultsRev();
+  }, [refreshDefaultsRev]);
   const [initSpecs, setInitSpecs] = useState(true);
   const [inspected, setInspected] = useState<(RepoInspection & { projectPath: string | null }) | null>(null);
   const [pending, setPending] = useState(false);
@@ -2809,16 +2589,30 @@ function CreateFactory({
     setPending(true);
     setError(null);
     try {
+      let revisionToUse = defaultsRev;
+      if (modeTouched && revisionToUse === undefined) {
+        revisionToUse = await refreshDefaultsRev();
+        if (revisionToUse === undefined) {
+          setError("Couldn\u2019t check current default settings before saving the project type. Try again.");
+          return;
+        }
+      }
       const created = await rpc.call("factory_create", {
         bbProjectId: project.id,
         prefix: prefix.trim().toUpperCase(),
         name: name.trim() || project.name,
-        ...(modeTouched ? { projectMode, ...(defaultsRev ? { revision: defaultsRev } : {}) } : {}),
+        ...(modeTouched ? { projectMode, revision: revisionToUse } : {}),
         initSpecs,
       });
       onCreated(created.prefix);
     } catch (cause) {
-      setError(errorText(cause));
+      const msg = errorText(cause);
+      if (/Settings changed/i.test(msg)) {
+        await refreshDefaultsRev();
+        setError("Default settings changed while you were editing. The latest revision is loaded; click Create factory again to retry.");
+      } else {
+        setError(msg);
+      }
     } finally {
       setPending(false);
     }
@@ -2940,367 +2734,6 @@ function CreateFactory({
         )}
       </div>
     </form>
-  );
-}
-
-// ---------- Settings: the Agents section ----------
-
-type AgentRow = AgentsView["agents"][number];
-
-/** Plugin settings section: one line per agent with bb's provider, model and reasoning picker. */
-function AgentsSettings() {
-  const rpc = useRpc<typeof rpcContract>();
-  const [view, setView] = useState<AgentsView | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [pendingConfirm, setPendingConfirm] = useState<{ input: Parameters<typeof rpc.call<"agent_set">>[1]; challenge: NonNullable<AgentsView["confirmRequired"]> } | null>(null);
-  const refetch = useCallback(() => {
-    rpc.call("agents_get", null).then(setView, (cause) => setError(errorText(cause)));
-  }, [rpc]);
-  useEffect(refetch, [refetch]);
-  useRealtime("agents-changed", refetch);
-
-  const save = useCallback(
-    async (input: Parameters<typeof rpc.call<"agent_set">>[1]) => {
-      setError(null);
-      try {
-        const next = await rpc.call("agent_set", input);
-        setView(next);
-        setPendingConfirm(next.confirmRequired ? { input, challenge: next.confirmRequired } : null);
-      } catch (cause) {
-        setError(errorText(cause));
-        refetch();
-      }
-    },
-    [rpc, refetch],
-  );
-
-  if (view === null) {
-    return error === null ? <p className="text-sm text-muted-foreground">Loading agents…</p> : <Alert>{error}</Alert>;
-  }
-  return (
-    <div className="space-y-3">
-      {pendingConfirm === null ? null : (
-        <div className="space-y-2 rounded border border-amber-500/50 p-2.5 text-xs">
-          <div className="font-medium">{pendingConfirm.challenge.reasons.join(" ")}</div>
-          {pendingConfirm.challenge.suggestions.length === 0 ? null : (
-            <div className="text-muted-foreground">{pendingConfirm.challenge.suggestions.join(" ")}</div>
-          )}
-          <div className="flex gap-2">
-            <Button size="sm" onClick={() => void save({ ...pendingConfirm.input, confirm: pendingConfirm.challenge.token })}>Save anyway</Button>
-            <Button size="sm" variant="outline" onClick={() => setPendingConfirm(null)}>Cancel</Button>
-          </div>
-        </div>
-      )}
-      {view.warnings.map((warning) => (
-        <div key={warning.id} className="rounded border border-border p-2.5 text-xs">
-          <div className="font-medium">{warning.title}</div>
-          <div className="text-muted-foreground">{warning.detail}</div>
-        </div>
-      ))}
-      <PresetPicker onApplied={setView} />
-      <div className="divide-y divide-border">
-        {view.agents.map((row) => (
-          <AgentSettingRow
-            key={row.key}
-            row={row}
-            customModel={row.key === "shadow" ? view.shadowCustomModel : null}
-            onExec={(exec) => save({ kind: "exec", key: row.key, exec })}
-            onCustomModel={(model) => save({ kind: "shadowCustomModel", model })}
-          />
-        ))}
-      </div>
-      {error === null ? null : <Alert>{error}</Alert>}
-    </div>
-  );
-}
-
-/** A preset's proposal for each seat, with why, to tick and apply. Reviewer seats start unticked: they stay the person's choice. */
-function PresetPicker({ onApplied }: { onApplied: (view: AgentsView) => void }) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [preview, setPreview] = useState<PresetPreview | null>(null);
-  const [ticked, setTicked] = useState<Set<string>>(new Set());
-  const [pending, setPending] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshed, setRefreshed] = useState(false);
-  const [pendingConfirm, setPendingConfirm] = useState<NonNullable<AgentsView["confirmRequired"]> | null>(null);
-  const applying = useRef(false);
-  const load = useCallback(async (preset: RosterPreset, keepTicks?: ReadonlySet<string>) => {
-    setPending(preset);
-    setError(null);
-    try {
-      const next = await rpc.call("agents_preset_preview", { preset });
-      setPreview(next);
-      // After a refresh, the person's ticks stay on seats the preset still changes.
-      setTicked(new Set(next.seats.filter((seat) => (keepTicks === undefined ? seat.ticked : seat.changed && keepTicks.has(seat.key))).map((seat) => seat.key)));
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setPending(null);
-    }
-  }, [rpc]);
-  // The roster changed elsewhere (a row below, the CLI): show the preset as it is now, not as it was.
-  const latest = useRef({ preview, ticked });
-  latest.current = { preview, ticked };
-  useRealtime("agents-changed", () => {
-    const { preview: open, ticked: chosen } = latest.current;
-    if (open === null || applying.current) return;
-    setRefreshed(true);
-    void load(open.preset, chosen);
-  });
-  const apply = async (confirm?: string) => {
-    if (preview === null) return;
-    applying.current = true;
-    setPending("apply");
-    setError(null);
-    try {
-      const seats = preview.seats.filter((seat) => ticked.has(seat.key)).map((seat) => ({ key: seat.key, proposed: seat.proposed }));
-      const next = await rpc.call("agents_preset_apply", { preset: preview.preset, seats, ...(confirm ? { confirm } : {}) });
-      if (next.confirmRequired) {
-        setPendingConfirm(next.confirmRequired);
-        return;
-      }
-      onApplied(next);
-      setPendingConfirm(null);
-      setPreview(null);
-      setRefreshed(false);
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      applying.current = false;
-      setPending(null);
-    }
-  };
-  // The warnings for the roster as it would be with the seats ticked now.
-  const warnings = useMemo(() => {
-    if (preview === null) return [];
-    const roster = { ...preview.roster };
-    for (const seat of preview.seats) if (ticked.has(seat.key)) roster[seat.key] = seat.proposed;
-    return rosterWarnings(roster, preview.providers, { shadowOn: preview.shadowOn });
-  }, [preview, ticked]);
-  return (
-    <div className="space-y-2 rounded border border-border p-2.5">
-      <div className="text-xs font-medium">Presets</div>
-      <div className="flex flex-wrap gap-1">
-        {ROSTER_PRESETS.map((preset) => (
-          <Button key={preset} size="sm" variant="outline" aria-pressed={preview?.preset === preset} disabled={pending !== null} onClick={() => { setRefreshed(false); void load(preset); }}>
-            {pending === preset ? "Loading…" : ROSTER_PRESET_LABELS[preset]}
-          </Button>
-        ))}
-      </div>
-      <p className="text-xs text-muted-foreground">
-        {preview === null ? "Built from the providers and models on this machine. Nothing changes until you apply it." : ROSTER_PRESET_NOTES[preview.preset]}
-      </p>
-      {preview === null ? null : (
-        <>
-          {refreshed ? <p className="text-xs text-muted-foreground">The roster changed, so this preview was updated.</p> : null}
-          <p className="text-xs text-muted-foreground">
-            When quota policy is off, each role choice below is used. When routing is enabled, another model or effort from the saved list can be used instead.
-          </p>
-          <ul className="divide-y divide-border text-xs">
-            {preview.seats.map((seat) => (
-              <li key={seat.key} className="flex items-start gap-2 py-1.5">
-                <Checkbox
-                  checked={ticked.has(seat.key)}
-                  disabled={!seat.changed}
-                  onCheckedChange={(checked) => setTicked((current) => { const next = new Set(current); if (checked === true) next.add(seat.key); else next.delete(seat.key); return next; })}
-                  aria-label={`Apply to ${seat.label}`}
-                />
-                <div className="min-w-0">
-                  <div className="font-medium">{seat.label}{seat.reviewer ? " (reviewer: your choice)" : ""}</div>
-                  <div className="text-muted-foreground">Role choice: {seat.changed ? `${showExec(seat.current)} → ${showExec(seat.proposed)}` : `No change (${showExec(seat.current)})`}</div>
-                  {seat.listChoices?.length ? (
-                    <div className="text-muted-foreground">List choice (routing only, not guaranteed): {seat.listChoices.join(", ")}</div>
-                  ) : null}
-                  <div className="text-muted-foreground">{seat.why.join(". ")}.</div>
-                </div>
-              </li>
-            ))}
-          </ul>
-          {warnings.map((warning) => (
-            <div key={warning.id} className="rounded border border-amber-500/50 p-2 text-xs">
-              <div className="font-medium">{warning.title}</div>
-              <div className="text-muted-foreground">{warning.detail}</div>
-            </div>
-          ))}
-          {pendingConfirm === null ? null : (
-            <div className="space-y-2 rounded border border-amber-500/50 p-2 text-xs">
-              <div className="font-medium">{pendingConfirm.reasons.join(" ")}</div>
-              {pendingConfirm.suggestions.length === 0 ? null : <div className="text-muted-foreground">{pendingConfirm.suggestions.join(" ")}</div>}
-              <div className="flex gap-2">
-                <Button size="sm" disabled={pending !== null} onClick={() => void apply(pendingConfirm.token)}>Save anyway</Button>
-                <Button size="sm" variant="outline" onClick={() => setPendingConfirm(null)}>Cancel</Button>
-              </div>
-            </div>
-          )}
-          <div className="flex gap-1">
-            <Button size="sm" disabled={pending !== null || ticked.size === 0} onClick={() => void apply()}>
-              {pending === "apply" ? "Applying…" : `Apply to ${ticked.size} seat${ticked.size === 1 ? "" : "s"}`}
-            </Button>
-            <Button size="sm" variant="ghost" disabled={pending !== null} onClick={() => { setPreview(null); setRefreshed(false); }}>Cancel</Button>
-          </div>
-        </>
-      )}
-      {error === null ? null : <Alert>{error}</Alert>}
-    </div>
-  );
-}
-
-function AgentSettingRow({
-  row,
-  customModel,
-  onExec,
-  onCustomModel,
-}: {
-  row: AgentRow;
-  customModel: string | null;
-  onExec: (exec: AgentExec) => void;
-  onCustomModel: (model: string | null) => void;
-}) {
-  const { exec, defaultModel, defaultReasoning } = row;
-  const usesDefaults = exec.model === null && exec.reasoningLevel === null;
-  const value = useMemo<ExperimentalProviderModelPickerValue>(
-    () => ({
-      providerId: exec.providerId,
-      model: exec.model ?? defaultModel ?? "",
-      reasoningLevel: exec.reasoningLevel ?? defaultReasoning ?? "medium",
-    }),
-    [exec.providerId, exec.model, exec.reasoningLevel, defaultModel, defaultReasoning],
-  );
-  const guardRef = useRef<PickerGuard | null>(null);
-  if (guardRef.current === null) guardRef.current = createPickerGuard();
-  const wrapperRef = useRef<HTMLDivElement | null>(null);
-  const latestRef = useRef({ exec, defaultModel, defaultReasoning, onExec });
-  latestRef.current = { exec, defaultModel, defaultReasoning, onExec };
-  useEffect(() => {
-    resetPickerGuard(guardRef.current!);
-  }, [exec.providerId, exec.model, exec.reasoningLevel]);
-  useEffect(() => {
-    const wrapper = wrapperRef.current;
-    if (wrapper === null) return;
-    let closeTimer: ReturnType<typeof setTimeout> | null = null;
-    const clearCloseTimer = () => {
-      if (closeTimer !== null) {
-        clearTimeout(closeTimer);
-        closeTimer = null;
-      }
-    };
-    const isInPickerUi = (target: EventTarget | null) => {
-      if (!(target instanceof Node)) return false;
-      if (wrapper.contains(target)) return true;
-      return target instanceof Element && target.closest("[data-radix-popper-content-wrapper],[role='dialog'],[role='listbox'],[role='menu']") !== null;
-    };
-    // Disarm when the popover closes (after a short tick so React's effect-based model selection commits first).
-    const observer = new MutationObserver(() => {
-      const trigger = wrapper.querySelector("[aria-expanded],[data-state]");
-      const expanded = trigger?.getAttribute("aria-expanded");
-      const state = trigger?.getAttribute("data-state");
-      if (expanded === "false" || state === "closed") {
-        clearCloseTimer();
-        closeTimer = setTimeout(() => {
-          closeTimer = null;
-          resetPickerGuard(guardRef.current!);
-        }, 100);
-      } else {
-        clearCloseTimer();
-      }
-    });
-    observer.observe(wrapper, { attributes: true, subtree: true, attributeFilter: ["aria-expanded", "data-state"] });
-    const onOutsidePointerDown = (event: PointerEvent) => {
-      if (isInPickerUi(event.target)) return;
-      clearCloseTimer();
-      resetPickerGuard(guardRef.current!);
-    };
-    const onFocusOut = (event: FocusEvent) => {
-      // Closed-button arrow grants end as soon as focus leaves the trigger wrapper.
-      if (guardRef.current!.mode === "reasoning-only" || !isInPickerUi(event.relatedTarget)) {
-        clearCloseTimer();
-        resetPickerGuard(guardRef.current!);
-      }
-    };
-    window.addEventListener("pointerdown", onOutsidePointerDown, true);
-    wrapper.addEventListener("focusout", onFocusOut);
-    return () => {
-      clearCloseTimer();
-      observer.disconnect();
-      window.removeEventListener("pointerdown", onOutsidePointerDown, true);
-      wrapper.removeEventListener("focusout", onFocusOut);
-    };
-  }, []);
-  const onChange = useCallback((next: ExperimentalProviderModelPickerValue) => {
-    const latest = latestRef.current;
-    const changed = acceptPickerChange(guardRef.current!, {
-      exec: latest.exec,
-      defaultModel: latest.defaultModel,
-      defaultReasoning: latest.defaultReasoning,
-      next,
-    });
-    if (changed !== null) latest.onExec(changed as AgentExec);
-  }, []);
-  return (
-    <div className="py-2.5">
-      <div className="flex items-center justify-between gap-4">
-        <div className="min-w-0">
-          <div className="text-sm font-medium">{row.label}</div>
-          <div className="text-xs text-muted-foreground">
-            {customModel !== null ? `Custom model ${customModel}` : usesDefaults ? "Provider defaults" : null}
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <div
-            ref={wrapperRef}
-            onPointerDownCapture={(event) => armPickerFromPointerDown(guardRef.current!, event.currentTarget.contains(event.target as Node))}
-            onTouchStartCapture={(event) => armPickerFromTouchStart(guardRef.current!, event.currentTarget.contains(event.target as Node))}
-            onKeyDownCapture={(event) => armPickerFromKeyDown(guardRef.current!, event.currentTarget.contains(event.target as Node), event.key, event.metaKey || event.ctrlKey || event.altKey)}
-            onChangeCapture={(event) => {
-              if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) {
-                armPickerFromNativeChange(guardRef.current!);
-              }
-            }}
-          >
-            <ProviderModelPicker value={value} onChange={onChange} align="end" />
-          </div>
-          {usesDefaults ? null : (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="text-muted-foreground"
-              onClick={() => onExec({ providerId: exec.providerId, model: null, reasoningLevel: null })}
-            >
-              Use defaults
-            </Button>
-          )}
-        </div>
-      </div>
-      {row.key === "shadow" ? <CustomModelField value={customModel} onSave={onCustomModel} /> : null}
-    </div>
-  );
-}
-
-/** The shadow's model id sent as-is, for models the picker can't list (such as Codex's gpt-daybreak-blue-latest). */
-function CustomModelField({ value, onSave }: { value: string | null; onSave: (model: string | null) => void }) {
-  const [draft, setDraft] = useState(value ?? "");
-  useEffect(() => setDraft(value ?? ""), [value]);
-  const commit = () => {
-    const next = draft.trim() === "" ? null : draft.trim();
-    if (next !== value) onSave(next);
-  };
-  return (
-    <div className="mt-2 flex items-center justify-between gap-4">
-      <p className="min-w-0 text-xs text-muted-foreground">
-        Custom model id: sent as-is and overrides the picker's model, for a model the picker doesn't list. Leave empty to use the picker.
-      </p>
-      <Input
-        className="h-8 w-64 shrink-0 text-sm"
-        value={draft}
-        placeholder="e.g. gpt-daybreak-blue-latest"
-        aria-label="Shadow security reviewer custom model id"
-        onChange={(event) => setDraft(event.target.value)}
-        onBlur={commit}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") event.currentTarget.blur();
-        }}
-      />
-    </div>
   );
 }
 

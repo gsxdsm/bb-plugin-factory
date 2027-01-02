@@ -26,6 +26,16 @@ export const settingsChangeSchema = z.discriminatedUnion("kind", [
 ]);
 export type SettingsChangeInput = z.infer<typeof settingsChangeSchema>;
 
+export const settingsWireChainEntrySchema = z.union([
+  z.string(),
+  z.object({
+    provider: z.string(),
+    model: z.string(),
+    reasoningLevel: z.string().optional(),
+    quotaSource: z.string().optional(),
+  }),
+]);
+
 export const settingsRowSchema = z.object({
   key: z.string(),
   section: z.enum(SETTINGS_SECTIONS),
@@ -37,6 +47,10 @@ export const settingsRowSchema = z.object({
   allowedActions: z.array(z.string()),
   warning: z.string().nullable(),
   affectedProjects: z.array(z.string()),
+  effectiveChain: z.array(settingsWireChainEntrySchema).optional(),
+  defaultEffectiveChain: z.array(settingsWireChainEntrySchema).optional(),
+  chainSource: z.enum(["default", "explicit", "project", "builtin"]).optional(),
+  routesViaChain: z.boolean().optional(),
 });
 export type SettingsRowDto = z.infer<typeof settingsRowSchema>;
 

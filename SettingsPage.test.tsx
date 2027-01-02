@@ -14,10 +14,11 @@ import {
 import type { SettingsNowDto, SettingsPresetPreviewDto, SettingsSnapshotDto } from "./settings-rpc";
 
 const rpcCallMock = vi.fn();
+const rpcClient = { call: rpcCallMock };
 const realtimeListeners = new Map<string, Array<(payload?: unknown) => void>>();
 
 vi.mock("@get-bb/plugin-sdk/app", () => ({
-  useRpc: () => ({ call: rpcCallMock }),
+  useRpc: () => rpcClient,
   useRealtime: (event: string, cb: (payload?: unknown) => void) => {
     const list = realtimeListeners.get(event) ?? [];
     list.push(cb);
@@ -175,6 +176,8 @@ describe("settings-page-helpers", () => {
     const blocked = terminalCommandForReset(row, { kind: "project", prefix: "SHOP" });
     expect(blocked).not.toBeNull();
     expect(blocked!.command).toContain("bb factory evidence-contract SHOP off");
+    expect(blocked!.reason).toMatch(/pin it off/i);
+    expect(blocked!.reason).not.toMatch(/bb factory settings/i);
   });
 });
 
@@ -318,8 +321,10 @@ describe("SettingsPage UI", () => {
     );
     const revCard = (await screen.findByText("Reviewer 1")).closest(".border-b") as HTMLElement;
     await user.click(within(revCard).getByRole("button", { name: "Edit" }));
+    await user.click(await screen.findByRole("button", { name: "+ Add provider" }));
     await user.click(await screen.findByRole("button", { name: "Save" }));
-    expect(await screen.findByRole("button", { name: "Remove Codex" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Save anyway" })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Remove Codex" }).length).toBeGreaterThanOrEqual(2);
     await user.click(screen.getByRole("button", { name: "Save anyway" }));
     await waitFor(() => {
       expect(rpcCallMock).toHaveBeenCalledWith("settings_apply", expect.objectContaining({ confirm: "tok_123" }));
@@ -507,7 +512,7 @@ describe("SettingsPage UI", () => {
       />,
     );
     expect(await screen.findByRole("switch", { name: "Require QA and full review evidence" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Show the command to use the default" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Why can’t this use the default here?" })).toBeInTheDocument();
 
     rerender(
       <SettingsPage
@@ -520,6 +525,232 @@ describe("SettingsPage UI", () => {
       />,
     );
     await user.selectOptions(await screen.findByLabelText("Agent permissions"), "full");
-    expect(await screen.findByText(/bb factory settings set agentPermissions full --factory SHOP/)).toBeInTheDocument();
+    expect(await screen.findByText(/No terminal command exists for this setting yet/)).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("bb factory settings set");
+  });
+
+  it("R1-1 / R2-1: displays built-in effectiveChain and closes untouched Save without writing", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot();
+    const buildRow = snap.rows.find((r) => r.key === "build")!;
+    buildRow.effective = { providerId: "claude-code", model: null, reasoningLevel: null, entries: null };
+    buildRow.effectiveChain = ["codex", "claude-code", "acp-cursor"];
+    buildRow.chainSource = "builtin";
+    buildRow.routesViaChain = true;
+    rpcCallMock.mockResolvedValue(snap);
+    render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const builderCard = (await screen.findByText("Builder")).closest(".border-b") as HTMLElement;
+    expect(within(builderCard).getByText("Codex")).toBeInTheDocument();
+    expect(within(builderCard).getByText(/Built-in fallback list/)).toBeInTheDocument();
+    expect(within(builderCard).queryByText(/No fallback/)).not.toBeInTheDocument();
+
+    await user.click(within(builderCard).getByRole("button", { name: "Edit" }));
+    await user.click(await screen.findByRole("button", { name: "Save" }));
+    expect(rpcCallMock).not.toHaveBeenCalledWith("settings_apply", expect.anything());
+  });
+
+  it("R1-3 / R2-4 / R2-6: keeps opened revision across board-changed refresh and never leaves page Save anyway after Cancel", async () => {
+    const user = userEvent.setup();
+    const snap1 = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" }, revision: "rev_open" });
+    const snap2 = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" }, revision: "rev_newer" });
+    let readCount = 0;
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return ++readCount === 1 ? snap1 : snap2;
+      if (name === "settings_apply") {
+        return {
+          kind: "preview",
+          impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null },
+          challenge: { token: "tok_dialog", reasons: ["Overlap challenge"], suggestions: [] },
+        };
+      }
+      return snap2;
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const revCard = (await screen.findByText("Reviewer 1")).closest(".border-b") as HTMLElement;
+    await user.click(within(revCard).getByRole("button", { name: "Edit" }));
+    // Trigger background board-changed reload.
+    for (const cb of realtimeListeners.get("board-changed") ?? []) cb();
+    await waitFor(() => expect(readCount).toBeGreaterThanOrEqual(2));
+
+    await user.click(await screen.findByRole("button", { name: "Move Cursor up" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(rpcCallMock).toHaveBeenCalledWith("settings_apply", expect.objectContaining({ revision: "rev_open" }));
+    });
+    // Cancel dialog — page must NOT retain a Save anyway prompt.
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("button", { name: "Save anyway" })).not.toBeInTheDocument();
+  });
+
+  it("R1-4: displays loadError banner even when previous snapshot values remain on screen", async () => {
+    let calls = 0;
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") {
+        calls += 1;
+        if (calls === 1) return makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+        throw new Error("Network disconnected");
+      }
+      return makeSnapshot();
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText("Builder")).toBeInTheDocument();
+    for (const cb of realtimeListeners.get("board-changed") ?? []) cb();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Network disconnected/);
+  });
+
+  it("R1-5 / R1-9: clears model with explicitList:true and clears quotaSource when provider changes", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    const designRow = snap.rows.find((r) => r.key === "design")!;
+    designRow.effective = {
+      providerId: "claude-code",
+      model: "opus",
+      reasoningLevel: "high",
+      entries: [{ provider: "claude-code", model: "opus", reasoningLevel: "high", quotaSource: "codex" }],
+    };
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      return { kind: "ok", snapshot: snap, impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const card = (await screen.findByText("Designer")).closest(".border-b") as HTMLElement;
+    await user.click(within(card).getByRole("button", { name: "Edit" }));
+    expect(await screen.findByLabelText("Quota source for Claude Code")).toHaveValue("codex");
+    await user.selectOptions(screen.getByLabelText("Model for Claude Code"), "");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(rpcCallMock).toHaveBeenCalledWith("settings_apply", expect.objectContaining({
+        change: expect.objectContaining({
+          kind: "set",
+          key: "design",
+          value: expect.objectContaining({ model: null, explicitList: true, entries: ["claude-code"] }),
+        }),
+      }));
+    });
+
+    // Reopen and switch provider -> quotaSource must clear.
+    await user.click(within(card).getByRole("button", { name: "Edit" }));
+    await user.selectOptions(await screen.findByLabelText("Provider 1 for Designer"), "codex");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(rpcCallMock).toHaveBeenCalledWith("settings_apply", expect.objectContaining({
+        change: expect.objectContaining({
+          key: "design",
+          value: expect.objectContaining({ providerId: "codex", entries: ["codex"], explicitList: true }),
+        }),
+      }));
+    });
+  });
+
+  it("R2-2 / S-2: shows when-green as Lead merging and allows tightening back to person", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    const mergeRow = snap.rows.find((r) => r.key === "mergePolicy")!;
+    mergeRow.effective = "when-green";
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      return { kind: "ok", snapshot: snap, impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="reviews"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const select = await screen.findByLabelText("Who merges");
+    expect(select).toHaveValue("when-green");
+    await user.selectOptions(select, "person");
+    await waitFor(() => {
+      expect(rpcCallMock).toHaveBeenCalledWith("settings_apply", expect.objectContaining({
+        change: { kind: "set", key: "mergePolicy", value: "person" },
+      }));
+    });
+  });
+
+  it("R1-8 / R2-3: section reset asks confirmation and reports partial failure honestly", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    const leadRow = snap.rows.find((r) => r.key === "lead")!;
+    leadRow.source = "project";
+    rpcCallMock.mockImplementation(async (name: string, input: any) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_apply" && input.change.key === "build") {
+        return { kind: "invalid", errors: [{ field: "build", code: "refused", message: "Reset refused" }] };
+      }
+      return { kind: "ok", snapshot: snap, impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: "Use the defaults for this section" }));
+    await user.click(await screen.findByRole("button", { name: /Reset 2 settings/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Reset 1 setting.*Stopped at Builder.*1 setting was not reset/);
+    expect(screen.queryByText(/All .* now use the defaults/)).not.toBeInTheDocument();
+  });
+
+  it("R2-9: announces out-of-range number instead of dropping silently", async () => {
+    const user = userEvent.setup();
+    rpcCallMock.mockResolvedValue(makeSnapshot());
+    render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="upkeep"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const input = await screen.findByLabelText("Shorten the Lead's memory above N tokens");
+    await user.clear(input);
+    await user.type(input, "5000000{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/between 0 and 2,000,000/);
   });
 });

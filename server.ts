@@ -27,6 +27,7 @@ import {
   createProviderChainsSettingSchema,
   factorySettingsOverridesSchema,
   formatChainTuple,
+  isAgentKey,
   machinePoolSettingSchema,
   promotePresetList,
   safeProviderChainWarnings,
@@ -2146,7 +2147,7 @@ export const rpcContract = defineRpcContract({
     output: agentsViewSchema,
   },
   settings_read: {
-    input: z.object({ scope: settingsScopeSchema }),
+    input: z.object({ scope: settingsScopeSchema, includeCatalog: z.boolean().optional() }),
     output: settingsSnapshotSchema,
   },
   settings_preset_preview: {
@@ -10253,7 +10254,8 @@ ${findings}`;
     return known[providerId] ?? providerId;
   }
 
-  async function buildSettingsSnapshotDto(snap: SettingsSnapshot): Promise<SettingsSnapshotDto> {
+  async function buildSettingsSnapshotDto(snap: SettingsSnapshot, options?: { includeCatalog?: boolean }): Promise<SettingsSnapshotDto> {
+    const includeCatalog = options?.includeCatalog !== false;
     const scope: SettingsScopeInput = snap.scope;
     const allFactories = await listFactories();
     const factory = scope.kind === "project"
@@ -10308,7 +10310,7 @@ ${findings}`;
     let catalogStatus: "ok" | "unavailable" = "ok";
     let catalogError: string | null = null;
     let providers: SettingsCatalogProvider[] = [];
-    const listedProviders = await listProviders();
+    const listedProviders = includeCatalog ? await listProviders() : [];
     if (listedProviders === null) {
       catalogStatus = "unavailable";
       catalogError = "Couldn't read the provider list.";
@@ -10373,7 +10375,7 @@ ${findings}`;
       scope,
       resolved: snap.resolved,
       overlap: snap.overlap,
-      catalogStatus,
+      catalogStatus: includeCatalog ? catalogStatus : "unavailable",
       providers,
       machines,
       baseWarnings: snap.warnings,
@@ -10394,6 +10396,10 @@ ${findings}`;
         allowedActions: row.allowedActions,
         warning: row.warning,
         affectedProjects: row.affectedProjects,
+        ...(row.effectiveChain !== undefined ? { effectiveChain: row.effectiveChain } : {}),
+        ...(row.defaultEffectiveChain !== undefined ? { defaultEffectiveChain: row.defaultEffectiveChain } : {}),
+        ...(row.chainSource !== undefined ? { chainSource: row.chainSource } : {}),
+        ...(row.routesViaChain !== undefined ? { routesViaChain: row.routesViaChain } : {}),
       })),
       warnings,
       overlap: snap.overlap,
@@ -10898,9 +10904,9 @@ ${findings}`;
     }),
     project_inspect: async ({ bbProjectId }) => inspectProjectById(bbProjectId),
     factory_create: async (input) => {
-      if (input.projectMode !== undefined && input.revision !== undefined) {
+      if (input.projectMode !== undefined) {
         const snap = await settingsService.read({ kind: "defaults" });
-        if (snap.revision !== input.revision) {
+        if (input.revision === undefined || snap.revision !== input.revision) {
           throw new PluginCliError("Settings changed while creating; reload and try again.", { code: "settings_conflict" });
         }
       }
@@ -11015,9 +11021,9 @@ ${findings}`;
     },
     lead_start: async ({ prefix, goal, projectMode, revision, initSpecs }, ctx) => {
       const factory = await findFactory(prefix);
-      if (projectMode !== undefined && revision !== undefined) {
+      if (projectMode !== undefined) {
         const snap = await settingsService.read({ kind: "project", prefix: factory.prefix });
-        if (snap.revision !== revision) {
+        if (revision === undefined || snap.revision !== revision) {
           throw new PluginCliError("Settings changed while starting the Lead; reload and try again.", { code: "settings_conflict" });
         }
       }
@@ -11029,12 +11035,12 @@ ${findings}`;
         }),
       };
     },
-    settings_read: async ({ scope }) => {
+    settings_read: async ({ scope, includeCatalog }) => {
       const normalizedScope: SettingsScope = scope.kind === "project"
         ? { kind: "project", prefix: (await findFactory(scope.prefix)).prefix }
         : { kind: "defaults" };
       const snap = await settingsService.read(normalizedScope);
-      return buildSettingsSnapshotDto(snap);
+      return buildSettingsSnapshotDto(snap, { includeCatalog });
     },
     settings_preset_preview: async ({ scope, preset }) => {
       const normalizedScope: SettingsScopeInput = scope.kind === "project"
@@ -11071,10 +11077,43 @@ ${findings}`;
         return toSettingsOutcomeDto(outcome);
       }, (result) => {
         if (result.kind !== "ok") return null;
-        if (change.kind === "set" && change.key === "agentPermissions") {
+        const scopeLabel = scope.kind === "defaults" ? "Defaults" : scope.prefix;
+        if (change.kind === "preset") {
+          const affected = change.seats.map((seat) => roleName(seat.key)).join(", ");
+          return {
+            title: "Factory agents changed",
+            body: `The ${ROSTER_PRESET_LABELS[change.preset]} preset was applied to ${affected} on ${scopeLabel}, from the Factory settings page.`,
+            threadId: null,
+          };
+        }
+        if (isAgentKey(change.key)) {
+          const role = change.key;
+          if (change.kind === "reset") {
+            return {
+              title: "Factory agents changed",
+              body: `${roleName(role)} on ${scopeLabel} was reset to the default on the Factory settings page.`,
+              threadId: null,
+            };
+          }
+          const updatedRole = result.snapshot.rows.find((row) => row.key === role)?.effective as
+            | { providerId: string; model: string | null; reasoningLevel: string | null; shadowCustomModel?: string | null }
+            | undefined;
+          const desc = updatedRole
+            ? `${showExec(updatedRole)}${updatedRole.shadowCustomModel ? ` (custom model ${updatedRole.shadowCustomModel})` : ""}`
+            : "updated";
+          return {
+            title: "Factory agents changed",
+            body: `${roleName(role)} on ${scopeLabel} now runs on ${desc}, set on the Factory settings page.`,
+            threadId: null,
+          };
+        }
+        if (change.key === "agentPermissions") {
+          const updatedPerm = result.snapshot.rows.find((row) => row.key === "agentPermissions")?.effective;
           return {
             title: "Agent permissions changed",
-            body: `Set to ${String(change.value)} on the Factory settings page.`,
+            body: change.kind === "reset"
+              ? `Reset to default (${String(updatedPerm)}) on ${scopeLabel} from the Factory settings page.`
+              : `Set to ${String(updatedPerm)} on ${scopeLabel} from the Factory settings page.`,
             threadId: null,
           };
         }

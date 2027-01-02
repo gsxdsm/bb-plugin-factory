@@ -1052,7 +1052,7 @@ export function formatChainTuple(entry: ChainEntry): string {
 }
 
 export type ChainListOp =
-  | { kind: "edit"; nextEntriesRaw: unknown }
+  | { kind: "edit"; nextEntriesRaw: unknown; preserveBareShorthand?: boolean }
   | { kind: "preset"; proposed: Exec };
 
 /**
@@ -1138,8 +1138,9 @@ export function transformChainList(
     if (entry.model !== undefined) nextExplicitProviders.add(entry.provider);
   }
   const resolved: ChainEntry[] = [];
+  const preserveShorthand = op.preserveBareShorthand !== false;
   for (const entry of nextEntries) {
-    if (entry.model !== undefined || hadBareProvider.has(entry.provider) || nextExplicitProviders.has(entry.provider)) {
+    if (!preserveShorthand || entry.model !== undefined || hadBareProvider.has(entry.provider) || nextExplicitProviders.has(entry.provider)) {
       resolved.push(entry);
       continue;
     }
@@ -1194,8 +1195,13 @@ export function applyChainWithRoster(
   currentCustomModel: string | null,
   currentEntries: ChainEntry[] | null,
   nextEntriesRaw: unknown,
+  options?: { preserveBareShorthand?: boolean },
 ): { ok: true; exec: Exec; shadowCustomModel: string | null; entries: ChainEntry[]; displaced: string[] } | { ok: false; error: string } {
-  const transformed = transformChainList(currentEntries, { kind: "edit", nextEntriesRaw });
+  const transformed = transformChainList(currentEntries, {
+    kind: "edit",
+    nextEntriesRaw,
+    preserveBareShorthand: options?.preserveBareShorthand,
+  });
   if (!transformed.ok) return transformed;
   const entries = transformed.entries!;
   if (transformed.unchanged) {
@@ -1212,12 +1218,13 @@ export function applyChainWithRoster(
   const first = entries[0]!;
   let exec: Exec;
   let shadowCustomModel = role === "shadow" ? currentCustomModel : null;
+  const explicitClear = options?.preserveBareShorthand === false;
 
   if (first.provider === currentExec.providerId) {
     exec = {
       providerId: first.provider,
-      model: first.model !== undefined ? first.model : currentExec.model,
-      reasoningLevel: first.reasoningLevel !== undefined ? first.reasoningLevel : currentExec.reasoningLevel,
+      model: first.model !== undefined ? first.model : (explicitClear ? null : currentExec.model),
+      reasoningLevel: first.reasoningLevel !== undefined ? first.reasoningLevel : (explicitClear ? null : currentExec.reasoningLevel),
     };
   } else {
     if (currentExec.model !== null) {
