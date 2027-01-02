@@ -86,7 +86,15 @@ describe("QuickAdd", () => {
     expect(input).toHaveAttribute("enterkeyhint", "done");
     expect(button).toBeVisible();
     expect(button).toHaveAttribute("type", "submit");
-    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    // Tapping Add while empty must still prevent mousedown blur so the keyboard stays up.
+    input.focus();
+    const emptyDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    button.dispatchEvent(emptyDown);
+    expect(emptyDown.defaultPrevented).toBe(true);
+    expect(input).toHaveFocus();
+    fireEvent.click(button);
+    expect(rpcCallMock).not.toHaveBeenCalled();
   });
 
   it("submits once on Enter and clears the input while keeping focus", async () => {
@@ -124,7 +132,7 @@ describe("QuickAdd", () => {
     const input = screen.getByRole("textbox", { name: "New task title" });
     const button = screen.getByRole("button", { name: "Add task" });
     await userEvent.type(input, "Button add");
-    expect(button).toBeEnabled();
+    expect(button).not.toHaveAttribute("aria-disabled");
     expect(input).toHaveFocus();
 
     // iOS Safari closes the keyboard and shifts the button mid-tap if mousedown blurs the field.
@@ -151,11 +159,20 @@ describe("QuickAdd", () => {
     render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
 
     const input = screen.getByRole("textbox", { name: "New task title" });
+    const button = screen.getByRole("button", { name: "Add task" });
     const form = input.closest("form")!;
+    input.focus();
     fireEvent.change(input, { target: { value: "Single task" } });
     fireEvent.keyDown(input, { key: "Enter" });
     fireEvent.submit(form);
     fireEvent.keyDown(input, { key: "Enter" });
+    // Second tap on Add while saving must prevent mousedown blur and not submit twice.
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    const secondTap = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    button.dispatchEvent(secondTap);
+    expect(secondTap.defaultPrevented).toBe(true);
+    expect(input).toHaveFocus();
+    fireEvent.click(button);
 
     expect(rpcCallMock).toHaveBeenCalledTimes(1);
     pending.resolve(createdTask({ title: "Single task" }));
@@ -681,6 +698,9 @@ describe("NewTaskDialog", () => {
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(`${TASK_TITLE_MAX} characters or fewer`);
+    // Error and Move to description render directly below Title, before Priority/Description.
+    expect(screen.getByLabelText(/Title/i).compareDocumentPosition(alert) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(alert.compareDocumentPosition(screen.getByLabelText("Priority")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByLabelText(/Title/i)).toHaveValue(tooLongTitle);
     expect(rpcCallMock).not.toHaveBeenCalled();
 

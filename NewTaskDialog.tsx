@@ -351,13 +351,16 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           type="submit"
           size="sm"
           variant="secondary"
-          disabled={pending || title.trim() === ""}
+          // Use aria-disabled instead of HTML disabled: disabled buttons do not
+          // dispatch mousedown in iOS Safari, so a tap on an empty field or the
+          // second tap of a double tap blurs the textarea and closes the keyboard.
+          aria-disabled={pending || title.trim() === "" || undefined}
           aria-label="Add task"
           // Prevent mousedown from blurring the textarea before click fires:
           // on iOS Safari with a short board, closing the keyboard shifts the
           // button away mid-tap so click misses it.
           onMouseDown={(event) => event.preventDefault()}
-          className="h-8 shrink-0 px-2.5 text-xs max-md:pointer-coarse:h-10 max-md:pointer-coarse:px-2.5"
+          className="h-8 shrink-0 px-2.5 text-xs aria-disabled:cursor-not-allowed aria-disabled:opacity-50 max-md:pointer-coarse:h-10 max-md:pointer-coarse:px-2.5"
         >
           {pending ? "Adding…" : "Add"}
         </Button>
@@ -390,6 +393,7 @@ export function NewTaskDialog({
   const shouldFocusTitleRef = useRef(false);
   const focusAfterErrorRef = useRef(false);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const errorRef = useRef<HTMLDivElement | null>(null);
   const keepEditingRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const titleErrorId = useId();
@@ -445,6 +449,12 @@ export function NewTaskDialog({
       titleInputRef.current?.focus();
     }
   }, [pending, error]);
+
+  useEffect(() => {
+    if (error !== null) {
+      errorRef.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [error]);
 
   useEffect(() => {
     if (confirmDiscard) {
@@ -545,7 +555,7 @@ export function NewTaskDialog({
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? undefined : requestClose())}>
       <DialogContent
-        className="max-h-[85vh] overflow-y-auto sm:max-w-lg max-md:max-h-full max-md:gap-2 max-md:pt-1.5 max-md:pb-3"
+        className="max-h-[85vh] overflow-y-auto sm:max-w-lg max-md:max-h-full max-md:gap-2 max-md:pt-1.5 max-md:pb-0"
         onEscapeKeyDown={handleEscape}
         onPointerDownOutside={handleOutsideInteract}
         onInteractOutside={handleOutsideInteract}
@@ -600,6 +610,29 @@ export function NewTaskDialog({
             />
           </div>
 
+          {error === null ? null : (
+            <div
+              ref={errorRef}
+              id={titleErrorId}
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 break-words rounded-md border border-destructive/40 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+            >
+              <p className="min-w-0 flex-1">{error}</p>
+              {titleTooLong && !pending ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={moveTitleToDescription}
+                  className="h-7 shrink-0 bg-background px-2.5 text-xs text-foreground"
+                >
+                  Move to description
+                </Button>
+              ) : null}
+            </div>
+          )}
+
           <div className="flex min-w-0 items-center gap-3">
             <label htmlFor={priorityId} className="shrink-0 text-sm font-medium">
               Priority
@@ -637,28 +670,6 @@ export function NewTaskDialog({
             />
           </div>
 
-          {error === null ? null : (
-            <div
-              id={titleErrorId}
-              role="alert"
-              className="space-y-2 break-words rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-            >
-              <p>{error}</p>
-              {titleTooLong && !pending ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={moveTitleToDescription}
-                  className="bg-background text-foreground"
-                >
-                  Move to description
-                </Button>
-              ) : null}
-            </div>
-          )}
-
           {!confirmDiscard ? null : (
             <div
               role="alert"
@@ -694,7 +705,7 @@ export function NewTaskDialog({
             </div>
           )}
 
-          <DialogFooter className="sticky bottom-0 flex-row justify-end gap-2 border-t border-border/60 bg-background pt-2 sm:static sm:border-0 sm:pt-1">
+          <DialogFooter className="sticky bottom-0 flex-row justify-end gap-2 border-t border-border/60 bg-background pt-2 pb-3 sm:static sm:border-0 sm:pt-1 sm:pb-0">
             <Button
               type="button"
               variant="outline"
