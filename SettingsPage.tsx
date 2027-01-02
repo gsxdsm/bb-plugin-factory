@@ -2909,6 +2909,12 @@ function TrialSection(props: {
     void onSet("shadowMode", next);
   };
 
+  const sharedPrs = Number(getRow(snapshot, "shadowPrs")?.effective ?? 0);
+  const showSeparateTrialHint = scope.kind === "project"
+    && snapshot.trialSummary.scope === "shared"
+    && modeVal === "next"
+    && sharedPrs > 0;
+
   return (
     <div className="space-y-4">
       <div>
@@ -2920,6 +2926,12 @@ function TrialSection(props: {
             : `Uses the shared trial (${snapshot.trialSummary.runs} run${snapshot.trialSummary.runs === 1 ? "" : "s"}).`}
         </p>
       </div>
+      {showSeparateTrialHint ? (
+        <div role="note" className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs">
+          This project shares {sharedPrs} {sharedPrs === 1 ? "review" : "reviews"}. To start a separate trial, first set{" "}
+          <span className="font-medium">Pull requests left</span> for this project to {sharedPrs} or more. That adds project reviews and leaves the shared {sharedPrs} available. Or wait for the shared count to reach zero.
+        </div>
+      ) : null}
       <div className="divide-y divide-border rounded-lg border border-border bg-card">
         <div data-setting-row="shadowMode" className="space-y-2 p-4">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">

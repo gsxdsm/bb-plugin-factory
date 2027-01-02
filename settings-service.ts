@@ -699,6 +699,23 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       const after = resolveEffectiveSettings({ native: afterState.native, factoryDefaults: afterState.factoryDefaults, roster: afterState.roster, factory: afterF, legacyPaused: afterState.clearLegacyPause && afterState.projectPrefix === f.prefix ? false : legacyPaused });
       const check = checkAllEffectiveTransitions({ caller, before, after, scope: { kind: "project", prefix: f.prefix } });
       if (!check.allowed) {
+        if (
+          check.key === "shadowPrs"
+          && before.trial.scope === "shared"
+          && after.trial.scope === "private"
+          && before.scalars.shadowPrs > 0
+          && after.scalars.shadowPrs === 0
+        ) {
+          const n = before.scalars.shadowPrs;
+          return {
+            ok: false,
+            error: {
+              field: check.key,
+              code: "terminal_only",
+              message: `This project shares ${n} ${n === 1 ? "review" : "reviews"}. To start a separate trial, first set Pull requests left for this project to ${n} or more. That adds project reviews and leaves the shared ${n} available. Or wait for the shared count to reach zero.`,
+            },
+          };
+        }
         const noCmd = check.command === "" ? " No terminal command exists for this setting yet." : "";
         return { ok: false, error: { field: check.key, code: "terminal_only", message: `${f.prefix}: ${check.reason}${noCmd}`, ...(check.command ? { command: check.command } : {}) } };
       }

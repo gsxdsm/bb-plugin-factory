@@ -21364,6 +21364,127 @@ test('SF-13 QA F5, F7 & small fixes: untouched unverified reasoning saves, prese
   }
 });
 
+test('SF-13 QA F3: shared Next 3 refuses non-count trial edits with actionable guidance; pinning 3 isolates private and shared counts', async t => {
+  const caller = { experimental_caller: { kind: 'client' } };
+  const fx = await fixture(t, false, { agents: [] }, {
+    settings: { shadowMode: 'next', shadowPrs: 3, shadowBlocks: false, quotaPolicy: 'balanced' },
+    providers: {
+      list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+      models: async () => ({
+        modelLoadError: null,
+        models: [{ id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+        selectedOnlyModels: [],
+      }),
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({
+          providers: [
+            { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            { providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+          ],
+        }),
+      },
+    },
+  });
+  await fx.bb.storage.kv.set('agents', {
+    roles: {
+      shadow: { providerId: 'codex', model: null, reasoningLevel: null },
+      comparison: { providerId: 'claude-code', model: null, reasoningLevel: null },
+    },
+    shadowCustomModel: null,
+  });
+
+  const expectedMsg = 'This project shares 3 reviews. To start a separate trial, first set Pull requests left for this project to 3 or more. That adds project reviews and leaves the shared 3 available. Or wait for the shared count to reach zero.';
+  const snap0 = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  const changes = [
+    { kind: 'set', key: 'comparison', value: { providerId: 'codex', model: 'gpt-5', reasoningLevel: null, entries: null } },
+    { kind: 'set', key: 'shadow', value: { providerId: 'codex', model: 'gpt-5', reasoningLevel: null, entries: null } },
+    { kind: 'set', key: 'shadowBlocks', value: true },
+    { kind: 'set', key: 'shadowMode', value: 'sensitive' },
+  ];
+  for (const change of changes) {
+    const res = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'project', prefix: 'TEST' },
+      revision: snap0.revision,
+      change,
+    }, caller);
+    assert.equal(res.kind, 'invalid', JSON.stringify(change));
+    assert.equal(res.errors[0].message, expectedMsg);
+    assert.equal(res.errors[0].command, undefined, 'must not show a fictitious command');
+  }
+
+  // Scope and shared count unchanged after all four refusals.
+  const reread0 = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  assert.equal(reread0.trialSummary.scope, 'shared');
+  assert.equal(reread0.rows.find(r => r.key === 'shadowPrs').effective, 3);
+
+  // Pin project Pull requests left to 3 -> all four edits now succeed with private=3 and shared=3 independently.
+  const pinRes = await fx.harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: reread0.revision,
+    change: { kind: 'set', key: 'shadowPrs', value: 3 },
+  }, caller);
+  assert.equal(pinRes.kind, 'ok');
+  assert.equal(pinRes.snapshot.trialSummary.scope, 'private');
+  assert.equal(pinRes.snapshot.rows.find(r => r.key === 'shadowPrs').effective, 3);
+  // While still in Next mode, protected reduction (3 -> 1) fails.
+  const redRes = await fx.harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: pinRes.snapshot.revision,
+    change: { kind: 'set', key: 'shadowPrs', value: 1 },
+  }, caller);
+  assert.equal(redRes.kind, 'invalid');
+  assert.equal(redRes.errors[0].code, 'terminal_only');
+
+  let rev = pinRes.snapshot.revision;
+  for (const change of changes) {
+    const res = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'project', prefix: 'TEST' },
+      revision: rev,
+      change,
+    }, caller);
+    assert.equal(res.kind, 'ok', JSON.stringify(res));
+    rev = res.snapshot.revision;
+  }
+  const defSnap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  assert.equal(defSnap.rows.find(r => r.key === 'shadowPrs').effective, 3, 'shared count stays 3');
+
+  // Weakening reset (sensitive -> next) still fails.
+  const weakenRes = await fx.harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: rev,
+    change: { kind: 'set', key: 'shadowMode', value: 'next' },
+  }, caller);
+  assert.equal(weakenRes.kind, 'invalid');
+  assert.equal(weakenRes.errors[0].code, 'terminal_only');
+
+  // From shared zero, a non-count edit succeeds directly into private zero.
+  const fx0 = await fixture(t, false, { agents: [] }, {
+    settings: { shadowMode: 'next', shadowPrs: 0, shadowBlocks: false, quotaPolicy: 'balanced' },
+    providers: {
+      list: async () => [{ id: 'codex', available: true }],
+      models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: { providerStates: async () => ({ providers: [{ providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null }] }) },
+    },
+  });
+  const s0 = await fx0.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  const ok0 = await fx0.harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: s0.revision,
+    change: { kind: 'set', key: 'shadowBlocks', value: true },
+  }, caller);
+  assert.equal(ok0.kind, 'ok');
+  assert.equal(ok0.snapshot.trialSummary.scope, 'private');
+  assert.equal(ok0.snapshot.rows.find(r => r.key === 'shadowPrs').effective, 0);
+});
+
 test('SF-13 PR 2 round 3 (R1-3): settings_now placement parity matrix across pool/platform/fresh/policy/load', async t => {
   // Exact R1-3 failing case: platform linux, no pool, both hosts paused -> both off and balanced say cannot_start
   for (const policy of ['off', 'balanced']) {

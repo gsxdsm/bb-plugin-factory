@@ -1294,6 +1294,30 @@ describe("SettingsPage UI", () => {
     rF9.unmount();
   });
 
+  it("F3: shows pre-save separate-trial guidance with current shared count", async () => {
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    snap.trialSummary = { scope: "shared", trialId: 0, runs: 1, comparedRuns: 0 };
+    const mRow = snap.rows.find((r) => r.key === "shadowMode")!;
+    mRow.effective = "next";
+    const pRow = snap.rows.find((r) => r.key === "shadowPrs")!;
+    pRow.effective = 3;
+    pRow.source = "shared";
+    rpcCallMock.mockResolvedValue(snap);
+    render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="trial"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    expect(await screen.findByRole("note")).toHaveTextContent(
+      /This project shares 3 reviews\. To start a separate trial, first set Pull requests left for this project to 3 or more\. That adds project reviews and leaves the shared 3 available\. Or wait for the shared count to reach zero\./,
+    );
+  });
+
   it("R2-5, R1 design notes & Security-1: Show the new default updates revision and list, Quota source is min-h-10, Custom model ID has maxLength=200", async () => {
     const user = userEvent.setup();
     const snap = makeSnapshot({ revision: "rev_old" });
