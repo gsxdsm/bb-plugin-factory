@@ -79,8 +79,11 @@ needed. Do not paste full plans or logs into the Lead thread, or poll active wor
    the PR touches files another open factory PR also touches, the message saying
    it's ready carries a merge-train note, in full once per pair of PRs, so the Lead
    can suggest an order. The factory's merge policy says who
-   merges: the person, or under `when-green` the Lead with `bb factory merge`, except
-   large or sensitive PRs, which only the person can merge. The factory then moves
+   merges: the person, under `when-green` the Lead with `bb factory merge` (except
+   large or sensitive PRs, which only the person can merge), or under `when-green-all`
+   the Lead for every PR once the factory says it can merge (large or sensitive PRs
+   require a QA pass on the exact commit, other blockers are reported after 10 minutes,
+   checks or scans still running after 30 minutes, and the factory reports each merge itself). The factory then moves
    the task to Done. A ready PR that gets new commits or a blocking verdict and is
    approved again is announced again. If handling one PR keeps failing, the others
    carry on and the Lead is told after five passes.
@@ -165,7 +168,7 @@ Constitution already states the rule, cite it in the finding instead.
 On a second task, the factory sends the Lead one `[factory]` message. The Lead creates
 one task and assigns the Planner, who checks the rule against the cited PRs and picks
 how to enforce it: a check where one can express it, otherwise the document and wording.
-A Builder makes the PR and the person decides whether to merge. Never add the rule directly or hold the current PR for it.
+A Builder makes the PR, which merges under the factory's merge policy. Never add the rule directly or hold the current PR for it.
 
 ## Run ledger and nightly check
 
@@ -248,9 +251,9 @@ skip docs-only changes. PRs stay drafts until every reviewer approves, so
 | `bb factory scenarios APP-12 [--json]` | The task's latest QA thread, or the person: show its holdout scenarios and QA's latest results. |
 | `bb factory scenarios-set APP-12 --text "..."` | The task's Scenario writer, once, or the person: save the scenarios, each under a `## S1. <title>` heading. A person's save is a new version, and earlier results stop counting. |
 | `bb factory scenario APP-12 S2 --result pass\|fail\|invalid --sha <commit> [--note "..."]` | Latest QA thread only: record one scenario's result at a commit. Invalid needs a note. |
-| `bb factory merge APP-12 [--pr N]` | Lead under the `when-green` policy, or the person: squash-merge after checking approvals and the checks GitHub requires (every check, if none are required) on the exact head. Large or sensitive PRs are the person's only. Fix what it names if it refuses. |
+| `bb factory merge APP-12 [--pr N]` | Lead under `when-green` (small PRs) or `when-green-all` (all PRs, with exact-commit QA pass for large/sensitive PRs), or the person: squash-merge after checking approvals and the checks GitHub requires (every check, if none are required) on the exact head. Fix what it names if it refuses. |
 | `bb factory merge-card APP-12` | Show the merge card again in the Lead's chat after the person chose Not now. It only shows the card: merging stays with the person. |
-| `bb factory merge-policy APP [person\|when-green]` | Show the policy. Only the person can set it, from outside an agent thread. |
+| `bb factory merge-policy APP [person\|when-green\|when-green-all]` | Show the policy. Only the person can set it, from outside an agent thread. |
 | `bb factory nightly [APP]` | Show the latest nightly check's findings. |
 | `bb factory task-kind APP-12 [coordination\|person\|work]` | Lead or person: stop reporting a task as stalled, or undo that with `work`. |
 | `bb factory lesson APP-12 --rule "..."\|--same-as <id>` | Task's reviewers only: record a blocking finding a repository rule would have prevented. |
