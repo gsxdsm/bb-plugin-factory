@@ -4515,7 +4515,8 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       ({ execution, fellBack, quotaSource } = await auxiliaryExecution(factory, "designreview", "plan"));
       for (const lens of lenses) {
-        const thread = await bb.sdk.threads.spawn({
+        const spawn = factory.leadThreadId === null ? spawnHidden : (spawnArgs: Parameters<typeof bb.sdk.threads.spawn>[0]) => bb.sdk.threads.spawn(spawnArgs);
+        const thread = await spawn({
           projectId: factory.bbProjectId,
           ...execution,
           permissionMode: await permissionModeFor(execution.providerId),
@@ -4660,7 +4661,7 @@ export default async function plugin(bb: BbPluginApi) {
         hasScenariosList = await missingScenariosBlock();
         // A seat on a provider this machine doesn't have falls back to QA's, as design review falls back to the Planner's.
         const { execution, fellBack, quotaSource } = await auxiliaryExecution(factory, "scenarios", "qa");
-        const thread = await bb.sdk.threads.spawn({
+        const thread = await spawnHidden({
           projectId: factory.bbProjectId,
           ...execution,
           permissionMode: await permissionModeFor(execution.providerId),
@@ -4783,6 +4784,241 @@ export default async function plugin(bb: BbPluginApi) {
     }
     bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
     return version;
+  }
+
+  // ----- Hidden parentless helper threads -----
+
+  /** Plugin metadata roles for parentless helper threads that shouldn't appear in the sidebar or Needs you. */
+  const HIDDEN_HELPER_ROLES = new Set(["scenarios", "shadow", "risk", "trial-comparison"]);
+  /** Set once this bb rejects `visibility: "hidden"` as unsupported, so helpers start visible without failing. */
+  let hiddenUnsupported = false;
+  const hideWarned = new Set<string>();
+  type HelperState = { notified: string | null; surfaced: boolean };
+  const helperStates = new Map<string, HelperState>();
+  const helperMetaCache = new Map<string, { role: string; factory: string } | null>();
+  const helperStateKey = (threadId: string) => `helper-watch:${threadId}`;
+  function redactThreadIds(text: string): string {
+    return text.replace(/\bthr_[A-Za-z0-9_-]+/g, "[thread]");
+  }
+  function isThreadNotFoundError(error: unknown): boolean {
+    if (typeof error === "object" && error !== null) {
+      const code = (error as { code?: unknown }).code;
+      const status = (error as { status?: unknown; statusCode?: unknown }).status ?? (error as { statusCode?: unknown }).statusCode;
+      if (code === "thread_not_found") return true;
+      if (status === 404 && /\bthread\b/i.test(String(error))) return true;
+    }
+    const message = String(error);
+    return /\b404\b/.test(message) && /\bthread\s+(?:not found|does not exist)\b/i.test(message);
+  }
+  function isVisibilityUnsupportedError(error: unknown): boolean {
+    const message = String(error);
+    return /\bvisibility\b/i.test(message) && /\b(unrecogni[sz]ed|unknown|unsupported|not supported|unexpected|invalid|not allowed|extra|strict|forbidden)\b/i.test(message);
+  }
+  function helperLabel(role: string, taskKey: string | null, prefix: string): string {
+    if (role === "trial-comparison") return "Reviewer trial comparison";
+    const where = taskKey ?? prefix;
+    if (role === "scenarios") return `${where}: Scenario writer`;
+    return `${where}: ${ROLES[role as RoleId]?.label ?? role}`;
+  }
+  async function loadHelperState(threadId: string): Promise<HelperState> {
+    const cached = helperStates.get(threadId);
+    if (cached !== undefined) return cached;
+    const stored = await bb.storage.kv.get<HelperState>(helperStateKey(threadId)).catch(() => undefined);
+    const state: HelperState = stored && typeof stored === "object"
+      ? { notified: typeof stored.notified === "string" ? stored.notified : null, surfaced: stored.surfaced === true }
+      : { notified: null, surfaced: false };
+    helperStates.set(threadId, state);
+    return state;
+  }
+  async function saveHelperState(threadId: string, state: HelperState): Promise<void> {
+    helperStates.set(threadId, state);
+    if (state.notified === null && !state.surfaced) {
+      await bb.storage.kv.delete(helperStateKey(threadId)).catch(() => undefined);
+    } else {
+      await bb.storage.kv.set(helperStateKey(threadId), state).catch(() => undefined);
+    }
+  }
+  async function spawnHidden(
+    args: Parameters<typeof bb.sdk.threads.spawn>[0],
+    fallbackExtra?: { pinned?: boolean },
+  ) {
+    if (hiddenUnsupported) return bb.sdk.threads.spawn(fallbackExtra === undefined ? args : { ...args, ...fallbackExtra });
+    try {
+      return await bb.sdk.threads.spawn({ ...args, visibility: "hidden" });
+    } catch (error) {
+      if (!isVisibilityUnsupportedError(error)) throw error;
+      hiddenUnsupported = true;
+      bb.log.warn(`this bb doesn't support hidden threads; starting helper visible instead: ${redactThreadIds(String(error)).slice(0, 200)}`);
+      return bb.sdk.threads.spawn(fallbackExtra === undefined ? args : { ...args, ...fallbackExtra });
+    }
+  }
+  async function setHelperVisibility(threadId: string, visibility: "hidden" | "visible", label: string): Promise<boolean> {
+    if (hiddenUnsupported) return false;
+    if (typeof bb.sdk.threads.update !== "function") {
+      hiddenUnsupported = true;
+      bb.log.warn(`this bb doesn't support hiding threads; leaving ${label} as is`);
+      return false;
+    }
+    try {
+      await bb.sdk.threads.update({ threadId, visibility });
+      return true;
+    } catch (error) {
+      if (isVisibilityUnsupportedError(error)) {
+        hiddenUnsupported = true;
+        bb.log.warn(`this bb doesn't support hidden threads; leaving ${label} as is: ${redactThreadIds(String(error)).slice(0, 200)}`);
+        return false;
+      }
+      const warnKey = `${visibility}:${threadId}`;
+      if (!hideWarned.has(warnKey)) {
+        hideWarned.add(warnKey);
+        bb.log.warn(`could not mark ${label} ${visibility}: ${redactThreadIds(String(error)).slice(0, 200)}`);
+      }
+      return false;
+    }
+  }
+  async function hasQueuedRetry(thread: { id: string; queuedWork?: string }): Promise<boolean | null> {
+    if (typeof bb.sdk.threads.queuedMessages?.list === "function") {
+      try {
+        const queue = await bb.sdk.threads.queuedMessages.list({ threadId: thread.id });
+        return queue.some((item) => item.state === "scheduled" && item.payload.kind === "retry");
+      } catch {
+        return null;
+      }
+    }
+    return thread.queuedWork === "waiting";
+  }
+  async function reconcileHelperThread(
+    factory: Factory,
+    thread: { id: string; status: string; visibility: string; pinnedAt: number | null; hasPendingInteraction: boolean; queuedWork?: string },
+    role: string,
+    taskKey: string | null,
+  ): Promise<void> {
+    const label = helperLabel(role, taskKey, factory.prefix);
+    const state = await loadHelperState(thread.id);
+    const hideIfNeeded = async () => {
+      if (thread.visibility === "hidden") return;
+      if ((await setHelperVisibility(thread.id, "hidden", label)) && thread.pinnedAt !== null && typeof bb.sdk.threads.unpin === "function") {
+        await bb.sdk.threads.unpin({ threadId: thread.id }).catch(() => undefined);
+      }
+    };
+    // Waiting for an approval or answer: visible, notify once per request.
+    if (thread.hasPendingInteraction) {
+      let waitingKey = "waiting";
+      if (typeof bb.sdk.threads.interactions?.list === "function") {
+        try {
+          const items = await bb.sdk.threads.interactions.list({ threadId: thread.id });
+          if (items.length > 0) waitingKey = `waiting:${items.map((item) => item.id).sort().join(",")}`;
+        } catch {
+          return;
+        }
+      }
+      if (thread.visibility !== "visible") await setHelperVisibility(thread.id, "visible", label);
+      if (state.notified !== waitingKey) {
+        const sent = await notifyPageAction({
+          title: `${label} needs your answer`,
+          body: `${label} is waiting for an approval or question. Open the thread to respond.`,
+          threadId: thread.id,
+        }, false);
+        if (sent) await saveHelperState(thread.id, { notified: waitingKey, surfaced: true });
+      }
+      return;
+    }
+    // Error: stay hidden while a retry is queued; otherwise surface once (leaving pre-existing visible failures and person-hidden ones alone).
+    if (thread.status === "error") {
+      const retrying = await hasQueuedRetry(thread);
+      if (retrying === null) return;
+      if (retrying) {
+        if (state.notified !== null || state.surfaced) await saveHelperState(thread.id, { notified: null, surfaced: false });
+        await hideIfNeeded();
+        return;
+      }
+      if (state.notified === "failed") return;
+      if (thread.visibility === "visible" && !state.surfaced) return;
+      if (thread.visibility !== "visible") {
+        await setHelperVisibility(thread.id, "visible", label);
+        await saveHelperState(thread.id, { notified: state.notified, surfaced: true });
+      }
+      const sent = await notifyPageAction({
+        title: `${label} failed`,
+        body: `${label} stopped with an error. Open the thread to inspect or retry it.`,
+        threadId: thread.id,
+      }, false);
+      if (sent) await saveHelperState(thread.id, { notified: "failed", surfaced: true });
+      return;
+    }
+    // Working: hidden, no notification, and clear prior state so a future failure/completion notifies again.
+    if (thread.status !== "idle") {
+      if (state.notified !== null || state.surfaced) await saveHelperState(thread.id, { notified: null, surfaced: false });
+      await hideIfNeeded();
+      return;
+    }
+    // Finished normally: hidden, then settled; a trial comparison also sends its one notification.
+    await hideIfNeeded();
+    if (role === "trial-comparison") {
+      if (state.notified !== "done") {
+        const sent = await notifyPageAction({
+          title: "Reviewer trial comparison finished",
+          body: "Its scorecard and recommendation are ready. Open the notification to read it.",
+          threadId: thread.id,
+        }, false);
+        if (sent) await saveHelperState(thread.id, { notified: "done", surfaced: false });
+      }
+    } else if (state.notified !== null || state.surfaced) {
+      await saveHelperState(thread.id, { notified: null, surfaced: false });
+    }
+  }
+  /** Reconciles every unarchived parentless helper thread from its live state using one threads.list per origin. */
+  async function maintainHiddenHelpers(factory: Factory): Promise<void> {
+    if (hiddenUnsupported) return;
+    const trial = await readTrial();
+    const origins = imported ? [bb.pluginId, factory.prefix === "SF" ? "desvio" : "factory"] : [bb.pluginId];
+    for (const origin of origins) {
+      const seen = new Set<string>();
+      for (let offset = 0; ; offset += QUIET_THREAD_PAGE) {
+        let page;
+        try {
+          page = await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: origin, hasParent: false, archived: false, includeHidden: true, limit: QUIET_THREAD_PAGE, offset });
+        } catch {
+          break;
+        }
+        let added = 0;
+        for (const thread of page) {
+          if (seen.has(thread.id)) continue;
+          seen.add(thread.id);
+          added += 1;
+          if (thread.archivedAt !== null || thread.deletedAt !== null || thread.parentThreadId !== null || thread.originPluginId !== origin) continue;
+          let role: string | null = null;
+          let taskKey: string | null = null;
+          const entry = agentsByThread.get(thread.id);
+          if (entry !== undefined) {
+            if (entry.factory.prefix !== factory.prefix || !HIDDEN_HELPER_ROLES.has(entry.agent.role)) continue;
+            role = entry.agent.role;
+            taskKey = entry.agent.taskKey;
+          } else if (trial.comparisonThreadId === thread.id && (trial.runs.length === 0 || trial.runs[0]!.prefix === factory.prefix)) {
+            role = "trial-comparison";
+          } else {
+            let meta = helperMetaCache.get(thread.id);
+            if (meta === undefined) {
+              if (typeof bb.sdk.threads.getPluginMetadata !== "function") continue;
+              try {
+                const raw = await bb.sdk.threads.getPluginMetadata({ threadId: thread.id, pluginId: origin });
+                const data = raw.metadata as { factory?: unknown; role?: unknown } | undefined;
+                meta = typeof data?.role === "string" && typeof data?.factory === "string" ? { role: data.role, factory: data.factory } : null;
+                helperMetaCache.set(thread.id, meta);
+              } catch (error) {
+                if (isThreadNotFoundError(error)) helperMetaCache.set(thread.id, null);
+                continue;
+              }
+            }
+            if (meta === null || meta.factory !== factory.prefix || !HIDDEN_HELPER_ROLES.has(meta.role)) continue;
+            role = meta.role;
+          }
+          await reconcileHelperThread(factory, thread, role, taskKey);
+          if (hiddenUnsupported) return;
+        }
+        if (page.length < QUIET_THREAD_PAGE || added === 0) break;
+      }
+    }
   }
 
   async function recordDesignFindings(taskKey: string, commentId: string, threadId: string | null): Promise<{ lens: DesignLens; count: number }> {
@@ -5455,18 +5691,19 @@ export default async function plugin(bb: BbPluginApi) {
       }),
       pluginMetadata: { factory: factory.prefix, role: args.role, taskKey: task.key, ...(pr === null ? {} : { pr: pr.number }) },
     };
+    const spawn = (spawnArgs: Parameters<typeof bb.sdk.threads.spawn>[0]) => isShadow ? spawnHidden(spawnArgs) : bb.sdk.threads.spawn(spawnArgs);
     let thread;
     let ownWorktree = false;
     if (role.environment === "project") {
-      thread = await bb.sdk.threads.spawn({ ...base, environment: { type: "project-default" } });
+      thread = await spawn({ ...base, environment: { type: "project-default" } });
     } else if (builder !== null || continuing !== null) {
-      thread = await bb.sdk.threads.spawn({
+      thread = await spawn({
         ...base,
         environment: { type: "reuse", environmentId: (builder ?? continuing)!.environmentId },
       });
     } else {
       try {
-        thread = await bb.sdk.threads.spawn({
+        thread = await spawn({
           ...base,
           environment: {
             type: "host",
@@ -5479,7 +5716,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (shard) throw error;
         // Not a Git project (or no commits yet): work in the project checkout.
         bb.log.warn(`worktree spawn failed; using the project checkout: ${String(error)}`);
-        thread = await bb.sdk.threads.spawn({ ...base, environment: { type: "project-default" } });
+        thread = await spawn({ ...base, environment: { type: "project-default" } });
       }
     }
     await mutateFactory(factory.prefix, (current) => {
@@ -5972,7 +6209,7 @@ Don't post on the PRs, don't message other agents, and don't change code.
 
 ${sections.join("\n\n---\n\n")}`;
     const { execution } = await auxiliaryExecution(factory, "comparison");
-    const thread = await bb.sdk.threads.spawn({
+    const thread = await spawnHidden({
       projectId: factory.bbProjectId,
       ...execution,
       permissionMode: await permissionModeFor(execution.providerId),
@@ -5982,10 +6219,9 @@ ${sections.join("\n\n---\n\n")}`;
         workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
       },
       title: `Reviewer trial: ${first.shadowModel} vs ${await agentLabel("security")} on ${trial.runs.length} PRs`,
-      pinned: true,
       prompt,
       pluginMetadata: { factory: factory.prefix, role: "trial-comparison" },
-    });
+    }, { pinned: true });
     await mutateTrial((current) => {
       current.comparisonThreadId = thread.id;
       current.comparedRuns = trial.runs.length;
@@ -7330,7 +7566,7 @@ ${sections.join("\n\n---\n\n")}`;
    * caller), so this is how one they didn't make gets seen. Also logged.
    */
   /** `warning`: end with "if you didn't do this, an agent made the call", for actions anyone could have made. */
-  async function notifyPageAction(notice: PageNotice, warning = true): Promise<void> {
+  async function notifyPageAction(notice: PageNotice, warning = true): Promise<boolean> {
     const { title, body, threadId } = notice;
     bb.log.info(`Factory page action: ${title}. ${body}`);
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -7344,8 +7580,10 @@ ${sections.join("\n\n---\n\n")}`;
         }),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`no answer in ${PAGE_NOTICE_TIMEOUT_MS / 1000}s`)), PAGE_NOTICE_TIMEOUT_MS); }),
       ]);
+      return true;
     } catch (error) {
       bb.log.warn(`could not tell the person about a Factory page action (${title}): ${String(error)}`);
+      return false;
     } finally {
       clearTimeout(timer);
     }
@@ -8035,31 +8273,44 @@ ${sections.join("\n\n---\n\n")}`;
 
   async function mergePr(args: { taskKey: string; pr: number | null; threadId: string | null; expectedHead?: string; via?: "command" | "card" }): Promise<{ pr: Pr; sha: string }> {
     const task = await getTaskByKey(args.taskKey);
-    const factory = await factoryForTaskKey(task.key);
-    if (await held(factory.prefix)) throw new PluginCliError("Migration hold: merging is paused.", {code:"migration_hold"});
-    const isLead = args.threadId !== null && (args.threadId === factory.leadThreadId || factory.agents.some((agent) => agent.threadId === args.threadId && agent.role === "lead"));
-    if (args.threadId !== null && !isLead) {
-      throw new PluginCliError("Only the factory's Lead or the person can merge a pull request.", { code: "not_allowed_to_merge" });
+    const initial = await factoryForTaskKey(task.key);
+    if (await held(initial.prefix)) throw new PluginCliError("Migration hold: merging is paused.", {code:"migration_hold"});
+    const checkAuthority = (record: Factory): boolean => {
+      const isLead = args.threadId !== null && (args.threadId === record.leadThreadId || record.agents.some((agent) => agent.threadId === args.threadId && agent.role === "lead"));
+      if (args.threadId !== null && !isLead) {
+        throw new PluginCliError("Only the factory's Lead or the person can merge a pull request.", { code: "not_allowed_to_merge" });
+      }
+      if (isLead && record.mergePolicy !== "when-green") {
+        throw new PluginCliError(`${record.prefix}'s merge policy is ${record.mergePolicy}, so the Lead can't merge. Tell the person the PR is ready.`, {
+          code: "merge_policy",
+          hint: `Only the person can change this, with \`bb factory merge-policy ${record.prefix} when-green\`.`,
+        });
+      }
+      return isLead;
+    };
+    checkAuthority(initial);
+    const initialPr = args.pr === null ? latestPr(initial, task.key) : initial.prs.find((candidate) => candidate.number === args.pr) ?? null;
+    if (initialPr === null || initialPr.taskKey !== task.key) {
+      throw new PluginCliError(`${task.key} has no pull request the factory is tracking.`, { code: "no_pr" });
     }
-    if (isLead && factory.mergePolicy !== "when-green") {
-      throw new PluginCliError(`${factory.prefix}'s merge policy is ${factory.mergePolicy}, so the Lead can't merge. Tell the person the PR is ready.`, {
-        code: "merge_policy",
-        hint: `Only the person can change this, with \`bb factory merge-policy ${factory.prefix} when-green\`.`,
-      });
+    const { hostId, repo } = await projectHost(initial);
+    if (repo === null) throw new PluginCliError(`Factory ${initial.prefix} has no GitHub repository.`, { code: "no_repo" });
+    const view = prMergeViewSchema.parse(JSON.parse(await gh(hostId, ["pr", "view", String(initialPr.number), "--repo", repo, "--json", "state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup"])));
+    // A card shows one commit, so a merge from it is for that commit only.
+    if (args.expectedHead !== undefined && view.headRefOid !== args.expectedHead) {
+      throw new PluginCliError(`PR #${initialPr.number} has new commits since this card was shown, so it wasn't merged. A new card comes once they're reviewed.`, { code: "merge_head_moved" });
     }
-    const pr = args.pr === null ? latestPr(factory, task.key) : factory.prs.find((candidate) => candidate.number === args.pr) ?? null;
+    const required = await requiredChecks(hostId, repo, initialPr.number);
+    // Re-read after the GitHub waits so a policy, review, QA, or hold change refuses the merge.
+    if (await held(initial.prefix)) throw new PluginCliError("Migration hold: merging is paused.", {code:"migration_hold"});
+    const factory = await findFactory(initial.prefix);
+    const pr = factory.prs.find((candidate) => candidate.number === initialPr.number) ?? null;
     if (pr === null || pr.taskKey !== task.key) {
       throw new PluginCliError(`${task.key} has no pull request the factory is tracking.`, { code: "no_pr" });
     }
-    const { hostId, repo } = await projectHost(factory);
-    if (repo === null) throw new PluginCliError(`Factory ${factory.prefix} has no GitHub repository.`, { code: "no_repo" });
-    const view = prMergeViewSchema.parse(JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup"])));
-    // A card shows one commit, so a merge from it is for that commit only.
-    if (args.expectedHead !== undefined && view.headRefOid !== args.expectedHead) {
-      throw new PluginCliError(`PR #${pr.number} has new commits since this card was shown, so it wasn't merged. A new card comes once they're reviewed.`, { code: "merge_head_moved" });
-    }
     const { shadowBlocks, shadowMode } = await settings.get();
-    const blockers = mergeBlockers(pr, view, shadowBlocks, shadowMode, await requiredChecks(hostId, repo, pr.number));
+    const isLead = checkAuthority(factory);
+    const blockers = mergeBlockers(pr, view, shadowBlocks, shadowMode, required);
     // The watcher hasn't caught up, so what's stored for this PR is from before it closed.
     if (pr.state === "closed" && view.state === "OPEN") blockers.push("it was reopened and the factory hasn't caught up yet, so try again in a couple of minutes");
     if (view.headRefOid !== pr.headSha) blockers.push("the factory hasn't processed the latest push yet, so try again in a couple of minutes");
@@ -8281,6 +8532,25 @@ ${findings}`;
             if (plan.commentId !== null && plan.personQuestions.some((question) => question.notifiedAt === null && question.answer === null)) {
               await announcePersonQuestions(factory.prefix, plan.taskKey).catch((error: unknown) => bb.log.warn(`could not send ${plan.taskKey}'s questions: ${String(error)}`));
             }
+          }
+        }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, EXPLORE_POLL_MS);
+          signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+      }
+    },
+  });
+
+  bb.background.service("helper-visibility-watch", {
+    async start(signal) {
+      while (!signal.aborted) {
+        if (!hiddenUnsupported) {
+          for (const factory of await listFactories().catch(() => [])) {
+            // Archived factories still have unarchived helper threads in Needs you; held factories wait until the migration hold clears.
+            if (await held(factory.prefix)) continue;
+            await maintainHiddenHelpers(factory).catch((error: unknown) => bb.log.warn(`hidden helper watch failed for ${factory.prefix}: ${redactThreadIds(String(error))}`));
+            if (hiddenUnsupported) break;
           }
         }
         await new Promise<void>((resolve) => {
