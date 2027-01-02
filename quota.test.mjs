@@ -583,3 +583,339 @@ test("SF-2 review: fresh identified report with unusable windows joins shared-ac
   assert.equal(res.readings[0].remainingPercent, 0);
   assert.ok(res.readings[0].reasons.includes("shared_exhausted"));
 });
+
+test("SF-32: Antigravity scopes Gemini and Claude/GPT groups in both directions with live and label-only shapes", () => {
+  const liveClaudeExhausted = okUsage("acp-antigravity", [
+    { label: "Gemini Models: Weekly Limit", kind: "weekly", model: "Gemini", usedPercent: 15, resetsAt: null },
+    { label: "Gemini Models: Five Hour Limit", kind: "five-hour", model: "Gemini", usedPercent: 10, resetsAt: null },
+    { label: "Claude and GPT models: Weekly Limit", kind: "weekly", model: "Claude and GPT", usedPercent: 100, resetsAt: null },
+    { label: "Claude and GPT models: Five Hour Limit", kind: "five-hour", model: "Claude and GPT", usedPercent: 100, resetsAt: null },
+  ]);
+  const liveRes1 = normalizeQuotaBatch({
+    observations: [{ hostId: "a", startedAtMs: NOW, status: "ok", usage: liveClaudeExhausted }],
+    candidates: [
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-4-neon" },
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-4-carbon" },
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-helium" },
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-pro-orchestrator-neon" },
+      { hostId: "a", providerId: "acp-antigravity", model: "claude-opus-5-5" },
+      { hostId: "a", providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+      { hostId: "a", providerId: "acp-antigravity", model: "gpt-5.4" },
+      { hostId: "a", providerId: "acp-antigravity", model: null },
+      { hostId: "a", providerId: "acp-antigravity", model: "o3" },
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-claude-hybrid" },
+    ],
+    catalogs: new Map(),
+    nowMs: NOW,
+  }).readings;
+
+  for (const idx of [0, 1, 2, 3]) {
+    assert.equal(liveRes1[idx].state, "known");
+    assert.equal(liveRes1[idx].remainingPercent, 85);
+    assert.deepEqual(liveRes1[idx].reasons, ["ok"]);
+    assert.equal(quotaOK("balanced", liveRes1[idx].windows, NOW), true);
+    assert.equal(quotaOK("exhausted", liveRes1[idx].windows, NOW), true);
+  }
+  for (const idx of [4, 5, 6, 7, 8, 9]) {
+    assert.equal(liveRes1[idx].state, "known");
+    assert.equal(liveRes1[idx].remainingPercent, 0);
+    assert.ok(liveRes1[idx].reasons.includes("exhausted"));
+    assert.equal(quotaOK("exhausted", liveRes1[idx].windows, NOW), false);
+  }
+
+  // Reverse direction: Gemini exhausted, Claude and GPT healthy.
+  const liveGeminiExhausted = okUsage("acp-antigravity", [
+    { label: "Gemini Models: Weekly Limit", kind: "weekly", model: "Gemini", usedPercent: 100, resetsAt: null },
+    { label: "Gemini Models: Five Hour Limit", kind: "five-hour", model: "Gemini", usedPercent: 40, resetsAt: null },
+    { label: "Claude and GPT models: Weekly Limit", kind: "weekly", model: "Claude and GPT", usedPercent: 20, resetsAt: null },
+    { label: "Claude and GPT models: Five Hour Limit", kind: "five-hour", model: "Claude and GPT", usedPercent: 5, resetsAt: null },
+  ]);
+  const liveRes2 = normalizeQuotaBatch({
+    observations: [{ hostId: "a", startedAtMs: NOW, status: "ok", usage: liveGeminiExhausted }],
+    candidates: [
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-4-neon" },
+      { hostId: "a", providerId: "acp-antigravity", model: "claude-opus-5-5" },
+      { hostId: "a", providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+      { hostId: "a", providerId: "acp-antigravity", model: "gpt-5" },
+      { hostId: "a", providerId: "acp-antigravity", model: null },
+    ],
+    catalogs: new Map(),
+    nowMs: NOW,
+  }).readings;
+  assert.equal(liveRes2[0].remainingPercent, 0);
+  assert.equal(quotaOK("exhausted", liveRes2[0].windows, NOW), false);
+  for (const idx of [1, 2, 3]) {
+    assert.equal(liveRes2[idx].remainingPercent, 80);
+    assert.equal(quotaOK("balanced", liveRes2[idx].windows, NOW), true);
+  }
+  assert.equal(liveRes2[4].remainingPercent, 0);
+
+  // Label-only windows (without model metadata) scope the same way, case-insensitively.
+  const labelOnly = okUsage("acp-antigravity", [
+    { label: "gemini models: Weekly Limit", usedPercent: 100, resetsAt: null },
+    { label: "Claude and GPT Models: Five Hour Limit", usedPercent: 25, resetsAt: null },
+  ]);
+  const labelRes = normalizeQuotaBatch({
+    observations: [{ hostId: "a", startedAtMs: NOW, status: "ok", usage: labelOnly }],
+    candidates: [
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-4-neon" },
+      { hostId: "a", providerId: "acp-antigravity", model: "claude-opus-5-5" },
+      { hostId: "a", providerId: "acp-antigravity", model: "gpt-4o" },
+    ],
+    catalogs: new Map(),
+    nowMs: NOW,
+  }).readings;
+  assert.equal(labelRes[0].remainingPercent, 0);
+  assert.equal(labelRes[1].remainingPercent, 75);
+  assert.equal(labelRes[2].remainingPercent, 75);
+
+  const labelOnlyReverse = okUsage("acp-antigravity", [
+    { label: "Gemini Models: Weekly Limit", usedPercent: 30, resetsAt: null },
+    { label: "claude and gpt models: Weekly Limit", usedPercent: 100, resetsAt: null },
+  ]);
+  const labelRevRes = normalizeQuotaBatch({
+    observations: [{ hostId: "a", startedAtMs: NOW, status: "ok", usage: labelOnlyReverse }],
+    candidates: [
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-4-neon" },
+      { hostId: "a", providerId: "acp-antigravity", model: "claude-opus-5-5" },
+      { hostId: "a", providerId: "acp-antigravity", model: "gpt-4o" },
+    ],
+    catalogs: new Map(),
+    nowMs: NOW,
+  }).readings;
+  assert.equal(labelRevRes[0].remainingPercent, 70);
+  assert.equal(labelRevRes[1].remainingPercent, 0);
+  assert.equal(labelRevRes[2].remainingPercent, 0);
+
+  // Claude and GPT share a single group on Antigravity: an Opus-scoped window still applies to Sonnet and GPT.
+  const sharedGroupRes = normalizeQuotaBatch({
+    observations: [
+      {
+        hostId: "a",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: okUsage("acp-antigravity", [
+          { label: "Claude and GPT models: Weekly Limit", model: "claude-opus-5-5", usedPercent: 100, resetsAt: null },
+          { label: "Gemini Models: Weekly Limit", model: "Gemini", usedPercent: 10, resetsAt: null },
+        ]),
+      },
+    ],
+    candidates: [
+      { hostId: "a", providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+      { hostId: "a", providerId: "acp-antigravity", model: "gpt-5" },
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-4-neon" },
+    ],
+    catalogs: new Map(),
+    nowMs: NOW,
+  }).readings;
+  assert.equal(sharedGroupRes[0].remainingPercent, 0);
+  assert.equal(sharedGroupRes[1].remainingPercent, 0);
+  assert.equal(sharedGroupRes[2].remainingPercent, 90);
+});
+
+test("SF-32: unrecognized Antigravity labels, conflicts, incomplete windows, shared pooling, and other providers stay conservative", () => {
+  // Unrecognized labels (with or without model metadata) and conflicting metadata count for every model.
+  const cases = [
+    okUsage("acp-antigravity", [
+      { label: "Gemini Models: Weekly Limit", model: "Gemini", usedPercent: 10, resetsAt: null },
+      { label: "Other Models: Weekly Limit", usedPercent: 100, resetsAt: null },
+    ]),
+    okUsage("acp-antigravity", [
+      { label: "Gemini Models: Weekly Limit", model: "Gemini", usedPercent: 10, resetsAt: null },
+      { label: "Experimental Models: Weekly Limit", model: "Experimental", usedPercent: 100, resetsAt: null },
+    ]),
+    // Unrecognized labels whose model field names a known group (bb strips trailing " models" for model).
+    ...[
+      { label: "Gemini and third-party models: Weekly Limit", model: "Gemini and third-party" },
+      { label: "Non-Gemini models: Weekly Limit", model: "Non-Gemini" },
+      { label: "Gemini and other models: Weekly Limit", model: "Gemini and other" },
+      { label: "Account: Weekly Limit", model: "Gemini" },
+      { label: "All Models: Weekly Limit", model: "Claude and GPT" },
+      { label: "Gemini Models Weekly Limit", model: "Gemini" },
+      { label: "Image Models: Weekly Limit", model: "Gemini Image" },
+    ].map(({ label, model }) => okUsage("acp-antigravity", [
+      { label: "Gemini Models: Weekly Limit", model: "Gemini", usedPercent: 10, resetsAt: null },
+      { label: "Claude and GPT models: Weekly Limit", model: "Claude and GPT", usedPercent: 20, resetsAt: null },
+      { label, model, usedPercent: 100, resetsAt: null },
+    ])),
+    okUsage("acp-antigravity", [
+      { label: "Gemini Models: Weekly Limit", model: "Claude and GPT", usedPercent: 100, resetsAt: null },
+      { label: "Claude and GPT models: Weekly Limit", model: "Claude and GPT", usedPercent: 20, resetsAt: null },
+    ]),
+    okUsage("acp-antigravity", [
+      { label: "Gemini Models: Weekly Limit", model: "Experimental", usedPercent: 100, resetsAt: null },
+      { label: "Claude and GPT models: Weekly Limit", model: "Claude and GPT", usedPercent: 20, resetsAt: null },
+    ]),
+  ];
+  for (const usage of cases) {
+    const readings = normalizeQuotaBatch({
+      observations: [{ hostId: "a", startedAtMs: NOW, status: "ok", usage }],
+      candidates: [
+        { hostId: "a", providerId: "acp-antigravity", model: "gemini-4-neon" },
+        { hostId: "a", providerId: "acp-antigravity", model: "claude-opus-5-5" },
+        { hostId: "a", providerId: "acp-antigravity", model: "gpt-5" },
+      ],
+      catalogs: new Map(),
+      nowMs: NOW,
+    }).readings;
+    for (const r of readings) assert.equal(r.remainingPercent, 0);
+  }
+
+  // An unrecognized label with partial usage still bounds both groups.
+  const partialGlobal = normalizeQuotaBatch({
+    observations: [
+      {
+        hostId: "a",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: okUsage("acp-antigravity", [
+          { label: "Gemini Models: Weekly Limit", model: "Gemini", usedPercent: 10, resetsAt: null },
+          { label: "Claude and GPT models: Weekly Limit", model: "Claude and GPT", usedPercent: 20, resetsAt: null },
+          { label: "Account Limit", usedPercent: 60, resetsAt: null },
+        ]),
+      },
+    ],
+    candidates: [
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-4-neon" },
+      { hostId: "a", providerId: "acp-antigravity", model: "claude-opus-5-5" },
+    ],
+    catalogs: new Map(),
+    nowMs: NOW,
+  }).readings;
+  assert.equal(partialGlobal[0].remainingPercent, 40);
+  assert.equal(partialGlobal[1].remainingPercent, 40);
+
+  // Incomplete window in one group does not make the other group unknown.
+  const incompleteRes = normalizeQuotaBatch({
+    observations: [
+      {
+        hostId: "a",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: okUsage("acp-antigravity", [
+          { label: "Gemini Models: Weekly Limit", model: "Gemini", usedPercent: 15, resetsAt: null },
+          { label: "Claude and GPT models: Weekly Limit", model: "Claude and GPT", usedPercent: Number.NaN, resetsAt: null },
+        ]),
+      },
+    ],
+    candidates: [
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-4-neon" },
+      { hostId: "a", providerId: "acp-antigravity", model: "claude-opus-5-5" },
+      { hostId: "a", providerId: "acp-antigravity", model: "gpt-5" },
+    ],
+    catalogs: new Map(),
+    nowMs: NOW,
+  }).readings;
+  assert.equal(incompleteRes[0].state, "known");
+  assert.equal(incompleteRes[0].remainingPercent, 85);
+  assert.equal(incompleteRes[1].state, "unknown");
+  assert.equal(incompleteRes[1].hasIncompleteWindow, true);
+  assert.equal(incompleteRes[2].state, "unknown");
+
+  // Incomplete window with an unrecognized label makes both groups unknown.
+  const incompleteUnknown = normalizeQuotaBatch({
+    observations: [
+      {
+        hostId: "a",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: okUsage("acp-antigravity", [
+          { label: "Gemini Models: Weekly Limit", model: "Gemini", usedPercent: 15, resetsAt: null },
+          { label: "Other Limit", usedPercent: Number.NaN, resetsAt: null },
+        ]),
+      },
+    ],
+    candidates: [
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-4-neon" },
+      { hostId: "a", providerId: "acp-antigravity", model: "claude-opus-5-5" },
+    ],
+    catalogs: new Map(),
+    nowMs: NOW,
+  }).readings;
+  assert.equal(incompleteUnknown[0].state, "unknown");
+  assert.equal(incompleteUnknown[1].state, "unknown");
+
+  // Shared-account pooling keeps groups separate across hosts, while conflicting catalogs retain.
+  const pooled = normalizeQuotaBatch({
+    observations: [
+      {
+        hostId: "a",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: okUsage("acp-antigravity", [
+          { label: "Gemini Models: Weekly Limit", model: "Gemini", usedPercent: 10, resetsAt: null },
+          { label: "Claude and GPT models: Weekly Limit", model: "Claude and GPT", usedPercent: 20, resetsAt: null },
+        ], { accountEmail: "shared@example.test" }),
+      },
+      {
+        hostId: "b",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: okUsage("acp-antigravity", [
+          { label: "Gemini Models: Weekly Limit", usedPercent: 10, resetsAt: null },
+          { label: "Claude and GPT models: Weekly Limit", usedPercent: 100, resetsAt: null },
+        ], { accountEmail: "shared@example.test" }),
+      },
+    ],
+    candidates: [
+      { hostId: "a", providerId: "acp-antigravity", model: "gemini-4-neon" },
+      { hostId: "a", providerId: "acp-antigravity", model: "claude-opus-5-5" },
+      { hostId: "a", providerId: "acp-antigravity", model: "gpt-5" },
+    ],
+    catalogs: new Map(),
+    nowMs: NOW,
+  }).readings;
+  assert.equal(pooled[0].remainingPercent, 90);
+  assert.equal(pooled[1].remainingPercent, 0);
+  assert.ok(pooled[1].reasons.includes("shared_exhausted"));
+  assert.equal(pooled[2].remainingPercent, 0);
+  assert.ok(pooled[2].reasons.includes("shared_exhausted"));
+
+  // Cross-catalog conflict on acp-antigravity retains conservatively.
+  const catalogConflict = normalizeQuotaBatch({
+    observations: [
+      {
+        hostId: "a",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: okUsage("acp-antigravity", [
+          { label: "Gemini Models: Weekly Limit", model: "Gemini", usedPercent: 100, resetsAt: null },
+        ], { accountEmail: "shared@example.test" }),
+      },
+      {
+        hostId: "b",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: okUsage("acp-antigravity", [
+          { label: "Claude and GPT models: Weekly Limit", model: "Claude and GPT", usedPercent: 20, resetsAt: null },
+        ], { accountEmail: "shared@example.test" }),
+      },
+    ],
+    candidates: [{ hostId: "b", providerId: "acp-antigravity", model: "claude-opus-5-5" }],
+    catalogs: new Map([
+      [catalogKey("a", "acp-antigravity"), catalog([{ id: "shared-id", model: "gemini" }])],
+      [catalogKey("b", "acp-antigravity"), catalog([{ id: "shared-id", model: "claude-opus-5-5" }])],
+    ]),
+    nowMs: NOW,
+  }).readings;
+  assert.equal(catalogConflict[0].remainingPercent, 0);
+
+  // Other providers ignore Antigravity group labels.
+  const otherProvider = normalizeQuotaBatch({
+    observations: [
+      {
+        hostId: "a",
+        startedAtMs: NOW,
+        status: "ok",
+        usage: okUsage("custom", [
+          { label: "Gemini Models: Weekly Limit", usedPercent: 100, resetsAt: null },
+          { label: "Claude and GPT models: Weekly Limit", usedPercent: 20, resetsAt: null },
+        ]),
+      },
+    ],
+    candidates: [{ hostId: "a", providerId: "custom", model: "claude-opus-5-5" }],
+    catalogs: new Map(),
+    nowMs: NOW,
+  }).readings;
+  assert.equal(otherProvider[0].remainingPercent, 0);
+});
