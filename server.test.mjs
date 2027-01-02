@@ -6368,6 +6368,13 @@ test('roster changes and a factory deleted from the page tell the person', async
   const seats = preview.seats.filter(entry => entry.ticked).map(entry => ({ key: entry.key, proposed: entry.proposed }));
   await fx2.harness.behavior.callRpc('agents_preset_apply', { preset: 'lower-cost', seats });
   assert.match(notices.at(-1).body, /^The Lower cost preset was applied on the settings page to Lead, Explorer, QA, Design reviewer, Scenario writer, Risk reviewer\./);
+  // Passing an unchanged seat alongside a changed one must name only the changed role in the notice.
+  const unchangedSeat = preview.seats.find(entry => !entry.changed);
+  if (unchangedSeat) {
+    const beforeUnchanged = notices.length;
+    await fx2.harness.behavior.callRpc('agents_preset_apply', { preset: 'lower-cost', seats: [{ key: unchangedSeat.key, proposed: unchangedSeat.proposed }] });
+    assert.equal(notices.length, beforeUnchanged, 'applying only unchanged seats must send no notice');
+  }
   const before = notices.length;
   await fx2.harness.behavior.callRpc('factory_delete', { prefix: 'TEST', deleteTasks: false, archiveThreads: false });
   assert.equal(notices.length, before + 1);
@@ -18076,7 +18083,7 @@ test('SF-13 PR 2: factory_create and lead_start reject stale revision on explici
 });
 
 test('SF-13 PR 2: agent_set shadowCustomModel does not revert a concurrent shadow provider change', async t => {
-  const { harness } = await fixture(t, false, {}, {
+  const { bb, harness } = await fixture(t, false, {}, {
     providers: {
       list: async () => [
         { id: 'acp-cursor', available: true },
@@ -18085,15 +18092,44 @@ test('SF-13 PR 2: agent_set shadowCustomModel does not revert a concurrent shado
       models: async () => ({ modelLoadError: null, models: [] }),
     },
   });
+  const origGet = bb.storage.kv.get.bind(bb.storage.kv);
+  let holdNextAgentsRead = false;
+  let readStartedResolve;
+  const readStarted = new Promise((resolve) => { readStartedResolve = resolve; });
+  let releaseReadResolve;
+  const releaseRead = new Promise((resolve) => { releaseReadResolve = resolve; });
+  bb.storage.kv.get = async (key) => {
+    if (key === 'agents' && holdNextAgentsRead) {
+      holdNextAgentsRead = false;
+      const stale = await origGet(key);
+      readStartedResolve();
+      await releaseRead;
+      return stale;
+    }
+    return origGet(key);
+  };
+  holdNextAgentsRead = true;
+  const customCall = harness.behavior.callRpc('agent_set', {
+    kind: 'shadowCustomModel',
+    model: 'my-custom-model',
+  }, { experimental_caller: { kind: 'client' } });
+  await readStarted;
   await harness.behavior.callRpc('agent_set', {
     kind: 'exec',
     key: 'shadow',
     exec: { providerId: 'codex', model: null, reasoningLevel: null },
   }, { experimental_caller: { kind: 'client' } });
-  const view = await harness.behavior.callRpc('agent_set', {
-    kind: 'shadowCustomModel',
-    model: 'my-custom-model',
-  }, { experimental_caller: { kind: 'client' } });
+  releaseReadResolve();
+  let view;
+  try {
+    view = await customCall;
+  } catch (error) {
+    assert.match(String(error), /Settings changed/);
+    view = await harness.behavior.callRpc('agent_set', {
+      kind: 'shadowCustomModel',
+      model: 'my-custom-model',
+    }, { experimental_caller: { kind: 'client' } });
+  }
   const shadow = view.agents.find(a => a.key === 'shadow');
   assert.equal(shadow.exec.providerId, 'codex');
   assert.equal(view.shadowCustomModel, 'my-custom-model');
@@ -22277,8 +22313,8 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
       rolesPatch: { build: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
       value: { providerId: 'codex', model: 'm2', reasoningLevel: 'high', entries: ['codex'] },
       expectByPolicy: {
-        off: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
-        balanced: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+        off: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' }, noop: true },
+        balanced: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' }, noop: true },
       },
     },
     {
@@ -22288,8 +22324,8 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
       value: { providerId: 'claude-code', model: null, reasoningLevel: null, entries: ['claude-code'] },
       expectByPolicy: {
         // Legacy shorthand preserves current role exec (codex/m1/low) when fallback is off; balanced runs list entry (claude-code).
-        off: { text: 'codex · m1 · low', spawn: { providerId: 'codex', model: 'm1', reasoningLevel: 'low' } },
-        balanced: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' } },
+        off: { text: 'codex · m1 · low', spawn: { providerId: 'codex', model: 'm1', reasoningLevel: 'low' }, noop: true },
+        balanced: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' }, noop: true },
       },
     },
     {
@@ -22311,7 +22347,8 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
       },
       expectByPolicy: {
         off: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' } },
-        balanced: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' } },
+        // With quota routing on, keepDormantRole preserves role exec (codex/m2/high) and bare list ['claude-code', 'codex'], so nothing changes.
+        balanced: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' }, noop: true },
       },
     },
     {
@@ -22352,8 +22389,8 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
       shadowCustomModel: 'custom-sec-v1',
       value: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', entries: ['claude-code'], shadowCustomModel: 'custom-sec-v1' },
       expectByPolicy: {
-        off: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null },
-        balanced: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null },
+        off: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null, noop: true },
+        balanced: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null, noop: true },
       },
     },
     {
@@ -22363,8 +22400,8 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
       shadowCustomModel: 'custom-sec-v1',
       value: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', entries: ['codex'], shadowCustomModel: 'custom-sec-v1' },
       expectByPolicy: {
-        off: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null },
-        balanced: { text: 'codex · default model · default reasoning', spawn: null },
+        off: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null, noop: true },
+        balanced: { text: 'codex · default model · default reasoning', spawn: null, noop: true },
       },
     },
     {
@@ -22398,13 +22435,17 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
         }, caller);
       }
       assert.equal(applied.kind, 'ok', `${c.name} (${quotaPolicy}): ${JSON.stringify(applied)}`);
-      const notice = notices.find((n) => n.title === 'Factory agents changed');
-      assert.ok(notice, `${c.name} (${quotaPolicy}): missing notice`);
       const exp = c.expectByPolicy[quotaPolicy];
-      assert.ok(
-        notice.body.includes(`now runs on ${exp.text}, set on the Factory settings page.`),
-        `${c.name} (${quotaPolicy}): expected "${exp.text}" in "${notice.body}"`,
-      );
+      const notice = notices.find((n) => n.title === 'Factory agents changed');
+      if (exp.noop) {
+        assert.equal(notice, undefined, `${c.name} (${quotaPolicy}): expected no notice when nothing changed`);
+      } else {
+        assert.ok(notice, `${c.name} (${quotaPolicy}): missing notice`);
+        assert.ok(
+          notice.body.includes(`now runs on ${exp.text}, set on the Factory settings page.`),
+          `${c.name} (${quotaPolicy}): expected "${exp.text}" in "${notice.body}"`,
+        );
+      }
       if (exp.spawn) {
         await assignBuild(fx.harness);
         assert.equal(fx.spawns[0].providerId, exp.spawn.providerId, `${c.name} (${quotaPolicy}) spawn provider`);
@@ -22660,12 +22701,15 @@ test('SF-13 PR 2 R1-7: missing provider falls back on direct seats (start & prev
       }
       return origGet(k);
     };
-    await fx.harness.behavior.callRpc('agent_set', {
-      kind: 'exec',
-      key: 'qa',
-      exec: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' },
-    });
-    assert.equal(injectedFailure, true, 'expected to inject a failure on the post-save effectiveDefaults() read');
+    await assert.rejects(
+      fx.harness.behavior.callRpc('agent_set', {
+        kind: 'exec',
+        key: 'qa',
+        exec: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' },
+      }),
+      /transient post-save read failure/,
+    );
+    assert.equal(injectedFailure, true, 'expected to inject a failure on the post-save agents read');
     assert.ok(notices.length > 0, 'expected notice despite post-save agents read failure');
     assert.match(notices.at(-1).body, /^QA now runs on codex · m2 · high, set on the settings page\./);
   }
@@ -26258,4 +26302,613 @@ test('SF-52: task_create forwards description and priority and always creates in
     title: 'x'.repeat(501),
   }));
   assert.equal(created.length, 3, 'rejected calls must not reach createTask');
+});
+
+test('SF-50 #7: settings_apply sends change notice even when post-save listFactories read fails', async t => {
+  const notices = [];
+  let failOnListCall = 0;
+  let listCalls = 0;
+  const { bb, harness } = await fixture(t, false, { agents: [] }, {
+    settings: { quotaPolicy: 'off', agentPermissions: 'full' },
+    providers: {
+      list: async () => [
+        { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        { id: 'codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+      ],
+      models: async ({ providerId }) => ({
+        modelLoadError: null,
+        models: providerId === 'claude-code'
+          ? [
+            { id: 'opus', model: 'opus', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+            { id: 'sonnet', model: 'sonnet', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+          ]
+          : [
+            { id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+          ],
+        selectedOnlyModels: [],
+      }),
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+    },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+      return undefined;
+    },
+  });
+  const origList = bb.storage.kv.list.bind(bb.storage.kv);
+  bb.storage.kv.list = async (...args) => {
+    listCalls += 1;
+    if (failOnListCall > 0 && listCalls >= failOnListCall) throw new Error('post-save list failed');
+    return origList(...args);
+  };
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  // Arm failure on the post-save listFactories() calls (both inside settingsService.apply after commit and in buildSettingsSnapshotDto).
+  // Role edit — fail immediately after commit inside settingsService.apply (3rd kv.list call)
+  let snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const noticesBefore1 = notices.length;
+  failOnListCall = listCalls + 3;
+  await assert.rejects(
+    harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null } },
+    }, caller),
+    /post-save list failed/,
+  );
+  failOnListCall = 0;
+  assert.equal(notices.length, noticesBefore1 + 1);
+  assert.equal(notices.at(-1)?.title, 'Factory agents changed');
+  assert.equal((await bb.storage.kv.get('agents')).roles.qa.providerId, 'claude-code');
+
+  // Permissions edit — fail in post-save buildSettingsSnapshotDto() (5th kv.list call)
+  snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const noticesBefore2 = notices.length;
+  failOnListCall = listCalls + 5;
+  await assert.rejects(
+    harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'agentPermissions', value: 'auto' },
+    }, caller),
+    /post-save list failed/,
+  );
+  failOnListCall = 0;
+  assert.equal(notices.length, noticesBefore2 + 1);
+  assert.equal(notices.at(-1)?.title, 'Agent permissions changed');
+
+  // Preset edit — fail in post-save buildSettingsSnapshotDto() (5th kv.list call)
+  snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const preset = await harness.behavior.callRpc('settings_preset_preview', { scope: { kind: 'defaults' }, preset: 'lower-cost' });
+  const presetSeats = preset.seats.filter((s) => s.changed).map((s) => ({ key: s.key, proposed: s.proposed }));
+  assert.ok(presetSeats.length > 0, 'expected lower-cost preset to change at least one seat');
+  const noticesBefore3 = notices.length;
+  failOnListCall = listCalls + 5;
+  await assert.rejects(
+    harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'preset', preset: 'lower-cost', seats: presetSeats },
+    }, caller),
+    /post-save list failed/,
+  );
+  failOnListCall = 0;
+  assert.equal(notices.length, noticesBefore3 + 1);
+  assert.equal(notices.at(-1)?.title, 'Factory agents changed');
+  assert.match(notices.at(-1)?.body ?? '', /preset was applied/i);
+});
+
+test('SF-50 round 1: notice sent for every post-save failure across defaults & project (role, preset, permissions) and skipped only when rollback is confirmed', async t => {
+  const modelsFn = async ({ providerId }) => ({
+    modelLoadError: null,
+    models: providerId === 'claude-code'
+      ? [
+        { id: 'opus', model: 'opus', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+        { id: 'sonnet', model: 'sonnet', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+      ]
+      : [
+        { id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+      ],
+    selectedOnlyModels: [],
+  });
+  const baseOverrides = () => ({
+    settings: { quotaPolicy: 'off', agentPermissions: 'full' },
+    providers: {
+      list: async () => [
+        { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        { id: 'codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+      ],
+      models: modelsFn,
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: { hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] } },
+  });
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  // 1. Project scope: fail first kv.get('factory:TEST') right after mutateFactory saves (role, preset, permissions).
+  for (const kind of ['role', 'preset', 'permissions']) {
+    const notices = [];
+    const { bb, harness } = await fixture(t, false, { agents: [] }, {
+      ...baseOverrides(),
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const scope = { kind: 'project', prefix: 'TEST' };
+    const snap = await harness.behavior.callRpc('settings_read', { scope });
+    let change;
+    if (kind === 'role') {
+      change = { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null } };
+    } else if (kind === 'permissions') {
+      change = { kind: 'set', key: 'agentPermissions', value: 'auto' };
+    } else {
+      const preset = await harness.behavior.callRpc('settings_preset_preview', { scope, preset: 'lower-cost' });
+      change = { kind: 'preset', preset: 'lower-cost', seats: preset.seats.filter((s) => s.changed).map((s) => ({ key: s.key, proposed: s.proposed })) };
+    }
+    const origGet = bb.storage.kv.get.bind(bb.storage.kv);
+    const origPub = bb.realtime.publish.bind(bb.realtime);
+    let wroteFactory = false;
+    bb.realtime.publish = (...a) => { wroteFactory = true; return origPub(...a); };
+    bb.storage.kv.get = async (k) => {
+      if (wroteFactory && k === 'factory:TEST') throw new Error('post-save findFactory failed');
+      return origGet(k);
+    };
+    const before = notices.length;
+    await assert.rejects(
+      harness.behavior.callRpc('settings_apply', { scope, revision: snap.revision, change }, caller),
+      /post-save findFactory failed/,
+    );
+    bb.storage.kv.get = origGet;
+    bb.realtime.publish = origPub;
+    assert.equal(notices.length, before + 1, `project ${kind}: expected 1 notice when findFactory failed after commit`);
+  }
+
+  // 2. Defaults scope: roster readback throws and rollback cannot be confirmed -> 1 uncertain notice.
+  for (const kind of ['role', 'preset']) {
+    const notices = [];
+    const { bb, harness } = await fixture(t, false, { agents: [] }, {
+      ...baseOverrides(),
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const scope = { kind: 'defaults' };
+    const snap = await harness.behavior.callRpc('settings_read', { scope });
+    let change;
+    if (kind === 'role') {
+      change = { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null } };
+    } else {
+      const preset = await harness.behavior.callRpc('settings_preset_preview', { scope, preset: 'lower-cost' });
+      change = { kind: 'preset', preset: 'lower-cost', seats: preset.seats.filter((s) => s.changed).map((s) => ({ key: s.key, proposed: s.proposed })) };
+    }
+    const origGet = bb.storage.kv.get.bind(bb.storage.kv);
+    const origSet = bb.storage.kv.set.bind(bb.storage.kv);
+    let wroteAgents = false;
+    bb.storage.kv.set = async (k, v) => {
+      const r = await origSet(k, v);
+      if (k === 'agents') wroteAgents = true;
+      return r;
+    };
+    bb.storage.kv.get = async (k) => {
+      if (wroteAgents && k === 'agents') throw new Error('roster readback failed');
+      return origGet(k);
+    };
+    const before = notices.length;
+    await assert.rejects(
+      harness.behavior.callRpc('settings_apply', { scope, revision: snap.revision, change }, caller),
+      /rollback could not be confirmed/,
+    );
+    bb.storage.kv.get = origGet;
+    bb.storage.kv.set = origSet;
+    assert.equal(notices.length, before + 1, `defaults ${kind}: expected 1 uncertain notice when readback & confirm threw`);
+    assert.match(notices.at(-1)?.body ?? '', /may still be stored/);
+  }
+
+  // 3. Defaults scope: roster readback mismatches, rollback succeeds and is confirmed -> 0 notices.
+  {
+    const notices = [];
+    const { bb, harness } = await fixture(t, false, { agents: [] }, {
+      ...baseOverrides(),
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const scope = { kind: 'defaults' };
+    const snap = await harness.behavior.callRpc('settings_read', { scope });
+    const origGet = bb.storage.kv.get.bind(bb.storage.kv);
+    const origSet = bb.storage.kv.set.bind(bb.storage.kv);
+    let setAgentsCount = 0;
+    let getAfterFirstSet = 0;
+    bb.storage.kv.set = async (k, v) => {
+      if (k === 'agents') setAgentsCount += 1;
+      return origSet(k, v);
+    };
+    bb.storage.kv.get = async (k) => {
+      if (k === 'agents' && setAgentsCount === 1) {
+        getAfterFirstSet += 1;
+        if (getAfterFirstSet === 1) return { roles: {}, shadowCustomModel: 'corrupt-readback' };
+      }
+      return origGet(k);
+    };
+    await assert.rejects(
+      harness.behavior.callRpc('settings_apply', {
+        scope,
+        revision: snap.revision,
+        change: { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null } },
+      }, caller),
+      /roster was restored/,
+    );
+    bb.storage.kv.get = origGet;
+    bb.storage.kv.set = origSet;
+    assert.equal(notices.length, 0, 'confirmed rollback must send 0 notices');
+  }
+
+  // 4. Legacy agent_set & agents_preset_apply send notice even when readback fails after save.
+  for (const kind of ['agent_set', 'agents_preset_apply']) {
+    const notices = [];
+    const { bb, harness } = await fixture(t, false, { agents: [] }, {
+      ...baseOverrides(),
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const origGet = bb.storage.kv.get.bind(bb.storage.kv);
+    const origSet = bb.storage.kv.set.bind(bb.storage.kv);
+    let presetSeats = null;
+    if (kind === 'agents_preset_apply') {
+      const p = await harness.behavior.callRpc('agents_preset_preview', { preset: 'lower-cost' });
+      presetSeats = p.seats.filter((s) => s.ticked).map((s) => ({ key: s.key, proposed: s.proposed }));
+    }
+    let wroteAgents = false;
+    bb.storage.kv.set = async (k, v) => {
+      const r = await origSet(k, v);
+      if (k === 'agents') wroteAgents = true;
+      return r;
+    };
+    bb.storage.kv.get = async (k) => {
+      if (wroteAgents && k === 'agents') throw new Error('legacy readback failed');
+      return origGet(k);
+    };
+    if (kind === 'agent_set') {
+      await assert.rejects(
+        harness.behavior.callRpc('agent_set', { kind: 'exec', key: 'qa', exec: { providerId: 'claude-code', model: null, reasoningLevel: null } }, caller),
+        /rollback could not be confirmed/,
+      );
+    } else {
+      await assert.rejects(
+        harness.behavior.callRpc('agents_preset_apply', { preset: 'lower-cost', seats: presetSeats }, caller),
+        /rollback could not be confirmed/,
+      );
+    }
+    bb.storage.kv.get = origGet;
+    bb.storage.kv.set = origSet;
+    assert.equal(notices.length, 1, `${kind}: expected 1 uncertain notice on readback failure`);
+    assert.match(notices[0].body, /may still be stored/);
+  }
+
+  // 5. CLI command line uses the same onCommitted path and notifies on post-save read failure.
+  {
+    const notices = [];
+    const { bb, harness } = await fixture(t, false, { agents: [] }, {
+      ...baseOverrides(),
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const origGet = bb.storage.kv.get.bind(bb.storage.kv);
+    const origSet = bb.storage.kv.set.bind(bb.storage.kv);
+    let wroteAgents = false;
+    bb.storage.kv.set = async (k, v) => {
+      const r = await origSet(k, v);
+      if (k === 'agents') wroteAgents = true;
+      return r;
+    };
+    bb.storage.kv.get = async (k) => {
+      if (wroteAgents && k === 'agents') throw new Error('cli readback failed');
+      return origGet(k);
+    };
+    const res = await harness.behavior.runCli(['agents', 'preset', 'lower-cost', '--apply']);
+    bb.storage.kv.get = origGet;
+    bb.storage.kv.set = origSet;
+    assert.notEqual(res.exitCode, 0);
+    assert.equal(notices.length, 1, `CLI preset apply must send 1 uncertain notice on readback failure (stderr: ${res.stderr})`);
+    assert.match(notices[0].body, /may still be stored/);
+  }
+
+  // 7. Notice is sent AFTER settings write lock is released (a hanging push plugin does not block another save).
+  {
+    let releaseNotice;
+    const noticeGate = new Promise((resolve) => { releaseNotice = resolve; });
+    let noticeStartedResolve;
+    const noticeStarted = new Promise((resolve) => { noticeStartedResolve = resolve; });
+    const { harness } = await fixture(t, false, { agents: [] }, {
+      ...baseOverrides(),
+      tasksRpc: async ({ method }) => {
+        if (method === 'notifications.send') {
+          noticeStartedResolve();
+          await noticeGate;
+          return { ok: true };
+        }
+        return undefined;
+      },
+    });
+    const scope = { kind: 'defaults' };
+    const snap1 = await harness.behavior.callRpc('settings_read', { scope });
+    const firstSave = harness.behavior.callRpc('settings_apply', {
+      scope,
+      revision: snap1.revision,
+      change: { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null } },
+    }, caller);
+    await noticeStarted;
+    // While firstSave's notice is still blocked, a second save MUST acquire the write lock and complete!
+    const snap2 = await harness.behavior.callRpc('settings_read', { scope });
+    const secondSave = await harness.behavior.callRpc('settings_apply', {
+      scope,
+      revision: snap2.revision,
+      change: { kind: 'set', key: 'design', value: { providerId: 'codex', model: null, reasoningLevel: null } },
+    }, caller);
+    const secondOutcome = await Promise.race([
+      secondSave,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('second save blocked on notice lock')), 500)),
+    ]);
+    assert.equal(secondOutcome.kind, 'ok');
+    releaseNotice();
+    await firstSave;
+  }
+});
+
+test('SF-50 #4/#5/QA-1: settings_now matches single-host quota-off, per-role observation scope, and reports failed fresh quota checks', async t => {
+  // #4: single-host quotaPolicy=off with failing providerStates still previews start (matching route()).
+  const fxOffFail = await fixture(t, false, { agents: [] }, {
+    settings: { quotaPolicy: 'off', agentPermissions: 'auto' },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => { throw new Error('boom'); },
+        usageLimits: async () => ({}),
+      },
+    },
+  });
+  const nowOffFail = await fxOffFail.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  assert.equal(nowOffFail.roles.find((r) => r.role === 'lead').outcome, 'start');
+
+  // Round 1 (#7): single-host quotaPolicy=off keeps outcome=start AND shows signed-out / not-installed hint.
+  const fxOffHint = await fixture(t, false, { agents: [] }, {
+    settings: { quotaPolicy: 'off', agentPermissions: 'auto' },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({ providers: [{ providerId: 'codex', displayName: 'Codex', status: 'unauthenticated' }] }),
+        usageLimits: async () => ({}),
+      },
+    },
+  });
+  const nowOffHint = await fxOffHint.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  const qaHint = nowOffHint.roles.find((r) => r.role === 'qa');
+  assert.equal(qaHint.outcome, 'start');
+  assert.match(qaHint.reason, /signed out/i);
+  const leadHint = nowOffHint.roles.find((r) => r.role === 'lead');
+  assert.equal(leadHint.outcome, 'start');
+  assert.match(leadHint.reason, /not installed/i);
+
+  // #5: pool-only host B exhausted on same shared account must not poison non-pool Lead preview on host A.
+  const fxObs = await fixture(t, false, { agents: [] }, {
+    settings: { quotaPolicy: 'balanced', machinePool: 'hB', providerChains: JSON.stringify({ lead: ['codex'] }) },
+    projects: { get: async () => ({ sources: [{ hostId: 'hA', isDefault: true, path: '/r' }, { hostId: 'hB', isDefault: false, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [
+        { id: 'hA', name: 'Host A', status: 'connected', lifecycle: { phase: 'active' } },
+        { id: 'hB', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+      ] },
+      system: {
+        providerStates: async () => ({ providers: [{ providerId: 'codex', displayName: 'Codex', status: 'ready' }] }),
+        usageLimits: async ({ hostId }) => ({
+          codex: {
+            status: 'ok',
+            accountEmail: 'shared@example.com',
+            windows: [{ label: '5h', usedPercent: hostId === 'hB' ? 100 : 10, resetsAt: new Date(Date.now() + 3600_000).toISOString() }],
+          },
+        }),
+      },
+    },
+  });
+  const nowObs = await fxObs.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  assert.equal(nowObs.roles.find((r) => r.role === 'lead').outcome, 'start');
+  assert.equal(nowObs.roles.find((r) => r.role === 'lead').providerId, 'codex');
+
+  // QA note 1: fresh reading with usage_error reports check failure note, not "Treated as having enough."
+  const fxErr = await fixture(t, false, { agents: [] }, {
+    settings: { quotaPolicy: 'balanced' },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({ providers: [{ providerId: 'claude-code', displayName: 'Claude Code', status: 'ready' }] }),
+        usageLimits: async () => ({ 'claude-code': { status: 'error', message: 'api key' } }),
+      },
+    },
+  });
+  const nowErr = await fxErr.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  const cc = nowErr.providers.find((p) => p.providerId === 'claude-code');
+  assert.equal(cc.status, 'error');
+  assert.match(cc.note ?? '', /Couldn't check Claude Code's quota\./);
+});
+
+test('SF-50 #6: lead_start carries submitted revision into startLead settings apply', async t => {
+  let holdThreadGet = false;
+  let getStartedResolve;
+  const getStarted = new Promise((resolve) => { getStartedResolve = resolve; });
+  let releaseGetResolve;
+  const releaseGet = new Promise((resolve) => { releaseGetResolve = resolve; });
+  const { harness } = await fixture(t, false, { leadThreadId: 'thr_old_lead', projectMode: 'auto' }, {
+    threads: {
+      get: async () => {
+        if (holdThreadGet) {
+          holdThreadGet = false;
+          getStartedResolve();
+          await releaseGet;
+        }
+        return makeThreadResponse({ id: 'thr_old_lead', archivedAt: '2027-01-01T00:00:00Z' });
+      },
+    },
+  });
+  const snap1 = await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  holdThreadGet = true;
+  const startCall = harness.behavior.callRpc('lead_start', {
+    prefix: 'TEST',
+    goal: 'hi',
+    projectMode: 'greenfield',
+    revision: snap1.revision,
+  }, { experimental_caller: { kind: 'client' } });
+  await getStarted;
+  const snap2 = await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'project', prefix: 'TEST' },
+    revision: snap2.revision,
+    change: { kind: 'set', key: 'projectMode', value: 'brownfield' },
+  }, { experimental_caller: { kind: 'client' } });
+  releaseGetResolve();
+  await assert.rejects(startCall, /Settings changed/);
+  const after = await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+  assert.equal(after.rows.find((r) => r.key === 'projectMode').effective, 'brownfield');
+});
+
+test('SF-50 QA recheck: preset, role, permissions, and reset notices name only changed roles and stay silent when nothing changed', async t => {
+  const notices = [];
+  const { bb, harness } = await fixture(t, false, { agents: [] }, {
+    settings: { quotaPolicy: 'off', agentPermissions: 'full' },
+    providers: presetProviders(),
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: { hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] } },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+      return undefined;
+    },
+  });
+  await bb.storage.kv.set('agents', { roles: liveRoster(), shadowCustomModel: null });
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  // 1. CLI preset with nothing changed -> "Nothing changed", 0 notices.
+  // Apply balanced once first so every ticked seat already matches balanced.
+  const firstBalanced = await harness.behavior.runCli(['agents', 'preset', 'balanced', '--apply']);
+  assert.equal(firstBalanced.exitCode, 0, firstBalanced.stderr);
+  const balancedPreview = await harness.behavior.callRpc('settings_preset_preview', { scope: { kind: 'defaults' }, preset: 'balanced' });
+  const balancedSeats = balancedPreview.seats.map((s) => ({ key: s.key, proposed: s.proposed }));
+  const beforeNoopCli = notices.length;
+  const noopRes = await harness.behavior.runCli(['agents', 'preset', 'balanced', '--apply']);
+  assert.equal(noopRes.exitCode, 0, noopRes.stderr);
+  assert.match(noopRes.stdout, /Nothing changed/);
+  assert.equal(notices.length, beforeNoopCli, `expected 0 notices for no-op CLI preset, got: ${JSON.stringify(notices.slice(beforeNoopCli))}`);
+
+  // 2. settings_apply preset with nothing changed -> 0 notices.
+  let snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const beforeNoopRpc = notices.length;
+  const noopApply = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: snap.revision,
+    change: { kind: 'preset', preset: 'balanced', seats: balancedSeats },
+  }, caller);
+  assert.equal(noopApply.kind, 'ok');
+  assert.equal(notices.length, beforeNoopRpc, 'expected 0 notices for no-op settings_apply preset');
+
+  // 3. CLI preset with qa (changed) and build (unchanged) -> notice names ONLY QA, never Builder.
+  const lowerPreview = await harness.behavior.callRpc('settings_preset_preview', { scope: { kind: 'defaults' }, preset: 'lower-cost' });
+  assert.equal(lowerPreview.seats.find((s) => s.key === 'qa').changed, true);
+  assert.equal(lowerPreview.seats.find((s) => s.key === 'build').changed, false);
+  const beforePartialCli = notices.length;
+  const partialRes = await harness.behavior.runCli(['agents', 'preset', 'lower-cost', '--apply', '--seats', 'qa,build']);
+  assert.equal(partialRes.exitCode, 0, partialRes.stderr);
+  assert.match(partialRes.stdout, /Applied the Lower cost preset to QA\./);
+  assert.equal(notices.length, beforePartialCli + 1);
+  assert.match(notices.at(-1).body, /applied to QA on Defaults, from the terminal\./);
+  assert.doesNotMatch(notices.at(-1).body, /Builder/);
+
+  // 4. settings_apply partial preset -> notice names ONLY the changed role.
+  await bb.storage.kv.set('agents', { roles: liveRoster(), shadowCustomModel: null });
+  snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const qaLower = lowerPreview.seats.find((s) => s.key === 'qa');
+  const buildSame = lowerPreview.seats.find((s) => s.key === 'build');
+  const beforePartialRpc = notices.length;
+  const partialApply = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: snap.revision,
+    change: {
+      kind: 'preset',
+      preset: 'lower-cost',
+      seats: [
+        { key: 'qa', proposed: qaLower.proposed },
+        { key: 'build', proposed: buildSame.proposed },
+      ],
+    },
+  }, caller);
+  assert.equal(partialApply.kind, 'ok');
+  assert.equal(notices.length, beforePartialRpc + 1);
+  assert.match(notices.at(-1).body, /applied to QA on Defaults, on the Factory settings page\./);
+  assert.doesNotMatch(notices.at(-1).body, /Builder/);
+
+  // 5. Role set to its already-saved value (settings_apply and agent_set) -> 0 notices.
+  snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const qaCurrent = snap.rows.find((r) => r.key === 'qa').effective;
+  const beforeSameRole = notices.length;
+  const sameRoleApply = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: snap.revision,
+    change: { kind: 'set', key: 'qa', value: { providerId: qaCurrent.providerId, model: qaCurrent.model, reasoningLevel: qaCurrent.reasoningLevel } },
+  }, caller);
+  assert.equal(sameRoleApply.kind, 'ok');
+  await harness.behavior.callRpc('agent_set', {
+    kind: 'exec',
+    key: 'qa',
+    exec: { providerId: qaCurrent.providerId, model: qaCurrent.model, reasoningLevel: qaCurrent.reasoningLevel },
+  }, caller);
+  assert.equal(notices.length, beforeSameRole, 'setting a role to its already-saved value must send 0 notices');
+
+  // 6. Permissions set to its already-saved value -> 0 notices.
+  snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const beforeSamePerm = notices.length;
+  const samePermApply = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: snap.revision,
+    change: { kind: 'set', key: 'agentPermissions', value: 'full' },
+  }, caller);
+  assert.equal(samePermApply.kind, 'ok');
+  assert.equal(notices.length, beforeSamePerm, 'setting agentPermissions to its already-saved value must send 0 notices');
+
+  // 7. Resetting a project role with no override sends 0 notices; resetting a real override sends 1 notice.
+  const projScope = { kind: 'project', prefix: 'TEST' };
+  let projSnap = await harness.behavior.callRpc('settings_read', { scope: projScope });
+  assert.equal(projSnap.rows.find((r) => r.key === 'qa').source, 'default');
+  const beforeNoopReset = notices.length;
+  const noopReset = await harness.behavior.callRpc('settings_apply', {
+    scope: projScope,
+    revision: projSnap.revision,
+    change: { kind: 'reset', key: 'qa' },
+  }, caller);
+  assert.equal(noopReset.kind, 'ok');
+  assert.equal(notices.length, beforeNoopReset, 'resetting an already-default project role must send 0 notices');
+
+  projSnap = await harness.behavior.callRpc('settings_read', { scope: projScope });
+  const setOverride = await harness.behavior.callRpc('settings_apply', {
+    scope: projScope,
+    revision: projSnap.revision,
+    change: { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null } },
+  }, caller);
+  assert.equal(setOverride.kind, 'ok');
+  const beforeRealReset = notices.length;
+  const realReset = await harness.behavior.callRpc('settings_apply', {
+    scope: projScope,
+    revision: setOverride.snapshot.revision,
+    change: { kind: 'reset', key: 'qa' },
+  }, caller);
+  assert.equal(realReset.kind, 'ok');
+  assert.equal(notices.length, beforeRealReset + 1, 'resetting a real project role override must send 1 notice');
 });
