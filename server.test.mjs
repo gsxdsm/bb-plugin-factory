@@ -17282,3 +17282,231 @@ test('SF-13 PR 2 round 2 (Security-1, R1-1, R1-5, mergePolicy reset): rejects ov
   assert.equal(resetRes.kind, 'ok');
   assert.equal(fMap.get('P').mergeLarge, false, 'resetting mergePolicy override must clear mergeLarge');
 });
+
+test('SF-13 PR 2 round 3: real editor payload -> settings_apply -> settings_read -> task_assign parity across reported cases', async t => {
+  const { createRoleDraftState, editDraftListRow, moveDraftListRow, removeDraftListRow, buildRoleSavePayload } = await import('./role-ownership.ts');
+  const modelsCatalog = {
+    codex: [
+      { id: 'default-x', model: 'default-x', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+      { id: 'gpt-5-max', model: 'gpt-5-max', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+      { id: 'gpt-5', model: 'gpt-5', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+    ],
+    'claude-code': [
+      { id: 'claude-default', model: 'claude-default', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+      { id: 'opus', model: 'opus', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+    ],
+    'acp-cursor': [
+      { id: 'cursor-default', model: 'cursor-default', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+    ],
+  };
+
+  async function runScenario({ quotaPolicy, seedRole, seedChains, ready = { codex: true, 'claude-code': true, 'acp-cursor': true }, edit, expectedBefore, expectedAfter, expectInvalid }) {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy, providerChains: seedChains === null ? '{}' : JSON.stringify({ build: seedChains }) },
+      hostRpc: async ({ method }) => {
+        if (method === 'inspect_repo') {
+          return {
+            exists: true,
+            isGitRepo: true,
+            commitCount: 1,
+            sourceDirs: [],
+            detectedMode: 'brownfield',
+            files: { agentsMd: null, constitution: null, specs: null, roadmap: null },
+            existingDocs: [],
+            xcodeDirs: [],
+          };
+        }
+        if (method === 'machine_check') return { platform: 'linux', problems: [] };
+        throw new Error(`unexpected hostRpc: ${method}`);
+      },
+      providers: {
+        list: async () => [
+          { id: 'codex', available: true },
+          { id: 'claude-code', available: true },
+          { id: 'acp-cursor', available: true },
+        ],
+        models: async ({ providerId }) => ({ modelLoadError: null, models: modelsCatalog[providerId] ?? [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: ['codex', 'claude-code', 'acp-cursor'].map(pid => ({
+              providerId: pid,
+              displayName: pid,
+              status: ready[pid] ? 'ready' : 'unauthenticated',
+              canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null,
+            })),
+          }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', windows: [] },
+            'claude-code': { status: 'ok', windows: [] },
+            'acp-cursor': { status: 'ok', windows: [] },
+          }),
+        },
+      },
+    });
+    await fx.bb.storage.kv.set('agents', { roles: { build: seedRole }, shadowCustomModel: null });
+    if (expectedBefore) {
+      await assignBuild(fx.harness);
+      const s0 = fx.spawns[0];
+      assert.deepEqual({ p: s0.providerId, m: s0.model ?? null, r: s0.reasoningLevel ?? null }, expectedBefore, 'before edit');
+    }
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const row = snap.rows.find(r => r.key === 'build');
+    const draft = createRoleDraftState({
+      role: 'build',
+      roleExec: row.effective,
+      rawEntries: row.effective.entries ?? null,
+      effectiveChain: row.effectiveChain ?? [],
+      quotaPolicy,
+    });
+    const nextDraft = edit(draft);
+    const payload = buildRoleSavePayload(nextDraft);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'build', value: payload },
+    }, { experimental_caller: { kind: 'client' } });
+    if (expectInvalid) {
+      assert.equal(applied.kind, 'invalid');
+      assert.match(applied.errors[0].message, expectInvalid);
+      // Confirm nothing changed
+      const reread = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+      assert.deepEqual(reread.rows.find(r => r.key === 'build').effective.providerId, seedRole.providerId);
+      assert.deepEqual(reread.rows.find(r => r.key === 'build').effective.reasoningLevel, seedRole.reasoningLevel);
+      return applied;
+    }
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const afterStartIdx = fx.spawns.length;
+    const store = createFactoryStorage(fx.bb.storage, v => v);
+    const curFactory = await store.read('TEST');
+    await store.write({ ...curFactory, agents: [] });
+    if (expectedAfter) {
+      await assignBuild(fx.harness);
+      const s1 = fx.spawns[afterStartIdx];
+      assert.deepEqual({ p: s1.providerId, m: s1.model ?? null, r: s1.reasoningLevel ?? null }, expectedAfter, 'after edit');
+    }
+    return applied;
+  }
+
+  // R1-1a: choosing "Its default model" on a saved bare list clears model and level
+  await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
+    seedChains: ['codex', 'claude-code'],
+    edit: d => editDraftListRow(d, 0, { model: null, reasoningLevel: null }),
+    expectedBefore: { p: 'codex', m: 'gpt-5-max', r: 'high' },
+    expectedAfter: { p: 'codex', m: 'default-x', r: 'medium' },
+  });
+
+  // R1-1b & R2-B: reasoning-only pin on bare built-in list preserved after removing Cursor
+  await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'codex', model: null, reasoningLevel: 'high' },
+    seedChains: null,
+    edit: d => removeDraftListRow(d, 2),
+    expectedBefore: { p: 'codex', m: 'default-x', r: 'high' },
+    expectedAfter: { p: 'codex', m: 'default-x', r: 'high' },
+  });
+
+  // R2-A: non-first bare matching provider keeps opus/high after removing Cursor
+  await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    seedChains: null,
+    ready: { codex: false, 'claude-code': true, 'acp-cursor': true },
+    edit: d => removeDraftListRow(d, 2),
+    expectedBefore: { p: 'claude-code', m: 'opus', r: 'high' },
+    expectedAfter: { p: 'claude-code', m: 'opus', r: 'high' },
+  });
+
+  // R1-2: off policy with same provider, different model on saved list[0]
+  await runScenario({
+    quotaPolicy: 'off',
+    seedRole: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
+    seedChains: [{ provider: 'codex', model: 'gpt-5' }, 'claude-code'],
+    edit: d => removeDraftListRow(d, 1),
+    expectedBefore: { p: 'codex', m: 'gpt-5-max', r: 'high' },
+    expectedAfter: { p: 'codex', m: 'gpt-5-max', r: 'high' },
+  });
+
+  // Detached bare concrete pin moved to row 2 -> losslessly encoded as object
+  const detached = await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' },
+    seedChains: ['codex', 'claude-code'],
+    ready: { codex: true, 'claude-code': false, 'acp-cursor': true },
+    edit: d => moveDraftListRow(d, 1, -1),
+    expectedBefore: { p: 'codex', m: 'gpt-5-max', r: 'high' },
+    expectedAfter: { p: 'codex', m: 'gpt-5-max', r: 'high' },
+  });
+  assert.deepEqual(
+    detached.snapshot.rows.find(r => r.key === 'build').effective.entries,
+    ['claude-code', { provider: 'codex', model: 'gpt-5-max', reasoningLevel: 'high' }],
+  );
+
+  // Impossible save: reasoning-only detached bare pin -> refused with row number and zero writes
+  await runScenario({
+    quotaPolicy: 'balanced',
+    seedRole: { providerId: 'codex', model: null, reasoningLevel: 'high' },
+    seedChains: ['codex', 'claude-code'],
+    edit: d => moveDraftListRow(d, 1, -1),
+    expectInvalid: /Row 2 \(codex\).*reasoning level \(high\)/,
+  });
+});
+
+test('SF-13 PR 2 round 3 (R1-3): settings_now placement parity matrix across pool/platform/fresh/policy/load', async t => {
+  // Exact R1-3 failing case: platform linux, no pool, both hosts paused -> both off and balanced say cannot_start
+  for (const policy of ['off', 'balanced']) {
+    const pf = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: '' },
+      platforms: { a: 'linux', b: 'linux' },
+      limits: [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 0 }],
+      usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    });
+    const fx = await fixture(t, false, { agents: [], platform: 'linux' }, pf.overrides);
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const buildPreview = now.roles.find(r => r.role === 'build');
+    assert.equal(buildPreview.outcome, 'cannot_start', `${policy}: both paused under platform linux`);
+    assert.match(buildPreview.reason, /paused: its thread limit is 0/i);
+    // Non-fresh role (qa) is NOT blocked by platform/paused pool
+    assert.equal(now.roles.find(r => r.role === 'qa').outcome, 'start', `${policy}: qa ignores platform load gate`);
+    await assert.rejects(assignBuild(fx.harness), /paused: its thread limit is 0/i);
+    assert.equal(fx.spawns.length, 0);
+  }
+
+  // Matrix: pool (absent/present) × platform (null/any/linux) × policy (off/balanced) × load (pausedA/fullA/free)
+  for (const hasPool of [false, true]) {
+    for (const platform of [null, 'any', 'linux']) {
+      for (const policy of ['off', 'balanced']) {
+        for (const loadCase of ['pausedA', 'fullA', 'free']) {
+          const limits = loadCase === 'pausedA'
+            ? [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 4 }]
+            : loadCase === 'fullA'
+              ? [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 4 }]
+              : [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }];
+          const running = loadCase === 'fullA' ? makeRunning({ a: 1, b: 0 }) : [];
+          const pf = poolFixture({
+            settings: { quotaPolicy: policy, machinePool: hasPool ? 'a,b' : '' },
+            platforms: { a: 'linux', b: 'linux' },
+            limits,
+            running,
+            usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+          });
+          const fx = await fixture(t, false, { agents: [], platform }, pf.overrides);
+          const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+          const buildPreview = now.roles.find(r => r.role === 'build');
+          const multiHost = hasPool || platform === 'linux';
+          const expectedHost = multiHost && (loadCase === 'pausedA' || loadCase === 'fullA') ? 'b' : 'a';
+          assert.equal(buildPreview.outcome, 'start', `${hasPool}/${platform}/${policy}/${loadCase}`);
+          assert.equal(buildPreview.hostId, expectedHost, `${hasPool}/${platform}/${policy}/${loadCase} preview`);
+          assert.equal(fx.spawns.length, 0, 'preview must not spawn');
+          await assignBuild(fx.harness);
+          assert.equal(fx.spawns[0].environment.hostId, expectedHost, `${hasPool}/${platform}/${policy}/${loadCase} assign`);
+        }
+      }
+    }
+  }
+});

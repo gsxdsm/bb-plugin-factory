@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { MERGE_POLICIES, PROJECT_MODES } from "./roles";
 import { AGENT_KEYS, AGENT_LABELS, type AgentKey, type Exec } from "./roster";
+import { reconcileExplicitRoleEdit } from "./role-ownership";
 import { chainEntrySchema, dedupeChainEntries, defaultChain, normalizeChainEntry, parseProviderChains, validateChainEntries, type ChainEntry } from "./routing";
 
 export const QUOTA_POLICIES = ["off", "most_quota", "exhausted", "balanced", "save_quota", "critical_ops"] as const;
@@ -1196,7 +1197,13 @@ export function applyChainWithRoster(
   currentCustomModel: string | null,
   currentEntries: ChainEntry[] | null,
   nextEntriesRaw: unknown,
-  options?: { preserveBareShorthand?: boolean },
+  options?: {
+    preserveBareShorthand?: boolean;
+    /** True for explicit page edits where the caller sends the intended role tuple and raw list separately. */
+    explicitPageEdit?: boolean;
+    incomingExec?: Exec;
+    incomingCustomModel?: { present: boolean; value: string | null };
+  },
 ): { ok: true; exec: Exec; shadowCustomModel: string | null; entries: ChainEntry[]; displaced: string[] } | { ok: false; error: string } {
   const transformed = transformChainList(currentEntries, {
     kind: "edit",
@@ -1205,6 +1212,17 @@ export function applyChainWithRoster(
   });
   if (!transformed.ok) return transformed;
   const entries = transformed.entries!;
+  if (options?.explicitPageEdit && options.incomingExec) {
+    return reconcileExplicitRoleEdit({
+      role,
+      currentExec,
+      currentCustomModel,
+      currentEntries,
+      incomingExec: options.incomingExec,
+      incomingEntries: entries,
+      incomingCustomModel: options.incomingCustomModel ?? { present: false, value: null },
+    });
+  }
   if (transformed.unchanged) {
     return {
       ok: true,

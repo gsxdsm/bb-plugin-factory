@@ -3465,6 +3465,30 @@ export default async function plugin(bb: BbPluginApi) {
     return { selected, selectedLoad: null, loadMode: "most_free", nextCursor: null, pausedReasons, allPaused: false };
   }
 
+  function computePlacementScope(args: {
+    fresh: boolean;
+    machinePool: readonly string[];
+    platform: MachinePlatform | "any" | null | undefined;
+  }): {
+    pool: string[];
+    sharded: boolean;
+    requiredPlatform: MachinePlatform | null;
+    multiHost: boolean;
+  } {
+    const pool = args.fresh ? [...args.machinePool] : [];
+    const sharded = pool.length > 0;
+    const requiredPlatform: MachinePlatform | null =
+      args.fresh && args.platform && args.platform !== "any" ? args.platform : null;
+    return { pool, sharded, requiredPlatform, multiHost: sharded || requiredPlatform !== null };
+  }
+
+  async function loadPlacementSnapshot(
+    multiHost: boolean,
+    ids: string[],
+  ): Promise<MachineLoadSnapshot | null> {
+    return multiHost && ids.length > 0 ? machineLoad(ids) : null;
+  }
+
   async function route(
     factory: Factory,
     role: AgentKey,
@@ -3475,10 +3499,11 @@ export default async function plugin(bb: BbPluginApi) {
     const eff = await effectiveSettings(factory);
     const quotaPolicy = eff.scalars.quotaPolicy;
     const effRole = eff.roles[role];
-    const pool = fresh ? eff.scalars.machinePool : [];
-    const sharded = pool.length > 0;
-    const requiredPlatform = fresh && options?.platform && options.platform !== "any" ? options.platform : null;
-    const multiHost = sharded || requiredPlatform !== null;
+    const { pool, sharded, requiredPlatform, multiHost } = computePlacementScope({
+      fresh,
+      machinePool: eff.scalars.machinePool,
+      platform: options?.platform,
+    });
     if (!multiHost && quotaPolicy === "off") {
       const execution = await executionFor(role, undefined, factory);
       const log = () => logStart(factory.prefix, role, execution, "quotaPolicy=off");
@@ -3616,7 +3641,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }));
       const execution = await executionFor(role, chain[0]!.provider, factory);
-      const loadSnapshot = multiHost ? await machineLoad(ids) : null;
+      const loadSnapshot = await loadPlacementSnapshot(multiHost, ids);
       if (loadSnapshot !== null) {
         for (const warning of loadSnapshot.warnings) bb.log.warn(warning);
       }
@@ -3791,7 +3816,7 @@ export default async function plugin(bb: BbPluginApi) {
     for (const warning of evaluated.warnings) bb.log.warn(warning);
     const { eligibleByHost } = evaluated;
 
-    const loadSnapshot = multiHost ? await machineLoad(ids) : null;
+    const loadSnapshot = await loadPlacementSnapshot(multiHost, ids);
     if (loadSnapshot !== null) {
       for (const warning of loadSnapshot.warnings) bb.log.warn(warning);
     }
@@ -11537,10 +11562,20 @@ ${findings}`;
 
     const hostNames = new Map(hosts.map((h) => [h.id, h.name || h.id]));
     const defaultHostId = (projectSources.find((s) => s.isDefault) ?? projectSources[0])?.hostId ?? null;
-    const eligiblePoolIds = pool.length > 0
-      ? pool.filter((id) => projectSources.some((s) => s.hostId === id) && hosts.some((h) => h.id === id && h.status === "connected" && h.lifecycle.phase === "active"))
-      : (defaultHostId ? [defaultHostId] : []);
-    const candidateHostIds = [...new Set(eligiblePoolIds)];
+    const ownWorktreeScope = computePlacementScope({
+      fresh: true,
+      machinePool: pool,
+      platform: factory.platform,
+    });
+    const isConnectedCheckout = (id: string) =>
+      projectSources.some((s) => s.hostId === id)
+      && hosts.some((h) => h.id === id && h.status === "connected" && h.lifecycle.phase === "active");
+    const eligibleOwnWorktreeIds = ownWorktreeScope.sharded
+      ? ownWorktreeScope.pool.filter(isConnectedCheckout)
+      : (ownWorktreeScope.multiHost
+        ? projectSources.map((s) => s.hostId).filter(isConnectedCheckout)
+        : (defaultHostId ? [defaultHostId] : []));
+    const candidateHostIds = [...new Set(eligibleOwnWorktreeIds)];
     const projectHostIds = defaultHostId ? [defaultHostId] : [];
     const displayHosts = hosts
       .filter((h) => projectSources.some((s) => s.hostId === h.id) || pool.includes(h.id))
@@ -11735,12 +11770,9 @@ ${findings}`;
       });
     }
     const cursorStart = cursors.get(factory.bbProjectId) ?? 0;
-    const poolLoadSnapshot = pool.length > 0 && candidateHostIds.length > 0
-      ? await machineLoad(candidateHostIds)
-      : null;
+    const ownWorktreeLoadSnapshot = await loadPlacementSnapshot(ownWorktreeScope.multiHost, candidateHostIds);
     const emptySkip = new Set<string>();
     const builderPrimary = eff.roles.build.effectiveChain[0]?.provider ?? null;
-    const needsPlatform = factory.platform !== null && factory.platform !== "any";
 
     const PREVIEW_ROLES: AgentKey[] = [
       "lead", "plan", "explore", "build", "qa", "design", "review1", "review2", "security", "shadow", "designreview", "scenarios", "comparison", "risk",
@@ -11749,17 +11781,21 @@ ${findings}`;
       const effRole = eff.roles[role];
       const label = AGENT_LABELS[role];
       const isOwnWorktree = (role as string) in ROLES && ROLES[role as RoleId].environment === "own-worktree";
-      const roleUsesPool = isOwnWorktree && pool.length > 0;
-      const roleIds = roleUsesPool ? candidateHostIds : projectHostIds;
-      const roleLoadSnapshot = roleUsesPool ? poolLoadSnapshot : null;
+      const roleScope = computePlacementScope({
+        fresh: isOwnWorktree,
+        machinePool: pool,
+        platform: factory.platform,
+      });
+      const roleIds = roleScope.multiHost ? candidateHostIds : projectHostIds;
+      const roleLoadSnapshot = roleScope.multiHost ? ownWorktreeLoadSnapshot : null;
       const isDirectAux = (role === "designreview" || role === "scenarios" || role === "comparison") && !effRole.routesViaChain;
       const chain = effRole.effectiveChain;
       const taskNotes: string[] = [];
       if (role === "review1" && quotaPolicy !== "off" && builderPrimary !== null && chain.some((entry) => entry.provider === builderPrimary)) {
         taskNotes.push("On a task, Reviewer 1 skips the provider that built it");
       }
-      if (isOwnWorktree && (roleUsesPool || needsPlatform)) {
-        taskNotes.push(needsPlatform ? `requires a ${factory.platform} machine at start` : "machine checks run at start");
+      if (roleScope.multiHost) {
+        taskNotes.push(roleScope.requiredPlatform !== null ? `requires a ${roleScope.requiredPlatform} machine at start` : "machine checks run at start");
       }
       const appendNotes = (text: string) => {
         if (taskNotes.length === 0) return text;
@@ -11779,7 +11815,7 @@ ${findings}`;
           hostId: null,
           hostName: null,
           quotaSource: null,
-          reason: roleUsesPool
+          reason: roleScope.sharded
             ? "No connected machine in the pool has this project's checkout."
             : "No project checkout host found.",
           remedy: "Check Machines and permissions or connect a machine.",

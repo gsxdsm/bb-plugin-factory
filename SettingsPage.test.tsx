@@ -4,11 +4,14 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event";
 import "@testing-library/jest-dom/vitest";
 import {
-  buildEditorSeedEntries,
+  buildRoleDraftFromRow,
+  buildRoleSavePayload,
   buildSettingsSubPath,
   decomposeQuotaPolicy,
   describeQuotaPolicy,
+  editDraftListRow,
   parseFactorySubPath,
+  removeDraftListRow,
   safeReasoningForModel,
   terminalCommandForReset,
 } from "./settings-page-helpers";
@@ -812,7 +815,7 @@ describe("SettingsPage UI", () => {
     expect(screen.getByText("bb factory merge-policy SHOP when-green-all")).toBeInTheDocument();
   });
 
-  it("R1-1/R2-1 & R1-2/R2-2 round-trip matrix: preserves pinned model and saved fallback list across quota policies", () => {
+  it("R1-1/R2-1 & R1-2/R2-2 round-trip matrix: shared role-ownership rule preserves model, reasoning, and saved list across policies", () => {
     const policies = ["off", "most_quota", "exhausted", "balanced", "save_quota", "critical_ops"] as const;
     const cases = [
       {
@@ -821,6 +824,7 @@ describe("SettingsPage UI", () => {
         effectiveChain: (p: string) => (p === "off" ? ["codex"] : ["codex", "claude-code", "acp-cursor"]),
         expectedFirst: { provider: "codex", model: "gpt-5-max", reasoningLevel: "high" },
         expectedLen: (p: string) => (p === "off" ? 1 : 3),
+        expectSeparate: false,
       },
       {
         name: "saved bare list with pinned role model",
@@ -828,33 +832,82 @@ describe("SettingsPage UI", () => {
         effectiveChain: () => ["codex", "claude-code"],
         expectedFirst: { provider: "codex", model: "gpt-5-max", reasoningLevel: "high" },
         expectedLen: () => 2,
+        expectSeparate: false,
       },
       {
-        name: "saved list with models",
+        name: "saved list with models (off shows separate active row when effort differs)",
         effective: { providerId: "claude-code", model: "opus", reasoningLevel: "high", entries: [{ provider: "claude-code", model: "opus", reasoningLevel: "high" }, "codex"] },
         effectiveChain: (p: string) => (p === "off" ? ["claude-code"] : [{ provider: "claude-code", model: "opus", reasoningLevel: "high" }, "codex"]),
         expectedFirst: { provider: "claude-code", model: "opus", reasoningLevel: "high" },
         expectedLen: () => 2,
+        expectSeparate: false,
       },
       {
-        name: "model saved on role itself with empty entries",
-        effective: { providerId: "claude-code", model: "sonnet", reasoningLevel: "low", entries: null },
-        effectiveChain: (p: string) => (p === "off" ? ["claude-code"] : ["claude-code", "codex"]),
-        expectedFirst: { provider: "claude-code", model: "sonnet", reasoningLevel: "low" },
-        expectedLen: (p: string) => (p === "off" ? 1 : 2),
+        name: "off same-provider different model shows separate active row",
+        effective: { providerId: "codex", model: "gpt-5-max", reasoningLevel: "high", entries: [{ provider: "codex", model: "gpt-5" }, "claude-code"] },
+        effectiveChain: (p: string) => (p === "off" ? ["codex"] : [{ provider: "codex", model: "gpt-5" }, "claude-code"]),
+        expectedFirst: { provider: "codex", model: "gpt-5", reasoningLevel: null },
+        expectedLen: () => 2,
+        expectSeparate: true,
+      },
+      {
+        name: "R2-A non-first bare matching provider inherits role model and level",
+        effective: { providerId: "claude-code", model: "opus", reasoningLevel: "high", entries: null },
+        effectiveChain: (p: string) => (p === "off" ? ["claude-code"] : ["codex", "claude-code", "acp-cursor"]),
+        expectedFirst: { provider: "codex", model: null, reasoningLevel: null },
+        expectedLen: (p: string) => (p === "off" ? 1 : 3),
+        expectSeparate: false,
+      },
+      {
+        name: "R2-B reasoning-only pin preserved with null model",
+        effective: { providerId: "codex", model: null, reasoningLevel: "high", entries: null },
+        effectiveChain: (p: string) => (p === "off" ? ["codex"] : ["codex", "claude-code", "acp-cursor"]),
+        expectedFirst: { provider: "codex", model: null, reasoningLevel: "high" },
+        expectedLen: (p: string) => (p === "off" ? 1 : 3),
+        expectSeparate: false,
       },
     ];
     for (const policy of policies) {
       for (const c of cases) {
-        const seeded = buildEditorSeedEntries(
+        const draft = buildRoleDraftFromRow(
+          "build",
           { effective: c.effective, effectiveChain: c.effectiveChain(policy) },
           policy,
         );
-        expect(seeded.entries.length, `${policy} / ${c.name}`).toBe(c.expectedLen(policy));
-        expect(seeded.entries[0], `${policy} / ${c.name}`).toMatchObject(c.expectedFirst);
-        expect(seeded.legacyFirstMismatch).toBe(false);
+        expect(draft.listRows.length, `${policy} / ${c.name}`).toBe(c.expectedLen(policy));
+        if (policy === "off" && c.expectSeparate) {
+          expect(draft.activeRow, `${policy} / ${c.name}`).not.toBeNull();
+          expect(draft.activeRow?.model).toBe("gpt-5-max");
+          expect(draft.listRows.every((r) => r.inactive)).toBe(true);
+        } else {
+          expect(draft.activeRow, `${policy} / ${c.name}`).toBeNull();
+          if (c.name.startsWith("R2-A")) {
+            if (policy !== "off") {
+              expect(draft.listRows[1]).toMatchObject({ provider: "claude-code", model: "opus", reasoningLevel: "high" });
+            } else {
+              expect(draft.listRows[0]).toMatchObject({ provider: "claude-code", model: "opus", reasoningLevel: "high" });
+            }
+          } else {
+            expect(draft.listRows[0], `${policy} / ${c.name}`).toMatchObject(c.expectedFirst);
+          }
+        }
+        // Tail remove leaves active role tuple untouched.
+        if (draft.listRows.length >= 2) {
+          const payload = buildRoleSavePayload(removeDraftListRow(draft, draft.listRows.length - 1));
+          expect(payload.providerId).toBe(c.effective.providerId);
+          expect(payload.model).toBe(c.effective.model);
+          expect(payload.reasoningLevel).toBe(c.effective.reasoningLevel);
+        }
       }
     }
+    // Deliberate clear on a bare saved list sends null model/level with unchanged bare entries.
+    const bareDraft = buildRoleDraftFromRow(
+      "build",
+      { effective: { providerId: "codex", model: "gpt-5-max", reasoningLevel: "high", entries: ["codex", "claude-code"] }, effectiveChain: ["codex", "claude-code"] },
+      "balanced",
+    );
+    const clearedPayload = buildRoleSavePayload(editDraftListRow(bareDraft, 0, { model: null, reasoningLevel: null }));
+    expect(clearedPayload).toMatchObject({ providerId: "codex", model: null, reasoningLevel: null, entries: ["codex", "claude-code"], explicitList: true });
   });
 
   it("R1-1/R2-1: removing fallback on a bare-list role keeps its pinned model and reasoning level", async () => {
@@ -889,7 +942,7 @@ describe("SettingsPage UI", () => {
             providerId: "codex",
             model: "gpt-5-max",
             reasoningLevel: "high",
-            entries: [{ provider: "codex", model: "gpt-5-max", reasoningLevel: "high" }, "claude-code"],
+            entries: ["codex", "claude-code"],
             explicitList: true,
           }),
         },

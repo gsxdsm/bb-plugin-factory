@@ -25,6 +25,7 @@ import {
   overlapWorsened,
   promotePresetList,
   resolveEffectiveSettings,
+  roleExecValueSchema,
   roleValueSchema,
   syncFactoryRecordFields,
   toWireChainEntries,
@@ -241,17 +242,24 @@ function deriveRoleUpdate(
 ): { ok: true; exec: Exec; entries: ChainEntry[] | null; entriesChanged: boolean; shadowCustomModel: string | null; displaced: string[] } | { ok: false; code: string; message: string } {
   const displaced: string[] = [];
   if ("entries" in val && val.entries !== null && val.entries !== undefined) {
-    const preserveBareShorthand = val.explicitList === true ? false : undefined;
-    const applied = applyChainWithRoster(
-      role,
-      currentRole.exec,
-      currentRole.shadowCustomModel,
-      currentRole.explicitEntries,
-      val.entries,
-      preserveBareShorthand === undefined ? undefined : { preserveBareShorthand },
-    );
-    if (!applied.ok) return { ok: false, code: "invalid_chain", message: applied.error };
-    let shadowCustomModel = applied.shadowCustomModel;
+    const explicitPageEdit = val.explicitList === true;
+    let incomingExec: Exec | undefined;
+    let incomingCustomModel: { present: boolean; value: string | null } = { present: false, value: null };
+    if (explicitPageEdit) {
+      const execParsed = roleExecValueSchema.safeParse({
+        providerId: val.providerId ?? currentRole.exec.providerId,
+        model: val.model === undefined ? currentRole.exec.model : val.model,
+        reasoningLevel: val.reasoningLevel === undefined ? currentRole.exec.reasoningLevel : val.reasoningLevel,
+      });
+      if (!execParsed.success) {
+        return { ok: false, code: "invalid_value", message: execParsed.error.issues[0]?.message ?? "Invalid role settings." };
+      }
+      incomingExec = {
+        providerId: execParsed.data.providerId,
+        model: execParsed.data.model,
+        reasoningLevel: execParsed.data.reasoningLevel,
+      };
+    }
     if (role === "shadow" && "shadowCustomModel" in val && typeof val.shadowCustomModel !== "undefined") {
       if (val.shadowCustomModel !== null && typeof val.shadowCustomModel !== "string") {
         return { ok: false, code: "invalid_value", message: "Custom model ID must be text or null." };
@@ -261,8 +269,24 @@ function deriveRoleUpdate(
       if (!checkedCustom.success) {
         return { ok: false, code: "invalid_value", message: checkedCustom.error.issues[0]?.message ?? "Custom model ID is invalid (max 200 characters)." };
       }
-      shadowCustomModel = checkedCustom.data ?? null;
+      incomingCustomModel = { present: true, value: checkedCustom.data ?? null };
     }
+    const preserveBareShorthand = explicitPageEdit ? false : undefined;
+    const applied = applyChainWithRoster(
+      role,
+      currentRole.exec,
+      currentRole.shadowCustomModel,
+      currentRole.explicitEntries,
+      val.entries,
+      {
+        ...(preserveBareShorthand === undefined ? {} : { preserveBareShorthand }),
+        ...(explicitPageEdit ? { explicitPageEdit: true, incomingExec, incomingCustomModel } : {}),
+      },
+    );
+    if (!applied.ok) return { ok: false, code: "invalid_chain", message: applied.error };
+    const shadowCustomModel = explicitPageEdit
+      ? applied.shadowCustomModel
+      : (incomingCustomModel.present ? incomingCustomModel.value : applied.shadowCustomModel);
     return { ok: true, exec: applied.exec, entries: applied.entries, entriesChanged: true, shadowCustomModel, displaced: applied.displaced };
   }
   const parsed = roleValueSchema.safeParse({

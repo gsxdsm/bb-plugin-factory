@@ -2,7 +2,34 @@
 // age/reset formatting, provider/chain display, and section summaries.
 import { AGENT_KEYS, AGENT_LABELS, type AgentKey } from "./roster";
 import { MERGE_CHOICES, MERGE_POLICIES } from "./roles";
+import {
+  addDraftListRow,
+  buildRoleSavePayload,
+  createRoleDraftState,
+  editDraftListRow,
+  editSeparateActiveRow,
+  moveDraftListRow,
+  projectRoleDraft,
+  removeDraftListRow,
+  type RawWireEntry,
+  type RoleDraftRow,
+  type RoleDraftState,
+} from "./role-ownership";
 import type { QuotaPolicy, SettingsSection } from "./settings";
+
+export {
+  addDraftListRow,
+  buildRoleSavePayload,
+  createRoleDraftState,
+  editDraftListRow,
+  editSeparateActiveRow,
+  moveDraftListRow,
+  projectRoleDraft,
+  removeDraftListRow,
+  type RawWireEntry,
+  type RoleDraftRow,
+  type RoleDraftState,
+};
 import type { SettingsCatalogProvider, SettingsMachineDto, SettingsPageRoleValue, SettingsRowDto, SettingsSnapshotDto } from "./settings-rpc";
 
 const SETTINGS_SECTION_LIST: readonly SettingsSection[] = [
@@ -256,42 +283,26 @@ export function getEffectiveDisplayEntries(
 }
 
 /**
- * Seed the Role editor rows without ever silently dropping a pinned model/reasoning level
- * on a bare first entry or deleting a saved fallback list while fallback (`quotaPolicy`) is off.
+ * Build a draft state from a settings row using the shared projection rule (`role-ownership.ts`).
  */
-export function buildEditorSeedEntries(
+export function buildRoleDraftFromRow(
+  role: AgentKey,
   row: Pick<SettingsRowDto, "effective" | "effectiveChain">,
   quotaPolicy: QuotaPolicy,
-): { entries: NormalizedDisplayEntry[]; legacyFirstMismatch: boolean } {
+): RoleDraftState {
   const val = row.effective as SettingsPageRoleValue;
-  let entries: NormalizedDisplayEntry[];
-  let legacyFirstMismatch = false;
-  if (val.entries && val.entries.length > 0) {
-    entries = normalizeChainList(val.entries).map((e) => ({ ...e }));
-    if (quotaPolicy === "off" && entries[0] && entries[0].provider !== val.providerId) {
-      legacyFirstMismatch = true;
-      entries = [{ provider: val.providerId, model: val.model, reasoningLevel: val.reasoningLevel, quotaSource: null }, ...entries];
-    }
-  } else if (quotaPolicy !== "off" && row.effectiveChain && row.effectiveChain.length > 0) {
-    entries = normalizeChainList(row.effectiveChain).map((e) => ({ ...e }));
-  } else {
-    entries = normalizeRoleEntries(val).map((e) => ({ ...e }));
-  }
-  if (entries.length > 0 && entries[0]!.provider === val.providerId) {
-    if (entries[0]!.model === null && val.model !== null) {
-      entries[0] = {
-        ...entries[0]!,
-        model: val.model,
-        reasoningLevel: entries[0]!.reasoningLevel ?? val.reasoningLevel,
-      };
-    } else if (entries[0]!.model === val.model && entries[0]!.reasoningLevel === null && val.reasoningLevel !== null) {
-      entries[0] = {
-        ...entries[0]!,
-        reasoningLevel: val.reasoningLevel,
-      };
-    }
-  }
-  return { entries, legacyFirstMismatch };
+  return createRoleDraftState({
+    role,
+    roleExec: {
+      providerId: val.providerId,
+      model: val.model,
+      reasoningLevel: val.reasoningLevel,
+      shadowCustomModel: val.shadowCustomModel ?? null,
+    },
+    rawEntries: val.entries ?? null,
+    effectiveChain: row.effectiveChain ?? [],
+    quotaPolicy,
+  });
 }
 
 export function formatChainSummary(
