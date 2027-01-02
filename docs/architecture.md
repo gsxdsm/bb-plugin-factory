@@ -25,6 +25,7 @@ Software Factory runs as the `desvio-factory` plugin. The bb manifest in `packag
 - In `createFactoryStorage`, `factory:<prefix>` in KV becomes a version 2 locator. Legacy conversion backs up the original in `factory_legacy_backups`. Committed database rows take precedence if the locator write fails.
 - A transaction writes `factory_metadata`, ordered `factory_records` for agents, plans and PRs with reviews and scans linked by parent position, and separate `factory_holdouts` for private scenarios. Keep scenarios out of metadata.
 - `factory_trials` and `factory_trial_runs` store comparisons. `factory_runs` and `factory_run_cursors` track finished work and processing progress. `factory_lessons` and `factory_lesson_hits` associate recurring findings with tasks.
+- `startup-retry:<threadId>` KV records persist redacted recovery state for provider startup/connection errors reported as completed zero-work turns (and permanent errors). The existing `board-watch` service dispatches due retries (re-reading the original input from `client/turn/requested`), re-checks `sent` records without resending twice, and retries deferred escalations without re-blocking; `riskSettled` waits while a Risk reviewer's record is `waiting` or `sent`.
 
 ## Migration boundaries
 

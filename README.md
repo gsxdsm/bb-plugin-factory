@@ -170,9 +170,11 @@ turn, bb can still mark the turn **completed** with no retry queued (for example
 `thread.idle`, the factory inspects the latest turn narrowly: it only matches
 single-line standalone startup/connection errors with zero work items in that
 turn (`commandExecution`, `fileChange`, `toolCall`, `fileRead`, `reasoning`,
-etc.) and at most one `agentMessage`. Multi-line replies, markdown quotes,
-backticks, or prose quoting an error are never treated as failed, and a turn that
-did any work is never repeated.
+etc.), no mid-turn messages, and at most one `agentMessage`. Multi-line replies,
+markdown quotes, backticks, or prose quoting an error are never treated as
+failed, and a turn that did any work is never repeated. Error text is redacted
+once when classified: URLs are reduced to scheme and host, and permanent errors
+drop any free-form tail.
 
 For a retryable error, the factory persists a small `startup-retry:<threadId>`
 record in plugin KV (re-reading the original prompt from `client/turn/requested`
@@ -180,24 +182,28 @@ on dispatch) and uses the existing `board-watch` service to resend the same
 message after a short wait (15 s, then 30 s; at most twice). It skips retrying
 if the thread is no longer the active assignment, is not idle, is archived or
 deleted, has queued messages, has a pending BB Provider Retry decision, or moved
-on to a newer request. State is persisted before dispatch so a factory restart
-during the wait neither loses nor repeats the retry. When a retry succeeds, the
-factory posts one `Automatic recovery` note on the task and stays silent to the
-Lead.
+on to a newer request. State is persisted as `sent` before dispatch so a restart
+or ambiguous error never sends twice; `board-watch` re-checks `sent` records
+(treating failed reads as unknown and retrying next pass) and escalates if the
+resend never landed. When a retry succeeds (including long turns over 50 item
+events), the factory posts one `Automatic recovery` note on the task and stays
+silent to the Lead.
 
 If both retries fail, the factory reuses the existing handoff path (same entry
 and quota-source skipping) for roles that allow handoff when quota routing is
-on. Otherwise it marks the task Blocked (except Lead, Scenario writer, Risk
-reviewer, and Shadow security) and tells the Lead once with the error and what
-was tried. Billing, sign-in, permission, and policy errors are never retried and
-go straight to the Lead (or a person notification for the Lead thread itself),
-guarded by the same active-assignment and idle-thread checks. Coverage includes
-all factory roles: design reviewers suppress quiet alerts while retrying or
-escalated, Scenario writers withhold `writerEndedAt` while retrying, never leak
-their thread ID, clear `writerStartFailed`/`waived` on recovery, and skip a
-duplicate Lead alert if `writerStartFailed.notifiedAt` is already set, QA
-holdout relay holds back error replies until a retry succeeds, and PR reviewers
-suppress duplicate stall alerts.
+on. Otherwise it marks the task Blocked once (saving `blocked` before retrying
+Lead delivery; excluding Lead, Scenario writer, Risk reviewer, and Shadow
+security) and tells the Lead once with the error and what was tried. Billing,
+sign-in, permission, and policy errors are never retried and go straight to the
+Lead (or a person notification for the Lead thread itself), guarded by the same
+active-assignment and idle-thread checks. Coverage includes all factory roles:
+design reviewers suppress quiet alerts while retrying or escalated, Scenario
+writers withhold `writerEndedAt` while retrying, never leak their thread ID,
+never clear `writerStartFailed` or a person's `waived` decision on recovery, and
+skip a duplicate Lead alert if `writerStartFailed.notifiedAt` is already set,
+QA holdout relay holds back error replies until a retry succeeds, PR reviewers
+suppress duplicate stall alerts, and `riskSettled` waits while a Risk
+reviewer's retry is `waiting` or `sent`.
 
 ## Settings
 
