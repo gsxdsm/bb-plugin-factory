@@ -745,8 +745,8 @@ function FactoryPage({ subPath }: { subPath: string }) {
     );
   }
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col">
-      <div className="flex items-center gap-1 overflow-x-auto border-b border-border px-4 py-2 md:px-5">
+    <div className="@container flex h-full min-h-0 flex-1 flex-col">
+      <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-4 py-2 md:px-5">
         {factories.map((factory) => (
           <ContextMenu key={factory.prefix}>
             <ContextMenuTrigger asChild>
@@ -965,8 +965,8 @@ function FactoryView({ prefix }: { prefix: string }) {
     refetchDoctor();
   };
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="space-y-3 px-4 pt-4 md:px-5">
+    <div className="flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">
+      <div className="shrink-0 space-y-3 px-4 pt-4 md:px-5">
         <AgentsStrip factory={board.factory} doctor={doctor} live={live} liveError={board.liveThreadsError === true} onStarted={refreshAll} />
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Metrics tasks={board.tasks} live={live} />
@@ -2341,8 +2341,8 @@ function Board({
     if (task !== undefined && task.column !== column) onMove(taskId, column);
   };
   return (
-    <div className="mt-3 min-h-0 flex-1 overflow-x-auto overflow-y-hidden px-4 pb-4 md:px-5">
-      <div className="grid h-full min-w-[1080px] grid-cols-6 gap-3">
+    <div className="mt-3 shrink-0 overflow-x-auto px-4 pb-20 @3xl:min-h-[15rem] @3xl:flex-1 @3xl:shrink @3xl:overflow-y-hidden @3xl:pb-4 md:px-5">
+      <div className="grid min-w-[1080px] grid-cols-6 items-start gap-3 @3xl:h-full @3xl:items-stretch">
         {COLUMNS.map((column) => {
           const inColumn = tasks.filter((task) => task.column === column.id);
           return (
@@ -2365,7 +2365,7 @@ function Board({
                 {column.label}
                 <span className="ml-auto tabular-nums text-muted-foreground">{inColumn.length}</span>
               </header>
-              <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 pb-2">
+              <div className="flex flex-col gap-2 px-2 pb-2 @3xl:min-h-0 @3xl:flex-1 @3xl:overflow-y-auto">
                 {column.id === "backlog" ? <QuickAdd prefix={prefix} onCreated={onCreated} /> : null}
                 {inColumn.map((task) => (
                   <TaskCard
