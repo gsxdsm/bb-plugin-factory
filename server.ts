@@ -119,6 +119,7 @@ import {
   TASK_KINDS,
   TRACKS,
   type Track,
+  PARENTLESS_ROLES,
   PROJECT_MODES,
   PR_REVIEW_ROLES,
   ROLES,
@@ -130,6 +131,7 @@ import {
   workerPrompt,
   workerReminder,
   type AlignmentContext,
+  type HideableRole,
   type PrReviewRole,
   type ProjectMode,
   type RoleId,
@@ -1918,6 +1920,17 @@ const runReportSchema = z.object({
 });
 export type RunReport = z.infer<typeof runReportSchema>;
 
+const liveThreadSchema = z.object({
+  id: z.string(),
+  status: z.string(),
+  runtimeStatus: z.string().nullable().default(null),
+  hasPendingInteraction: z.boolean(),
+  displayTitle: z.string(),
+  latestAttentionAt: z.number(),
+  indicator: z.enum(["none", "waiting-for-input", "unread-error", "unread-success", "runtime"]),
+});
+export type LiveThread = z.infer<typeof liveThreadSchema>;
+
 export const rpcContract = defineRpcContract({
   factories_list: {
     input: z.null(),
@@ -1959,6 +1972,8 @@ export const rpcContract = defineRpcContract({
       factory: factorySummarySchema,
       agents: z.array(agentSchema),
       tasks: z.array(boardTaskSchema),
+      liveThreads: z.array(liveThreadSchema).default([]),
+      liveThreadsError: z.boolean().default(false),
     }),
   },
   factory_doctor: {
@@ -2849,6 +2864,11 @@ export default async function plugin(bb: BbPluginApi) {
       reservedByHost.set(entry.hostId, (reservedByHost.get(entry.hostId) ?? 0) + 1);
     }
     return reservedByHost;
+  }
+  function releaseReservationForThread(threadId: string): void {
+    for (let i = reservations.length - 1; i >= 0; i--) {
+      if (reservations[i]!.threadId === threadId) reservations.splice(i, 1);
+    }
   }
   function reserveHost(hostId: string): ReservationHandle {
     const entry: MachineReservation = { hostId, threadId: null, at: Date.now() };
@@ -4100,6 +4120,42 @@ export default async function plugin(bb: BbPluginApi) {
     );
     return tasks;
   }
+  const LIVE_THREAD_IDS_CHUNK = 200;
+  async function liveAgentThreads(factory: Factory, agents: Agent[]): Promise<{ threads: LiveThread[]; error: boolean }> {
+    const byId = new Map(agents.map((agent) => [agent.threadId, agent]));
+    if (byId.size === 0) return { threads: [], error: false };
+    const ids = [...byId.keys()];
+    const found: LiveThread[] = [];
+    const seen = new Set<string>();
+    for (let index = 0; index < ids.length; index += LIVE_THREAD_IDS_CHUNK) {
+      const chunk = ids.slice(index, index + LIVE_THREAD_IDS_CHUNK);
+      let page;
+      try {
+        page = await bb.sdk.threads.list({ projectId: factory.bbProjectId, threadIds: chunk, archived: false, includeHidden: true, limit: chunk.length });
+      } catch (error) {
+        bb.log.warn(`could not list live agent threads for ${factory.prefix}: ${redactThreadIds(String(error))}`);
+        return { threads: [], error: true };
+      }
+      for (const thread of page) {
+        if (seen.has(thread.id)) continue;
+        seen.add(thread.id);
+        const agent = byId.get(thread.id);
+        if (agent === undefined || thread.archivedAt !== null || thread.deletedAt !== null) continue;
+        const hasPendingInteraction = thread.hasPendingInteraction === true;
+        found.push({
+          id: thread.id,
+          status: thread.status,
+          runtimeStatus: (thread as { runtimeStatus?: string | null }).runtimeStatus ?? null,
+          hasPendingInteraction,
+          displayTitle: thread.title ?? thread.titleFallback ?? ROLES[agent.role].label,
+          latestAttentionAt: typeof thread.latestAttentionAt === "number" ? thread.latestAttentionAt : 0,
+          indicator: hasPendingInteraction ? "waiting-for-input" : thread.status === "error" ? "unread-error" : "none",
+        });
+      }
+    }
+    return { threads: found, error: false };
+  }
+
   /**
    * The agents any listing shows: all but the Scenario writer, whose thread holds the scenarios. Every
    * output an agent can read (status, the board, which the page and `bb plugin rpc` both reach) uses this.
@@ -5276,8 +5332,7 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       ({ execution, fellBack, quotaSource } = await auxiliaryExecution(factory, "designreview", "plan"));
       for (const lens of lenses) {
-        const spawn = factory.leadThreadId === null ? spawnHidden : (spawnArgs: Parameters<typeof bb.sdk.threads.spawn>[0]) => bb.sdk.threads.spawn(spawnArgs);
-        const thread = await spawn({
+        const thread = await spawnHidden({
           projectId: factory.bbProjectId,
           ...execution,
           permissionMode: await permissionModeFor(execution.providerId, factory),
@@ -5505,16 +5560,16 @@ export default async function plugin(bb: BbPluginApi) {
     return version;
   }
 
-  // ----- Hidden parentless helper threads -----
+  // ----- Hidden factory agents and helper threads -----
 
   /** Plugin metadata roles for parentless helper threads that shouldn't appear in the sidebar or Needs you. */
-  const HIDDEN_HELPER_ROLES = new Set(["scenarios", "shadow", "risk", "trial-comparison"]);
-  /** Set once this bb rejects `visibility: "hidden"` as unsupported, so helpers start visible without failing. */
+  const HIDDEN_HELPER_ROLES: ReadonlySet<string> = new Set(PARENTLESS_ROLES);
+  /** Set once this bb rejects `visibility: "hidden"` as unsupported, so agents start visible without failing. */
   let hiddenUnsupported = false;
   const hideWarned = new Set<string>();
   type HelperState = { notified: string | null; surfaced: boolean };
   const helperStates = new Map<string, HelperState>();
-  const helperMetaCache = new Map<string, { role: string; factory: string } | null>();
+  const helperMetaCache = new Map<string, { role: string; factory: string; taskKey: string | null } | null>();
   const helperStateKey = (threadId: string) => `helper-watch:${threadId}`;
   function redactThreadIds(text: string): string {
     return text.replace(/\bthr_[A-Za-z0-9_-]+/g, "[thread]");
@@ -5558,7 +5613,9 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
   async function spawnHidden(
-    args: Parameters<typeof bb.sdk.threads.spawn>[0],
+    args: Parameters<typeof bb.sdk.threads.spawn>[0] & {
+      pluginMetadata: { role: HideableRole };
+    },
     fallbackExtra?: { pinned?: boolean },
   ) {
     if (hiddenUnsupported) return bb.sdk.threads.spawn(fallbackExtra === undefined ? args : { ...args, ...fallbackExtra });
@@ -5606,18 +5663,39 @@ export default async function plugin(bb: BbPluginApi) {
     }
     return thread.queuedWork === "waiting";
   }
+  type HelperLeadState = { live: boolean; startedAtMs: number | null };
+  /** When a thread in `error` got there. bb moves updatedAt on every write, and latestAttentionAt misses a turn that fails while stopping. */
+  function failedAtMs(thread: { statusChangedAt?: number; latestAttentionAt?: number }): number | null {
+    return [thread.statusChangedAt, thread.latestAttentionAt].find((at) => typeof at === "number" && at > 0) ?? null;
+  }
+  /** Explorers and design reviewers run side by side on one task, so a newer one doesn't replace an older one. */
+  const PARALLEL_ROLES: ReadonlySet<string> = new Set(["explore", "designreview"]);
+  /** A replacement is an agent started for the same role, task and PR after this one failed. */
+  function wasReplaced(factory: Factory, threadId: string, failedAt: number): boolean {
+    const agent = factory.agents.find((candidate) => candidate.threadId === threadId);
+    return agent !== undefined && !PARALLEL_ROLES.has(agent.role) && factory.agents.some((other) =>
+      other.threadId !== threadId && other.role === agent.role && other.taskKey === agent.taskKey && other.pr === agent.pr && Date.parse(other.createdAt) > failedAt);
+  }
   async function reconcileHelperThread(
     factory: Factory,
-    thread: { id: string; status: string; visibility: string; pinnedAt: number | null; hasPendingInteraction: boolean; queuedWork?: string },
+    thread: { id: string; status: string; visibility: string; pinnedAt: number | null; parentThreadId: string | null; statusChangedAt?: number; latestAttentionAt?: number; hasPendingInteraction: boolean; queuedWork?: string },
     role: string,
     taskKey: string | null,
+    options?: { isAgent?: boolean; leadState?: () => Promise<HelperLeadState | null> },
   ): Promise<void> {
+    const isAgent = options?.isAgent === true;
     const label = helperLabel(role, taskKey, factory.prefix);
     const state = await loadHelperState(thread.id);
+    const notifyBoard = () => {
+      if (role !== "scenarios" && role !== "lead") bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
+    };
     const hideIfNeeded = async () => {
       if (thread.visibility === "hidden") return;
-      if ((await setHelperVisibility(thread.id, "hidden", label)) && thread.pinnedAt !== null && typeof bb.sdk.threads.unpin === "function") {
-        await bb.sdk.threads.unpin({ threadId: thread.id }).catch(() => undefined);
+      if (await setHelperVisibility(thread.id, "hidden", label)) {
+        if (!isAgent && thread.pinnedAt !== null && typeof bb.sdk.threads.unpin === "function") {
+          await bb.sdk.threads.unpin({ threadId: thread.id }).catch(() => undefined);
+        }
+        notifyBoard();
       }
     };
     // Waiting for an approval or answer: visible, notify once per request.
@@ -5631,7 +5709,7 @@ export default async function plugin(bb: BbPluginApi) {
           return;
         }
       }
-      if (thread.visibility !== "visible") await setHelperVisibility(thread.id, "visible", label);
+      if (thread.visibility !== "visible" && await setHelperVisibility(thread.id, "visible", label)) notifyBoard();
       if (state.notified !== waitingKey) {
         const sent = await notifyPageAction({
           title: `${label} needs your answer`,
@@ -5642,8 +5720,20 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return;
     }
-    // Error: stay hidden while a retry is queued; otherwise surface once (leaving pre-existing visible failures and person-hidden ones alone).
+    // Error: an agent stays hidden if its live Lead was told, it was replaced, or it failed before the current Lead started.
+    // Saved state is kept, so a later Lead change can't announce the same failure twice. Everything else follows SF-36.
     if (thread.status === "error") {
+      if (isAgent) {
+        const lead = options?.leadState === undefined ? null : await options.leadState();
+        if (lead === null) return;
+        const failedAt = failedAtMs(thread);
+        const leadWasTold = lead.live && thread.parentThreadId === factory.leadThreadId;
+        const beforeLead = lead.live && failedAt !== null && lead.startedAtMs !== null && failedAt < lead.startedAtMs;
+        if (leadWasTold || beforeLead || (failedAt !== null && wasReplaced(factory, thread.id, failedAt))) {
+          await hideIfNeeded();
+          return;
+        }
+      }
       const retrying = await hasQueuedRetry(thread);
       if (retrying === null) return;
       if (retrying) {
@@ -5654,7 +5744,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (state.notified === "failed") return;
       if (thread.visibility === "visible" && !state.surfaced) return;
       if (thread.visibility !== "visible") {
-        await setHelperVisibility(thread.id, "visible", label);
+        if (await setHelperVisibility(thread.id, "visible", label)) notifyBoard();
         await saveHelperState(thread.id, { notified: state.notified, surfaced: true });
       }
       const sent = await notifyPageAction({
@@ -5686,17 +5776,39 @@ export default async function plugin(bb: BbPluginApi) {
       await saveHelperState(thread.id, { notified: null, surfaced: false });
     }
   }
-  /** Reconciles every unarchived parentless helper thread from its live state using one threads.list per origin. */
+  /** Reconciles every unarchived parentless helper and non-Lead factory agent (including released ones whose Lead was archived) using one threads.list stream per origin. */
   async function maintainHiddenHelpers(factory: Factory): Promise<void> {
     if (hiddenUnsupported) return;
     const trial = await readTrial();
+    let leadStateCached: HelperLeadState | null | undefined;
+    const checkLeadState = async (): Promise<HelperLeadState | null> => {
+      if (leadStateCached !== undefined) return leadStateCached;
+      if (factory.leadThreadId === null) {
+        leadStateCached = { live: false, startedAtMs: null };
+        return leadStateCached;
+      }
+      try {
+        const leadThread = await bb.sdk.threads.get({ threadId: factory.leadThreadId });
+        if (leadThread == null || leadThread.archivedAt !== null || leadThread.deletedAt !== null) {
+          leadStateCached = { live: false, startedAtMs: null };
+        } else {
+          const leadAgent = factory.agents.find((agent) => agent.threadId === factory.leadThreadId);
+          const recordedMs = leadAgent === undefined ? NaN : Date.parse(leadAgent.createdAt);
+          const threadMs = typeof leadThread.createdAt === "number" && Number.isFinite(leadThread.createdAt) ? leadThread.createdAt : null;
+          leadStateCached = { live: true, startedAtMs: Number.isFinite(recordedMs) ? recordedMs : threadMs };
+        }
+      } catch (error) {
+        leadStateCached = isThreadNotFoundError(error) ? { live: false, startedAtMs: null } : null;
+      }
+      return leadStateCached;
+    };
     const origins = imported ? [bb.pluginId, factory.prefix === "SF" ? "desvio" : "factory"] : [bb.pluginId];
     for (const origin of origins) {
       const seen = new Set<string>();
       for (let offset = 0; ; offset += QUIET_THREAD_PAGE) {
         let page;
         try {
-          page = await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: origin, hasParent: false, archived: false, includeHidden: true, limit: QUIET_THREAD_PAGE, offset });
+          page = await bb.sdk.threads.list({ projectId: factory.bbProjectId, originPluginId: origin, archived: false, includeHidden: true, limit: QUIET_THREAD_PAGE, offset });
         } catch {
           break;
         }
@@ -5705,15 +5817,16 @@ export default async function plugin(bb: BbPluginApi) {
           if (seen.has(thread.id)) continue;
           seen.add(thread.id);
           added += 1;
-          if (thread.archivedAt !== null || thread.deletedAt !== null || thread.parentThreadId !== null || thread.originPluginId !== origin) continue;
+          if (thread.archivedAt !== null || thread.deletedAt !== null || thread.originPluginId !== origin) continue;
+          if (thread.id === factory.leadThreadId) continue;
           let role: string | null = null;
           let taskKey: string | null = null;
           const entry = agentsByThread.get(thread.id);
           if (entry !== undefined) {
-            if (entry.factory.prefix !== factory.prefix || !HIDDEN_HELPER_ROLES.has(entry.agent.role)) continue;
+            if (entry.factory.prefix !== factory.prefix || entry.agent.role === "lead") continue;
             role = entry.agent.role;
             taskKey = entry.agent.taskKey;
-          } else if (trial.comparisonThreadId === thread.id && (trial.runs.length === 0 || trial.runs[0]!.prefix === factory.prefix)) {
+          } else if (thread.parentThreadId === null && trial.comparisonThreadId === thread.id && (trial.runs.length === 0 || trial.runs[0]!.prefix === factory.prefix)) {
             role = "trial-comparison";
           } else {
             let meta = helperMetaCache.get(thread.id);
@@ -5721,18 +5834,29 @@ export default async function plugin(bb: BbPluginApi) {
               if (typeof bb.sdk.threads.getPluginMetadata !== "function") continue;
               try {
                 const raw = await bb.sdk.threads.getPluginMetadata({ threadId: thread.id, pluginId: origin });
-                const data = raw.metadata as { factory?: unknown; role?: unknown } | undefined;
-                meta = typeof data?.role === "string" && typeof data?.factory === "string" ? { role: data.role, factory: data.factory } : null;
+                const data = raw.metadata as { factory?: unknown; role?: unknown; taskKey?: unknown } | undefined;
+                meta = typeof data?.role === "string" && typeof data?.factory === "string"
+                  ? { role: data.role, factory: data.factory, taskKey: typeof data.taskKey === "string" ? data.taskKey : null }
+                  : null;
                 helperMetaCache.set(thread.id, meta);
               } catch (error) {
                 if (isThreadNotFoundError(error)) helperMetaCache.set(thread.id, null);
                 continue;
               }
             }
-            if (meta === null || meta.factory !== factory.prefix || !HIDDEN_HELPER_ROLES.has(meta.role)) continue;
+            if (meta === null || meta.factory !== factory.prefix || meta.role === "lead") continue;
             role = meta.role;
+            taskKey = meta.taskKey;
           }
-          await reconcileHelperThread(factory, thread, role, taskKey);
+          // Classify by recorded role, not live parentThreadId: bb clears parentThreadId when a Lead is archived.
+          const isHelper = HIDDEN_HELPER_ROLES.has(role);
+          if (isHelper) {
+            if (thread.parentThreadId !== null) continue;
+          } else {
+            if (!(ROLE_IDS as readonly string[]).includes(role)) continue;
+            if (thread.pinnedAt !== null) continue;
+          }
+          await reconcileHelperThread(factory, thread, role, taskKey, { isAgent: !isHelper, leadState: checkLeadState });
           if (hiddenUnsupported) return;
         }
         if (page.length < QUIET_THREAD_PAGE || added === 0) break;
@@ -6486,7 +6610,7 @@ export default async function plugin(bb: BbPluginApi) {
         }),
         pluginMetadata: { factory: factory.prefix, role: args.role, taskKey: task.key, ...(pr === null ? {} : { pr: pr.number }) },
       };
-      const spawn = (spawnArgs: Parameters<typeof bb.sdk.threads.spawn>[0]) => isShadow ? spawnHidden(spawnArgs) : bb.sdk.threads.spawn(spawnArgs);
+      const spawn = spawnHidden;
       if (role.environment === "project") {
         thread = await spawn({ ...base, environment: { type: "project-default" } });
       } else if (builder !== null || continuing !== null) {
@@ -9716,6 +9840,22 @@ ${findings}`;
       leadCompacting.delete(threadId);
     }
   }
+  // Refresh the Factory page when a listed agent changes live state (and when the Lead is archived, unarchived or deleted).
+  const publishAgentBoardChanged = (threadId: string, includeLead = false) => {
+    const entry = agentsByThread.get(threadId);
+    if (entry === undefined || entry.factory.archivedAt !== null || entry.agent.role === "scenarios") return;
+    if (entry.agent.role === "lead" && !includeLead) return;
+    bb.realtime.publish(BOARD_CHANGED, { prefix: entry.factory.prefix });
+  };
+  bb.events.on("thread.active", ({ thread }) => { publishAgentBoardChanged(thread.id); });
+  bb.events.on("thread.idle", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id); });
+  bb.events.on("thread.failed", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id); });
+  bb.events.on("thread.archived", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id, true); });
+  bb.events.on("thread.unarchived", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
+  bb.events.on("thread.deleted", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id, true); });
+  bb.events.on("interaction.pending", ({ thread }) => { publishAgentBoardChanged(thread.id); });
+  bb.events.on("turn.failed", (event) => { releaseReservationForThread(event.threadId); publishAgentBoardChanged(event.threadId); });
+
   bb.events.on("thread.idle", async ({ thread }) => {
     const entry = agentsByThread.get(thread.id);
     if (entry && await held(entry.factory.prefix)) return;
@@ -9917,13 +10057,10 @@ ${findings}`;
       : [
           `Pending review request${pendingReviews.length === 1 ? "" : "s"} moved to you: ${pendingReviews.map((item) => `PR #${item.prNumber} at \`${item.sha}\` (\`bb factory verdict ${agent.taskKey} --role ${agent.role} --verdict approve|changes${coverage} --sha ${item.sha}\`)`).join("; ")}.`,
         ];
-    const successor = await bb.sdk.threads.spawn({
+    const commonSpawn = {
       projectId: factory.bbProjectId, ...execution, permissionMode,
-      environment: { type: "reuse", environmentId: old.environmentId },
-      ...(lead ? { pinned: true } : { parentThreadId: current.leadThreadId ?? undefined, parentNotifications: old.parentNotifications }),
+      environment: { type: "reuse" as const, environmentId: old.environmentId },
       title: old.title ?? old.titleFallback ?? ROLES[agent.role].label,
-      pluginMetadata: { factory: factory.prefix, role: agent.role, ...(agent.taskKey ? {taskKey:agent.taskKey} : {}),
-        ...(agent.pr === null ? {} : {pr:agent.pr}) },
       prompt: [
         "You are the replacement " + ROLES[agent.role].label + " for " + (agent.taskKey ?? factory.prefix) + " after a subscription limit.",
         "Before acting read the original assignment and unfinished requests with bb thread log " + threadId + " --all.",
@@ -9931,7 +10068,24 @@ ${findings}`;
         "Follow the same Factory role, gates and constraints. Check git status and existing task/PR state first.",
         "Continue only unfinished work. Do not repeat external actions or assume prior steps failed. Stop if history cannot be verified.",
       ].join(" "),
-    });
+    };
+    const metaRest = {
+      factory: factory.prefix,
+      ...(agent.taskKey ? { taskKey: agent.taskKey } : {}),
+      ...(agent.pr === null ? {} : { pr: agent.pr }),
+    };
+    const successor = agent.role === "lead"
+      ? await bb.sdk.threads.spawn({
+          ...commonSpawn,
+          pinned: true,
+          pluginMetadata: { ...metaRest, role: agent.role },
+        })
+      : await spawnHidden({
+          ...commonSpawn,
+          parentThreadId: current.leadThreadId ?? undefined,
+          parentNotifications: old.parentNotifications,
+          pluginMetadata: { ...metaRest, role: agent.role },
+        });
     await mutateFactory(factory.prefix, f => {
       if (!currentAssignment(f, agent)) throw new Error("Assignment changed during handoff: " + successor.id);
       f.agents.push({
@@ -10407,10 +10561,14 @@ ${findings}`;
     factory_board: async ({ prefix }) => {
       const factory = await findFactory(prefix);
       const tasks = await listTasks(factory);
+      const agents = listedAgents(factory);
+      const live = await liveAgentThreads(factory, agents);
       return {
         factory: await summarize(factory),
-        agents: listedAgents(factory),
+        agents,
         tasks: tasks.filter((task) => task.status !== "canceled").map((task) => toBoardTask(factory, task)),
+        liveThreads: live.threads,
+        liveThreadsError: live.error,
       };
     },
     factory_nightly: async ({ prefix }) => readNightlyReport((await findFactory(prefix)).prefix),
