@@ -13315,14 +13315,89 @@ test('SF-35: timeout, restart, comment failure, missing merge commit, and recove
   assert.equal((await timelyMerge.readFactory()).prs[0].autoMerge.state, 'reported', 'timely Lead merge must still report after downtime');
   assert.equal(timelyMerge.comments.filter(c => c.includes('when-green-all')).length, 1);
 
-  // 6e) Stale OPEN recovery clears leadMergeNotice so the Lead is prompted again
-  const staleOpen = await sf35Fixture(t, {
-    initial: { outcomesEnabled: false, prs: [fullDeepPr({ leadMergeNotice: `${FULL_A}|ready`, autoMerge: { sha: FULL_A, at: oldAt, checks: ['ci: success'], state: 'started' } })] },
+  // 6d-queue) Recorded Lead merge reports whatever mergedAt says (merge queue 6m later, or clock 5m ahead)
+  for (const [label, offsetMs] of [['merge queue +6m', 6 * 60_000], ['clock ahead -5m', -5 * 60_000]]) {
+    const queueMerge = await sf35Fixture(t, {
+      initial: {
+        outcomesEnabled: false,
+        prs: [fullDeepPr({
+          merge: { by: 'lead', threadId: 'thr_lead', sha: FULL_A, policy: 'when-green', at: hourAgo, via: 'command' },
+          autoMerge: { sha: FULL_A, at: hourAgo, checks: ['ci: success'], state: 'started' },
+        })],
+      },
+      view: sf35View({ state: 'MERGED', mergedAt: new Date(Date.parse(hourAgo) + offsetMs).toISOString() }),
+    });
+    await runPasses(queueMerge.harness, 1);
+    assert.equal((await queueMerge.readFactory()).prs[0].autoMerge.state, 'reported', label);
+    assert.equal(queueMerge.comments.filter(c => c.includes('when-green-all')).length, 1, label);
+    assert.equal(queueMerge.notices.length, 1, label);
+  }
+
+  // 6d-race) pr.merge recorded as Lead's while recovery awaits gh pr view outside window -> reported, not cleared
+  let releaseLateView;
+  let lateViewStarted;
+  const lateViewP = new Promise(r => { lateViewStarted = r; });
+  const queueRace = await sf35Fixture(t, {
+    initial: {
+      outcomesEnabled: false,
+      prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: hourAgo, checks: ['ci: success'], state: 'started' } })],
+    },
+    onGh: async (args) => {
+      if (args[1] === 'view' && args.includes('state,headRefOid,mergedAt')) {
+        lateViewStarted();
+        await new Promise(r => { releaseLateView = r; });
+        return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'MERGED', headRefOid: FULL_A, mergedAt: new Date(Date.parse(hourAgo) + 10 * 60_000).toISOString() }) };
+      }
+      return undefined;
+    },
   });
-  await runPasses(staleOpen.harness, 1);
-  assert.equal((await staleOpen.readFactory()).prs[0].autoMerge, null);
-  await runPasses(staleOpen.harness, 1);
-  assert.equal(staleOpen.messages.filter(m => m.input[0].text.includes('can merge now')).length, 1);
+  const qrPass = runPasses(queueRace.harness, 1);
+  await lateViewP;
+  const qrState = await queueRace.readFactory();
+  qrState.prs[0].merge = { by: 'lead', threadId: 'thr_lead', sha: FULL_A, policy: 'when-green', at: hourAgo, via: 'command' };
+  await createFactoryStorage(queueRace.bb.storage, v => v).write(qrState);
+  releaseLateView();
+  await qrPass;
+  assert.equal((await queueRace.readFactory()).prs[0].autoMerge.state, 'reported');
+  assert.equal(queueRace.comments.filter(c => c.includes('when-green-all')).length, 1);
+
+  // 6e) Stale OPEN recovery clears leadMergeNotice once; always-failing merge stops after 2 attempts even across restarts
+  const realNow = Date.now;
+  let loopNow = realNow();
+  t.mock.method(Date, 'now', () => loopNow);
+  const alwaysFail = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ leadMergeNotice: null, autoMerge: null })] },
+    onGh: (args) => args[1] === 'merge' ? { code: 1, stdout: '', stderr: 'Base branch was modified' } : undefined,
+  });
+  let mergeCalls = 0;
+  let seenPrompts = 0;
+  for (let i = 0; i < 20; i++) {
+    await runPasses(alwaysFail.harness, 1);
+    const prompts = alwaysFail.messages.filter(m => m.input[0].text.includes('can merge now')).length;
+    if (prompts > seenPrompts) {
+      seenPrompts = prompts;
+      mergeCalls += 1;
+      await alwaysFail.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+    }
+    loopNow += 6 * 60_000;
+  }
+  assert.equal(seenPrompts, 2, 'must re-prompt at most once per commit');
+  assert.equal(mergeCalls, 2);
+  const failedTwiceMsgs = alwaysFail.messages.filter(m => m.input[0].text.includes('after two attempts'));
+  assert.equal(failedTwiceMsgs.length, 1, 'must tell Lead to involve person once after 2 failures');
+  assert.match(failedTwiceMsgs[0].input[0].text, /Tell the person/);
+  const afStored = await alwaysFail.readFactory();
+  assert.deepEqual(afStored.prs[0].autoMergeFailures, { sha: FULL_A, count: 2, notified: true });
+  // Simulate restart with persisted autoMergeFailures: still no new prompts
+  const afterRestart = await sf35Fixture(t, {
+    initial: {
+      outcomesEnabled: false,
+      prs: [afStored.prs[0]],
+    },
+  });
+  await runPasses(afterRestart.harness, 2);
+  assert.equal(afterRestart.messages.filter(m => m.input[0].text.includes('can merge now')).length, 0);
+  assert.equal(afterRestart.messages.filter(m => m.input[0].text.includes('after two attempts')).length, 0);
 
   // 7) Lead watcher pass during merge only posts one report (autoMergeBusy)
   let releaseMerge;
@@ -13555,6 +13630,29 @@ test('SF-35: Lead merge prompt covers running->green, manual scan, cleared appro
   assert.equal(scanMsgs.length, 1);
   assert.match(scanMsgs[0].input[0].text, /a Rafter scan is still running/);
 
+  // 3b) Stuck final scan with QA passed on an earlier commit -> QA notice immediately, then 30-min scan notice after QA passes
+  const stuckScanOldQa = await sf35Fixture(t, {
+    settings: { rafterApiKey: 'test-key' },
+    initial: {
+      prs: [fullDeepPr({
+        approvedNotifiedSha: null,
+        qa: { verdict: 'pass', sha: OLD_OID, by: 'qa', threadId: 'thr_qa', reason: null, at: '' },
+        scans: [{ phase: 'ready', status: 'running', sha: FULL_A, scanId: 'stuck_qa', startedAt: '', error: null }],
+      })],
+    },
+  });
+  await runPasses(stuckScanOldQa.harness, 2);
+  const oldQaMsgs = stuckScanOldQa.messages.filter(m => m.input[0].text.includes('QA passed on 1111111'));
+  assert.equal(oldQaMsgs.length, 1, 'QA notice must go out immediately while final scan runs');
+  assert.match(oldQaMsgs[0].input[0].text, /bb factory qa TEST-1 --verdict pass\|fail --sha aaaaaaa/);
+  const ssoq = await stuckScanOldQa.readFactory();
+  ssoq.prs[0].qa = { verdict: 'pass', sha: FULL_A, by: 'qa', threadId: 'thr_qa', reason: null, at: '' };
+  await createFactoryStorage(stuckScanOldQa.bb.storage, v => v).write(ssoq);
+  await runPasses(stuckScanOldQa.harness, 1);
+  fakeNow += 30 * 60_000;
+  await runPasses(stuckScanOldQa.harness, 1);
+  assert.equal(stuckScanOldQa.messages.filter(m => m.input[0].text.includes('after 30 minutes this is still running')).length, 1);
+
   // 5) Check that fails after running -> 10-minute rule applies from when it failed
   let runThenFail = [{ name: 'ci', conclusion: '', state: 'IN_PROGRESS' }];
   const rtf = await sf35Fixture(t, { view: () => sf35View({ statusCheckRollup: runThenFail }) });
@@ -13610,12 +13708,13 @@ test('SF-35: rollback schema ignores mergeLarge, autoMerge and leadMergeNotice a
     prefix: 'TEST',
     mergePolicy: 'when-green',
     mergeLarge: true,
-    prs: [{ number: 7, headSha: FULL_A, autoMerge: { sha: FULL_A, at: '', checks: [], state: 'reported' }, leadMergeNotice: `${FULL_A}|ready`, merge: { by: 'lead', policy: 'when-green' } }],
+    prs: [{ number: 7, headSha: FULL_A, autoMerge: { sha: FULL_A, at: '', checks: [], state: 'reported' }, autoMergeFailures: { sha: FULL_A, count: 2, notified: true }, leadMergeNotice: `${FULL_A}|ready`, merge: { by: 'lead', policy: 'when-green' } }],
   });
   assert.equal(parsed.mergePolicy, 'when-green');
   assert.equal(parsed.prs[0].merge.policy, 'when-green');
   assert.equal('mergeLarge' in parsed, false);
   assert.equal('autoMerge' in parsed.prs[0], false);
+  assert.equal('autoMergeFailures' in parsed.prs[0], false);
   assert.equal('leadMergeNotice' in parsed.prs[0], false);
 });
 
@@ -13693,7 +13792,7 @@ test('SF-35 review fixes: evidenceContract off QA instructions, lesson message p
   const greenMsg = await runLesson(false);
   assert.match(greenMsg, /and the person merges it/);
 
-  // 3) Check names strip backticks and newlines in autoMerge.checks and task report
+  // 3) Check names strip backticks and newlines in autoMerge.checks, task report, blocked and running Lead messages
   const sanitized = await sf35Fixture(t, {
     view: sf35View({ statusCheckRollup: [{ name: 'ci `bad`\nname\r\nhere', conclusion: 'SUCCESS', state: 'COMPLETED' }] }),
   });
@@ -13701,4 +13800,11 @@ test('SF-35 review fixes: evidenceContract off QA instructions, lesson message p
   assert.equal(m.exitCode, 0, m.stderr);
   const stored = await sanitized.readFactory();
   assert.deepEqual(stored.prs[0].autoMerge.checks, ['ci  bad name here: success']);
+  const blockedDecision = mergeDecision({
+    factory: { evidenceContract: true, agents: [], mergePolicy: 'when-green', mergeLarge: true },
+    pr: fullDeepPr(),
+    view: sf35View({ statusCheckRollup: [{ name: 'ci `bad`\nname\r\nhere', conclusion: 'FAILURE', state: 'COMPLETED' }] }),
+    required: null, shadowBlocks: false, shadowMode: 'off', byLead: true,
+  });
+  assert.deepEqual(blockedDecision.blockers, ["CI isn't green: ci  bad name here"]);
 });

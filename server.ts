@@ -331,6 +331,12 @@ const prSchema = z.object({
     checks: z.array(z.string()),
     state: z.enum(["started", "reported"]),
   }).nullable().default(null),
+  /** Tracks failed automatic merge attempts on one commit so the Lead is re-prompted at most once. */
+  autoMergeFailures: z.object({
+    sha: z.string(),
+    count: z.number(),
+    notified: z.boolean(),
+  }).nullable().default(null),
   /** The last merge-readiness or blocker message sent to the Lead under `when-green-all`: `<sha>|ready`, `<sha>|<QA reason>`, or `<sha>|<blockers>`. */
   leadMergeNotice: z.string().nullable().default(null),
   /** The commit the factory last marked ready. A different head means the ready state no longer stands. */
@@ -549,7 +555,7 @@ export function mergeBlockers(
   const sorted = sortChecks(view.statusCheckRollup ?? [], required);
   // A head just pushed has no checks yet, so none is not the same as green.
   if (required === null && sorted.counted.length === 0) blockers.push("no CI checks are reported on the head");
-  if (sorted.failing.length > 0) blockers.push(`CI isn't green: ${sorted.failing.slice(0, 5).join(", ")}`);
+  if (sorted.failing.length > 0) blockers.push(`CI isn't green: ${sorted.failing.slice(0, 5).map(cleanCheckName).join(", ")}`);
   // Said only when nothing above explains it: a failing or running required check also makes it BLOCKED.
   const held = branchRulesHold(view.mergeStateStatus);
   if (held !== null && sorted.failing.length === 0 && view.mergeable === "MERGEABLE" && !view.isDraft) blockers.push(held);
@@ -6693,6 +6699,7 @@ ${sections.join("\n\n---\n\n")}`;
         closedAt: null,
         approvedNotifiedSha: null,
         autoMerge: null,
+        autoMergeFailures: null,
         leadMergeNotice: null,
         readySha: null,
         qaHoldNotifiedSha: null,
@@ -8495,27 +8502,6 @@ ${sections.join("\n\n---\n\n")}`;
       return;
     }
 
-    // While the approval announcement is held back for a final scan, only the 30-minute running notice applies.
-    if (freshPr.approvedNotifiedSha !== freshPr.headSha) {
-      leadMergeBlockSince.delete(busyKey);
-      return;
-    }
-
-    if (decision.waiting === null) {
-      leadMergeBlockSince.delete(busyKey);
-      const noticeKey = `${head}|ready`;
-      if (freshPr.leadMergeNotice === noticeKey) return;
-      await deliverThenMark(
-        freshFactory,
-        freshPr.number,
-        `[factory] PR #${freshPr.number} (${freshPr.taskKey}) can merge now. Run \`bb factory merge ${freshPr.taskKey}\` (never \`gh pr merge\`); the factory reports the merge to the person.`,
-        (target) => {
-          if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) target.leadMergeNotice = noticeKey;
-        },
-      );
-      return;
-    }
-
     if (decision.waiting === "qa") {
       leadMergeBlockSince.delete(busyKey);
       const qa = mergeQaHold(freshFactory, freshPr, head, true);
@@ -8526,6 +8512,42 @@ ${sections.join("\n\n---\n\n")}`;
         freshFactory,
         freshPr.number,
         `[factory] PR #${freshPr.number} (${freshPr.taskKey}) can't merge yet: ${qa.reason}. ${qa.next}`,
+        (target) => {
+          if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) target.leadMergeNotice = noticeKey;
+        },
+      );
+      return;
+    }
+
+    // While the approval announcement is held back for a final scan, only running and QA notices apply.
+    if (freshPr.approvedNotifiedSha !== freshPr.headSha) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
+
+    if (decision.waiting === null) {
+      leadMergeBlockSince.delete(busyKey);
+      if (freshPr.autoMergeFailures?.sha === head && freshPr.autoMergeFailures.count >= 2) {
+        if (freshPr.autoMergeFailures.notified) return;
+        await deliverThenMark(
+          freshFactory,
+          freshPr.number,
+          `[factory] PR #${freshPr.number} (${freshPr.taskKey}) couldn't merge automatically after two attempts on \`${head.slice(0, 7)}\`. Tell the person; the factory won't prompt again for this commit.`,
+          (target) => {
+            if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) {
+              if (target.autoMergeFailures?.sha === head) target.autoMergeFailures.notified = true;
+              target.leadMergeNotice = `${head}|failed-twice`;
+            }
+          },
+        );
+        return;
+      }
+      const noticeKey = `${head}|ready`;
+      if (freshPr.leadMergeNotice === noticeKey) return;
+      await deliverThenMark(
+        freshFactory,
+        freshPr.number,
+        `[factory] PR #${freshPr.number} (${freshPr.taskKey}) can merge now. Run \`bb factory merge ${freshPr.taskKey}\` (never \`gh pr merge\`); the factory reports the merge to the person.`,
         (target) => {
           if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) target.leadMergeNotice = noticeKey;
         },
@@ -8657,12 +8679,13 @@ ${sections.join("\n\n---\n\n")}`;
           mergedAt: z.string().nullish(),
         }).parse(JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "state,headRefOid,mergedAt"])));
         if (live.state === "MERGED" && live.headRefOid === startedSha) {
+          const recordedLeadMerge = pr.merge?.by === "lead" && pr.merge.sha === startedSha;
           const startedMs = Date.parse(startedAt);
           const mergedMs = Date.parse(live.mergedAt ?? "");
           const withinWindow = Number.isFinite(startedMs) && Number.isFinite(mergedMs)
             ? mergedMs >= startedMs - 60_000 && mergedMs - startedMs <= AUTO_MERGE_REPORT_WINDOW_MS
             : Number.isFinite(startedMs) && Date.now() - startedMs <= AUTO_MERGE_REPORT_WINDOW_MS;
-          if (withinWindow) {
+          if (recordedLeadMerge || withinWindow) {
             if (!autoMergeBusy.has(busyKey)) await reportLeadMerge(prefix, hostId, repo, pr.number);
             continue;
           }
@@ -8671,16 +8694,35 @@ ${sections.join("\n\n---\n\n")}`;
         const shouldClear = live.state === "MERGED" || live.state === "CLOSED"
           || (live.state === "OPEN" && pr.merge === null && Number.isFinite(ageMs) && ageMs >= AUTO_MERGE_OPEN_STALE_MS);
         if (!shouldClear) continue;
+        let clearedFailedTwice = false;
+        let shouldReportRecorded = false;
         await mutateFactory(prefix, (current) => {
           if (autoMergeBusy.has(busyKey)) return;
           const target = current.prs.find((candidate) => candidate.number === pr.number);
           if (target === undefined || target.autoMerge === null || target.autoMerge.state !== "started" || target.autoMerge.at !== startedAt) return;
+          if (live.state === "MERGED" && live.headRefOid === startedSha && target.merge?.by === "lead" && target.merge.sha === startedSha) {
+            shouldReportRecorded = true;
+            return;
+          }
           if (live.state === "OPEN" && target.merge !== null) return;
           target.autoMerge = null;
-          if (target.leadMergeNotice === `${startedSha}|ready`) {
-            target.leadMergeNotice = null;
+          if (live.state === "OPEN") {
+            const prior = target.autoMergeFailures?.sha === startedSha ? target.autoMergeFailures : null;
+            const count = (prior?.count ?? 0) + 1;
+            const notified = prior?.notified ?? false;
+            target.autoMergeFailures = { sha: startedSha, count, notified };
+            if (count === 1 && target.leadMergeNotice === `${startedSha}|ready`) {
+              target.leadMergeNotice = null;
+            } else if (count >= 2 && !notified) {
+              clearedFailedTwice = true;
+            }
           }
         });
+        if (shouldReportRecorded) {
+          if (!autoMergeBusy.has(busyKey)) await reportLeadMerge(prefix, hostId, repo, pr.number);
+          continue;
+        }
+        if (clearedFailedTwice) await maybePromptLeadMerge(prefix, hostId, repo, pr.number);
       } catch (error) {
         bb.log.warn(`could not check pending automatic merge for ${prefix} PR #${pr.number}: ${String(error)}`);
       }
