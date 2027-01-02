@@ -28,6 +28,7 @@ import type {
   FactoryDoctorReport,
   FactoryHealth,
   FactorySummary,
+  LiveThread,
   MergeCardPayload,
   NightlyReport,
   PrSummary,
@@ -93,7 +94,9 @@ function errorText(cause: unknown): string {
 
 type AgentState = { label: string; tone: "working" | "attention" | "error" | "idle" };
 
-function agentState(thread: PluginSidebarThread): AgentState {
+type LiveThreadView = Omit<LiveThread, "indicator"> & { indicator: PluginSidebarThread["indicator"] };
+
+function agentState(thread: LiveThreadView): AgentState {
   if (thread.hasPendingInteraction || thread.indicator === "waiting-for-input") {
     return { label: "Needs you", tone: "attention" };
   }
@@ -119,15 +122,16 @@ const TONE_TEXT: Record<AgentState["tone"], string> = {
   idle: "text-muted-foreground",
 };
 
-/** Factory agents that are still in the sidebar (not archived), with their live thread. */
-function useLiveAgents(agents: Agent[]) {
+/** Factory agents that are still unarchived (sidebar threads plus hidden agents from factory_board), with their live thread state. */
+function useLiveAgents(agents: Agent[], fallbackThreads: LiveThread[]) {
   const { threads } = experimental_useSidebarThreads();
   return useMemo(() => {
-    const byId = new Map(threads.map((thread) => [thread.id, thread]));
+    const byId = new Map<string, LiveThreadView>(fallbackThreads.map((thread) => [thread.id, thread]));
+    for (const thread of threads) byId.set(thread.id, thread);
     return agents
       .map((agent) => ({ agent, thread: byId.get(agent.threadId) }))
-      .filter((entry): entry is { agent: Agent; thread: PluginSidebarThread } => entry.thread !== undefined);
-  }, [agents, threads]);
+      .filter((entry): entry is { agent: Agent; thread: LiveThreadView } => entry.thread !== undefined);
+  }, [agents, fallbackThreads, threads]);
 }
 type LiveAgent = ReturnType<typeof useLiveAgents>[number];
 
@@ -603,7 +607,7 @@ function useFactories() {
   return { factories, error, refetch };
 }
 
-type BoardData = { agents: Agent[]; tasks: BoardTask[]; factory: FactorySummary };
+type BoardData = { agents: Agent[]; tasks: BoardTask[]; factory: FactorySummary; liveThreads: LiveThread[]; liveThreadsError?: boolean };
 
 function useBoard(prefix: string) {
   const rpc = useRpc<typeof rpcContract>();
@@ -930,7 +934,7 @@ function FactoryView({ prefix }: { prefix: string }) {
   const rpc = useRpc<typeof rpcContract>();
   const { board, setBoard, error, setError, refetch } = useBoard(prefix);
   const { doctor, setDoctor, refetchDoctor } = useDoctor(prefix);
-  const live = useLiveAgents(board?.agents ?? EMPTY_AGENTS);
+  const live = useLiveAgents(board?.agents ?? EMPTY_AGENTS, board?.liveThreads ?? EMPTY_LIVE_THREADS);
   const [openTaskId, setOpenTaskId] = useState<string | null>(null);
   const [showAlignment, setShowAlignment] = useState(false);
   const [showRuns, setShowRuns] = useState(false);
@@ -963,7 +967,7 @@ function FactoryView({ prefix }: { prefix: string }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="space-y-3 px-4 pt-4 md:px-5">
-        <AgentsStrip factory={board.factory} doctor={doctor} live={live} onStarted={refreshAll} />
+        <AgentsStrip factory={board.factory} doctor={doctor} live={live} liveError={board.liveThreadsError === true} onStarted={refreshAll} />
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Metrics tasks={board.tasks} live={live} />
           <div className="flex flex-wrap items-center gap-2">
@@ -1025,6 +1029,7 @@ function FactoryView({ prefix }: { prefix: string }) {
   );
 }
 const EMPTY_AGENTS: Agent[] = [];
+const EMPTY_LIVE_THREADS: LiveThread[] = [];
 
 // ---------- Quiet agents ----------
 
@@ -1693,11 +1698,13 @@ function AgentsStrip({
   factory,
   doctor,
   live,
+  liveError = false,
   onStarted,
 }: {
   factory: FactorySummary;
   doctor: FactoryDoctorReport | null;
   live: LiveAgent[];
+  liveError?: boolean;
   onStarted: () => void;
 }) {
   const lead = live.find((entry) => entry.agent.threadId === factory.leadThreadId) ?? null;
@@ -1710,7 +1717,11 @@ function AgentsStrip({
       {workers.map((entry) => (
         <AgentCard key={entry.agent.threadId} entry={entry} />
       ))}
-      {workers.length === 0 && lead !== null ? (
+      {workers.length === 0 && liveError ? (
+        <div role="alert" className="flex w-64 shrink-0 items-center rounded-lg border border-destructive/50 bg-destructive/10 px-3 text-xs text-destructive">
+          Could not load live agent status.
+        </div>
+      ) : workers.length === 0 && lead !== null ? (
         <div className="flex w-64 shrink-0 items-center rounded-lg border border-dashed border-border px-3 text-xs text-muted-foreground">
           No specialists yet. Ask the Lead for work, or assign a task from the board.
         </div>
