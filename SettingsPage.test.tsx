@@ -1367,4 +1367,96 @@ describe("SettingsPage UI", () => {
     const quotaSelect = screen.getByLabelText("Quota source for Claude Code");
     expect(quotaSelect.className).toContain("min-h-10");
   });
+
+  it("R8-3 literal UI: off with Claude/opus/high/custom-sec-v1 and [Codex, Claude] allows clearing ID and editing Runs now; on clears lower ID", async () => {
+    const user = userEvent.setup();
+    const makeShadowSnap = (policy: "off" | "balanced") => {
+      const s = makeSnapshot({ scope: { kind: "defaults" } });
+      const qp = s.rows.find((r) => r.key === "quotaPolicy")!;
+      qp.effective = policy;
+      qp.default = policy;
+      const sh = s.rows.find((r) => r.key === "shadow")!;
+      sh.effective = {
+        providerId: "claude-code",
+        model: "opus",
+        reasoningLevel: "high",
+        entries: ["codex", "claude-code"],
+        shadowCustomModel: "custom-sec-v1",
+      };
+      sh.default = sh.effective;
+      sh.effectiveChain = ["codex", "claude-code"];
+      return s;
+    };
+
+    const runCase = async (policy: "off" | "balanced", action: (u: ReturnType<typeof userEvent.setup>) => Promise<void>) => {
+      cleanup();
+      const s = makeShadowSnap(policy);
+      const applies: unknown[] = [];
+      rpcCallMock.mockImplementation(async (name: string, payload: unknown) => {
+        if (name === "settings_read") return s;
+        if (name === "settings_apply") {
+          applies.push(payload);
+          return { kind: "ok", snapshot: s, impact: { affectedProjects: [], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+        }
+        return s;
+      });
+      render(
+        <SettingsPage scope={{ kind: "defaults" }} section="trial" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+      );
+      const shadowRow = (await screen.findByText("Trial reviewer model")).closest("div.flex") as HTMLElement;
+      await user.click(within(shadowRow).getByRole("button", { name: "Edit" }));
+      await action(user);
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(applies.length).toBe(1));
+      return applies[0] as { change: { value: Record<string, unknown> } };
+    };
+
+    // Case A1 (off): clearing Custom model ID saves null immediately (never refills custom-sec-v1)
+    const a1 = await runCase("off", async (u) => {
+      const input = await screen.findByPlaceholderText(/Overrides the ordinary model/);
+      expect(input).toHaveValue("custom-sec-v1");
+      await u.clear(input);
+      expect(input).toHaveValue("");
+    });
+    expect(a1.change.value.shadowCustomModel).toBeNull();
+    expect(a1.change.value.entries).toEqual(["codex", "claude-code"]);
+
+    // Case A2 (off): changing Runs now provider succeeds and retains Claude/opus/high as object
+    const a2 = await runCase("off", async (u) => {
+      const activeProv = await screen.findByLabelText("Active provider for Shadow security");
+      await u.selectOptions(activeProv, "codex");
+    });
+    expect(a2.change.value.providerId).toBe("codex");
+    expect(a2.change.value.shadowCustomModel).toBeNull();
+    expect(a2.change.value.entries).toEqual(["codex", { provider: "claude-code", model: "opus", reasoningLevel: "high" }]);
+
+    // Case A3 (off): changing Runs now model keeps custom ID and bare ref follows
+    const a3 = await runCase("off", async (u) => {
+      const activeModel = await screen.findByLabelText("Model for Claude Code (active)");
+      await u.selectOptions(activeModel, "sonnet");
+    });
+    expect(a3.change.value.providerId).toBe("claude-code");
+    expect(a3.change.value.model).toBe("sonnet");
+    expect(a3.change.value.shadowCustomModel).toBe("custom-sec-v1");
+    expect(a3.change.value.entries).toEqual(["codex", "claude-code"]);
+
+    // Case A4 (off): changing Runs now reasoning level keeps custom ID and bare ref follows
+    const a4 = await runCase("off", async (u) => {
+      const activeLevel = await screen.findByLabelText("Reasoning level for Claude Code (active)");
+      await u.selectOptions(activeLevel, "low");
+    });
+    expect(a4.change.value.reasoningLevel).toBe("low");
+    expect(a4.change.value.shadowCustomModel).toBe("custom-sec-v1");
+    expect(a4.change.value.entries).toEqual(["codex", "claude-code"]);
+
+    // Case B (on): clearing lower Custom model ID saves null (never returns old ID)
+    const b1 = await runCase("balanced", async (u) => {
+      const input = await screen.findByPlaceholderText(/Overrides the ordinary model/);
+      expect(input).toHaveValue("custom-sec-v1");
+      await u.clear(input);
+      expect(input).toHaveValue("");
+    });
+    expect(b1.change.value.shadowCustomModel).toBeNull();
+    expect(b1.change.value.entries).toEqual(["codex", "claude-code"]);
+  });
 });

@@ -323,3 +323,285 @@ test('role-ownership literal review cases (rounds 2-4): reorder, inactive edits,
   assert.equal(built.ok, true);
   assert.equal(built.payload.draftRows.length, 2);
 });
+
+test('round 8 literal cases: single owner for Shadow custom ID (off separate active, on lower/absent, explicit objects, move+edit)', () => {
+  const shadow = row(a, 'opus', 'high', null, 'custom-sec-v1');
+  const shadowBareObj = { provider: a, model: 'opus', reasoningLevel: 'high' };
+  const openShadow = (entries, off, role = shadow) =>
+    openRoleDraft({ role, entries, builtin: [a], off, agentRole: 'shadow' });
+  const run = (entries, off, ...ops) => {
+    let d = openShadow(entries, off);
+    for (const op of ops) d = editRoleDraft(d, op);
+    return { draft: d, packed: packRoleDraft(d) };
+  };
+
+  // Off, [codex, claude-code]: clearing ID via -1 or row 1 must succeed and clear role.custom.
+  for (const idx of [-1, 1]) {
+    const { packed } = run([c, a], true, ['custom', idx, null]);
+    assert.equal(packed.ok, true, `off clear custom via ${idx} failed: ${packed.ok ? '' : packed.error}`);
+    assert.equal(packed.stored.role.custom, null);
+    assert.deepEqual(packed.stored.entries, [c, a]);
+    assert.deepEqual(decode(packed.stored)[1], [a, 'opus', 'high', null, null]);
+  }
+
+  // Off, [codex, claude-code]: changing Runs now provider drops/discloses custom ID and retains old row as object.
+  {
+    const { packed } = run([c, a], true, ['provider', -1, c]);
+    assert.equal(packed.ok, true, `off active provider failed: ${packed.ok ? '' : packed.error}`);
+    assert.deepEqual(packed.stored.role, row(c));
+    assert.deepEqual(packed.stored.entries, [c, shadowBareObj]);
+  }
+
+  // Off, [codex, claude-code]: changing Runs now model keeps bare ref following Runs now (with custom ID).
+  {
+    const { packed } = run([c, a], true, ['model', -1, 'sonnet']);
+    assert.equal(packed.ok, true, `off active model failed: ${packed.ok ? '' : packed.error}`);
+    assert.deepEqual(packed.stored.role, row(a, 'sonnet', 'high', null, 'custom-sec-v1'));
+    assert.deepEqual(packed.stored.entries, [c, a]);
+    assert.deepEqual(decode(packed.stored)[1], [a, 'sonnet', 'high', null, 'custom-sec-v1']);
+  }
+
+  // Off, [codex, claude-code]: changing Runs now reasoning level keeps bare ref following Runs now (with custom ID).
+  {
+    const { packed } = run([c, a], true, ['reasoningLevel', -1, 'low']);
+    assert.equal(packed.ok, true, `off active level failed: ${packed.ok ? '' : packed.error}`);
+    assert.deepEqual(packed.stored.role, row(a, 'opus', 'low', null, 'custom-sec-v1'));
+    assert.deepEqual(packed.stored.entries, [c, a]);
+    assert.deepEqual(decode(packed.stored)[1], [a, 'opus', 'low', null, 'custom-sec-v1']);
+  }
+
+  // Off, [codex, claude-code]: moving lower bare ref to row 0 preserves identity; active still runs and ref still follows.
+  {
+    const { packed } = run([c, a], true, ['move', 1, 0], ['model', -1, 'sonnet']);
+    assert.equal(packed.ok, true, `off move+active model failed: ${packed.ok ? '' : packed.error}`);
+    assert.deepEqual(packed.stored.role, row(a, 'sonnet', 'high', null, 'custom-sec-v1'));
+    assert.deepEqual(packed.stored.entries, [a, c]);
+    assert.deepEqual(decode(packed.stored)[0], [a, 'sonnet', 'high', null, 'custom-sec-v1']);
+  }
+
+  // Off, [codex, claude-code]: independently editing lower row detaches it from Runs now (no custom copy).
+  {
+    const { packed } = run([c, a], true, ['model', 1, 'sonnet']);
+    assert.equal(packed.ok, true, `off lower model failed: ${packed.ok ? '' : packed.error}`);
+    assert.deepEqual(packed.stored.role, shadow);
+    assert.deepEqual(decode(packed.stored)[1], [a, 'sonnet', 'high', null, null]);
+  }
+
+  // Off, [codex, {claude-code, opus, high}]: explicit object is NEVER an untouched bare ref.
+  {
+    const { packed } = run([c, shadowBareObj], true, ['model', -1, 'sonnet']);
+    assert.equal(packed.ok, true, `off explicit obj active model failed: ${packed.ok ? '' : packed.error}`);
+    assert.deepEqual(packed.stored.role, row(a, 'sonnet', 'high', null, 'custom-sec-v1'));
+    assert.deepEqual(packed.stored.entries, [c, shadowBareObj]);
+    assert.deepEqual(decode(packed.stored)[1], [a, 'opus', 'high', null, null]);
+  }
+
+  // On, [codex, claude-code]: clearing lower ID MUST save role.custom = null (not silently retain old ID).
+  for (const idx of [0, 1]) {
+    const { packed } = run([c, a], false, ['custom', idx, null]);
+    assert.equal(packed.ok, true, `on clear lower custom via ${idx} failed: ${packed.ok ? '' : packed.error}`);
+    assert.equal(packed.stored.role.custom, null, `on clear lower custom via ${idx} kept old ID`);
+    assert.deepEqual(packed.stored.entries, [c, a]);
+  }
+
+  // On, [codex, claude-code]: setting lower ID updates dormant role without promoting it.
+  {
+    const { packed } = run([c, a], false, ['custom', 1, 'custom-sec-v2']);
+    assert.equal(packed.ok, true);
+    assert.deepEqual(packed.stored.role, row(a, 'opus', 'high', null, 'custom-sec-v2'));
+    assert.deepEqual(packed.stored.entries, [c, a]);
+  }
+
+  // On, [codex] (role provider absent): clearing or setting custom ID updates dormant role without copying to row 0.
+  {
+    const cleared = run([c], false, ['custom', 0, null]);
+    assert.equal(cleared.packed.ok, true);
+    assert.equal(cleared.packed.stored.role.custom, null);
+    assert.deepEqual(cleared.packed.stored.entries, [c]);
+    const updated = run([c], false, ['custom', 0, 'custom-sec-v2']);
+    assert.equal(updated.packed.ok, true);
+    assert.deepEqual(updated.packed.stored.role, row(a, 'opus', 'high', null, 'custom-sec-v2'));
+    assert.deepEqual(updated.packed.stored.entries, [c]);
+    assert.deepEqual(decode(updated.packed.stored)[0], [c, null, null, null, null]);
+  }
+
+  // On, [claude-code, {claude-code, opus, high}]: explicit duplicate object never gets custom ID.
+  {
+    const d = openShadow([a, shadowBareObj], false);
+    const p = packRoleDraft(d);
+    assert.equal(p.ok, true);
+    assert.deepEqual(decode(p.stored), [
+      [a, 'opus', 'high', null, 'custom-sec-v1'],
+      [a, 'opus', 'high', null, null],
+    ]);
+  }
+
+  // Off, [codex, claude-code], move then edit lower model: detaches cleanly; Runs now keeps custom ID.
+  {
+    const { packed } = run([c, a], true, ['move', 1, 0], ['model', 0, 'sonnet']);
+    assert.equal(packed.ok, true);
+    assert.deepEqual(packed.stored.role, shadow);
+    assert.deepEqual(decode(packed.stored)[0], [a, 'sonnet', 'high', null, null]);
+  }
+
+  // Off, [codex, claude-code], add then remove preserves identity and custom ID.
+  {
+    const { packed } = run([c, a], true, ['add', 2, x], ['remove', 2], ['model', -1, 'sonnet']);
+    assert.equal(packed.ok, true);
+    assert.deepEqual(packed.stored.role, row(a, 'sonnet', 'high', null, 'custom-sec-v1'));
+    assert.deepEqual(packed.stored.entries, [c, a]);
+  }
+});
+
+test('round 8 QA matrix: Shadow custom ID across on/off x position x bare/explicit x duplicates x single/pair/triple edits', () => {
+  const shadowSet = row(a, 'opus', 'high', null, 'custom-sec-v1');
+  const shadowUnset = row(a, 'opus', 'high', null, null);
+  const shadowModelOnly = row(a, 'opus', null, null, 'custom-sec-v1');
+  const shadowLevelOnly = row(a, null, 'high', null, 'custom-sec-v1');
+  const sameObj = { provider: a, model: 'opus', reasoningLevel: 'high' };
+  const diffObj = { provider: a, model: 'sonnet', reasoningLevel: 'low' };
+  const quotaObj = { provider: a, model: 'opus', reasoningLevel: 'high', quotaSource: 'spent-src' };
+
+  const cases = [
+    // first, later, absent; bare vs explicit same/diff; duplicates; model-only; level-only; quotaSource; no-list
+    [shadowSet, [a, c]],
+    [shadowSet, [c, a]],
+    [shadowSet, [c]],
+    [shadowSet, [c, sameObj]],
+    [shadowSet, [c, diffObj]],
+    [shadowSet, [sameObj, c]],
+    [shadowSet, [diffObj, c]],
+    [shadowSet, [a, sameObj]],
+    [shadowSet, [sameObj, a]],
+    [shadowSet, [a, diffObj]],
+    [shadowSet, [a, quotaObj]],
+    [shadowSet, [c, quotaObj]],
+    [shadowSet, null],
+    [shadowUnset, [c, a]],
+    [shadowUnset, [a, c]],
+    [shadowUnset, [c]],
+    [shadowUnset, null],
+    [shadowModelOnly, [c, a]],
+    [shadowModelOnly, [a, c]],
+    [shadowLevelOnly, [c, a]],
+    [shadowLevelOnly, [a, c]],
+  ];
+
+  let checked = 0;
+  for (const [role, entries] of cases) {
+    for (const off of [false, true]) {
+      const start = openRoleDraft({ role, entries, builtin: [a], off, agentRole: 'shadow' });
+      const customTarget = start.active ? -1 : 0;
+      const singleOps = [
+        ['custom', customTarget, null],
+        ['custom', customTarget, 'custom-sec-v2'],
+        ...(start.active ? [
+          ['provider', -1, c],
+          ['provider', -1, g],
+          ['model', -1, 'sonnet'],
+          ['reasoningLevel', -1, 'low'],
+          ['default', -1],
+        ] : []),
+        ...start.rows.flatMap((r, i) => [
+          ...(i > 0 ? [['move', i, i - 1]] : []),
+          ...(i + 1 < start.rows.length ? [['move', i, i + 1]] : []),
+          ['remove', i],
+          ['model', i, r.model === 'sonnet' ? 'opus' : 'sonnet'],
+          ['reasoningLevel', i, r.reasoningLevel === 'low' ? 'high' : 'low'],
+          ['provider', i, r.provider === c ? g : c],
+          ['default', i],
+        ]),
+        ['add', start.rows.length, x],
+      ];
+
+      // 1-step checks + round-trip via buildDraftApplyPayload
+      for (const op of singleOps) {
+        const d1 = editRoleDraft(start, op);
+        const p1 = packRoleDraft(d1);
+        checked += 1;
+        if (op[0] === 'custom' && op[2] === null) {
+          assert.equal(p1.ok, true, `clear custom failed (off=${off}, entries=${JSON.stringify(entries)}, role=${JSON.stringify(role)}): ${p1.ok ? '' : p1.error}`);
+          assert.equal(p1.stored.role.custom, null, `clear custom kept ID (off=${off}, entries=${JSON.stringify(entries)})`);
+        }
+        if (op[0] === 'custom' && op[2] === 'custom-sec-v2') {
+          assert.equal(p1.ok, true, `set custom failed (off=${off}, entries=${JSON.stringify(entries)}): ${p1.ok ? '' : p1.error}`);
+          assert.equal(p1.stored.role.custom, 'custom-sec-v2');
+          assert.equal(p1.stored.role.provider, start.base.role.provider, 'custom-only edit must not promote/change provider');
+        }
+        if (p1.ok) {
+          const reopened = openRoleDraft({ ...p1.stored, agentRole: 'shadow' });
+          assert.deepEqual(reopened.rows.map(tuple), decode(p1.stored));
+          const ch = draftChoice(reopened);
+          assert.ok(ch);
+          assert.deepEqual(
+            p1.stored.off ? tuple(p1.stored.role) : tuple(ch),
+            p1.stored.off ? tuple(p1.stored.role) : decode(p1.stored)[0],
+          );
+          // For off + separate active: same-provider Runs now model/level edits must succeed when bare ref has model/level or null
+          if (start.active && (op[0] === 'model' || op[0] === 'reasoningLevel') && op[1] === -1) {
+            assert.equal(p1.stored.role.custom, start.base.role.custom);
+          }
+        }
+      }
+
+      // Key pair & triple checks: move->edit, edit->move, add->remove->custom, clear->set->clear
+      if (start.rows.length === 2) {
+        const moveThenEdit = editRoleDraft(editRoleDraft(start, ['move', 1, 0]), ['model', 0, 'sonnet']);
+        const mte = packRoleDraft(moveThenEdit);
+        checked += 1;
+        if (start.active) {
+          // Moving untouched bare ref or non-ref then editing it must never touch Runs now
+          assert.equal(mte.ok, true, `move->edit failed (off=${off}, entries=${JSON.stringify(entries)}): ${mte.ok ? '' : mte.error}`);
+          assert.deepEqual(mte.stored.role, start.base.role);
+        }
+
+        const editThenMove = editRoleDraft(editRoleDraft(start, ['model', 1, 'sonnet']), ['move', 1, 0]);
+        const etm = packRoleDraft(editThenMove);
+        checked += 1;
+        if (start.active) {
+          assert.equal(etm.ok, true, `edit->move failed (off=${off}, entries=${JSON.stringify(entries)}): ${etm.ok ? '' : etm.error}`);
+          assert.deepEqual(etm.stored.role, start.base.role);
+        }
+
+        const addRemoveClear = editRoleDraft(
+          editRoleDraft(editRoleDraft(start, ['add', 2, x]), ['remove', 2]),
+          ['custom', customTarget, null],
+        );
+        const arc = packRoleDraft(addRemoveClear);
+        checked += 1;
+        assert.equal(arc.ok, true, `add->remove->clear failed (off=${off}, entries=${JSON.stringify(entries)}): ${arc.ok ? '' : arc.error}`);
+        assert.equal(arc.stored.role.custom, null);
+
+        // Undo of move: bounce back restores role, entries, custom ID, and implicit null list
+        const bounce = packRoleDraft(editRoleDraft(editRoleDraft(start, ['move', 0, 1]), ['move', 1, 0]));
+        checked += 1;
+        assert.equal(bounce.ok, true);
+        assert.deepEqual(bounce.stored.role, start.base.role);
+        assert.deepEqual(bounce.stored.entries, start.base.entries);
+      }
+
+      // Check off + separate active Runs now model/level edits MUST succeed on every bare/explicit/absent case
+      if (start.active) {
+        for (const op of [['model', -1, 'sonnet'], ['reasoningLevel', -1, 'low']]) {
+          const r = packRoleDraft(editRoleDraft(start, op));
+          checked += 1;
+          assert.equal(r.ok, true, `off active ${op[0]} failed (entries=${JSON.stringify(entries)}, role=${JSON.stringify(role)}): ${r.ok ? '' : r.error}`);
+          assert.equal(r.stored.role.custom, role.custom);
+        }
+        const rep = packRoleDraft(editRoleDraft(start, ['provider', -1, c]));
+        checked += 1;
+        const origRef = start.rows.find((r) => r.provider === role.provider);
+        // Only refuse if the retained old bare row had model: null and reasoningLevel !== null (unrepresentable as object).
+        if (!(role.model === null && role.reasoningLevel !== null && entries !== null && entries.includes(role.provider))) {
+          assert.equal(rep.ok, true, `off active provider replace failed (entries=${JSON.stringify(entries)}, role=${JSON.stringify(role)}): ${rep.ok ? '' : rep.error}`);
+          assert.equal(rep.stored.role.provider, c);
+          assert.equal(rep.stored.role.custom, null);
+        } else {
+          assert.equal(rep.ok, false);
+          assert.ok(origRef);
+        }
+      }
+    }
+  }
+  assert.ok(checked > 400, `expected broad round 8 matrix coverage, got ${checked}`);
+});
