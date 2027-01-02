@@ -8259,6 +8259,125 @@ test('SF-38: every agent instruction and the software-factory skill require hidd
   assert.match(skill, archive);
 });
 
+// Every thread the factory can hide reaches the person when it waits for an answer,
+// fails for good or finishes with a result only its thread holds. A failure may go
+// to the Lead instead, but only while the thread's parent is the factory's current,
+// live Lead.
+const HIDDEN_LEAD_STATES = [
+  { name: 'live Lead', lead: 'live', archiveOldLead: false, switchLead: false },
+  { name: 'archived Lead', lead: 'archived', archiveOldLead: true, switchLead: false },
+  { name: 'archived Lead, new one started', lead: 'archived-new', archiveOldLead: true, switchLead: true },
+  { name: 'Lead replaced by a quota handoff', lead: 'handoff', archiveOldLead: false, switchLead: true },
+];
+for (const state of HIDDEN_LEAD_STATES) {
+  test(`hidden threads reach somebody: ${state.name}`, async t => {
+    const { HIDEABLE_ROLES, PARENTLESS_ROLES } = await import('./roles.ts');
+    const parentless = new Set(PARENTLESS_ROLES);
+    const now = Date.now();
+    const startedAt = now - ONE_HOUR;
+    const startedIso = new Date(startedAt).toISOString();
+    const threads = {
+      thr_lead_1: makeThreadResponse({ id: 'thr_lead_1', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', pinnedAt: 100, createdAt: startedAt, updatedAt: startedAt, statusChangedAt: startedAt, latestAttentionAt: startedAt }),
+    };
+    const agents = [
+      { threadId: 'thr_lead_1', role: 'lead', taskKey: null, providerId: 'codex', createdAt: startedIso, pr: null },
+    ];
+    if (state.switchLead) {
+      threads.thr_lead_2 = makeThreadResponse({ id: 'thr_lead_2', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', pinnedAt: 100, createdAt: startedAt, updatedAt: startedAt, statusChangedAt: startedAt, latestAttentionAt: startedAt });
+      agents.push({ threadId: 'thr_lead_2', role: 'lead', taskKey: null, providerId: 'codex', createdAt: startedIso, pr: null });
+    }
+    const metadataById = {};
+    const rows = [];
+    let taskNumber = 1;
+    for (const role of HIDEABLE_ROLES) {
+      const isParentless = parentless.has(role);
+      for (const outcome of ['waiting', 'failed', 'finished']) {
+        const id = `thr_${role.replace(/-/g, '_')}_${outcome}`;
+        const taskKey = isParentless && role === 'trial-comparison' ? null : `TEST-${taskNumber++}`;
+        threads[id] = makeThreadResponse({
+          id,
+          originPluginId: 'desvio',
+          parentThreadId: isParentless ? null : 'thr_lead_1',
+          visibility: 'hidden',
+          status: 'active',
+          hasPendingInteraction: false,
+          createdAt: startedAt,
+          updatedAt: startedAt,
+          statusChangedAt: startedAt,
+          latestAttentionAt: startedAt,
+        });
+        if (role === 'trial-comparison') {
+          metadataById[id] = { factory: 'TEST', role };
+        } else {
+          agents.push({ threadId: id, role, taskKey, providerId: 'codex', createdAt: startedIso, pr: null });
+        }
+        rows.push({ id, role, outcome, isParentless });
+      }
+    }
+    const bb = bbWrites(threads);
+    const notices = [];
+    const fx = await fixture(t, false, {
+      repo: 'owner/repo',
+      leadThreadId: 'thr_lead_1',
+      agents,
+    }, {
+      settings: { superviseAgents: false },
+      threads: {
+        get: async ({ threadId }) => threads[threadId],
+        list: async ({ includeHidden }) => {
+          assert.equal(includeHidden, true);
+          return Object.values(threads).filter(thread => thread.archivedAt === null);
+        },
+        getPluginMetadata: async ({ threadId }) => ({ metadata: metadataById[threadId] ?? {} }),
+        interactions: { list: async ({ threadId }) => threads[threadId]?.hasPendingInteraction ? [{ id: `ask_${threadId}` }] : [] },
+        queuedMessages: { list: async () => [] },
+        update: async ({ threadId, ...set }) => { bb.update(threadId, set); return {}; },
+      },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const pass = async () => {
+      const service = fx.harness.behavior.runService('helper-visibility-watch');
+      await new Promise(resolve => setTimeout(resolve, 60));
+      service.controller.abort();
+      await service.done;
+    };
+    const seenAll = () => Object.fromEntries(rows.map(({ id }) => [id, `${threads[id].visibility} ${notices.filter(notice => notice.threadId === id).length}`]));
+
+    // Pass 1: every thread is seen hidden and working before anything changes.
+    await pass();
+    assert.deepEqual(seenAll(), Object.fromEntries(rows.map(({ id }) => [id, 'hidden 0'])), 'healthy pass');
+
+    if (state.archiveOldLead) {
+      bb.archive('thr_lead_1');
+      for (const { id } of rows) assert.equal(threads[id].parentThreadId, null, `archive clears parent on ${id}`);
+    }
+    if (state.switchLead) {
+      const storage = createFactoryStorage(fx.bb.storage, value => value);
+      const saved = await storage.read('TEST');
+      await storage.write({ ...saved, leadThreadId: 'thr_lead_2' });
+    }
+    for (const { id, outcome } of rows) {
+      if (outcome === 'waiting') bb.update(id, { hasPendingInteraction: true });
+      else if (outcome === 'failed') bb.status(id, 'error');
+      else bb.status(id, 'idle');
+    }
+    const expected = Object.fromEntries(rows.map(({ id, role, outcome, isParentless }) => {
+      if (outcome === 'waiting') return [id, 'visible 1'];
+      if (outcome === 'failed') return [id, !isParentless && state.lead === 'live' ? 'hidden 0' : 'visible 1'];
+      return [id, role === 'trial-comparison' ? 'hidden 1' : 'hidden 0'];
+    }));
+
+    // Passes 2 and 3: every outcome reaches the right route exactly once.
+    await pass();
+    assert.deepEqual(seenAll(), expected, 'after transition');
+    await pass();
+    assert.deepEqual(seenAll(), expected, 'repeat pass');
+  });
+}
+
 // ----- Builder stop reports -----
 const { computeStopReportHealth, stopReportHealthLine } = await import('./server.ts');
 
