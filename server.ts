@@ -5996,37 +5996,41 @@ export default async function plugin(bb: BbPluginApi) {
         const factory = await findFactory(prefix);
         const existing = factory.holdouts.find((entry) => entry.taskKey === taskKey);
         if (!factory.holdoutsEnabled || factory.archivedAt !== null || (existing?.version ?? 0) > 0) return;
+        if (hasScenariosList === null) {
+          hasScenariosList = await missingScenariosBlock(factory).catch(() => null);
+        }
         let holdsQa = false;
         let alreadyTold = false;
         let saved = false;
-        let shouldSend = false;
+        let claimedKey: string | null = null;
+        let delivered = false;
         const claimKey = () => `${prefix}:${taskKey}:${holdsQa ? "hold" : "open"}`;
         const now = new Date().toISOString();
-        await mutateFactory(prefix, (current) => {
-          const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
-          if (set !== undefined && set.version > 0) return;
-          const previous = set?.writerStartFailed ?? null;
-          const emptyHoldsQa = set?.writerEmpty?.blocks === true && set.waived === null;
-          // If reading settings failed before we knew whether a scenarios list is set, fail closed.
-          holdsQa = hasScenariosList !== false || previous?.holdsQa === true || emptyHoldsQa;
-          alreadyTold = previous?.notifiedAt != null && (previous.holdsQa ?? true) === holdsQa;
-          const record = { reason, at: now, holdsQa, notifiedAt: alreadyTold ? previous!.notifiedAt : null };
-          if (set === undefined) {
-            current.holdouts.push({ taskKey, writerThreadId: null, startedAt: now, writerEndedAt: now, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: record, writerEmpty: null, waived: null });
-          } else {
-            set.writerStartFailed = record;
-          }
-          if (!alreadyTold && !writerFailSending.has(claimKey())) {
-            writerFailSending.add(claimKey());
-            shouldSend = true;
-          }
-          saved = true;
-        });
-        if (!saved) return;
-        if (shouldSend) {
-          const key = claimKey();
-          let delivered = false;
-          try {
+        try {
+          await mutateFactory(prefix, (current) => {
+            claimedKey = null;
+            const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
+            if (set !== undefined && set.version > 0) return;
+            const previous = set?.writerStartFailed ?? null;
+            const emptyHoldsQa = set?.writerEmpty?.blocks === true && set.waived === null;
+            // If reading settings failed twice before we knew whether a scenarios list is set, fail closed.
+            holdsQa = hasScenariosList !== false || previous?.holdsQa === true || emptyHoldsQa;
+            alreadyTold = previous?.notifiedAt != null && (previous.holdsQa ?? true) === holdsQa;
+            const record = { reason, at: now, holdsQa, notifiedAt: alreadyTold ? previous!.notifiedAt : null };
+            if (set === undefined) {
+              current.holdouts.push({ taskKey, writerThreadId: null, startedAt: now, writerEndedAt: now, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: record, writerEmpty: null, waived: null });
+            } else {
+              set.writerStartFailed = record;
+            }
+            const key = claimKey();
+            if (!alreadyTold && !writerFailSending.has(key)) {
+              writerFailSending.add(key);
+              claimedKey = key;
+            }
+            saved = true;
+          });
+          if (!saved) return;
+          if (claimedKey !== null) {
             const leadMessage = holdsQa
               ? `[factory] ${taskKey}'s Scenario writer couldn't start: ${reason}. QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`
               : `[factory] ${taskKey}'s Scenario writer couldn't start: ${reason}. QA can still pass without holdout scenarios. Assigning QA again tries a new writer.`;
@@ -6040,19 +6044,19 @@ export default async function plugin(bb: BbPluginApi) {
                 }
               });
             }
-          } finally {
-            writerFailSending.delete(key);
           }
-          if (delivered) {
-            try {
-              const task = await getTaskByKey(taskKey);
-              const taskComment = holdsQa
-                ? `**Holdout scenarios:** a Scenario writer couldn't start (${reason}). QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`
-                : `**Holdout scenarios:** a Scenario writer couldn't start (${reason}). QA can still pass without them. Assigning QA again tries a new writer.`;
-              await comment(task.id, taskComment);
-            } catch (commentError) {
-              bb.log.warn(`could not comment Scenario writer start failure on ${taskKey}: ${String(commentError)}`);
-            }
+        } finally {
+          if (claimedKey !== null) writerFailSending.delete(claimedKey);
+        }
+        if (delivered) {
+          try {
+            const task = await getTaskByKey(taskKey);
+            const taskComment = holdsQa
+              ? `**Holdout scenarios:** a Scenario writer couldn't start (${reason}). QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`
+              : `**Holdout scenarios:** a Scenario writer couldn't start (${reason}). QA can still pass without them. Assigning QA again tries a new writer.`;
+            await comment(task.id, taskComment);
+          } catch (commentError) {
+            bb.log.warn(`could not comment Scenario writer start failure on ${taskKey}: ${String(commentError)}`);
           }
         }
         bb.realtime.publish(BOARD_CHANGED, { prefix });
@@ -7433,7 +7437,7 @@ export default async function plugin(bb: BbPluginApi) {
       bb.log.warn(`Rafter scan start returned ${response.status} for ${repo}@${branch}`);
       return { error: `Rafter answered ${response.status}` };
     } catch (error) {
-      bb.log.warn(`could not reach Rafter for ${repo}@${branch}: ${String(error)}`);
+      bb.log.warn(`could not reach Rafter for ${repo}@${branch}: ${error instanceof Error ? error.name : "error"}`);
       return { error: "could not reach Rafter" };
     }
   }

@@ -22693,87 +22693,125 @@ test("SF-30 R1-note3/R2-note: next shadow does not report missing when trial run
   assert.equal(messages.filter(m => /This PR continues without it/.test(m.input[0].text)).length, 0);
 });
 
-test("SF-30 Sec-note2: failed settings read while starting Scenario writer holds QA (can't start suite)", async t => {
-  const posted = [];
-  const messages = [];
-  const task = { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' };
-  let failGet = false;
-  let calls = 0;
-  const { bb, harness } = createFakePluginHost({
-    pluginId: 'desvio',
-    settings: { superviseAgents: true },
-    sdk: {
-      projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: null }] }) },
-      providers: { models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }) },
-      threads: {
-        list: threadList,
-        get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
-        spawn: async args => {
-          const res = makeThreadResponse({ id: `thr_${args.pluginMetadata?.role}_new` });
-          if (args.pluginMetadata?.role === 'qa') {
-            failGet = true;
-            calls = 0;
+test("SF-30 Sec-note2: brief settings failure re-reads in catch; persistent failure holds QA (can't start suite)", async t => {
+  const runCase = async (failTimes) => {
+    const posted = [];
+    const messages = [];
+    const task = { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' };
+    let failGet = false;
+    let calls = 0;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: 'desvio',
+      settings: { superviseAgents: true },
+      sdk: {
+        projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: null }] }) },
+        providers: { models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }) },
+        threads: {
+          list: threadList,
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+          spawn: async args => {
+            const res = makeThreadResponse({ id: `thr_${args.pluginMetadata?.role}_new` });
+            if (args.pluginMetadata?.role === 'qa') {
+              failGet = true;
+              calls = 0;
+            }
+            return res;
+          },
+          send: async args => { messages.push(args); return {}; },
+        },
+        plugins: {
+          reload: async () => undefined,
+          callRpc: async ({ pluginId, method, input }) => {
+            if (pluginId === 'concurrency-limit' && method === 'getConfiguration') return { hosts: [] };
+            if (method === 'listComments') return { comments: [] };
+            if (method === 'getTaskByKey') return { task };
+            if (method === 'listTasks') return { tasks: [task] };
+            if (method === 'createComment') { posted.push(input.body); return { comment: { id: `c_${posted.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+            if (method === 'updateTask') return { task: { ...task, ...input } };
+            return undefined;
+          },
+        },
+      },
+    });
+    t.after(() => harness.lifecycle.dispose());
+    await bb.storage.kv.set('agents-migrated', true);
+    await bb.storage.kv.set('factory:TEST', {
+      prefix: 'TEST', name: 'Test', bbProjectId: 'proj_test', trackerProjectId: 'tracker', blockedLabelId: 'blocked', leadThreadId: 'thr_lead', createdAt: '',
+      prs: [prRecord({ headSha: SHA_A })], plans: [], repo: 'owner/repo', archivedAt: null,
+      holdoutsEnabled: true, holdouts: [], qaResults: {},
+      agents: [builderAgent, leadAgent],
+    });
+    const origDefine = bb.settings.define.bind(bb.settings);
+    bb.settings.define = (schema) => {
+      const def = origDefine(schema);
+      const origGet = def.get.bind(def);
+      return {
+        ...def,
+        get: async () => {
+          if (failGet) {
+            calls += 1;
+            if (calls <= failTimes) throw new Error('settings store offline');
           }
-          return res;
+          return origGet();
         },
-        send: async args => { messages.push(args); return {}; },
-      },
-      plugins: {
-        reload: async () => undefined,
-        callRpc: async ({ pluginId, method, input }) => {
-          if (pluginId === 'concurrency-limit' && method === 'getConfiguration') return { hosts: [] };
-          if (method === 'listComments') return { comments: [] };
-          if (method === 'getTaskByKey') return { task };
-          if (method === 'listTasks') return { tasks: [task] };
-          if (method === 'createComment') { posted.push(input.body); return { comment: { id: `c_${posted.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
-          if (method === 'updateTask') return { task: { ...task, ...input } };
-          return undefined;
-        },
-      },
-    },
-  });
-  t.after(() => harness.lifecycle.dispose());
-  await bb.storage.kv.set('agents-migrated', true);
-  await bb.storage.kv.set('factory:TEST', {
-    prefix: 'TEST', name: 'Test', bbProjectId: 'proj_test', trackerProjectId: 'tracker', blockedLabelId: 'blocked', leadThreadId: 'thr_lead', createdAt: '',
-    prs: [prRecord({ headSha: SHA_A })], plans: [], repo: 'owner/repo', archivedAt: null,
-    holdoutsEnabled: true, holdouts: [], qaResults: {},
-    agents: [builderAgent, leadAgent],
-  });
-  const origDefine = bb.settings.define.bind(bb.settings);
-  bb.settings.define = (schema) => {
-    const def = origDefine(schema);
-    const origGet = def.get.bind(def);
-    return {
-      ...def,
-      get: async () => {
-        if (failGet) {
-          calls += 1;
-          // Fail the settings read inside startHoldoutWriter -> missingScenariosBlock, while catch-path reads succeed.
-          if (calls === 1) throw new Error('settings store offline');
-        }
-        return origGet();
-      },
+      };
     };
+    await plugin(bb);
+    const assignRes = await harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+    assert.equal(assignRes.exitCode, 0, assignRes.stderr);
+    const f = await createFactoryStorage(bb.storage, value => value).read('TEST');
+    return { set: f.holdouts.find(h => h.taskKey === 'TEST-1'), harness, messages };
   };
-  await plugin(bb);
-  const assignRes = await harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
-  assert.equal(assignRes.exitCode, 0, assignRes.stderr);
-  const f = await createFactoryStorage(bb.storage, value => value).read('TEST');
-  const set = f.holdouts.find(h => h.taskKey === 'TEST-1');
-  assert.ok(set?.writerStartFailed, 'writerStartFailed must be recorded');
-  assert.equal(set.writerStartFailed.holdsQa, true, 'failed settings read must fail closed and hold QA');
-  const leadAlerts = messages.filter(m => m.threadId === 'thr_lead' && /Scenario writer couldn't start/.test(m.input[0].text));
-  assert.equal(leadAlerts.length, 1);
-  assert.match(leadAlerts[0].input[0].text, /QA can't pass/);
-  const blocked = await harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', SHA_A], { threadId: 'thr_qa_new' });
+
+  // Brief failure (1st read fails, catch retry succeeds with no list): QA can still pass.
+  const brief = await runCase(1);
+  assert.ok(brief.set?.writerStartFailed, 'writerStartFailed must be recorded');
+  assert.equal(brief.set.writerStartFailed.holdsQa, false, 'brief settings failure must not hold QA without a list');
+  const briefAlerts = brief.messages.filter(m => m.threadId === 'thr_lead' && /Scenario writer couldn't start/.test(m.input[0].text));
+  assert.equal(briefAlerts.length, 1);
+  assert.match(briefAlerts[0].input[0].text, /QA can still pass/);
+  assert.equal((await brief.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', SHA_A], { threadId: 'thr_qa_new' })).exitCode, 0);
+
+  // Persistent failure (both reads fail): fail closed and hold QA.
+  const persistent = await runCase(2);
+  assert.ok(persistent.set?.writerStartFailed, 'writerStartFailed must be recorded');
+  assert.equal(persistent.set.writerStartFailed.holdsQa, true, 'persistent settings failure must fail closed and hold QA');
+  const persistentAlerts = persistent.messages.filter(m => m.threadId === 'thr_lead' && /Scenario writer couldn't start/.test(m.input[0].text));
+  assert.equal(persistentAlerts.length, 1);
+  assert.match(persistentAlerts[0].input[0].text, /QA can't pass/);
+  const blocked = await persistent.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', SHA_A], { threadId: 'thr_qa_new' });
   assert.notEqual(blocked.exitCode, 0);
   assert.match(blocked.stderr, /holdouts-waive/);
 });
 
-test("SF-30 Sec-note1: rafterStart returns fixed messages instead of raw response or network errors (can't start suite)", async t => {
+test("SF-30 R1/Sec round 2: failed save releases writerFailSending so the next failed start is reported once (can't start suite)", async t => {
+  const r = await holdoutFixture(t, {
+    initial: { agents: [builderAgent, leadAgent], holdouts: [], prs: [prRecord({ headSha: SHA_A })] },
+    threads: {
+      spawn: async args => {
+        if (args.pluginMetadata?.role === 'scenarios') throw new Error('provider down');
+        return makeThreadResponse({ id: `thr_${args.pluginMetadata?.role}_new` });
+      },
+    },
+  });
+  // Fail the first SQLite write for factory_holdouts (inside mutateFactory after the callback).
+  const db = r.bb.storage.database();
+  db.exec(`CREATE TRIGGER fail_first_holdout_write BEFORE INSERT ON factory_holdouts BEGIN SELECT RAISE(ABORT, 'db locked'); END;`);
+  await r.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+  assert.equal(r.messages.filter(m => m.threadId === 'thr_lead' && /Scenario writer couldn't start/.test(m.input[0].text)).length, 0);
+  assert.equal(r.posted.filter(c => /Scenario writer couldn't start/.test(c)).length, 0);
+
+  // Drop the trigger so later saves succeed, then assign QA twice more.
+  db.exec(`DROP TRIGGER fail_first_holdout_write;`);
+  await r.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+  await r.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+  assert.equal(r.messages.filter(m => m.threadId === 'thr_lead' && /Scenario writer couldn't start/.test(m.input[0].text)).length, 1);
+  assert.equal(r.posted.filter(c => /Scenario writer couldn't start/.test(c)).length, 1);
+});
+
+test("SF-30 Sec-note1: rafterStart returns and logs fixed/redacted info instead of raw response or network errors (can't start suite)", async t => {
   t.mock.method(globalThis, 'fetch', async () => new Response('sensitive-rafter-body', { status: 500 }));
-  const { harness, messages } = await watchOnceWithStdin(t, {
+  const { messages, logs } = await watchOnceWithStdin(t, {
     number: 7, headSha: SHA_A, isDraft: true, deep: false, shadow: false,
     reviews: [approved('review1', SHA_A), approved('security', SHA_A)],
   }, { rafterApiKey: 'k' }, []);
@@ -22781,6 +22819,7 @@ test("SF-30 Sec-note1: rafterStart returns fixed messages instead of raw respons
   assert.ok(alert500);
   assert.match(alert500.input[0].text, /Rafter answered 500/);
   assert.doesNotMatch(alert500.input[0].text, /sensitive-rafter-body/);
+  assert.ok(logs.every(line => !line.includes('sensitive-rafter-body')));
 
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('secret-network-detail'); });
   const r2 = await watchOnceWithStdin(t, {
@@ -22791,6 +22830,8 @@ test("SF-30 Sec-note1: rafterStart returns fixed messages instead of raw respons
   assert.ok(alertErr);
   assert.match(alertErr.input[0].text, /could not reach Rafter/);
   assert.doesNotMatch(alertErr.input[0].text, /secret-network-detail/);
+  assert.ok(r2.logs.every(line => !line.includes('secret-network-detail')), 'log must not contain raw network error');
+  assert.ok(r2.logs.some(line => /could not reach Rafter.*Error/.test(line)), 'log includes error name only');
 });
 
 // ----- Every merge hold has a way out -----
