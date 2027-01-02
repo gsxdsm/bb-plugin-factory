@@ -12114,6 +12114,9 @@ ${findings}`;
         const chosenHost = offPick.selectedHost ?? roleIds[0]!;
         const st = stateByHost.get(chosenHost)?.get(entry.provider);
         const pName = safeProviderLabel(entry.provider, st?.displayName);
+        const offModel = role === "shadow" && effRole.shadowCustomModel !== null
+          ? effRole.shadowCustomModel
+          : effRole.exec.model;
         if (offPick.selectedHost === undefined) {
           const pausedText = offPick.pausedReasons.length > 0
             ? `; ${offPick.pausedReasons.map((m) => `${m.name}: ${m.reason}`).join("; ")}`
@@ -12124,7 +12127,7 @@ ${findings}`;
             outcome: "cannot_start",
             providerId: entry.provider,
             providerName: pName,
-            model: effRole.exec.model,
+            model: offModel,
             reasoningLevel: effRole.exec.reasoningLevel,
             hostId: chosenHost,
             hostName: hostNames.get(chosenHost) ?? chosenHost,
@@ -12147,7 +12150,7 @@ ${findings}`;
           outcome: "start",
           providerId: entry.provider,
           providerName: pName,
-          model: effRole.exec.model,
+          model: offModel,
           reasoningLevel: effRole.exec.reasoningLevel,
           hostId: offPick.selectedHost,
           hostName: hostNames.get(offPick.selectedHost) ?? offPick.selectedHost,

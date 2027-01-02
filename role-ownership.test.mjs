@@ -60,21 +60,29 @@ function* edits(d) {
   }
 }
 
+function expectedRowsForPack(d) {
+  const clearMovedFirstCustom = d.active === null && d.base.rows[0]?.custom != null;
+  return clearMovedFirstCustom
+    ? d.rows.map((r, i) => (i > 0 && r.custom !== null ? { ...r, custom: null } : r))
+    : d.rows;
+}
+
 function checkDraft(d, depth) {
+  const expectedRows = expectedRowsForPack(d);
   const res = packRoleDraft(d);
   if (!res.ok) {
     assert.ok(Number.isInteger(res.index));
     assert.ok(typeof res.error === 'string' && res.error.length > 0);
-    if (d.rows.length && d.rows.length <= 8) {
-      const role = !d.base.off && eq(tuple(d.rows[0]), tuple(d.base.rows[0]).map((v, i) => (i === 3 ? d.rows[0].quotaSource : v)))
+    if (expectedRows.length && expectedRows.length <= 8) {
+      const role = !d.base.off && eq(tuple(expectedRows[0]), tuple(d.base.rows[0]).map((v, i) => (i === 3 ? expectedRows[0].quotaSource : v)))
         ? d.base.role
-        : draftChoice(d);
-      const possible = d.rows.every((r) => {
+        : (d.active ?? expectedRows[0]);
+      const possible = expectedRows.every((r) => {
         const bare = r.provider === role.provider
           ? [role.provider, role.model, role.reasoningLevel, null, role.custom]
           : [r.provider, null, null, null, null];
         const capacity = Number(eq(tuple(r), bare)) + Number(r.model !== null && r.custom === null);
-        return d.rows.filter((t) => eq(tuple(r), tuple(t))).length <= capacity;
+        return expectedRows.filter((t) => eq(tuple(r), tuple(t))).length <= capacity;
       });
       assert.ok(!possible, `false refusal at depth ${depth}: ${res.error}`);
     }
@@ -82,10 +90,10 @@ function checkDraft(d, depth) {
   }
   const s = res.stored;
   const got = decode(s);
-  assert.equal(got.length, d.rows.length);
-  for (let i = 0; i < got.length; i++) assert.ok(eq(got[i], tuple(d.rows[i])));
+  assert.equal(got.length, expectedRows.length);
+  for (let i = 0; i < got.length; i++) assert.ok(eq(got[i], tuple(expectedRows[i])));
   const run = s.off ? tuple(s.role) : got[0];
-  assert.ok(eq(run, tuple(d.active ?? d.rows[0]).map((v, i) => (s.off && i === 3 ? null : v))));
+  assert.ok(eq(run, tuple(d.active ?? expectedRows[0]).map((v, i) => (s.off && i === 3 ? null : v))));
   if (depth === 0) assert.deepEqual(s.entries, d.base.entries);
   if (d.base.entries === null) {
     const nextBuiltin = d.base.agentRole
@@ -93,14 +101,31 @@ function checkDraft(d, depth) {
       : d.base.builtin;
     const nullGot = decode({ role: s.role, entries: null, builtin: nextBuiltin, off: s.off });
     const nullRun = s.off ? tuple(s.role) : nullGot[0];
-    const nullFits = nullGot.length === d.rows.length
-      && nullGot.every((g, i) => eq(g, tuple(d.rows[i])))
-      && eq(nullRun, tuple(d.active ?? d.rows[0]).map((v, i) => (s.off && i === 3 ? null : v)));
+    const nullFits = nullGot.length === expectedRows.length
+      && nullGot.every((g, i) => eq(g, tuple(expectedRows[i])))
+      && eq(nullRun, tuple(d.active ?? expectedRows[0]).map((v, i) => (s.off && i === 3 ? null : v)));
     if (nullFits) {
       assert.equal(s.entries, null, `expected entries to remain null at depth ${depth} (role=${d.base.agentRole ?? 'generic'})`);
     }
   }
   return true;
+}
+
+function exactUndo(op, draft) {
+  const [kind, i, value] = op;
+  if (kind === 'move') return ['move', value, i];
+  if (kind === 'add') return ['remove', i];
+  const before = i < 0 ? draft.active : draft.rows[i];
+  if (!before) return null;
+  if (kind === 'provider') {
+    return before.model === null && before.reasoningLevel === null && before.quotaSource === null && before.custom === null
+      ? ['provider', i, before.provider]
+      : null;
+  }
+  if (kind === 'model' || kind === 'reasoningLevel' || kind === 'quotaSource' || kind === 'custom') {
+    return [kind, i, before[kind]];
+  }
+  return null;
 }
 
 // Fast bounded generator from Planner's check-rows.mjs: initial states × depths 0..2 (~1-2s).
@@ -116,6 +141,7 @@ test('role-ownership generator: open -> edit -> pack matches independent decoder
     [row(a, null, 'high'), [c, a, x], builtin, undefined], [row(c), builtin, builtin, undefined],
     [row(g, 'gemini-4', 'low'), [c, a], builtin, undefined],
     [row(a, 'opus', 'high', null, 'custom-sec-v1'), [a, c], [a], 'shadow'],
+    [row(a, 'opus', 'high', null, 'custom-sec-v1'), [c, a], [a], 'shadow'],
     [row(c, 'gpt-5'), null, [c], 'designreview'],
     [row(a, 'opus'), null, [a], 'scenarios'],
     [row(a, 'opus'), null, [a], 'explore'],
@@ -126,6 +152,18 @@ test('role-ownership generator: open -> edit -> pack matches independent decoder
   for (const [role, entries, roleBuiltin, agentRole] of fixtures) {
     for (const off of [false, true]) {
       const start = openRoleDraft({ role, entries, builtin: roleBuiltin, off, ...(agentRole ? { agentRole } : {}) });
+      // Round 6 invariant: every invertible edit followed by its exact undo restores every row, active, and packed state.
+      for (const op of edits(start)) {
+        const undo = exactUndo(op, start);
+        if (!undo) continue;
+        const undone = editRoleDraft(editRoleDraft(start, op), undo);
+        assert.deepEqual(undone.rows.map(tuple), start.rows.map(tuple), `undo changed rows for ${JSON.stringify(op)} (off=${off})`);
+        assert.deepEqual(undone.active ? tuple(undone.active) : null, start.active ? tuple(start.active) : null, `undo changed active for ${JSON.stringify(op)} (off=${off})`);
+        const repacked = packRoleDraft(undone);
+        assert.equal(repacked.ok, true, `undo failed pack for ${JSON.stringify(op)}`);
+        assert.deepEqual(repacked.stored.role, start.base.role);
+        assert.deepEqual(repacked.stored.entries, start.base.entries);
+      }
       let frontier = [start];
       for (let depth = 0; depth <= 2; depth++) {
         const next = new Map();
@@ -167,7 +205,9 @@ test('role-ownership literal review cases (rounds 2-4): reorder, inactive edits,
     assert.equal(addDup.ok, false);
     assert.equal(addDup.index, 2);
 
-    // R1-4 (round 4) & R5-2: Shadow editing reasoning keeps custom-sec-v1; moving off first place clears it cleanly
+    // R1-4 (round 4), R5-2 & R6-1: Shadow editing reasoning keeps custom-sec-v1;
+    // moving off first place clears on pack; moving up then back down restores custom-sec-v1;
+    // lower-row custom model survives adding / adding+removing a row.
     const shadow = row(a, 'opus', 'high', null, 'custom-sec-v1');
     const shEdit = scenario(shadow, [a, c], off, ['reasoningLevel', 0, 'low']);
     assert.equal(shEdit.ok, true);
@@ -176,6 +216,18 @@ test('role-ownership literal review cases (rounds 2-4): reorder, inactive edits,
     assert.equal(shMove.ok, true);
     assert.deepEqual(shMove.stored.role, row(c));
     assert.deepEqual(decode(shMove.stored)[1], [a, 'opus', 'high', null, null]);
+    const shBounce = scenario(shadow, [a, c], off, up, ['move', 0, 1]);
+    assert.equal(shBounce.ok, true);
+    assert.deepEqual(shBounce.stored.role, shadow);
+    assert.deepEqual(shBounce.stored.entries, [a, c]);
+    const shAdd = scenario(shadow, [c, a], off, ['add', 2, x]);
+    assert.equal(shAdd.ok, true);
+    assert.deepEqual(shAdd.stored.role, shadow);
+    assert.deepEqual(shAdd.stored.entries, [c, a, x]);
+    const shAddRemove = scenario(shadow, [c, a], off, ['add', 2, x], ['remove', 2]);
+    assert.equal(shAddRemove.ok, true);
+    assert.deepEqual(shAddRemove.stored.role, shadow);
+    assert.deepEqual(shAddRemove.stored.entries, [c, a]);
     // Same-provider move off first place also clears custom-sec-v1
     const shSame = openRoleDraft({ role: shadow, entries: [a, { provider: a, model: 'sonnet' }], builtin: [a], off, agentRole: 'shadow' });
     const shSameMoved = packRoleDraft(editRoleDraft(shSame, up));

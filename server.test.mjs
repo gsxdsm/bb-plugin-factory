@@ -17840,7 +17840,69 @@ test('SF-13 PR 2 round 5: model-only edit keeps entries null & preserves direct 
     assert.deepEqual(afterSh.entries, ['codex', { provider: 'claude-code', model: 'opus', reasoningLevel: 'high' }]);
   }
 
-  // 4. Reviewer 1 note: moving pinned claude-code row down does NOT report its kept model/level as cleared; removing it DOES
+  // 4. Round 6 (R2-1 & R1 note): lower-row shadow custom survives add/remove; move-up-then-down restores custom; off preview reports custom model
+  {
+    const { fx } = await mkFixture({
+      quotaPolicy: 'balanced',
+      providerChains: JSON.stringify({ shadow: ['codex', 'claude-code'] }),
+      ready: { codex: false, 'claude-code': true, 'acp-cursor': true },
+      shadowCustomModel: 'custom-sec-v1',
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const added = editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'balanced'), ['add', 2, 'acp-cursor']);
+    const builtAdd = buildDraftApplyPayload(added, { role: 'shadow' });
+    assert.equal(builtAdd.ok, true);
+    const appliedAdd = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'shadow', value: builtAdd.payload },
+    }, caller);
+    assert.equal(appliedAdd.kind, 'ok', JSON.stringify(appliedAdd));
+    assert.deepEqual(appliedAdd.impact.displacedChoices, []);
+    const afterAdd = appliedAdd.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(afterAdd.shadowCustomModel, 'custom-sec-v1');
+    assert.deepEqual(afterAdd.entries, ['codex', 'claude-code', 'acp-cursor']);
+    const nowAfterAdd = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const shadowNow = nowAfterAdd.roles.find(r => r.role === 'shadow');
+    assert.equal(shadowNow.providerId, 'claude-code');
+    assert.equal(shadowNow.model, 'custom-sec-v1');
+  }
+  {
+    const { fx } = await mkFixture({
+      quotaPolicy: 'off',
+      providerChains: JSON.stringify({ shadow: ['codex', 'claude-code'] }),
+      shadowCustomModel: 'custom-sec-v1',
+    });
+    const nowOff = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const shadowOff = nowOff.roles.find(r => r.role === 'shadow');
+    assert.equal(shadowOff.providerId, 'claude-code');
+    assert.equal(shadowOff.model, 'custom-sec-v1');
+  }
+  {
+    const { fx } = await mkFixture({
+      quotaPolicy: 'balanced',
+      providerChains: JSON.stringify({ shadow: ['claude-code', 'codex'] }),
+      shadowCustomModel: 'custom-sec-v1',
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const bounced = editRoleDraft(editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'balanced'), ['move', 1, 0]), ['move', 0, 1]);
+    const builtBounce = buildDraftApplyPayload(bounced, { role: 'shadow' });
+    assert.equal(builtBounce.ok, true);
+    const appliedBounce = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'shadow', value: builtBounce.payload },
+    }, caller);
+    assert.equal(appliedBounce.kind, 'ok', JSON.stringify(appliedBounce));
+    assert.deepEqual(appliedBounce.impact.displacedChoices, []);
+    const afterBounce = appliedBounce.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(afterBounce.shadowCustomModel, 'custom-sec-v1');
+    assert.deepEqual(afterBounce.entries, ['claude-code', 'codex']);
+  }
+
+  // 5. Reviewer 1 note: moving pinned claude-code row down does NOT report its kept model/level as cleared; removing it DOES
   {
     const { fx } = await mkFixture({
       providerChains: JSON.stringify({ build: ['claude-code', 'codex'] }),

@@ -123,17 +123,6 @@ export function openRoleDraft(input: {
   };
 }
 
-function clearDisplacedCustom(d: RoleDraft): RoleDraft {
-  if (d.active !== null) {
-    return d.rows.some((r) => r.custom !== null)
-      ? { ...d, rows: d.rows.map((r) => (r.custom !== null ? { ...r, custom: null } : r)) }
-      : d;
-  }
-  return d.rows.some((r, i) => i > 0 && r.custom !== null)
-    ? { ...d, rows: d.rows.map((r, i) => (i > 0 && r.custom !== null ? { ...r, custom: null } : r)) }
-    : d;
-}
-
 /** Edit one value row, move a whole row, add, or remove. Index -1 edits the separate `active` row. */
 export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
   const [kind, i, value] = op;
@@ -141,16 +130,16 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
   if (kind === "move") {
     if (i < 0 || i >= rows.length || value < 0 || value >= rows.length) return d;
     [rows[i], rows[value]] = [rows[value]!, rows[i]!];
-    return clearDisplacedCustom({ ...d, rows });
+    return { ...d, rows };
   }
   if (kind === "remove") {
     if (i < 0 || i >= rows.length) return d;
     rows.splice(i, 1);
-    return clearDisplacedCustom({ ...d, rows });
+    return { ...d, rows };
   }
   if (kind === "add") {
     rows.push({ ...row(value), preferObject: false });
-    return clearDisplacedCustom({ ...d, rows });
+    return { ...d, rows };
   }
   const before = i === -1 ? d.active : rows[i];
   if (!before) return d;
@@ -159,9 +148,9 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
     : kind === "default"
       ? { ...row(before.provider, null, null, before.quotaSource, before.custom), preferObject: (before as DraftRow).preferObject }
       : { ...before, [kind]: value };
-  if (i === -1) return clearDisplacedCustom({ ...d, active: execution(after) });
+  if (i === -1) return { ...d, active: execution(after) };
   rows[i] = after;
-  return clearDisplacedCustom({ ...d, rows });
+  return { ...d, rows };
 }
 
 /** The execution that will run after saving (`active` if separate, otherwise `rows[0]`). */
@@ -190,13 +179,18 @@ export function packRoleDraft(d: RoleDraft): PackRoleResult {
   if (rows.length > 8) {
     return { ok: false, index: 8, error: "Keep at most 8 providers. Remove one before saving." };
   }
-  const picked = draftChoice(d)!;
+  // Clear custom model at pack time only when the row that held it in first place at open is no longer first.
+  const clearMovedFirstCustom = d.active === null && base.rows[0]?.custom != null;
+  const effectiveRows: DraftRow[] = clearMovedFirstCustom
+    ? rows.map((r, i) => (i > 0 && r.custom !== null ? { ...r, custom: null } : r))
+    : rows;
+  const picked = (d.active ?? effectiveRows[0])!;
   // Enabled list order and a dormant role can already disagree; a tail edit must not rewrite the dormant role.
-  const keep = !base.off && base.rows.length > 0 && equalExec(rows[0]!, base.rows[0]!);
+  const keep = !base.off && base.rows.length > 0 && equalExec(effectiveRows[0]!, base.rows[0]!);
   const role = keep ? execution(base.role) : execution(picked);
   const seen = new Set<string>();
   const entries: RawWireEntry[] = [];
-  for (const [i, r] of rows.entries()) {
+  for (const [i, r] of effectiveRows.entries()) {
     const bare = sameRow(readWireRow(r.provider, role), r);
     const object = r.model !== null && r.custom === null;
     const candidates: RawWireEntry[] = [];
@@ -239,7 +233,7 @@ export function packRoleDraft(d: RoleDraft): PackRoleResult {
       ...(base.agentRole !== undefined ? { agentRole: base.agentRole } : {}),
     });
     const backNullChoice = draftChoice(backNull);
-    absent = sameList(backNull.rows, rows) && backNullChoice !== undefined && equalExec(backNullChoice, picked);
+    absent = sameList(backNull.rows, effectiveRows) && backNullChoice !== undefined && equalExec(backNullChoice, picked);
   }
   const stored: StoredRoleState = {
     role,
@@ -252,7 +246,7 @@ export function packRoleDraft(d: RoleDraft): PackRoleResult {
     ...(base.agentRole !== undefined ? { agentRole: base.agentRole } : {}),
   });
   const backChoice = draftChoice(back);
-  if (!sameList(back.rows, rows) || !backChoice || !equalExec(backChoice, picked)) {
+  if (!sameList(back.rows, effectiveRows) || !backChoice || !equalExec(backChoice, picked)) {
     return {
       ok: false,
       index: 0,

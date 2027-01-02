@@ -1270,10 +1270,19 @@ function RoleEditDialog({
     ? (draft.active.custom !== null ? -1 : (draft.rows.findIndex((r) => r.custom !== null) >= 0 ? draft.rows.findIndex((r) => r.custom !== null) : -1))
     : (draft.rows.findIndex((r) => r.custom !== null) >= 0 ? draft.rows.findIndex((r) => r.custom !== null) : 0);
   const customModel = (customOwnerIdx === -1 ? draft.active?.custom : draft.rows[customOwnerIdx]?.custom) ?? "";
-  const currentChoice = draftChoice(draft);
-  const firstProviderChanged = role === "shadow"
-    && (initialValue.shadowCustomModel ?? null) !== null
-    && currentChoice?.provider !== initialValue.providerId;
+  const firstCustomMovedOrReplaced = role === "shadow" && (
+    (draft.active !== null
+      && draft.base.role.custom != null
+      && draft.active.provider !== draft.base.role.provider)
+    || (draft.active === null
+      && draft.base.rows[0]?.custom != null
+      && draft.rows.length > 0
+      && draft.rows[0]?.custom == null
+      && (draft.rows[0]?.provider !== draft.base.rows[0].provider
+        || draft.rows.slice(1).some((r) => r.custom !== null)))
+  );
+  const movedCustomRow = draft.active === null && draft.base.rows[0]?.custom != null;
+  const customInputValue = firstCustomMovedOrReplaced ? "" : customModel;
 
   const focusErr = () => setTimeout(() => errorRef.current?.focus(), 0);
 
@@ -1544,7 +1553,9 @@ function RoleEditDialog({
                             <p className="text-[11px] text-muted-foreground">Inactive while fallback is off</p>
                           ) : null}
                           {entry.custom !== null ? (
-                            <p className="text-[11px] text-muted-foreground">Custom model: {entry.custom} (separate from catalog model)</p>
+                            <p className="text-[11px] text-muted-foreground">
+                              Custom model: {entry.custom} ({movedCustomRow && idx > 0 ? "will be cleared on Save" : "separate from catalog model"})
+                            </p>
                           ) : null}
 
                           {renderModelAndReasoning(entry, idx, pName, models, prov?.modelsStatus, isUnknown)}
@@ -1630,20 +1641,22 @@ function RoleEditDialog({
               <label className="block space-y-1 text-xs">
                 <span className="font-medium">Custom model ID (optional)</span>
                 <Input
-                  value={customModel}
+                  value={customInputValue}
                   maxLength={200}
                   onChange={(e) => {
                     const nextVal = e.target.value.trim() === "" ? null : e.target.value;
                     applyDraftEdit((prev) => editRoleDraft(prev, ["custom", customOwnerIdx, nextVal]));
                   }}
                   placeholder="Overrides the ordinary model for the trial reviewer only"
-                  disabled={saving || firstProviderChanged}
+                  disabled={saving || firstCustomMovedOrReplaced}
                   className="min-h-10 text-xs"
                 />
               </label>
-              {firstProviderChanged ? (
+              {firstCustomMovedOrReplaced ? (
                 <p className="text-xs text-amber-700 dark:text-amber-400">
-                  Replacing {providerDisplayName(initialValue.providerId, snapshot.catalog.providers)} will clear its custom model ({initialValue.shadowCustomModel}).
+                  {draft.active === null && draft.rows[0]?.provider === draft.base.rows[0]?.provider
+                    ? `Moving ${providerDisplayName(draft.base.rows[0]!.provider, snapshot.catalog.providers)} out of first place will clear its custom model (${draft.base.rows[0]!.custom}).`
+                    : `Replacing ${providerDisplayName(draft.base.role.provider, snapshot.catalog.providers)} will clear its custom model (${draft.base.role.custom}).`}
                 </p>
               ) : null}
             </div>

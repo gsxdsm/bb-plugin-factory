@@ -509,9 +509,16 @@ describe("SettingsPage UI", () => {
     const shadowRow = (await screen.findByText("Trial reviewer model")).closest("div.flex") as HTMLElement;
     await user.click(within(shadowRow).getByRole("button", { name: "Edit" }));
     await user.click(await screen.findByRole("button", { name: "Move Codex up" }));
-    expect(screen.queryByText(/Custom model: custom-sec-v1/)).not.toBeInTheDocument();
+    expect(await screen.findByText(/Custom model: custom-sec-v1 \(will be cleared on Save\)/)).toBeInTheDocument();
     expect(await screen.findByText(/Replacing Claude Code will clear its custom model \(custom-sec-v1\)/)).toBeInTheDocument();
     expect(screen.getByPlaceholderText(/Overrides the ordinary model/)).toBeDisabled();
+    // Moving back down restores the custom model and re-enables the field without losing it.
+    await user.click(screen.getByRole("button", { name: "Move Codex down" }));
+    expect(screen.queryByText(/will clear its custom model/)).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/Overrides the ordinary model/)).not.toBeDisabled();
+    expect(screen.getByPlaceholderText(/Overrides the ordinary model/)).toHaveValue("custom-sec-v1");
+    // Move Codex up again and Save clears custom model cleanly.
+    await user.click(screen.getByRole("button", { name: "Move Codex up" }));
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => {
       expect(rpcCallMock).toHaveBeenCalledWith("settings_apply", expect.objectContaining({
@@ -526,6 +533,36 @@ describe("SettingsPage UI", () => {
       }));
     });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("R6: lower-row custom shadow model shows no clearing warning and keeps field enabled on open", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot();
+    const shadowRowDto = snap.rows.find((r) => r.key === "shadow")!;
+    shadowRowDto.effective = {
+      providerId: "claude-code",
+      model: "opus",
+      reasoningLevel: "high",
+      entries: ["codex", "claude-code"],
+      shadowCustomModel: "custom-sec-v1",
+    };
+    shadowRowDto.effectiveChain = ["codex", "claude-code"];
+    rpcCallMock.mockResolvedValue(snap);
+    render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="trial"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const shadowRow = (await screen.findByText("Trial reviewer model")).closest("div.flex") as HTMLElement;
+    await user.click(within(shadowRow).getByRole("button", { name: "Edit" }));
+    expect(await screen.findByPlaceholderText(/Overrides the ordinary model/)).toHaveValue("custom-sec-v1");
+    expect(screen.getByPlaceholderText(/Overrides the ordinary model/)).not.toBeDisabled();
+    expect(screen.queryByText(/will clear its custom model/)).not.toBeInTheDocument();
   });
 
   it("renders list-then-detail navigation on a 390px phone viewport", async () => {
