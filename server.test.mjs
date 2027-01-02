@@ -22473,7 +22473,7 @@ test("SF-30: sensitive shadow streak resets when a shadow starts (can't start su
   assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 1, 'alert on 5th consecutive failure');
 });
 
-test("SF-30: shadowStartFailed is cleared even when PR handling fails on the same pass (can't start suite)", async t => {
+test("SF-30: shadow failure mark is cleared even when PR handling fails on the same pass (can't start suite)", async t => {
   let failUndo = false;
   let spawnFails = true;
   const { bb, harness, messages } = await fixture(t, false, {
@@ -22503,24 +22503,24 @@ test("SF-30: shadowStartFailed is cleared even when PR handling fails on the sam
     },
   });
   await harness.behavior.setSettings({ prReviews: true, shadowMode: 'sensitive', shadowBlocks: true });
-  // Pass 1-4: shadow fails to start (streak = 4). Note: maybeReturnToDraft puts PR back to draft on pass 1.
-  await runPasses(harness, 4);
+  // Pass 1-3: shadow fails to start (streak = 3). Note: maybeReturnToDraft puts PR back to draft on pass 1.
+  await runPasses(harness, 3);
   assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 0);
-  // Set PR back to ready so pass 5 triggers BOTH reportShadowCantStart AND a throw in maybeReturnToDraft.
+  // Set PR back to ready so pass 4 triggers BOTH reportShadowCantStart AND a throw in maybeReturnToDraft (shadow streak = 4).
   const storage = createFactoryStorage(bb.storage, value => value);
-  const beforePass5 = await storage.read('TEST');
-  beforePass5.prs[0].isDraft = false;
-  beforePass5.prs[0].readyRequested = true;
-  beforePass5.prs[0].readySha = SHA_A;
-  await storage.write(beforePass5);
+  const beforePass4 = await storage.read('TEST');
+  beforePass4.prs[0].isDraft = false;
+  beforePass4.prs[0].readyRequested = true;
+  beforePass4.prs[0].readySha = SHA_A;
+  await storage.write(beforePass4);
   failUndo = true;
   await runPasses(harness, 1);
-  assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 0, 'failed PR pass leaves shadow streak untouched');
-  // Pass 6: undo succeeds AND shadow starts; leftover mark from pass 5 must NOT fire an alert.
+  assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 0, 'pass 4 has not reached 5 yet');
+  // Pass 5: undo succeeds AND shadow starts; leftover mark from pass 4 must NOT fire an alert.
   failUndo = false;
   spawnFails = false;
   await runPasses(harness, 1);
-  assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 0, 'shadowStartFailed was cleared on pass 5');
+  assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 0, 'shadow failure mark was cleared on pass 4');
 });
 
 test("SF-30: failed base-branch restart counts toward the PR failure streak and shadow alert still fires (can't start suite)", async t => {
@@ -22999,6 +22999,190 @@ test("SF-30 QA finding 2: retried QA restart after base change gives no early ca
   assert.equal(alerts.length, 1);
   assert.match(alerts[0].input[0].text, /TEST-1/);
   assert.match(alerts[0].input[0].text, /QA/);
+  assert.match(lastingBaseLead[0].input[0].text, /QA hasn't restarted yet for the new diff; the factory keeps trying\./);
+});
+
+// ----- SF-30 Planner ruling: one failure streak per step -----
+
+const fivePassSteps = (messages) =>
+  messages
+    .filter(m => m.threadId === 'thr_lead' && /failed \d+ passes in a row/.test(m.input[0].text))
+    .map(m => {
+      const match = m.input[0].text.match(/Failed steps?: ([^.]+)\./);
+      return match ? match[1] : 'handling';
+    });
+
+const makeBasePr = (over = {}) => fullDeepPr({
+  deep: true,
+  baseBranch: 'main',
+  qa: { verdict: 'pass', threadId: 'thr_qa_old', sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+  reviews: [
+    { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+    { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+  ],
+  ...over,
+});
+
+test("SF-30 ruling seq 1: Reviewer 2 down, base changes with QA down, Reviewer 2 recovers (can't start suite)", async t => {
+  let base = 'main';
+  let down = new Set(['review2', 'qa']);
+  const fx = await sf41Fixture(t, {
+    initial: { agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }], prs: [makeBasePr()] },
+    view: () => sf35View({ baseRefName: base }),
+    onSpawn: async args => { if (down.has(args.pluginMetadata?.role)) throw new Error('provider down'); return undefined; },
+  });
+  await runPasses(fx.harness, 5);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 2']);
+  base = 'desvio';
+  await runPasses(fx.harness, 1);
+  down.delete('review2');
+  await runPasses(fx.harness, 3);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 2']);
+  await runPasses(fx.harness, 1);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 2', 'QA']);
+  await runPasses(fx.harness, 6);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 2', 'QA']);
+  assert.equal((await fx.readFactory()).prs[0].baseFollowUp.qa, true);
+});
+
+test("SF-30 ruling seq 2: Reviewer 1 and Security missing and down, then Reviewer 1 recovers (can't start suite)", async t => {
+  const down = new Set(['review1', 'security']);
+  const fx = await sf41Fixture(t, {
+    initial: { prs: [makeBasePr({ deep: false, reviews: [] })] },
+    view: () => sf35View({ baseRefName: 'main' }),
+    onSpawn: async args => { if (down.has(args.pluginMetadata?.role)) throw new Error('provider down'); return undefined; },
+  });
+  await runPasses(fx.harness, 5);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 1']);
+  down.delete('review1');
+  await runPasses(fx.harness, 4);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 1']);
+  await runPasses(fx.harness, 1);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 1', 'Security']);
+  await runPasses(fx.harness, 5);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 1', 'Security']);
+});
+
+test("SF-30 ruling seq 3: Reviewer 2 stays down while QA fails after base change (can't start suite)", async t => {
+  let base = 'main';
+  const fx = await sf41Fixture(t, {
+    initial: { agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }], prs: [makeBasePr()] },
+    view: () => sf35View({ baseRefName: base }),
+    onSpawn: async args => { if (['review2', 'qa'].includes(args.pluginMetadata?.role)) throw new Error('provider down'); return undefined; },
+  });
+  await runPasses(fx.harness, 5);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 2']);
+  base = 'desvio';
+  await runPasses(fx.harness, 10);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 2', 'QA']);
+});
+
+test("SF-30 ruling seq 4: QA recovers after 4 failed passes while Reviewer 2 stays down (can't start suite)", async t => {
+  let base = 'main';
+  const down = new Set(['review2', 'qa']);
+  const fx = await sf41Fixture(t, {
+    initial: { agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }], prs: [makeBasePr()] },
+    view: () => sf35View({ baseRefName: base }),
+    onSpawn: async args => { if (down.has(args.pluginMetadata?.role)) throw new Error('provider down'); return undefined; },
+  });
+  await runPasses(fx.harness, 5);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 2']);
+  base = 'desvio';
+  await runPasses(fx.harness, 4);
+  down.delete('qa');
+  await runPasses(fx.harness, 8);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 2']);
+});
+
+test("SF-30 ruling seq 5: Lead unreachable on QA pass 5 and 6 delivers once Lead returns (can't start suite)", async t => {
+  let base = 'main';
+  let reachLead = true;
+  const delivered = [];
+  const fx = await sf41Fixture(t, {
+    initial: { agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }], prs: [makeBasePr()] },
+    view: () => sf35View({ baseRefName: base }),
+    onSend: async args => {
+      if (!reachLead && args.threadId === 'thr_lead') throw new Error('lead offline');
+      delivered.push(args);
+      return {};
+    },
+    onSpawn: async args => { if (['review2', 'qa'].includes(args.pluginMetadata?.role)) throw new Error('provider down'); return undefined; },
+  });
+  await runPasses(fx.harness, 5);
+  assert.deepEqual(fivePassSteps(delivered), ['Reviewer 2']);
+  base = 'desvio';
+  await runPasses(fx.harness, 4);
+  reachLead = false;
+  await runPasses(fx.harness, 2);
+  assert.deepEqual(fivePassSteps(delivered), ['Reviewer 2']);
+  reachLead = true;
+  await runPasses(fx.harness, 1);
+  assert.deepEqual(fivePassSteps(delivered), ['Reviewer 2', 'QA']);
+  await runPasses(fx.harness, 4);
+  assert.deepEqual(fivePassSteps(delivered), ['Reviewer 2', 'QA']);
+});
+
+test("SF-30 ruling seq 6: Reviewer 1 recovers, base changes, Reviewer 1 fails again -> new alert (can't start suite)", async t => {
+  let base = 'main';
+  const down = new Set(['review1', 'security']);
+  let r1Gone = false;
+  const fx = await sf41Fixture(t, {
+    initial: { prs: [makeBasePr({ deep: false, reviews: [] })] },
+    view: () => sf35View({ baseRefName: base }),
+    onSend: async args => { if (r1Gone && args.threadId.startsWith('thr_review1_')) throw new Error('gone'); return {}; },
+    onSpawn: async args => { if (down.has(args.pluginMetadata?.role)) throw new Error('provider down'); return undefined; },
+  });
+  await runPasses(fx.harness, 5);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 1']);
+  down.delete('review1');
+  await runPasses(fx.harness, 5);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 1', 'Security']);
+  // Mark Reviewer 1's thread gone and down again, then change base branch.
+  r1Gone = true;
+  down.add('review1');
+  base = 'desvio';
+  await runPasses(fx.harness, 4);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 1', 'Security']);
+  await runPasses(fx.harness, 1);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 1', 'Security', 'Reviewer 1']);
+  await runPasses(fx.harness, 4);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 1', 'Security', 'Reviewer 1']);
+});
+
+test("SF-30 ruling seq 7: gh failure after Reviewer 2 alert gives handling alert without resetting Reviewer 2 (can't start suite)", async t => {
+  let base = 'main';
+  let failView = false;
+  const fx = await sf41Fixture(t, {
+    initial: { prs: [makeBasePr()] },
+    view: () => sf35View({ baseRefName: base }),
+    onGh: args => { if (failView && args[1] === 'view') return { code: 1, stderr: 'gh failed', stdout: '' }; return undefined; },
+    onSpawn: async args => { if (args.pluginMetadata?.role === 'review2') throw new Error('provider down'); return undefined; },
+  });
+  await runPasses(fx.harness, 5);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 2']);
+  base = 'desvio';
+  failView = true;
+  await runPasses(fx.harness, 4);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 2']);
+  await runPasses(fx.harness, 1);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 2', 'handling']);
+  failView = false;
+  await runPasses(fx.harness, 8);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Reviewer 2', 'handling']);
+});
+
+test("SF-30 ruling seq 8: Security and QA both fail on base change -> one combined alert (can't start suite)", async t => {
+  const fx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [makeBasePr({ deep: false })],
+    },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+    onSend: async args => { if (args.threadId === 'thr_sec') throw new Error('gone'); return {}; },
+    onSpawn: async args => { if (['security', 'qa'].includes(args.pluginMetadata?.role)) throw new Error('provider down'); return undefined; },
+  });
+  await runPasses(fx.harness, 7);
+  assert.deepEqual(fivePassSteps(fx.messages), ['Security, QA']);
 });
 
 // ----- Every merge hold has a way out -----

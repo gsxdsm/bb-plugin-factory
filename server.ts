@@ -7221,6 +7221,7 @@ export default async function plugin(bb: BbPluginApi) {
           ? "reused builder worktree"
           : (routed.why ?? "project's default machine"),
     };
+    const clearedStreakKeys: string[] = [];
     await mutateFactory(factory.prefix, (current) => {
       // Assigning a role is a choice of track for a task that has none, and plan and explore move it there.
       if (current.tracksEnabled && track !== null) current.tracks[task.key] = track;
@@ -7252,6 +7253,7 @@ export default async function plugin(bb: BbPluginApi) {
           }
           // Otherwise a PR marked ready by hand isn't announced again when QA passes.
           if (current.evidenceContract) clearReadyAnnouncement(current.prefix, candidate);
+          clearedStreakKeys.push(`${current.prefix}#${candidate.number}:qa`);
         }
       }
       current.agents.push({
@@ -7274,8 +7276,10 @@ export default async function plugin(bb: BbPluginApi) {
           target.reviews.push({ role: args.role as PrReviewRole, threadId: thread.id, sha: prSha ?? target.headSha, verdict: "pending", covered: [], at: new Date().toISOString() });
           if (args.role === "shadow") target.shadowStallNotifiedAt = null;
         }
+        clearedStreakKeys.push(`${current.prefix}#${pr.number}:${args.role}`);
       }
     });
+    for (const streakKey of clearedStreakKeys) prFailureStreaks.delete(streakKey);
 
     const order: TaskStatus[] = ["backlog", "todo", "in_progress", "in_review"];
     const target = role.movesTaskTo;
@@ -7529,14 +7533,22 @@ export default async function plugin(bb: BbPluginApi) {
     if (pr === undefined) return null;
     const reviewSha = sha ?? pr.headSha;
     const firstSecurity = role === "security" && latestReview(pr, "security") === null;
-    const threadId = await assign({
-      taskKey: pr.taskKey,
-      role,
-      instructions,
-      pr: { number: pr.number, url: pr.url, sha: reviewSha },
-      findings,
-      findingsSha: findings === null ? null : reviewSha,
-    });
+    let threadId: string;
+    try {
+      threadId = await assign({
+        taskKey: pr.taskKey,
+        role,
+        instructions,
+        pr: { number: pr.number, url: pr.url, sha: reviewSha },
+        findings,
+        findingsSha: findings === null ? null : reviewSha,
+      });
+    } catch (error) {
+      if (error !== null && (typeof error === "object" || typeof error === "function")) {
+        failedReviewerRole.set(error, role);
+      }
+      throw error;
+    }
     if (firstSecurity) await maybeStartShadow(prefix, pr, threadId, findings, instructions, reviewSha);
     return threadId;
   }
@@ -8006,7 +8018,7 @@ ${sections.join("\n\n---\n\n")}`;
 
   /** Holding a PR for a shadow that can't start must not be silent. Counted once per pass in watchPrs. */
   function reportShadowCantStart(factory: Factory, pr: Pr): void {
-    shadowStartFailed.add(`${factory.prefix}#${pr.number}`);
+    recordPrFailureStep(factory.prefix, pr.number, "shadow");
   }
 
   /** A required shadow review that hasn't started, whichever start failed: retried here, and its gate stays closed meanwhile. */
@@ -8201,6 +8213,7 @@ ${sections.join("\n\n---\n\n")}`;
           target.baseFollowUp.roles = target.baseFollowUp.roles.filter((candidate) => candidate !== role);
         }
       });
+      if (pendingThreadId !== null) prFailureStreaks.delete(`${prefix}#${prNumber}:${role}`);
     };
     const safeFrom = cleanCheckName(followUp.from);
     const safeTo = cleanCheckName(followUp.to);
@@ -8242,7 +8255,7 @@ ${sections.join("\n\n---\n\n")}`;
         } else if (role === "shadow") {
           shadowStalled = true;
         } else {
-          recordPrFailureStep(prefix, prNumber, ROLES[role].label);
+          recordPrFailureStep(prefix, prNumber, role);
         }
       }
     }
@@ -8269,7 +8282,7 @@ ${sections.join("\n\n---\n\n")}`;
         });
       } catch (error) {
         bb.log.warn(`could not restart QA on PR #${beforeQaPr.number} after base-branch change: ${String(error)}`);
-        recordPrFailureStep(prefix, prNumber, ROLES.qa.label);
+        recordPrFailureStep(prefix, prNumber, "qa");
       }
     }
 
@@ -8278,7 +8291,7 @@ ${sections.join("\n\n---\n\n")}`;
     const remaining = after?.baseFollowUp ?? null;
     if (afterFactory === null || after === undefined || remaining === null || !matchesCurrent(after)) return;
     const qaNote = remaining.qa
-      ? " QA will restart for the new diff."
+      ? " QA hasn't restarted yet for the new diff; the factory keeps trying."
       : remaining.qaRestarted
         ? " QA was restarted for the new diff."
         : remaining.qaCleared
@@ -9918,32 +9931,21 @@ ${sections.join("\n\n---\n\n")}`;
     await tellLead(factory, `[factory] PR #${pr.number} (${pr.taskKey}) was reopened, so the factory is tracking it again.${factory.evidenceContract ? ` Its QA result was cleared. ${qaNextStep(factory, { ...pr, qa: null })}` : ""}`);
   }
 
+  const PR_FAILURE_STEPS = ["review1", "review2", "security", "shadow", "qa", "handling"] as const;
+  type PrFailureStep = (typeof PR_FAILURE_STEPS)[number];
   const PR_FAILURE_ALERT_PASSES = 5;
   type FailureStreak = { passes: number; told: boolean };
   const prFailureStreaks = new Map<string, FailureStreak>();
-  const shadowStartFailed = new Set<string>();
-  const prFailureSteps = new Map<string, Set<string>>();
-  function recordPrFailureStep(prefix: string, prNumber: number, step: string): void {
+  const prFailureSteps = new Map<string, Set<PrFailureStep>>();
+  const failedReviewerRole = new WeakMap<object, PrReviewRole>();
+  function recordPrFailureStep(prefix: string, prNumber: number, step: PrFailureStep): void {
     const key = `${prefix}#${prNumber}`;
     let steps = prFailureSteps.get(key);
     if (steps === undefined) {
-      steps = new Set<string>();
+      steps = new Set<PrFailureStep>();
       prFailureSteps.set(key, steps);
     }
     steps.add(step);
-  }
-  async function recordFailureStreak(key: string, failedThisPass: boolean, send: (passes: number) => Promise<boolean>): Promise<void> {
-    if (!failedThisPass) {
-      prFailureStreaks.delete(key);
-      return;
-    }
-    const previous = prFailureStreaks.get(key) ?? { passes: 0, told: false };
-    const next: FailureStreak = { passes: previous.passes + 1, told: previous.told };
-    prFailureStreaks.set(key, next);
-    if (next.passes >= PR_FAILURE_ALERT_PASSES && !next.told) {
-      const sent = await send(next.passes);
-      if (prFailureStreaks.get(key) === next) next.told = sent;
-    }
   }
   const AUTO_MERGE_COMMIT_WAIT_MS = 10 * 60_000;
   const AUTO_MERGE_OPEN_STALE_MS = 5 * 60_000;
@@ -10305,6 +10307,10 @@ ${sections.join("\n\n---\n\n")}`;
         await work();
       } catch (error) {
         failed.add(number);
+        const role = error !== null && (typeof error === "object" || typeof error === "function")
+          ? failedReviewerRole.get(error)
+          : undefined;
+        recordPrFailureStep(prefix, number, role ?? "handling");
         bb.log.warn(`PR watch failed for ${prefix} PR #${number}: ${String(error)}`);
       }
     };
@@ -10426,12 +10432,7 @@ ${sections.join("\n\n---\n\n")}`;
         for (const role of requiredReviewRoles(currentPr)) {
           if (latestReview(currentPr, role) !== null) continue;
           if (role === "security" && currentPr.scans.some(scan => scan.status === "running")) continue;
-          try {
-            await startPrReviewer(prefix, currentPr.number, role, null, null);
-          } catch (error) {
-            recordPrFailureStep(prefix, currentPr.number, ROLES[role].label);
-            throw error;
-          }
+          await startPrReviewer(prefix, currentPr.number, role, null, null);
         }
         await retryMissingShadow(factory, currentPr);
         await refreshStaleVerdicts(factory, currentPr);
@@ -10452,41 +10453,67 @@ ${sections.join("\n\n---\n\n")}`;
 
     const tracked = new Set([...sameRepo.map((gp) => gp.number), ...factory.prs.map((pr) => pr.number)]);
     for (const number of tracked) {
-      const key = `${prefix}#${number}`;
-      const steps = prFailureSteps.get(key);
-      prFailureSteps.delete(key);
-      const prFailed = failed.has(number) || (steps !== undefined && steps.size > 0);
-      const shadowFailed = shadowStartFailed.delete(key);
-      // The error text isn't included: it can quote PR content, and the plugin log has it.
-      await recordFailureStreak(key, prFailed, (passes) => {
-        const trackedPr = factory.prs.find((candidate) => candidate.number === number);
-        const taskNote = trackedPr === undefined ? "" : ` (${trackedPr.taskKey})`;
-        const hasSteps = steps !== undefined && steps.size > 0;
-        const stepText = hasSteps ? ` Failed step${steps.size === 1 ? "" : "s"}: ${[...steps].join(", ")}.` : "";
-        const actionText = hasSteps
-          ? `Fix the provider or replace it with \`bb factory assign\`; \`bb plugin logs desvio-factory\` has the error.`
-          : `Tell the person: \`bb plugin logs desvio-factory\` has the error.`;
-        return tellLead(factory, `[factory] Automatic handling of PR #${number}${taskNote} has failed ${passes} passes in a row, so its reviews and gates aren't moving.${stepText} The factory keeps retrying. ${actionText}`);
-      });
-      // If handling the PR itself threw, the shadow may not have been tried: keep its streak as it is.
-      if (!failed.has(number)) {
-        await recordFailureStreak(`${key}:shadow`, shadowFailed, async () => {
-          const latestFactory = await findFactory(prefix);
-          const latestPr = latestFactory.prs.find((candidate) => candidate.number === number);
-          if (latestPr === undefined || latestPr.state !== "open" || latestPr.shadowStallNotifiedAt !== null) return true;
-          return deliverThenMark(
-            latestFactory,
-            latestPr.number,
-            `[factory] The shadow reviewer can't start on PR #${latestPr.number} (${latestPr.taskKey}), and its review is required before this PR can be ready. The factory keeps retrying. Tell the person: fix the shadow's provider, or turn off shadow blocking in the plugin settings.`,
-            (target) => {
-              target.shadowStallNotifiedAt = new Date().toISOString();
-            },
-          );
-        });
+      const prKey = `${prefix}#${number}`;
+      const stoppedEarly = failed.has(number);
+      const steps = prFailureSteps.get(prKey);
+      prFailureSteps.delete(prKey);
+
+      const dueNamed: { step: "review1" | "review2" | "security" | "qa"; entry: FailureStreak }[] = [];
+      for (const step of PR_FAILURE_STEPS) {
+        const stepKey = `${prKey}:${step}`;
+        if (steps?.has(step)) {
+          const previous = prFailureStreaks.get(stepKey) ?? { passes: 0, told: false };
+          const next: FailureStreak = { passes: previous.passes + 1, told: previous.told };
+          prFailureStreaks.set(stepKey, next);
+          if (step !== "shadow" && step !== "handling" && next.passes >= PR_FAILURE_ALERT_PASSES && !next.told) {
+            dueNamed.push({ step, entry: next });
+          }
+        } else if (!stoppedEarly || step === "handling") {
+          prFailureStreaks.delete(stepKey);
+        }
       }
-    }
-    for (const key of [...shadowStartFailed]) {
-      if (key.startsWith(`${prefix}#`)) shadowStartFailed.delete(key);
+
+      const trackedPr = factory.prs.find((candidate) => candidate.number === number);
+      const taskNote = trackedPr === undefined ? "" : ` (${trackedPr.taskKey})`;
+
+      if (dueNamed.length > 0) {
+        const minPasses = Math.min(...dueNamed.map(({ entry }) => entry.passes));
+        const labels = dueNamed.map(({ step }) => ROLES[step].label).join(", ");
+        const sent = await tellLead(
+          factory,
+          `[factory] Automatic handling of PR #${number}${taskNote} has failed ${minPasses} passes in a row, so its reviews and gates aren't moving. Failed step${dueNamed.length === 1 ? "" : "s"}: ${labels}. The factory keeps retrying. Fix the provider or replace it with \`bb factory assign\`; \`bb plugin logs desvio-factory\` has the error.`,
+        );
+        for (const { step, entry } of dueNamed) {
+          if (prFailureStreaks.get(`${prKey}:${step}`) === entry) entry.told = sent;
+        }
+      }
+
+      const handlingEntry = prFailureStreaks.get(`${prKey}:handling`);
+      if (handlingEntry !== undefined && handlingEntry.passes >= PR_FAILURE_ALERT_PASSES && !handlingEntry.told) {
+        // The error text isn't included: it can quote PR content, and the plugin log has it.
+        const sent = await tellLead(
+          factory,
+          `[factory] Automatic handling of PR #${number}${taskNote} has failed ${handlingEntry.passes} passes in a row, so its reviews and gates aren't moving. The factory keeps retrying. Tell the person: \`bb plugin logs desvio-factory\` has the error.`,
+        );
+        if (prFailureStreaks.get(`${prKey}:handling`) === handlingEntry) handlingEntry.told = sent;
+      }
+
+      const shadowEntry = prFailureStreaks.get(`${prKey}:shadow`);
+      if (shadowEntry !== undefined && shadowEntry.passes >= PR_FAILURE_ALERT_PASSES && !shadowEntry.told) {
+        const latestFactory = await findFactory(prefix);
+        const latestPr = latestFactory.prs.find((candidate) => candidate.number === number);
+        const sent = latestPr === undefined || latestPr.state !== "open" || latestPr.shadowStallNotifiedAt !== null
+          ? true
+          : await deliverThenMark(
+              latestFactory,
+              latestPr.number,
+              `[factory] The shadow reviewer can't start on PR #${latestPr.number} (${latestPr.taskKey}), and its review is required before this PR can be ready. The factory keeps retrying. Tell the person: fix the shadow's provider, or turn off shadow blocking in the plugin settings.`,
+              (target) => {
+                target.shadowStallNotifiedAt = new Date().toISOString();
+              },
+            );
+        if (prFailureStreaks.get(`${prKey}:shadow`) === shadowEntry) shadowEntry.told = sent;
+      }
     }
     for (const key of [...prFailureSteps.keys()]) {
       if (key.startsWith(`${prefix}#`)) prFailureSteps.delete(key);
