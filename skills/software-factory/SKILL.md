@@ -229,6 +229,7 @@ skip docs-only changes. PRs stay drafts until every reviewer approves, so
 | `bb factory plan-answer APP-12 keep\|change --question Q1 [--answer "..."]` | Lead or person: record the person's answer to a question the READY plan lists for them. keep: the plan's assumption holds; change: a different answer, which sends the plan back to the Planner. A Builder waits for every answer. |
 | `bb factory design-accept APP-12 --reason "..."` | Lead or person: accept the current READY plan as it is, ending its design review. |
 | `bb factory track APP-12 [direct\|plan\|explore]` | Lead or person: show or set the task's track. A Builder waits for a READY plan on plan, and isn't started on explore. |
+| `bb factory platform <APP\|APP-12> [mac\|linux\|any\|clear]` | Show or set a project's or task's required platform. Setting a project's platform, clearing/changing a task the person set, overriding a `mac`/`linux` project, or moving a task off `mac` requires the person from outside an agent thread. |
 | `bb factory tracks APP [on\|off]` | Show whether the factory uses tracks, or set it (person only). |
 | `bb factory plan APP-12` | Print only the task's READY plan, then any Majors its design review left for the Builder. Reviewers use this because `bb tasks show` also prints other reviewers' verdicts. |
 | `bb factory verdict APP-12 --role review1\|review2\|security\|shadow --verdict approve\|changes --sha <commit> [--pr N] [--coverage "..."]` | Record a reviewer's verdict on the task's PR for the exact commit it reviewed, after posting it (as a PR comment; the shadow reviewer posts a task comment). Only the reviewer thread the factory started for that commit can record it. |
@@ -326,6 +327,10 @@ Provider retry plugin, even when its retry budget is exhausted or it is disabled
 
 - Spawn factory agents only with `bb factory assign`, never with `bb thread
   spawn`, so they appear on the board and report to the Lead.
+- In a repository with an Xcode project, set each task's platform before assigning work
+  (`bb factory platform <KEY> mac|linux|any`). On `no_machine`, block the task with that
+  message instead of working around it. Roles on the default checkout don't run Xcode on
+  a `mac` task and list what needs it under "Not checked".
 - Assign a Builder before QA or a reviewer: they check the builder's worktree.
 - Blocked is a label on top of the status. Use `bb factory block`, not a
   status change, and always give the reason.

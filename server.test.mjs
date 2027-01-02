@@ -8990,15 +8990,36 @@ test('QA and reviewers are told to keep scratch in their own folder of the workt
 function routed(options = {}) {
   const providers = ['codex','claude-code'].map(providerId => ({providerId,status:'ready'}));
   const sources = ['a','b','offline'].map(hostId=>({hostId,isDefault:hostId==='a',path:'/repo'}));
+  const extra = options.extra ?? {};
+  const defaultHostRpc = async ({ method }) => {
+    if (method === 'inspect_repo') {
+      return { exists: true, isGitRepo: true, commitCount: 1, sourceDirs: [], detectedMode: 'brownfield', files: { agentsMd: null, constitution: null, specs: null, roadmap: null }, existingDocs: [], xcodeDirs: [] };
+    }
+    if (method === 'machine_check') {
+      return { platform: 'linux', problems: [] };
+    }
+    return undefined;
+  };
   return {
     settings: { quotaPolicy:'exhausted', machinePool:'a,b,offline', ...options.settings },
-    projects: { get:async()=>({sources}) },
+    projects: { get:async()=>({ gitRemoteUrl: 'https://github.com/owner/repo.git', sources }) },
     routingSdk: {
       environments:{get:async()=>({hostId:"b"})},
-      hosts:{list:async()=>sources.map(({hostId:id})=>({id,status:id==='offline'?'disconnected':'connected',lifecycle:{phase:'active'}}))},
+      hosts:{list:async()=>sources.map(({hostId:id})=>({id,name:id,status:id==='offline'?'disconnected':'connected',lifecycle:{phase:'active'}}))},
       system:{providerStates:async()=>({providers}),usageLimits:async({hostId})=>options.usage?.(hostId) ?? {}},
     },
-    ...options.extra,
+    ...extra,
+    hostRpc: async (args) => {
+      if (extra.hostRpc) {
+        const custom = await extra.hostRpc(args);
+        if (custom !== undefined) return custom;
+      }
+      return defaultHostRpc(args);
+    },
+    tasksRpc: extra.tasksRpc
+      ? async (args) => extra.tasksRpc(args)
+      : undefined,
+    threads: extra.threads ? { ...extra.threads } : undefined,
   };
 }
 const assignBuild = h=>h.behavior.callRpc('task_assign',{taskKey:'TEST-1',role:'build',instructions:null});
@@ -12767,4 +12788,1090 @@ test('quota handoff on a repeated same-commit request moves and prompts only the
   assert.equal(res.exitCode, 0, res.stderr);
   assert.doesNotMatch(res.stdout, /still open/i);
   assert.equal((await readPrs(finalScan.bb))[0].reviews.filter(r => r.role === 'security').at(-1).verdict, 'approve');
+});
+
+// ----- SF-4 PR 1: Mac-only rule -----
+
+const emptyInspect = (xcodeDirs = []) => ({
+  exists: true,
+  isGitRepo: true,
+  commitCount: 5,
+  sourceDirs: ['server', 'web'],
+  detectedMode: 'brownfield',
+  files: { agentsMd: 'AGENTS.md', constitution: null, specs: null, roadmap: null },
+  existingDocs: [],
+  xcodeDirs,
+});
+
+function mixedFixture(options = {}) {
+  const hosts = options.hosts ?? [
+    { id: 'linux1', name: 'Linux Box', status: 'connected', lifecycle: { phase: 'active' } },
+    { id: 'mac1', name: 'Mac Box', status: 'connected', lifecycle: { phase: 'active' } },
+  ];
+  const sources = options.sources ?? [
+    { hostId: 'linux1', isDefault: true, path: '/srv/app' },
+    { hostId: 'mac1', isDefault: false, path: '/Users/dev/app' },
+  ];
+  const platforms = options.platforms ?? { linux1: 'linux', mac1: 'mac' };
+  const problems = options.problems ?? {};
+  const checkedHosts = [];
+  const providersByHost = options.providersByHost ?? {};
+  const defaultProviders = ['codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' }));
+  return {
+    checkedHosts,
+    overrides: {
+      settings: { quotaPolicy: 'most_quota', machinePool: '', ...options.settings },
+      projects: {
+        get: async () => ({
+          name: 'Mixed',
+          gitRemoteUrl: options.gitRemoteUrl === undefined ? 'https://github.com/owner/mixed.git' : options.gitRemoteUrl,
+          sources,
+        }),
+      },
+      routingSdk: {
+        environments: {
+          get: async ({ environmentId }) => options.envHost?.[environmentId] !== undefined
+            ? { hostId: options.envHost[environmentId] }
+            : { hostId: 'linux1' },
+        },
+        hosts: { list: async () => hosts },
+        system: {
+          providerStates: async ({ hostId }) => ({
+            providers: providersByHost[hostId] ?? defaultProviders,
+          }),
+          usageLimits: async () => options.usage ?? {},
+        },
+      },
+      hostRpc: async (req) => {
+        if (options.hostRpc) {
+          const custom = await options.hostRpc(req);
+          if (custom !== undefined) return custom;
+        }
+        if (req.method === 'inspect_repo') {
+          if (options.inspectError) throw new Error(options.inspectError);
+          return emptyInspect(options.xcodeDirs === undefined ? ['ios'] : options.xcodeDirs);
+        }
+        if (req.method === 'machine_check') {
+          checkedHosts.push(req.hostId);
+          if (options.unansweredHosts?.includes(req.hostId)) throw new Error('timeout');
+          return { platform: platforms[req.hostId] ?? 'linux', problems: problems[req.hostId] ?? [] };
+        }
+        if (req.method === 'save_report') {
+          return { path: `/reports/${req.hostId}/${req.input.name}` };
+        }
+        if (req.method === 'delete_explorer_branch') {
+          return { deleted: true, missing: false, error: null };
+        }
+        return { code: 0, stdout: '[]', stderr: '' };
+      },
+      ...(options.extra ?? {}),
+    },
+  };
+}
+
+test('SF-4 PR 1 (1): undecided task in mixed Xcode repo refuses build/qa/review with platform_required, allows plan', async t => {
+  const mixed = mixedFixture({ xcodeDirs: ['ios'] });
+  const { harness, spawns } = await fixture(t, false, {}, mixed.overrides);
+
+  // Builder refused with platform_required (command is in the message too, for RPC callers)
+  await assert.rejects(
+    harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null }),
+    (err) => /needs a platform/.test(err.message) && /ios/.test(err.message) && /bb factory platform TEST-1/.test(err.message),
+  );
+  // QA and reviewer on undecided task with existing worktree are refused too
+  await assert.rejects(
+    harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null }),
+    (err) => /needs a platform/.test(err.message),
+  );
+  await assert.rejects(
+    harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'review1', instructions: null }),
+    (err) => /needs a platform/.test(err.message),
+  );
+  assert.equal(spawns.length, 0);
+
+  // Planner still starts even when inspect_repo fails
+  const broken = mixedFixture({ inspectError: 'host down' });
+  const f2 = await fixture(t, false, {}, broken.overrides);
+  await f2.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'plan', instructions: null });
+  assert.equal(f2.spawns.length, 1);
+
+  // Setting any starts on default linux; setting mac starts on mac1
+  const setAny = await harness.behavior.runCli(['platform', 'TEST-1', 'any'], {});
+  assert.equal(setAny.exitCode, 0, setAny.stderr);
+  await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  assert.equal(spawns.at(-1).environment.hostId, 'linux1');
+
+  const setMac = await harness.behavior.runCli(['platform', 'TEST-1', 'mac'], {});
+  assert.equal(setMac.exitCode, 0, setMac.stderr);
+  await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  assert.equal(spawns.at(-1).environment.hostId, 'mac1');
+});
+
+test('SF-4 PR 1 (2): mac task fails closed with no_machine and zero spawns for every rejection reason', async t => {
+  const cases = [
+    {
+      name: 'disconnected mac',
+      opts: { hosts: [{ id: 'linux1', name: 'Linux', status: 'connected', lifecycle: { phase: 'active' } }, { id: 'mac1', name: 'Mac', status: 'disconnected', lifecycle: { phase: 'active' } }] },
+      match: /disconnected/i,
+    },
+    {
+      name: 'missing checkout on mac',
+      opts: { problems: { mac1: ['no_checkout'] } },
+      match: /no checkout/i,
+    },
+    {
+      name: 'wrong repo on mac',
+      opts: { problems: { mac1: ['wrong_repo'] } },
+      match: /remote does not match/i,
+    },
+    {
+      name: 'xcode not ready',
+      opts: { problems: { mac1: ['no_xcode'] } },
+      match: /Xcode is not ready/i,
+    },
+    {
+      name: 'github signed out',
+      opts: { problems: { mac1: ['gh_signed_out'] } },
+      match: /GitHub CLI is signed out/i,
+    },
+    {
+      name: 'provider not ready',
+      opts: { providersByHost: { mac1: [] } },
+      match: /provider is not ready/i,
+    },
+    {
+      name: 'mac outside machinePool (never checked)',
+      opts: { settings: { machinePool: 'linux1' } },
+      match: /not in the machine list/i,
+      checkNoMacProbe: true,
+    },
+    {
+      name: 'mac in machinePool without registered checkout',
+      opts: { settings: { machinePool: 'mac1' }, sources: [{ hostId: 'linux1', isDefault: true, path: '/srv/app' }] },
+      match: /no checkout of this project is registered/i,
+    },
+    {
+      name: 'mac not answering',
+      opts: { unansweredHosts: ['mac1'] },
+      match: /did not answer/i,
+    },
+  ];
+
+  for (const quotaPolicy of ['off', 'most_quota']) {
+    for (const c of cases) {
+      const mixed = mixedFixture({ ...c.opts, settings: { ...(c.opts.settings ?? {}), quotaPolicy } });
+      const { harness, spawns } = await fixture(t, false, {
+        taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+      }, mixed.overrides);
+      await assert.rejects(
+        harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null }),
+        (err) => /No eligible mac machine/.test(err.message) && c.match.test(err.message),
+        `${quotaPolicy} / ${c.name}`,
+      );
+      assert.equal(spawns.length, 0, `${quotaPolicy} / ${c.name}: zero spawns`);
+      if (c.checkNoMacProbe) {
+        assert.equal(mixed.checkedHosts.includes('mac1'), false, 'mac outside pool must not be probed');
+      }
+    }
+  }
+});
+
+test('SF-4 PR 1 (3): failed worktree start on Mac never falls back to project checkout', async t => {
+  const mixed = mixedFixture();
+  const { harness, spawns } = await fixture(t, true, {
+    taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+  }, mixed.overrides);
+  await assert.rejects(harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null }));
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].environment.hostId, 'mac1');
+});
+
+test('SF-4 PR 1 (4): reused worktree enforcement, handoff, and supervisor retry for mac tasks', async t => {
+  const openPr = {
+    number: 12, url: 'https://github.com/owner/mixed/pull/12', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+    isDraft: true, state: 'open', deep: false, reviews: [], scans: [], readyRequested: false, openedAt: '',
+  };
+  // All assignable reused-worktree roles refused when builder worktree is on Linux
+  for (const role of ['qa', 'review1', 'review2', 'security']) {
+    const mixed = mixedFixture({ envHost: { env_builder: 'linux1' } });
+    const { harness, spawns } = await fixture(t, false, {
+      taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    }, mixed.overrides);
+    await assert.rejects(
+      harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role, instructions: null }),
+      (err) => /requires mac, but its worktree is on a linux machine/.test(err.message),
+      `${role} must be refused on Linux worktree`,
+    );
+    assert.equal(spawns.length, 0);
+  }
+  // Factory-started shadow role refused via shadow backfill when builder worktree is on Linux
+  {
+    const mixed = mixedFixture({ envHost: { env_builder: 'linux1' } });
+    const { harness, spawns } = await fixture(t, false, {
+      prs: [{ ...openPr, reviews: [{ role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' }] }],
+      taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    }, mixed.overrides);
+    const bf = await harness.behavior.runCli(['shadow', 'backfill', 'TEST-1'], {});
+    assert.notEqual(bf.exitCode, 0);
+    assert.match(bf.stderr, /requires mac, but its worktree is on a linux machine/);
+    assert.equal(spawns.length, 0);
+  }
+  // Factory-started risk role refused on Linux worktree (wrong_machine logged, zero spawns)
+  {
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'linux1' },
+      settings: { prReviews: true },
+      hostRpc: async (req) => {
+        if (req.method === 'gh') {
+          if (req.input.args[1] === 'list') return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 12, url: openPr.url, title: 'Risky', headRefName: 'feat', headRefOid: FULL_A, isDraft: false, additions: 500, deletions: 0, isCrossRepository: false }]) };
+          if (req.input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'src/auth/login.ts', additions: 500, deletions: 0 }], changedFiles: 1, commits: [{ oid: FULL_A }] }) };
+          return { code: 0, stderr: '', stdout: '' };
+        }
+        return undefined;
+      },
+    });
+    const { harness, spawns } = await fixture(t, false, {
+      repo: 'owner/mixed',
+      riskSummaryEnabled: true,
+      agents: [{ threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'mac1', name: 'Mac', platform: 'mac', why: 'mac' } }],
+      prs: [{
+        ...openPr, isDraft: false, deep: true, readyRequested: true, readySha: FULL_A, approvedNotifiedSha: FULL_A,
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+          { role: 'review2', threadId: 'thr_r2', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+        ],
+      }],
+      taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    }, mixed.overrides);
+    await runPasses(harness, 1);
+    assert.equal(spawns.length, 0, 'risk reviewer must not spawn on Linux worktree');
+  }
+  // Continuing build on Linux PR worktree refused
+  {
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'linux1' },
+      extra: {
+        threads: {
+          list: async () => [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat', status: 'idle' })],
+        },
+      },
+    });
+    const { harness, spawns } = await fixture(t, false, {
+      prs: [openPr],
+      taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    }, mixed.overrides);
+    await assert.rejects(
+      harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null }),
+      (err) => /requires mac, but its worktree is on a linux machine/.test(err.message),
+    );
+    assert.equal(spawns.length, 0);
+  }
+  // Fresh-worktree roles (build, explore, design) refused with no_machine when only Linux exists
+  for (const role of ['build', 'explore', 'design']) {
+    const mixed = mixedFixture({
+      hosts: [{ id: 'linux1', name: 'Linux', status: 'connected', lifecycle: { phase: 'active' } }],
+      sources: [{ hostId: 'linux1', isDefault: true, path: '/srv/app' }],
+    });
+    const { harness, spawns } = await fixture(t, false, {
+      tracksEnabled: true,
+      taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    }, mixed.overrides);
+    await assert.rejects(
+      harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role, instructions: null }),
+      (err) => /No eligible mac machine/.test(err.message),
+      `${role} must refuse without Mac`,
+    );
+    assert.equal(spawns.length, 0);
+  }
+
+  // Quota handoff on Linux worktree leaves bb retry queued and notifies Lead
+  {
+    const sendAt = Date.now() + 3600000;
+    const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'linux1' },
+      extra: {
+        tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+        threads: {
+          get: async () => makeThreadResponse({ id: 'thr_builder', status: 'error', environmentId: 'env_builder', environmentHostId: 'linux1', providerId: 'codex' }),
+          events: { list: async () => [{ data: { requestId: 'req' } }] },
+          queuedMessages: { list: async () => queue, delete: async () => { queue.pop(); return { ok: true }; } },
+        },
+      },
+    });
+    const { harness, spawns, messages } = await fixture(t, false, {
+      taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    }, mixed.overrides);
+    await harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_builder', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'codex', windows: [] } });
+    assert.equal(spawns.length, 0);
+    assert.equal(queue.length, 1, 'retry stays queued');
+    assert.ok(messages.some(m => m.threadId === 'thr_lead' && /wrong_machine/.test(m.input[0].text)));
+  }
+
+  // Supervisor retry on Linux blocks task; offline/no_xcode does not block
+  for (const scenario of [
+    { name: 'wrong_machine', envHost: { env_builder: 'linux1' }, shouldBlock: true, match: /wrong machine/i },
+    { name: 'offline', envHost: { env_builder: 'mac1' }, unansweredHosts: ['mac1'], shouldBlock: false, match: /machine_offline/i },
+    { name: 'no_xcode', envHost: { env_builder: 'mac1' }, problems: { mac1: ['no_xcode'] }, shouldBlock: false, match: /xcode_not_ready/i },
+  ]) {
+    const blocked = [];
+    const mixed = mixedFixture({
+      envHost: scenario.envHost,
+      unansweredHosts: scenario.unansweredHosts,
+      problems: scenario.problems,
+      extra: {
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'updateTask' && input.labelIds?.includes('blocked')) {
+            blocked.push(method);
+            return { task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'T', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: ['blocked'], createdAt: '', updatedAt: '' } };
+          }
+          return undefined;
+        },
+        threads: {
+          get: async () => makeThreadResponse({ id: 'thr_builder', status: 'error', environmentId: 'env_builder' }),
+        },
+      },
+    });
+    const { harness, failureEffects, messages } = await fixture(t, false, {
+      taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    }, mixed.overrides);
+    await harness.behavior.emitThreadEvent('turn.failed', { ...failure('internal-error'), threadId: 'thr_builder', requestId: 'req', attemptNumber: 1 });
+    assert.equal(failureEffects.includes('retry'), false, `${scenario.name}: must not retry`);
+    assert.equal(blocked.length > 0, scenario.shouldBlock, `${scenario.name}: block=${scenario.shouldBlock}`);
+    assert.ok(messages.some(m => m.threadId === 'thr_lead' && scenario.match.test(m.input[0].text)), `${scenario.name}: notifies Lead`);
+  }
+
+  // Default-checkout roles (plan, lead, designreview, scenarios) still retry on a mac task
+  for (const role of ['plan', 'lead', 'designreview', 'scenarios']) {
+    const mixed = mixedFixture({ envHost: { env_default: 'linux1' } });
+    const { harness, failureEffects } = await fixture(t, false, {
+      agents: [{ threadId: 'thr_dc', role, taskKey: role === 'lead' ? null : 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    }, mixed.overrides);
+    await harness.behavior.emitThreadEvent('turn.failed', { ...failure('internal-error'), threadId: 'thr_dc', requestId: 'req', attemptNumber: 1 });
+    assert.equal(failureEffects.includes('retry'), true, `${role} on default checkout still retries`);
+  }
+});
+
+test('SF-4 PR 1 (5): unmarked Xcode push holds PR, clears QA, returns to draft even with evidenceContract off, and notifies once', async t => {
+  for (const evidenceContract of [false, true]) {
+    let headSha = FULL_B;
+    let isDraft = false;
+    let files = [{ path: 'ios/App.swift' }];
+    let changedFiles = 1;
+    let deliverLead = false;
+    let undraftCalls = 0;
+    let scanCalls = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => { scanCalls++; return new Response(JSON.stringify({ scan_id: 's1' }), { status: 200 }); };
+    t.after(() => { globalThis.fetch = origFetch; });
+
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'linux1' },
+      settings: { prReviews: true, rafterApiKey: 'key' },
+      hostRpc: async (req) => {
+        if (req.method === 'gh') {
+          if (req.input.args[1] === 'list') {
+            return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 7, url: 'https://github.com/owner/mixed/pull/7', title: 'Change', headRefName: 'feat', headRefOid: headSha, isDraft, additions: 2, deletions: 0, isCrossRepository: false }]) };
+          }
+          if (req.input.args[1] === 'view') {
+            return { code: 0, stderr: '', stdout: JSON.stringify({ files, changedFiles }) };
+          }
+          if (req.input.args[1] === 'ready' && req.input.args.includes('--undo')) {
+            undraftCalls++;
+            isDraft = true;
+            return { code: 0, stderr: '', stdout: '' };
+          }
+          return { code: 0, stderr: '', stdout: '' };
+        }
+        return undefined;
+      },
+      extra: {
+        threads: {
+          list: async () => [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' })],
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+          send: async (args) => {
+            if (args.threadId === 'thr_lead' && !deliverLead) throw new Error('lead busy');
+            if (args.threadId === 'thr_lead') leadNotes.push(args.input[0].text);
+            else reviewerMessages.push(args);
+            return {};
+          },
+        },
+      },
+    });
+    const leadNotes = [];
+    const reviewerMessages = [];
+    const { bb, harness, spawns } = await fixture(t, false, {
+      repo: 'owner/mixed',
+      evidenceContract,
+      taskPlatforms: { 'TEST-1': { platform: 'any', by: 'lead', at: '' } },
+      agents: [{ threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'linux1', name: 'Linux', platform: null, why: 'default' } }],
+      prs: [{
+        number: 7, url: 'https://github.com/owner/mixed/pull/7', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+        isDraft: false, state: 'open', deep: false, readyRequested: true, readySha: FULL_A, openedAt: '',
+        qa: { verdict: 'pass', sha: FULL_A, threadId: 'thr_qa', reason: null, at: '' },
+        reviews: [{ role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: [], at: '' }, { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' }],
+        scans: [],
+      }],
+    }, mixed.overrides);
+
+    // Pass 1: push with ios/App.swift + lead delivery fails -> notifiedAt stays null, PR returned to draft
+    await runPasses(harness, 1);
+    let factory = await createFactoryStorage(bb.storage, v => v).read('TEST');
+    let pr = factory.prs[0];
+    assert.equal(factory.taskPlatforms['TEST-1'].platform, 'mac');
+    assert.equal(factory.taskPlatforms['TEST-1'].by, 'factory');
+    assert.equal(pr.qa, null, `evidenceContract=${evidenceContract}: QA cleared`);
+    assert.deepEqual(pr.wrongMachine, { confirmed: true, notifiedAt: null });
+    assert.equal(undraftCalls, 1, `evidenceContract=${evidenceContract}: returned to draft`);
+    assert.equal(scanCalls, 0, 'no scan started');
+    assert.equal(reviewerMessages.length, 0, 'no reviewer messaged');
+    assert.equal(spawns.length, 0, 'no reviewer spawned');
+
+    // Passes 2-4 with lead delivery working: notified exactly once
+    deliverLead = true;
+    await runPasses(harness, 3);
+    assert.equal(leadNotes.length, 1, `evidenceContract=${evidenceContract}: Lead told once across 3 passes`);
+    assert.equal(reviewerMessages.length, 0);
+    assert.equal(scanCalls, 0);
+  }
+});
+
+test('SF-4 PR 1 (5b): push+ready, truncated list, mac worktree, person override, failed inspect, and offline transition', async t => {
+  const { mergeBlockers } = await import('./server.ts');
+  const blockers = mergeBlockers(
+    { deep: false, reviews: [], scans: [], shadow: false, wrongMachine: { confirmed: true, notifiedAt: null } },
+    { state: 'OPEN', isDraft: false, headRefOid: FULL_A, mergeable: 'MERGEABLE', statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+    false,
+  );
+  assert.ok(blockers.some(b => /needs a Mac/.test(b)));
+
+  // Push and mark ready between two watcher passes -> no final scan starts
+  {
+    let scanCalls = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => { scanCalls++; return new Response(JSON.stringify({ scan_id: 's1' }), { status: 200 }); };
+    t.after(() => { globalThis.fetch = origFetch; });
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'linux1' },
+      settings: { prReviews: true, rafterApiKey: 'key' },
+      hostRpc: async (req) => {
+        if (req.method === 'gh') {
+          if (req.input.args[1] === 'list') return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 7, url: 'https://github.com/owner/mixed/pull/7', title: 'X', headRefName: 'feat', headRefOid: FULL_B, isDraft: false, additions: 1, deletions: 0, isCrossRepository: false }]) };
+          if (req.input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'ios/View.swift' }], changedFiles: 1 }) };
+          return { code: 0, stderr: '', stdout: '' };
+        }
+        return undefined;
+      },
+      extra: { threads: { list: async () => [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' })] } },
+    });
+    const { bb, harness } = await fixture(t, false, {
+      repo: 'owner/mixed',
+      prs: [{ number: 7, url: 'https://github.com/owner/mixed/pull/7', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A, isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '', reviews: [], scans: [] }],
+    }, mixed.overrides);
+    await runPasses(harness, 1);
+    assert.equal(scanCalls, 0, 'no final scan when push made PR require a Mac');
+    assert.equal((await readPrs(bb))[0].isDraft, true, 'draft change deferred while wrongMachine is set');
+  }
+
+  // Truncated file list in Xcode repo sets task to mac; worktree already on Mac is not held
+  {
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'mac1' },
+      settings: { prReviews: true },
+      hostRpc: async (req) => {
+        if (req.method === 'gh') {
+          if (req.input.args[1] === 'list') return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 8, url: 'https://github.com/owner/mixed/pull/8', title: 'Big', headRefName: 'feat', headRefOid: FULL_B, isDraft: true, additions: 5, deletions: 0, isCrossRepository: false }]) };
+          if (req.input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'server/a.ts' }], changedFiles: 100 }) };
+          return { code: 0, stderr: '', stdout: '' };
+        }
+        return undefined;
+      },
+      extra: { threads: { list: async () => [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' })] } },
+    });
+    const { bb, harness } = await fixture(t, false, {
+      repo: 'owner/mixed',
+      agents: [{ threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'mac1', name: 'Mac Box', platform: 'mac', why: 'matched mac' } }],
+      prs: [{ number: 8, url: 'https://github.com/owner/mixed/pull/8', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A, isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '', reviews: [], scans: [] }],
+    }, mixed.overrides);
+    await runPasses(harness, 1);
+    const factory = await createFactoryStorage(bb.storage, v => v).read('TEST');
+    assert.equal(factory.taskPlatforms['TEST-1'].platform, 'mac');
+    assert.equal(factory.prs[0].wrongMachine, null, 'Mac worktree is not held');
+  }
+
+  // Person-set task is left alone; failed inspect saves nothing and retries next pass
+  {
+    let failInspect = true;
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'linux1' },
+      settings: { prReviews: true },
+      hostRpc: async (req) => {
+        if (req.method === 'inspect_repo' && failInspect) throw new Error('git failed');
+        if (req.method === 'gh') {
+          if (req.input.args[1] === 'list') return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 9, url: 'https://github.com/owner/mixed/pull/9', title: 'P', headRefName: 'feat', headRefOid: FULL_B, isDraft: true, additions: 1, deletions: 0, isCrossRepository: false }]) };
+          if (req.input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'ios/A.swift' }], changedFiles: 1 }) };
+          return { code: 0, stderr: '', stdout: '' };
+        }
+        return undefined;
+      },
+      extra: { threads: { list: async () => [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' })] } },
+    });
+    const fFail = await fixture(t, false, {
+      repo: 'owner/mixed',
+      prs: [{ number: 9, url: 'https://github.com/owner/mixed/pull/9', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A, isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '', reviews: [], scans: [] }],
+    }, mixed.overrides);
+    await runPasses(fFail.harness, 1);
+    assert.equal((await readPrs(fFail.bb))[0].headSha, FULL_A, 'failed inspect saves nothing');
+    failInspect = false;
+    await runPasses(fFail.harness, 1);
+    assert.equal((await readPrs(fFail.bb))[0].headSha, FULL_B, 'retries next pass');
+
+    const fPerson = await fixture(t, false, {
+      repo: 'owner/mixed',
+      taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '' } },
+      prs: [{ number: 9, url: 'https://github.com/owner/mixed/pull/9', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A, isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '', reviews: [], scans: [] }],
+    }, mixed.overrides);
+    await runPasses(fPerson.harness, 1);
+    assert.equal((await createFactoryStorage(fPerson.bb.storage, v => v).read('TEST')).taskPlatforms['TEST-1'].platform, 'any', 'person-set task unchanged');
+  }
+
+  // Offline machine: change saved, QA kept, Lead hears once; returns as Linux -> confirmed, QA cleared, Lead hears once more; gone worktree counts as confirmed
+  {
+    const online = { value: false, platform: 'linux', deleted: false };
+    const leadNotes = [];
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'old_host' },
+      settings: { prReviews: true },
+      hostRpc: async (req) => {
+        if (req.method === 'machine_check') {
+          if (!online.value) throw new Error('offline');
+          return { platform: online.platform, problems: [] };
+        }
+        if (req.method === 'gh') {
+          if (req.input.args[1] === 'list') return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 9, url: 'https://github.com/owner/mixed/pull/9', title: 'O', headRefName: 'feat', headRefOid: FULL_A, isDraft: true, additions: 1, deletions: 0, isCrossRepository: false }]) };
+          return { code: 0, stderr: '', stdout: '' };
+        }
+        return undefined;
+      },
+      extra: {
+        threads: {
+          list: async () => online.deleted ? [] : [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' })],
+          get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: online.deleted ? null : 'env_builder', deletedAt: online.deleted ? 1 : null }),
+          send: async (args) => { if (args.threadId === 'thr_lead') leadNotes.push(args.input[0].text); return {}; },
+        },
+      },
+    });
+    const { bb, harness } = await fixture(t, false, {
+      repo: 'owner/mixed',
+      prs: [{
+        number: 9, url: 'https://github.com/owner/mixed/pull/9', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+        isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '',
+        qa: { verdict: 'pass', sha: FULL_A, threadId: 'thr_qa', reason: null, at: '' },
+        reviews: [], scans: [],
+      }],
+    }, mixed.overrides);
+
+    assert.equal((await harness.behavior.runCli(['platform', 'TEST-1', 'mac'], {})).exitCode, 0);
+    let pr = (await readPrs(bb))[0];
+    assert.deepEqual(pr.wrongMachine, { confirmed: false, notifiedAt: null });
+    assert.equal(pr.qa.verdict, 'pass', 'QA kept while unconfirmed');
+
+    await runPasses(harness, 2);
+    assert.equal(leadNotes.length, 1, 'Lead hears once while offline');
+
+    online.value = true;
+    online.platform = 'linux';
+    await runPasses(harness, 2);
+    pr = (await readPrs(bb))[0];
+    assert.equal(pr.wrongMachine.confirmed, true);
+    assert.equal(pr.qa, null, 'QA cleared when confirmed Linux');
+    assert.equal(leadNotes.length, 2, 'Lead hears once more when confirmed');
+
+    // Gone worktree counts as confirmed
+    online.deleted = true;
+    online.value = false;
+    await harness.behavior.runCli(['platform', 'TEST-1', 'any'], {});
+    assert.equal((await readPrs(bb))[0].wrongMachine, null);
+    await harness.behavior.runCli(['platform', 'TEST-1', 'mac'], {});
+    assert.deepEqual((await readPrs(bb))[0].wrongMachine, { confirmed: true, notifiedAt: null });
+  }
+});
+
+test('SF-4 PR 1 (6): platform CLI permissions, platform_unknown, save_report, and deleteExplorerBranch', async t => {
+  // Missing xcodeDirs fails closed with platform_unknown (never any)
+  const missingXcode = mixedFixture({
+    hostRpc: async (req) => req.method === 'inspect_repo' ? { ...emptyInspect([]), xcodeDirs: null } : undefined,
+  });
+  const m1 = await fixture(t, false, {}, missingXcode.overrides);
+  await assert.rejects(
+    m1.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null }),
+    (err) => /returned no xcodeDirs/.test(err.message),
+  );
+
+  // Permissions: Lead cannot set project platform, move off mac, override person, or send task to mac in linux project
+  const mixed = mixedFixture();
+  const { harness } = await fixture(t, false, {}, mixed.overrides);
+  const leadProj = await harness.behavior.runCli(['platform', 'TEST', 'linux'], { threadId: 'thr_lead' });
+  assert.notEqual(leadProj.exitCode, 0);
+  assert.match(leadProj.stderr, /Only the person/);
+
+  assert.equal((await harness.behavior.runCli(['platform', 'TEST', 'linux'], {})).exitCode, 0);
+  assert.notEqual((await harness.behavior.runCli(['platform', 'TEST-1', 'mac'], { threadId: 'thr_lead' })).exitCode, 0);
+  assert.equal((await harness.behavior.runCli(['platform', 'TEST-1', 'mac'], {})).exitCode, 0);
+  assert.notEqual((await harness.behavior.runCli(['platform', 'TEST-1', 'any'], { threadId: 'thr_lead' })).exitCode, 0);
+  await harness.behavior.runCli(['platform', 'TEST', 'clear'], {});
+  await harness.behavior.runCli(['platform', 'TEST-1', 'clear'], {});
+  assert.equal((await harness.behavior.runCli(['platform', 'TEST-1', 'mac'], { threadId: 'thr_lead' })).exitCode, 0);
+  assert.notEqual((await harness.behavior.runCli(['platform', 'TEST-1', 'any'], { threadId: 'thr_lead' })).exitCode, 0);
+  assert.equal((await harness.behavior.runCli(['platform', 'TEST-1', 'any'], {})).exitCode, 0);
+
+  // bb factory status shows Mac only and agent machine name
+  const statusFixture = await fixture(t, false, {
+    platform: 'mac',
+    agents: [{ threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'mac1', name: 'Mac Box', platform: 'mac', why: 'matched mac' } }],
+  }, {
+    ...mixed.overrides,
+    tasksRpc: async ({ method }) => method === 'listTasks'
+      ? { tasks: [{ id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' }] }
+      : undefined,
+  });
+  const st = await statusFixture.harness.behavior.runCli(['status', 'TEST'], {});
+  assert.equal(st.exitCode, 0, st.stderr);
+  assert.match(st.stdout, /Mac only/);
+  assert.match(st.stdout, /@ Mac Box/);
+
+  // save_report in onScanFinished and rafter report saves on Builder's worktree machine (mac1)
+  const reportCalls = [];
+  const reportMix = mixedFixture({
+    envHost: { env_builder: 'mac1' },
+    settings: { prReviews: true, rafterApiKey: 'key' },
+    hostRpc: async (req) => {
+      if (req.method === 'save_report') {
+        reportCalls.push({ hostId: req.hostId, name: req.input.name });
+        return { path: `/mac-reports/${req.input.name}` };
+      }
+      if (req.method === 'gh') {
+        if (req.input.args[1] === 'list') return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 5, url: 'https://github.com/owner/mixed/pull/5', title: 'S', headRefName: 'feat', headRefOid: FULL_A, isDraft: true, additions: 1, deletions: 0, isCrossRepository: false }]) };
+        if (req.input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'ios/A.swift' }] }) };
+        return { code: 0, stderr: '', stdout: '' };
+      }
+      return undefined;
+    },
+  });
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ status: 'completed', scan_id: 'sc1', vulnerabilities: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  t.after(() => { globalThis.fetch = origFetch; });
+  const rf = await fixture(t, false, {
+    repo: 'owner/mixed',
+    prs: [{
+      number: 5, url: 'https://github.com/owner/mixed/pull/5', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+      isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '',
+      reviews: [{ role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' }],
+      scans: [{ scanId: 'sc1', phase: 'open', sha: FULL_A, status: 'running', startedAt: '', error: null }],
+    }],
+  }, { ...reportMix.overrides, settings: { ...reportMix.overrides.settings, quotaPolicy: 'off', rafterApiKey: 'key' } });
+  await runPasses(rf.harness, 1);
+  assert.deepEqual(reportCalls, [{ hostId: 'mac1', name: 'rafter-sc1.json' }], 'onScanFinished saves on Mac');
+  const rep = await rf.harness.behavior.runCli(['rafter', 'report', 'TEST-1'], {});
+  assert.equal(rep.exitCode, 0, rep.stderr);
+  assert.equal(reportCalls.length, 2);
+  assert.equal(reportCalls[1].hostId, 'mac1', 'rafter report saves on Mac');
+  assert.equal(rep.stdout, '/mac-reports/rafter-sc1.json');
+
+  // shadow backfill saves Rafter report on Builder's worktree machine (mac1)
+  const bf = await fixture(t, false, {
+    repo: 'owner/mixed',
+    taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '' } },
+    prs: [{
+      number: 5, url: 'https://github.com/owner/mixed/pull/5', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+      isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '',
+      reviews: [{ role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' }],
+      scans: [{ scanId: 'sc1', phase: 'open', sha: FULL_A, status: 'completed', startedAt: '', error: null }],
+    }],
+  }, { ...reportMix.overrides, settings: { ...reportMix.overrides.settings, quotaPolicy: 'off', rafterApiKey: 'key' } });
+  const backfilled = await bf.harness.behavior.runCli(['shadow', 'backfill', 'TEST-1'], {});
+  assert.equal(backfilled.exitCode, 0, backfilled.stderr);
+  assert.equal(reportCalls.length, 3);
+  assert.equal(reportCalls[2].hostId, 'mac1', 'shadow backfill saves on Mac');
+
+  // deleteExplorerBranch runs on Explorer's recorded machine (mac1) with mac1's checkout path
+  const branchCalls = [];
+  const expMix = mixedFixture({
+    hostRpc: async (req) => {
+      if (req.method === 'delete_explorer_branch') {
+        branchCalls.push({ hostId: req.hostId, projectPath: req.input.projectPath, branch: req.input.branch });
+        return { deleted: true, missing: false, error: null };
+      }
+      return undefined;
+    },
+  });
+  const expFix = await fixture(t, false, {
+    tracksEnabled: true,
+    agents: [{ threadId: 'thr_exp', role: 'explore', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'mac1', name: 'Mac Box', platform: 'mac', why: 'matched mac' } }],
+    explorations: [{
+      taskKey: 'TEST-1', threadId: 'thr_exp', round: 'r1', candidate: 1, of: 1, approach: null,
+      startedAt: new Date(Date.now() - 3600_000).toISOString(), timeboxMinutes: 45, ownWorktree: true,
+      reportCommentId: 'c1', recommendation: 'build', summary: 's', learned: 'l', reportedAt: new Date(Date.now() - 3600_000).toISOString(),
+      remindedAt: null, overrunNotifiedAt: null, roundNotifiedAt: new Date().toISOString(),
+      worktreeDeletedAt: new Date().toISOString(), branch: 'bb/test-1-explorer-try-thr_exp', branchDeletedAt: null, abandonedAt: null,
+    }],
+  }, expMix.overrides);
+  await exploreWatch(expFix.harness);
+  assert.deepEqual(branchCalls, [{ hostId: 'mac1', projectPath: '/Users/dev/app', branch: 'bb/test-1-explorer-try-thr_exp' }]);
+});
+
+test('SF-4 PR 1 (7): Swift package without Xcode project stays unchanged; adding .xcodeproj sets task to mac', async t => {
+  let files = [{ path: 'Package.swift' }, { path: 'Sources/Lib/Foo.swift' }];
+  let headSha = FULL_B;
+  const mixed = mixedFixture({
+    xcodeDirs: [],
+    settings: { prReviews: true },
+    hostRpc: async (req) => {
+      if (req.method === 'gh') {
+        if (req.input.args[1] === 'list') return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 11, url: 'https://github.com/owner/mixed/pull/11', title: 'S', headRefName: 'feat', headRefOid: headSha, isDraft: true, additions: 1, deletions: 0, isCrossRepository: false }]) };
+        if (req.input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ files, changedFiles: files.length }) };
+        return { code: 0, stderr: '', stdout: '' };
+      }
+      return undefined;
+    },
+    extra: { threads: { list: async () => [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' })] } },
+  });
+  const { bb, harness } = await fixture(t, false, {
+    repo: 'owner/mixed',
+    prs: [{ number: 11, url: 'https://github.com/owner/mixed/pull/11', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A, isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '', reviews: [], scans: [] }],
+  }, mixed.overrides);
+
+  await runPasses(harness, 1);
+  let factory = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.equal(factory.taskPlatforms['TEST-1'], undefined, 'Swift package edit changes nothing');
+
+  files = [{ path: 'ios/NewApp.xcodeproj/project.pbxproj' }];
+  headSha = 'c'.repeat(40);
+  await runPasses(harness, 1);
+  factory = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.equal(factory.taskPlatforms['TEST-1'].platform, 'mac', 'adding .xcodeproj sets task to mac');
+});
+
+test('SF-4 PR 1 review: person platform change during inspect_repo survives and cannot be overwritten', async t => {
+  for (const scenario of [
+    { name: 'person sets mac during server-only push', files: [{ path: 'server/a.ts' }], personTo: 'mac', expectPlatform: 'mac', expectHeld: true },
+    { name: 'person sets linux during ios push', files: [{ path: 'ios/A.swift' }], personTo: 'linux', expectPlatform: 'linux', expectHeld: false },
+  ]) {
+    let injected = false;
+    let harnessRef = null;
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'linux1' },
+      settings: { prReviews: true },
+      hostRpc: async (req) => {
+        if (req.method === 'inspect_repo' && !injected) {
+          injected = true;
+          const res = await harnessRef.behavior.runCli(['platform', 'TEST-1', scenario.personTo], {});
+          assert.equal(res.exitCode, 0, `${scenario.name}: ${res.stderr}`);
+        }
+        if (req.method === 'gh') {
+          if (req.input.args[1] === 'list') return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 7, url: 'https://github.com/owner/mixed/pull/7', title: 'R', headRefName: 'feat', headRefOid: FULL_B, isDraft: true, additions: 1, deletions: 0, isCrossRepository: false }]) };
+          if (req.input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ files: scenario.files, changedFiles: scenario.files.length }) };
+          return { code: 0, stderr: '', stdout: '' };
+        }
+        return undefined;
+      },
+      extra: { threads: { list: async () => [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' })] } },
+    });
+    const { bb, harness } = await fixture(t, false, {
+      repo: 'owner/mixed',
+      agents: [{ threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'linux1', name: 'Linux', platform: 'linux', why: 'default' } }],
+      prs: [{ number: 7, url: 'https://github.com/owner/mixed/pull/7', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A, isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '', reviews: [], scans: [] }],
+    }, mixed.overrides);
+    harnessRef = harness;
+
+    // Pass 1 detects snapshot mismatch, saves nothing; pass 2 retries with person's choice
+    await runPasses(harness, 2);
+    const factory = await createFactoryStorage(bb.storage, v => v).read('TEST');
+    assert.equal(factory.taskPlatforms['TEST-1'].platform, scenario.expectPlatform, scenario.name);
+    assert.equal(factory.taskPlatforms['TEST-1'].by, 'person', `${scenario.name}: by stays person`);
+    assert.equal(factory.prs[0].wrongMachine !== null, scenario.expectHeld, `${scenario.name}: wrongMachine=${scenario.expectHeld}`);
+    if (scenario.expectPlatform === 'mac') {
+      const leadTry = await harness.behavior.runCli(['platform', 'TEST-1', 'linux'], { threadId: 'thr_lead' });
+      assert.notEqual(leadTry.exitCode, 0, 'Lead must not override person-set mac');
+    }
+  }
+});
+
+test('SF-4 PR 1 review: watcher cases A, B, and C preserve person platform change during gh pr view and machine_check', async t => {
+  // Case A: server-only push, no platform set, person sets mac during gh pr view
+  {
+    let injected = false;
+    let harnessRef = null;
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'linux1' },
+      settings: { prReviews: true },
+      hostRpc: async (req) => {
+        if (req.method === 'gh') {
+          if (req.input.args[1] === 'list') return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 7, url: 'https://github.com/owner/mixed/pull/7', title: 'A', headRefName: 'feat', headRefOid: FULL_B, isDraft: true, additions: 1, deletions: 0, isCrossRepository: false }]) };
+          if (req.input.args[1] === 'view') {
+            if (!injected) {
+              injected = true;
+              assert.equal((await harnessRef.behavior.runCli(['platform', 'TEST-1', 'mac'], {})).exitCode, 0);
+            }
+            return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'server/a.ts' }], changedFiles: 1 }) };
+          }
+          return { code: 0, stderr: '', stdout: '' };
+        }
+        return undefined;
+      },
+      extra: { threads: { list: async () => [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' })] } },
+    });
+    const { bb, harness } = await fixture(t, false, {
+      repo: 'owner/mixed',
+      agents: [{ threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'linux1', name: 'Linux', platform: 'linux', why: 'default' } }],
+      prs: [{ number: 7, url: 'https://github.com/owner/mixed/pull/7', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A, isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '', reviews: [], scans: [] }],
+    }, mixed.overrides);
+    harnessRef = harness;
+    await runPasses(harness, 2);
+    const f = await createFactoryStorage(bb.storage, v => v).read('TEST');
+    assert.equal(f.taskPlatforms['TEST-1'].platform, 'mac');
+    assert.equal(f.taskPlatforms['TEST-1'].by, 'person');
+    assert.equal(f.prs[0].wrongMachine?.confirmed, true);
+  }
+
+  // Case B: ios push, task on linux by Lead, person sets any during gh pr view
+  {
+    let injected = false;
+    let harnessRef = null;
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'linux1' },
+      settings: { prReviews: true },
+      hostRpc: async (req) => {
+        if (req.method === 'gh') {
+          if (req.input.args[1] === 'list') return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 7, url: 'https://github.com/owner/mixed/pull/7', title: 'B', headRefName: 'feat', headRefOid: FULL_B, isDraft: true, additions: 1, deletions: 0, isCrossRepository: false }]) };
+          if (req.input.args[1] === 'view') {
+            if (!injected) {
+              injected = true;
+              assert.equal((await harnessRef.behavior.runCli(['platform', 'TEST-1', 'any'], {})).exitCode, 0);
+            }
+            return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'ios/A.swift' }], changedFiles: 1 }) };
+          }
+          return { code: 0, stderr: '', stdout: '' };
+        }
+        return undefined;
+      },
+      extra: { threads: { list: async () => [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' })] } },
+    });
+    const { bb, harness } = await fixture(t, false, {
+      repo: 'owner/mixed',
+      taskPlatforms: { 'TEST-1': { platform: 'linux', by: 'lead', at: '2027-01-01T00:00:00Z' } },
+      agents: [{ threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'linux1', name: 'Linux', platform: 'linux', why: 'default' } }],
+      prs: [{ number: 7, url: 'https://github.com/owner/mixed/pull/7', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A, isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '', reviews: [], scans: [] }],
+    }, mixed.overrides);
+    harnessRef = harness;
+    await runPasses(harness, 3);
+    const f = await createFactoryStorage(bb.storage, v => v).read('TEST');
+    assert.equal(f.taskPlatforms['TEST-1'].platform, 'any');
+    assert.equal(f.taskPlatforms['TEST-1'].by, 'person');
+    assert.equal(f.prs[0].wrongMachine, null);
+  }
+
+  // Case C: unconfirmed flag re-checked in gate loop while person sets any during machine_check
+  {
+    let injected = false;
+    let harnessRef = null;
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'linux1' },
+      settings: { prReviews: true },
+      hostRpc: async (req) => {
+        if (req.method === 'machine_check') {
+          if (!injected) {
+            injected = true;
+            assert.equal((await harnessRef.behavior.runCli(['platform', 'TEST-1', 'any'], {})).exitCode, 0);
+          }
+          return { platform: 'linux', problems: [] };
+        }
+        if (req.method === 'gh') {
+          if (req.input.args[1] === 'list') return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 7, url: 'https://github.com/owner/mixed/pull/7', title: 'C', headRefName: 'feat', headRefOid: FULL_A, isDraft: true, additions: 1, deletions: 0, isCrossRepository: false }]) };
+          return { code: 0, stderr: '', stdout: '' };
+        }
+        return undefined;
+      },
+      extra: { threads: { list: async () => [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' })] } },
+    });
+    const { bb, harness } = await fixture(t, false, {
+      repo: 'owner/mixed',
+      taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+      prs: [{
+        number: 7, url: 'https://github.com/owner/mixed/pull/7', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+        isDraft: true, state: 'open', deep: false, readyRequested: false, openedAt: '',
+        wrongMachine: { confirmed: false, notifiedAt: null },
+        qa: { verdict: 'pass', sha: FULL_A, threadId: 'thr_qa', reason: null, at: '' },
+        reviews: [], scans: [],
+      }],
+    }, mixed.overrides);
+    harnessRef = harness;
+    await runPasses(harness, 3);
+    const f = await createFactoryStorage(bb.storage, v => v).read('TEST');
+    assert.equal(f.taskPlatforms['TEST-1'].platform, 'any');
+    assert.equal(f.taskPlatforms['TEST-1'].by, 'person');
+    assert.equal(f.prs[0].wrongMachine, null, 'stale gate check must not restore wrongMachine');
+    assert.equal(f.prs[0].qa?.verdict, 'pass', 'stale gate check must not clear QA');
+  }
+});
+
+test('SF-4 PR 1 review: closed PR reopened after task becomes mac is held and cannot merge from Linux', async t => {
+  const mixed = mixedFixture({
+    envHost: { env_builder: 'linux1' },
+    settings: { prReviews: true, mergePolicy: 'when-green' },
+    hostRpc: async (req) => {
+      if (req.method === 'gh') {
+        if (req.input.args[1] === 'list') {
+          return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 9, url: 'https://github.com/owner/mixed/pull/9', title: 'Reopen', headRefName: 'feat', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 0, isCrossRepository: false }]) };
+        }
+        if (req.input.args[1] === 'view') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'OPEN', isDraft: false, headRefOid: FULL_A, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }] }) };
+        }
+        if (req.input.args[1] === 'merge') {
+          throw new Error('merge must not be called for reopened Linux PR on mac task');
+        }
+        return { code: 0, stderr: '', stdout: '' };
+      }
+      return undefined;
+    },
+    extra: { threads: { list: async () => [makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentBranchName: 'feat' })] } },
+  });
+  const { bb, harness } = await fixture(t, false, {
+    repo: 'owner/mixed',
+    evidenceContract: false,
+    mergePolicy: 'when-green',
+    agents: [{ threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'linux1', name: 'Linux', platform: 'linux', why: 'default' } }],
+    prs: [{
+      number: 9, url: 'https://github.com/owner/mixed/pull/9', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+      isDraft: false, state: 'closed', deep: false, readyRequested: true, readySha: FULL_A, openedAt: '',
+      reviews: [
+        { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+        { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+      ],
+      scans: [],
+    }],
+  }, mixed.overrides);
+
+  assert.equal((await harness.behavior.runCli(['platform', 'TEST-1', 'mac'], {})).exitCode, 0);
+  await runPasses(harness, 1);
+  const f = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.equal(f.prs[0].state, 'open');
+  assert.equal(f.prs[0].wrongMachine?.confirmed, true, 'reopened PR on Linux must be held');
+
+  const mergeRes = await harness.behavior.runCli(['merge', 'TEST-1'], {});
+  assert.notEqual(mergeRes.exitCode, 0, 'merge must be refused');
+  assert.match(mergeRes.stderr, /needs a Mac and isn't confirmed to be built on one/);
+});
+
+test('SF-4 PR 1 review: reused worktree records actual host (not default) when quotaPolicy is off', async t => {
+  const { bb, harness, spawns } = await fixture(t, false, {
+    taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
+  }, routed({
+    settings: { quotaPolicy: 'off', machinePool: 'a,b' },
+    extra: {
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [
+          { id: 'a', name: 'host-a', status: 'connected', lifecycle: { phase: 'active' } },
+          { id: 'b', name: 'host-b', status: 'connected', lifecycle: { phase: 'active' } },
+        ] },
+        system: { providerStates: async () => ({ providers: ['codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' })) }), usageLimits: async () => ({}) },
+      },
+      tasksRpc: async ({ method }) => method === 'listTasks'
+        ? { tasks: [{ id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' }] }
+        : undefined,
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }),
+      },
+    },
+  }));
+  await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  assert.equal(spawns.length, 1);
+  assert.deepEqual(spawns[0].environment, { type: 'reuse', environmentId: 'env_builder' });
+  const factory = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  const qaAgent = factory.agents.find(a => a.role === 'qa');
+  assert.equal(qaAgent.machine.id, 'b', 'QA must record the worktree host b, not default host a');
+  assert.equal(qaAgent.machine.name, 'host-b');
+  const st = await harness.behavior.runCli(['status', 'TEST'], {});
+  assert.equal(st.exitCode, 0, st.stderr);
+  assert.match(st.stdout, /QA thr_spawned_1 @ host-b/);
+
+  // When environments.get fails under quotaPolicy: off, record no machine instead of the default host
+  const broken = await fixture(t, false, {
+    taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
+  }, routed({
+    settings: { quotaPolicy: 'off', machinePool: 'a,b' },
+    extra: {
+      routingSdk: {
+        environments: { get: async () => { throw new Error('env unavailable'); } },
+        hosts: { list: async () => [{ id: 'a', name: 'host-a', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers: ['codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' })) }), usageLimits: async () => ({}) },
+      },
+      threads: { get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }) },
+    },
+  }));
+  await broken.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  const brokenQa = (await createFactoryStorage(broken.bb.storage, v => v).read('TEST')).agents.find(a => a.role === 'qa');
+  assert.equal(brokenQa.machine, undefined, 'failed worktree lookup must record no machine');
+});
+
+test('SF-4 PR 1 review: reopened Linux PR stays held and refuses merge even after a newer Builder starts on a Mac', async t => {
+  const mixed = mixedFixture({
+    envHost: { env_b1: 'linux1', env_b2: 'mac1' },
+    settings: { prReviews: true, mergePolicy: 'when-green' },
+    hostRpc: async (req) => {
+      if (req.method === 'gh') {
+        if (req.input.args[1] === 'list') {
+          return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 7, url: 'https://github.com/owner/mixed/pull/7', title: 'Old Linux PR', headRefName: 'feat', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 0, isCrossRepository: false }]) };
+        }
+        if (req.input.args[1] === 'view') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'OPEN', isDraft: false, headRefOid: FULL_A, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }] }) };
+        }
+        if (req.input.args[1] === 'merge') {
+          throw new Error('merge must not be called for reopened Linux PR');
+        }
+        return { code: 0, stderr: '', stdout: '' };
+      }
+      return undefined;
+    },
+    extra: {
+      threads: {
+        list: async () => [
+          makeThreadResponse({ id: 'thr_b1', environmentId: 'env_b1', environmentBranchName: 'feat' }),
+          makeThreadResponse({ id: 'thr_b2', environmentId: 'env_b2', environmentBranchName: 'feat2' }),
+        ],
+      },
+    },
+  });
+  const { bb, harness } = await fixture(t, false, {
+    repo: 'owner/mixed',
+    evidenceContract: false,
+    mergePolicy: 'when-green',
+    taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    agents: [
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'linux1', name: 'Linux', platform: 'linux', why: 'default' } },
+      { threadId: 'thr_b2', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'mac1', name: 'Mac', platform: 'mac', why: 'matched mac' } },
+    ],
+    prs: [{
+      number: 7, url: 'https://github.com/owner/mixed/pull/7', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+      isDraft: false, state: 'closed', deep: false, readyRequested: true, readySha: FULL_A, openedAt: '',
+      wrongMachine: { confirmed: true, notifiedAt: '2027-01-01T00:00:00Z' },
+      reviews: [
+        { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+        { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+      ],
+      scans: [],
+    }],
+  }, mixed.overrides);
+
+  await runPasses(harness, 1);
+  const f = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.equal(f.prs[0].state, 'open');
+  assert.equal(f.prs[0].wrongMachine?.confirmed, true, 'PR #7 on feat (Linux) must stay held despite newer Mac Builder on feat2');
+
+  const mergeRes = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(mergeRes.exitCode, 0, 'Lead merge must be refused');
+  assert.match(mergeRes.stderr, /needs a Mac and isn't confirmed to be built on one/);
 });
