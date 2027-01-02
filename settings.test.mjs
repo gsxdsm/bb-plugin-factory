@@ -1130,6 +1130,58 @@ test('R5-4: full preset matrix across scope x off/exhausted preserves quotaSourc
       proposed: { providerId: 'pi', model: 'other', reasoningLevel: 'high' },
       expectOk: false,
     },
+    {
+      name: 'null model moves later matching provider entry to front keeping its model, effort, and quotaSource',
+      roleExec: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+      saved: [
+        { provider: 'codex', model: 'gpt' },
+        { provider: 'claude-code', model: 'sonnet', reasoningLevel: 'medium', quotaSource: 'cc-src' },
+      ],
+      proposed: { providerId: 'claude-code', model: null, reasoningLevel: 'high' },
+      expectOk: true,
+      expectList: [
+        { provider: 'claude-code', model: 'sonnet', reasoningLevel: 'medium', quotaSource: 'cc-src' },
+        { provider: 'codex', model: 'gpt' },
+      ],
+    },
+    {
+      name: 'null model with multiple matching provider entries moves the first one and keeps remaining order',
+      roleExec: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+      saved: [
+        { provider: 'codex', model: 'gpt' },
+        { provider: 'claude-code', model: 'sonnet', reasoningLevel: 'low', quotaSource: 'src-1' },
+        { provider: 'claude-code', model: 'sonnet', reasoningLevel: 'medium', quotaSource: 'src-2' },
+      ],
+      proposed: { providerId: 'claude-code', model: null, reasoningLevel: 'high' },
+      expectOk: true,
+      expectList: [
+        { provider: 'claude-code', model: 'sonnet', reasoningLevel: 'low', quotaSource: 'src-1' },
+        { provider: 'codex', model: 'gpt' },
+        { provider: 'claude-code', model: 'sonnet', reasoningLevel: 'medium', quotaSource: 'src-2' },
+      ],
+    },
+    {
+      name: 'null model with matching provider already first leaves list unchanged',
+      roleExec: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+      saved: [
+        { provider: 'claude-code', model: 'sonnet', reasoningLevel: 'low', quotaSource: 'src-1' },
+        { provider: 'codex', model: 'gpt' },
+      ],
+      proposed: { providerId: 'claude-code', model: null, reasoningLevel: 'high' },
+      expectOk: true,
+      expectList: [
+        { provider: 'claude-code', model: 'sonnet', reasoningLevel: 'low', quotaSource: 'src-1' },
+        { provider: 'codex', model: 'gpt' },
+      ],
+    },
+    {
+      name: 'null model moves later plain provider entry to front',
+      roleExec: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+      saved: [{ provider: 'codex', model: 'gpt' }, 'claude-code'],
+      proposed: { providerId: 'claude-code', model: null, reasoningLevel: 'high' },
+      expectOk: true,
+      expectList: ['claude-code', { provider: 'codex', model: 'gpt' }],
+    },
   ];
 
   // Ensure models include m0..m6 for the 8-entry tests.

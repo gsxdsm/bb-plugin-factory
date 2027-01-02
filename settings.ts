@@ -938,8 +938,17 @@ export function transformChainList(
   if (op.kind === "preset") {
     const { proposed } = op;
     if (currentDeduped === null) return { ok: true, entries: null, unchanged: true, displaced: [] };
-    if (proposed.model === null && currentDeduped.some((entry) => entry.provider === proposed.providerId)) {
-      return { ok: true, entries: currentDeduped, unchanged: true, displaced: [] };
+    if (proposed.model === null) {
+      const idx = currentDeduped.findIndex((entry) => entry.provider === proposed.providerId);
+      if (idx === 0) return { ok: true, entries: currentDeduped, unchanged: true, displaced: [] };
+      if (idx > 0) {
+        const reordered = [
+          currentDeduped[idx]!,
+          ...currentDeduped.slice(0, idx),
+          ...currentDeduped.slice(idx + 1),
+        ];
+        return { ok: true, entries: reordered, unchanged: false, displaced: [] };
+      }
     }
     const matchingSource = proposed.model !== null
       ? currentDeduped.find((entry) => entry.provider === proposed.providerId && entry.model === proposed.model)?.quotaSource

@@ -10284,6 +10284,72 @@ test('R5-spawn (preview reasoningLevel): discloses list entry when model matches
   });
 }
 
+// ----- PR #7 round 6: null-model preset moves matching provider entry to front -----
+
+test('R6-spawn: preset with null model moves later matching provider entry to front in preview, saved list, and spawn', async t => {
+  const savedChain = [
+    { provider: 'codex', model: 'gpt-5' },
+    { provider: 'claude-code', model: 'claude-opus-4', reasoningLevel: 'medium', quotaSource: 'cc-src' },
+  ];
+  const base = routed({
+    settings: {
+      quotaPolicy: 'balanced',
+      providerChains: JSON.stringify({
+        build: ['codex'],
+        review1: ['claude-code'],
+        plan: savedChain,
+      }),
+    },
+  });
+  const { bb, harness, spawns } = await fixture(t, false, {}, {
+    ...base,
+    providers: {
+      list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+      models: async ({ providerId }) => ({
+        models: providerId === 'claude-code'
+          ? [{ id: 'claude-opus-4', model: 'claude-opus-4', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }]
+          : [{ id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }],
+      }),
+    },
+    routingSdk: {
+      ...base.routingSdk,
+      system: {
+        providerStates: async () => ({ providers: [{ providerId: 'codex', status: 'ready' }, { providerId: 'claude-code', status: 'ready' }] }),
+        usageLimits: async () => ({
+          codex: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+          'cc-src': { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+        }),
+      },
+    },
+  });
+  await bb.storage.kv.set('agents', {
+    roles: {
+      build: { providerId: 'codex', model: null, reasoningLevel: 'medium' },
+      review1: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+      plan: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+    },
+    shadowCustomModel: null,
+  });
+
+  const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+  const planSeat = preview.seats.find(s => s.key === 'plan');
+  assert.deepEqual(planSeat.proposed, { providerId: 'claude-code', model: null, reasoningLevel: 'high' });
+  assert.deepEqual(planSeat.listChoices, [
+    'claude-code/claude-opus-4 · medium (quota: cc-src)',
+    'codex/gpt-5',
+  ]);
+
+  await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'plan', proposed: planSeat.proposed }] });
+  const savedAgents = await bb.storage.kv.get('agents');
+  assert.deepEqual(savedAgents.roles.plan, { providerId: 'claude-code', model: null, reasoningLevel: 'high' });
+
+  await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'plan', instructions: null });
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].providerId, 'claude-code');
+  assert.equal(spawns[0].model, 'claude-opus-4');
+  assert.equal(spawns[0].reasoningLevel, 'medium');
+});
+
 // ----- Verdict commit binding (SF-18) -----
 
 async function verdictFixture(t, {
