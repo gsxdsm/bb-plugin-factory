@@ -8278,7 +8278,7 @@ ${sections.join("\n\n---\n\n")}`;
     const remaining = after?.baseFollowUp ?? null;
     if (afterFactory === null || after === undefined || remaining === null || !matchesCurrent(after)) return;
     const qaNote = remaining.qa
-      ? " QA could not restart automatically; assign QA again once ready."
+      ? " QA will restart for the new diff."
       : remaining.qaRestarted
         ? " QA was restarted for the new diff."
         : remaining.qaCleared
@@ -10426,7 +10426,12 @@ ${sections.join("\n\n---\n\n")}`;
         for (const role of requiredReviewRoles(currentPr)) {
           if (latestReview(currentPr, role) !== null) continue;
           if (role === "security" && currentPr.scans.some(scan => scan.status === "running")) continue;
-          await startPrReviewer(prefix, currentPr.number, role, null, null);
+          try {
+            await startPrReviewer(prefix, currentPr.number, role, null, null);
+          } catch (error) {
+            recordPrFailureStep(prefix, currentPr.number, ROLES[role].label);
+            throw error;
+          }
         }
         await retryMissingShadow(factory, currentPr);
         await refreshStaleVerdicts(factory, currentPr);
@@ -10454,12 +10459,14 @@ ${sections.join("\n\n---\n\n")}`;
       const shadowFailed = shadowStartFailed.delete(key);
       // The error text isn't included: it can quote PR content, and the plugin log has it.
       await recordFailureStreak(key, prFailed, (passes) => {
+        const trackedPr = factory.prs.find((candidate) => candidate.number === number);
+        const taskNote = trackedPr === undefined ? "" : ` (${trackedPr.taskKey})`;
         const hasSteps = steps !== undefined && steps.size > 0;
-        const stepText = hasSteps ? ` Failed base-branch restart: ${[...steps].join(", ")}.` : "";
+        const stepText = hasSteps ? ` Failed step${steps.size === 1 ? "" : "s"}: ${[...steps].join(", ")}.` : "";
         const actionText = hasSteps
           ? `Fix the provider or replace it with \`bb factory assign\`; \`bb plugin logs desvio-factory\` has the error.`
           : `Tell the person: \`bb plugin logs desvio-factory\` has the error.`;
-        return tellLead(factory, `[factory] Automatic handling of PR #${number} has failed ${passes} passes in a row, so its reviews and gates aren't moving.${stepText} The factory keeps retrying. ${actionText}`);
+        return tellLead(factory, `[factory] Automatic handling of PR #${number}${taskNote} has failed ${passes} passes in a row, so its reviews and gates aren't moving.${stepText} The factory keeps retrying. ${actionText}`);
       });
       // If handling the PR itself threw, the shadow may not have been tried: keep its streak as it is.
       if (!failed.has(number)) {

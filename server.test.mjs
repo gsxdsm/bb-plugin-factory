@@ -22015,7 +22015,11 @@ const runRequiredReviewerFailCase = (role, deep = false) => async (t) => {
   await runPasses(harness, 4);
   assert.equal(messages.filter(m => /failed \d+ passes in a row/.test(m.input[0].text)).length, 0, 'no alert before pass 5');
   await runPasses(harness, 2);
-  assert.equal(messages.filter(m => /failed \d+ passes in a row/.test(m.input[0].text)).length, 1, 'one alert after pass 6');
+  const alerts = messages.filter(m => /failed \d+ passes in a row/.test(m.input[0].text));
+  assert.equal(alerts.length, 1, 'one alert after pass 6');
+  const label = role === 'review1' ? 'Reviewer 1' : role === 'review2' ? 'Reviewer 2' : 'Security';
+  assert.match(alerts[0].input[0].text, /TEST-1/, 'names the task');
+  assert.match(alerts[0].input[0].text, new RegExp(label), `names ${label}`);
   const [pr] = await readPrs(bb);
   assert.equal(pr.readyRequested, false);
   assert.ok(mergeBlockers({ ...pr, scans: [] }, liveView({ headRefOid: SHA_A }), false, 'off').length > 0, 'merge remains blocked');
@@ -22932,6 +22936,69 @@ test("SF-30 QA: replacement Security reviewer brief includes standing shadow blo
   assert.equal(offAssign.exitCode, 0, offAssign.stderr);
   assert.doesNotMatch(spawns[2].prompt, /bb factory dismiss/);
   assert.doesNotMatch(spawns[2].prompt, /Shadow finding: check auth header/);
+});
+
+test("SF-30 QA finding 2: retried QA restart after base change gives no early call to act (can't start suite)", async t => {
+  // Part A: fails once, succeeds on next pass -> no call to act and no 5-pass alert.
+  let qaFailRemaining = 1;
+  const transient = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        qa: { verdict: 'pass', threadId: 'thr_qa_old', sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+    onSpawn: async args => {
+      if (args.pluginMetadata?.role === 'qa' && qaFailRemaining > 0) {
+        qaFailRemaining -= 1;
+        throw new Error('transient qa failure');
+      }
+      return undefined;
+    },
+  });
+  await runPasses(transient.harness, 2);
+  const baseLead = transient.messages.filter(m => m.threadId === 'thr_lead' && /changed its base branch/.test(m.input[0].text));
+  assert.equal(baseLead.length, 1);
+  assert.doesNotMatch(baseLead[0].input[0].text, /could not restart|assign QA again/i);
+  assert.ok(transient.comments.every(c => !/could not restart|assign QA again/i.test(c)));
+  assert.equal(transient.messages.filter(m => /failed \d+ passes in a row/.test(m.input[0].text)).length, 0);
+  assert.equal((await transient.readFactory()).prs[0].baseFollowUp, null);
+
+  // Part B: keeps failing -> no early call to act, exactly one 5-pass alert naming TEST-1 and QA.
+  const lasting = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        qa: { verdict: 'pass', threadId: 'thr_qa_old', sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+    onSpawn: async args => {
+      if (args.pluginMetadata?.role === 'qa') throw new Error('provider down');
+      return undefined;
+    },
+  });
+  await runPasses(lasting.harness, 6);
+  const lastingBaseLead = lasting.messages.filter(m => m.threadId === 'thr_lead' && /changed its base branch/.test(m.input[0].text));
+  assert.equal(lastingBaseLead.length, 1);
+  assert.doesNotMatch(lastingBaseLead[0].input[0].text, /could not restart|assign QA again/i);
+  const alerts = lasting.messages.filter(m => m.threadId === 'thr_lead' && /failed \d+ passes in a row/.test(m.input[0].text));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].input[0].text, /TEST-1/);
+  assert.match(alerts[0].input[0].text, /QA/);
 });
 
 // ----- Every merge hold has a way out -----
