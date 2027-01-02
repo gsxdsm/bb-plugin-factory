@@ -2355,6 +2355,7 @@ export const STARTUP_RETRY_WAIT_MS = 15_000;
 export const STARTUP_RETRY_SECOND_WAIT_MS = 30_000;
 // shortcut: 60 s of quiet is taken to mean no popped message is still unrecorded; a longer dispatch, or a restart during one, can still block or hand off wrongly. Upgrade when bb shows a popped message as in flight.
 export const STARTUP_SETTLE_MS = 60_000;
+// shortcut: 8 tries, 15 s apart (~2 min), assumes bb finishes loading plugins/providers within two minutes after restart; slower starts lose the handoff or Blocked mark. Upgrade when bb exposes plugin/provider readiness.
 export const STARTUP_RETRY_AFTER_FAILURE_MS = 15_000;
 export const MAX_STARTUP_ESCALATION_TRIES = 8;
 const STARTUP_RETRY_CHECK_MS = 15_000;
@@ -10835,7 +10836,6 @@ ${findings}`;
 
   async function deliverStartupEscalation(factory: Factory, agent: Agent, record: StartupRetryRecord): Promise<void> {
     if (record.escalatedAt !== null) return;
-    await suppressRoleStallSignals(factory, agent);
     const told = (latest: StartupRetryRecord) => saveStartupRetry({ ...latest, escalatedAt: new Date().toISOString() });
     const failure = `hit a provider startup/connection error (${record.attempts} automatic ${record.attempts === 1 ? "retry" : "retries"} ${record.noWork ? "sent, but the resent turn did no work" : "failed"}${record.note ? `; ${record.note.replace(/[.!?]+$/, "")}` : ""}): ${record.errorText}`;
     if (agent.role === "scenarios" && agent.taskKey !== null) {
@@ -10885,7 +10885,10 @@ ${findings}`;
       : agent.pr !== null && (PR_REVIEW_ROLES as readonly string[]).includes(agent.role) ? `Replace it with \`bb factory assign ${agent.taskKey} --role ${agent.role} --pr ${agent.pr}\`, or ask the person.`
       : agent.role === "designreview" ? "Ask the Planner to mark the plan ready again, or ask the person."
       : `Retry it with \`bb thread retry ${agent.threadId}\`, reassign the task, or ask the person.`;
-    if (await tellLead(factory, `[factory] ${what}.${statusText} ${next}`)) await told(current);
+    if (await tellLead(factory, `[factory] ${what}.${statusText} ${next}`)) {
+      await suppressRoleStallSignals(factory, agent);
+      await told(current);
+    }
   }
 
   async function tryStartupHandoff(factory: Factory, agent: Agent, record: StartupRetryRecord): Promise<{ ok: true; successorId: string; providerId: string } | { ok: false; reason: string; retry?: boolean }> {

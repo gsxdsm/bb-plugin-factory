@@ -14579,6 +14579,130 @@ test('SF-27 round 5: busy waits instead of dropping, self-started turns count as
     assert.equal(spawnCalls, 1);
   });
 
+  // 11.8–11.10: suppressRoleStallSignals must run only after tellLead succeeds, never before setBlocked or a failed send.
+  await t.test('11.8: Reviewer 1 whose Blocked mark fails once then completes a newer turn is still reported', async () => {
+    const sent = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {
+      agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+    }, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') throw new Error('plugin "tasks" is not running (status: starting)');
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_review1', idleTurnEvents('req_rv1', SF25_STARTUP_ERROR));
+    await bb.storage.kv.set('startup-retry:thr_review1', {
+      threadId: 'thr_review1', prefix: 'TEST', taskKey: 'TEST-1', role: 'review1', pr: 7,
+      requestId: 'req_rv1', attempts: 2, errorText: 'unknown model key',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: 'handoff off (quotaPolicy=off)',
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), undefined, 'must not suppress stall before Lead is told');
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    eventsByThread.set('thr_review1', idleTurnEvents('req_rv1_new', 'Done without verdict.'));
+    current = await settleAndWatch(current.bb, current.harness, 'thr_review1');
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_review1')).status, 'cancelled');
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /stopped without recording a verdict on PR #7/);
+  });
+
+  await t.test('11.9: design reviewer whose Blocked mark fails once then completes a newer turn is still reported', async () => {
+    const sent = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {
+      designReviewEnabled: true,
+      agents: [leadAgent, { threadId: 'thr_d1', role: 'designreview', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      designRounds: [{ taskKey: 'TEST-1', round: 1, planCommentId: 'plan_1', depth: 'core', startedAt: '', lenses: [{ lens: 'zoom-out', threadId: 'thr_d1', findingsCommentId: null, recordedAt: null, quietNotifiedAt: null, worktreeDeletedAt: null, cleanedAt: null }], findings: [], outcome: null }],
+    }, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') throw new Error('plugin "tasks" is not running (status: starting)');
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_d1', idleTurnEvents('req_dr1', SF25_STARTUP_ERROR));
+    await bb.storage.kv.set('startup-retry:thr_d1', {
+      threadId: 'thr_d1', prefix: 'TEST', taskKey: 'TEST-1', role: 'designreview', pr: null,
+      requestId: 'req_dr1', attempts: 2, errorText: 'unknown model key',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: 'handoff off (quotaPolicy=off)',
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    const mid = await createFactoryStorage(current.bb.storage, v => v).read('TEST');
+    assert.equal(mid.designRounds[0].lenses[0].quietNotifiedAt, null, 'must not set quietNotifiedAt before Lead is told');
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    eventsByThread.set('thr_d1', idleTurnEvents('req_dr1_new', 'Done without findings.'));
+    current = await settleAndWatch(current.bb, current.harness, 'thr_d1');
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_d1')).status, 'cancelled');
+    await exploreWatch(current.harness);
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /design reviewer of TEST-1 \(thr_d1\) finished without recording findings/);
+  });
+
+  await t.test('11.10: Reviewer 1 empty resend where tellLead fails once then newer turn ends is still reported', async () => {
+    const sent = [];
+    let leadOnline = false;
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {
+      agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+    }, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => {
+          if (args.threadId === 'thr_lead' && !leadOnline) throw new Error('Lead offline');
+          sent.push(args);
+          return { delivery: 'sent', ok: true };
+        },
+      },
+    });
+    eventsByThread.set('thr_review1', idleTurnEvents('req_nw1', 'All done.'));
+    await bb.storage.kv.set('startup-retry:thr_review1', {
+      threadId: 'thr_review1', prefix: 'TEST', taskKey: 'TEST-1', role: 'review1', pr: 7,
+      requestId: 'req_nw1', attempts: 1, errorText: 'connection refused', noWork: true,
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), undefined, 'must not suppress stall when tellLead failed');
+    leadOnline = true;
+    eventsByThread.set('thr_review1', idleTurnEvents('req_nw1_new', 'Done without verdict.'));
+    current = await settleAndWatch(current.bb, current.harness, 'thr_review1');
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_review1')).status, 'cancelled');
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /stopped without recording a verdict on PR #7/);
+  });
+
   // 10. Per-project quotaPolicy override governs startup handoff and missingScenariosBlock.
   await t.test('10: per-project quotaPolicy override controls startup handoff and scenario blocking', async () => {
     const sent = [];
