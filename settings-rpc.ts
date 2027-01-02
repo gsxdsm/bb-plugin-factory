@@ -297,7 +297,6 @@ export function buildScopeWarnings(args: {
   if (catalogStatus === "ok") {
     const providerMap = new Map(providers.map((p) => [p.id, p]));
     for (const role of AGENT_KEYS) {
-      if (role === "risk") continue;
       const resolvedRole = resolved.roles[role];
       const list = resolvedRole.effectiveChain;
       for (const entry of list) {

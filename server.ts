@@ -3321,6 +3321,8 @@ export default async function plugin(bb: BbPluginApi) {
     skip?: RouteSkip;
     deferLog?: boolean;
     platform?: Platform;
+    /** Verify permission compatibility against this host on single-host `quotaPolicy === "off"` starts without pinning the return value. */
+    checkHostId?: string;
   };
   const concurrencyLimitConfigSchema = z.object({
     hosts: z.array(z.object({
@@ -3921,10 +3923,10 @@ export default async function plugin(bb: BbPluginApi) {
     });
     const activePermissionMode: PermissionMode = eff.scalars.agentPermissions;
     if (!multiHost && quotaPolicy === "off") {
-      const hostInfo = await projectHost(factory).catch(() => null);
-      if (hostInfo) {
-        const permMap = await loadPermissionModesByHost([hostInfo.hostId]);
-        const supported = permMap.get(hostInfo.hostId)?.get(effRole.exec.providerId);
+      const hostIdToCheck = pinnedHost ?? options?.checkHostId ?? (await projectHost(factory).catch(() => null))?.hostId ?? null;
+      if (hostIdToCheck) {
+        const permMap = await loadPermissionModesByHost([hostIdToCheck]);
+        const supported = permMap.get(hostIdToCheck)?.get(effRole.exec.providerId);
         const compat = checkProviderPermissionMode(effRole.exec.providerId, activePermissionMode, supported);
         if (compat.state === "incompatible") {
           throw new PluginCliError(`Can't start ${roleName(role)}: ${compat.message} ${compat.remedy}`, { code: "incompatible_permission_mode" });
@@ -4268,6 +4270,114 @@ export default async function plugin(bb: BbPluginApi) {
     throw new Error(`No eligible machine/provider for ${role}${excludedNote}${unknownNote()}; check the pool, logins, models and quota policy.`);
   }
 
+  type DirectAuxDecision =
+    | {
+      outcome: "direct";
+      providerId: string;
+      model: string | null;
+      reasoningLevel: string | null;
+      fellBack: boolean;
+      reason: string;
+    }
+    | {
+      outcome: "cannot_start";
+      providerId: string;
+      model: string | null;
+      reasoningLevel: string | null;
+      reason: string;
+      remedy: string;
+    };
+
+  /**
+   * Shared pure direct-seat chooser used by both `auxiliaryExecution()` and `settings_now`.
+   * Checks host readiness and permission-mode compatibility for the seat (and, for designreview/scenarios,
+   * the alternate's own execution — never its list) so preview and real starts cannot disagree.
+   */
+  function chooseDirectAuxSeat(args: {
+    role: "designreview" | "scenarios" | "comparison";
+    exec: { providerId: string; model: string | null; reasoningLevel: string | null };
+    fallbackRole?: AgentKey;
+    fallbackExec?: { providerId: string; model: string | null; reasoningLevel: string | null };
+    permissionMode: PermissionMode;
+    hostLabel: string;
+    stateByProvider?: ReadonlyMap<string, { displayName?: string; status: string }>;
+    availableByProvider?: ReadonlyMap<string, boolean>;
+    supportedModesByProvider?: ReadonlyMap<string, readonly string[] | null>;
+  }): DirectAuxDecision {
+    const checkSeat = (exec: { providerId: string; model: string | null; reasoningLevel: string | null }) => {
+      const st = args.stateByProvider?.get(exec.providerId);
+      const name = safeProviderLabel(exec.providerId, st?.displayName);
+      const available = args.availableByProvider?.get(exec.providerId);
+      const issue = (available === false ? describeProviderReadiness({ available: false }) : null)
+        ?? (st ? describeProviderReadiness({ status: st.status }) : null);
+      const perm = checkProviderPermissionMode(
+        exec.providerId,
+        args.permissionMode,
+        args.supportedModesByProvider?.get(exec.providerId),
+        name,
+      );
+      return { name, issue, perm };
+    };
+    const primary = checkSeat(args.exec);
+    if ((primary.issue || primary.perm.state === "incompatible") && args.fallbackRole !== undefined && args.fallbackExec !== undefined) {
+      const fb = checkSeat(args.fallbackExec);
+      const fbLabel = AGENT_LABELS[args.fallbackRole];
+      if (!fb.issue && fb.perm.state !== "incompatible") {
+        return {
+          outcome: "direct",
+          providerId: args.fallbackExec.providerId,
+          model: args.fallbackExec.model,
+          reasoningLevel: args.fallbackExec.reasoningLevel,
+          fellBack: true,
+          reason: primary.issue
+            ? `${primary.name} is ${primary.issue.shortLabel}; falls back to ${fbLabel}'s seat.`
+            : `${primary.perm.state === "incompatible" ? primary.perm.message : primary.name} Falls back to ${fbLabel}'s seat.`,
+        };
+      }
+      return {
+        outcome: "cannot_start",
+        providerId: args.fallbackExec.providerId,
+        model: args.fallbackExec.model,
+        reasoningLevel: args.fallbackExec.reasoningLevel,
+        reason: `${primary.name} and ${fbLabel} fallback (${fb.name}) are not ready on ${args.hostLabel}.`,
+        remedy: `${primary.issue ? primary.issue.remedy(primary.name) : (primary.perm.state === "incompatible" ? primary.perm.remedy : "")} Or fix ${fb.name}.`.trim(),
+      };
+    }
+    if (primary.perm.state === "incompatible") {
+      return {
+        outcome: "cannot_start",
+        providerId: args.exec.providerId,
+        model: args.exec.model,
+        reasoningLevel: args.exec.reasoningLevel,
+        reason: primary.perm.message,
+        remedy: primary.perm.remedy,
+      };
+    }
+    if (primary.issue) {
+      return {
+        outcome: "cannot_start",
+        providerId: args.exec.providerId,
+        model: args.exec.model,
+        reasoningLevel: args.exec.reasoningLevel,
+        reason: `${primary.name} is ${primary.issue.shortLabel} on ${args.hostLabel}.`,
+        remedy: primary.issue.remedy(primary.name),
+      };
+    }
+    const reason = args.role === "designreview"
+      ? "Uses its direct seat (falls back to Planner if unavailable)."
+      : args.role === "scenarios"
+        ? "Uses its direct seat (falls back to QA if unavailable)."
+        : "Uses its direct seat.";
+    return {
+      outcome: "direct",
+      providerId: args.exec.providerId,
+      model: args.exec.model,
+      reasoningLevel: args.exec.reasoningLevel,
+      fellBack: false,
+      reason,
+    };
+  }
+
   async function auxiliaryExecution(
     factory: Factory,
     role: "designreview" | "scenarios" | "comparison",
@@ -4280,17 +4390,38 @@ export default async function plugin(bb: BbPluginApi) {
       return { execution: routed.execution, fellBack: false, quotaSource: routed.quotaSource };
     }
     for (const warning of eff.warnings) bb.log.warn(warning);
-    let execution = await executionFor(role, undefined, factory);
-    let fellBack = false;
-    if (fallbackRole !== undefined) {
-      const providers = await listProviders();
-      if (providers !== null && !providers.some((provider) => provider.id === execution.providerId && provider.available)) {
-        execution = await executionFor(fallbackRole, undefined, factory);
-        fellBack = true;
-      }
+    const hostInfo = await projectHost(factory).catch(() => null);
+    const hostId = hostInfo?.hostId;
+    const [providers, hostStates] = await Promise.all([
+      listProviders(hostId),
+      hostId && bb.sdk.system?.providerStates
+        ? Promise.resolve().then(() => bb.sdk.system.providerStates({ hostId })).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const availableByProvider = providers === null ? undefined : new Map(providers.map((p) => [p.id, p.available]));
+    const stateByProvider = hostStates === null
+      ? undefined
+      : new Map(hostStates.providers.map((p) => [p.providerId, { displayName: p.displayName, status: p.status }]));
+    const supportedModesByProvider = providers === null
+      ? undefined
+      : new Map(providers.map((p) => [p.id, Array.isArray(p.capabilities?.permissionModes) ? p.capabilities!.permissionModes! : null]));
+    const decision = chooseDirectAuxSeat({
+      role,
+      exec: effRole.exec,
+      fallbackRole,
+      fallbackExec: fallbackRole !== undefined ? eff.roles[fallbackRole].exec : undefined,
+      permissionMode: eff.scalars.agentPermissions,
+      hostLabel: hostId ?? "this machine",
+      stateByProvider,
+      availableByProvider,
+      supportedModesByProvider,
+    });
+    if (decision.outcome === "cannot_start") {
+      throw new PluginCliError(`Can't start ${roleName(role)}: ${decision.reason} ${decision.remedy}`, { code: "incompatible_permission_mode" });
     }
-    logStart(factory.prefix, role, execution, fellBack ? "fallback from unavailable seat" : `default seat (${eff.scalars.quotaPolicy === "off" ? "quotaPolicy=off" : "no list"})`);
-    return { execution, fellBack };
+    const execution = await executionFor(decision.fellBack && fallbackRole !== undefined ? fallbackRole : role, undefined, factory);
+    logStart(factory.prefix, role, execution, decision.fellBack ? decision.reason : `default seat (${eff.scalars.quotaPolicy === "off" ? "quotaPolicy=off" : "no list"})`);
+    return { execution, fellBack: decision.fellBack };
   }
   async function rosterCheck(agents?: AgentsConfig): Promise<RosterWarning[]> {
     const providers = await listProviders();
@@ -7405,6 +7536,7 @@ export default async function plugin(bb: BbPluginApi) {
       {
         ...(builderProviders.length === 0 ? {} : { excludeProviders: builderProviders, excludeReason: `built ${task.key}` }),
         ...(requiredPlatform === null || affinity !== null ? {} : { platform: requiredPlatform }),
+        ...(quotaOff && affinityHostId ? { checkHostId: affinityHostId } : {}),
       },
     );
     const { execution, hostId: shard, quotaSource } = routed;
@@ -13391,108 +13523,32 @@ ${findings}`;
       }
 
       if (isDirectAux) {
-        const entry = chain[0] ?? { provider: effRole.exec.providerId };
         const hid = roleIds[0]!;
-        const st = stateByHost.get(hid)?.get(entry.provider);
-        const pName = safeProviderLabel(entry.provider, st?.displayName);
-        const fallbackRole: AgentKey | null = role === "designreview" ? "plan" : role === "scenarios" ? "qa" : null;
-        const entryIssue = st ? describeProviderReadiness({ status: st.status }) : null;
-        const entryPerm = checkProviderPermissionMode(entry.provider, activePermissionMode, permissionModesByHost.get(hid)?.get(entry.provider), pName);
-        if ((entryIssue || entryPerm.state === "incompatible") && fallbackRole !== null) {
-          const fbExec = eff.roles[fallbackRole].exec;
-          const fbSt = stateByHost.get(hid)?.get(fbExec.providerId);
-          const fbName = safeProviderLabel(fbExec.providerId, fbSt?.displayName);
-          const fbLabel = AGENT_LABELS[fallbackRole];
-          const fbPerm = checkProviderPermissionMode(fbExec.providerId, activePermissionMode, permissionModesByHost.get(hid)?.get(fbExec.providerId), fbName);
-          if ((!fbSt || fbSt.status === "ready") && fbPerm.state !== "incompatible") {
-            return {
-              role,
-              label,
-              outcome: "direct",
-              providerId: fbExec.providerId,
-              providerName: fbName,
-              model: fbExec.model,
-              reasoningLevel: fbExec.reasoningLevel,
-              hostId: hid,
-              hostName: hostNames.get(hid) ?? hid,
-              quotaSource: null,
-              reason: entryIssue
-                ? `${pName} is ${entryIssue.shortLabel}; falls back to ${fbLabel}'s seat.`
-                : `${entryPerm.state === "incompatible" ? entryPerm.message : pName} Falls back to ${fbLabel}'s seat.`,
-              remedy: null,
-              ageMs: null,
-            };
-          }
-          return {
-            role,
-            label,
-            outcome: "cannot_start",
-            providerId: fbExec.providerId,
-            providerName: fbName,
-            model: fbExec.model,
-            reasoningLevel: fbExec.reasoningLevel,
-            hostId: hid,
-            hostName: hostNames.get(hid) ?? hid,
-            quotaSource: null,
-            reason: `${pName} and ${fbLabel} fallback (${fbName}) are not ready on ${hostNames.get(hid) ?? hid}.`,
-            remedy: `${entryIssue ? entryIssue.remedy(pName) : (entryPerm.state === "incompatible" ? entryPerm.remedy : "")} Or fix ${fbName}.`.trim(),
-            ageMs: null,
-          };
-        }
-        if (entryPerm.state === "incompatible") {
-          const hostLabel = hostNames.get(hid) ?? hid;
-          return {
-            role,
-            label,
-            outcome: "cannot_start",
-            providerId: entry.provider,
-            providerName: pName,
-            model: effRole.exec.model,
-            reasoningLevel: effRole.exec.reasoningLevel,
-            hostId: hid,
-            hostName: hostLabel,
-            quotaSource: null,
-            reason: entryPerm.message,
-            remedy: entryPerm.remedy,
-            ageMs: null,
-          };
-        }
-        if (entryIssue) {
-          const hostLabel = hostNames.get(hid) ?? hid;
-          return {
-            role,
-            label,
-            outcome: "cannot_start",
-            providerId: entry.provider,
-            providerName: pName,
-            model: effRole.exec.model,
-            reasoningLevel: effRole.exec.reasoningLevel,
-            hostId: hid,
-            hostName: hostLabel,
-            quotaSource: null,
-            reason: `${pName} is ${entryIssue.shortLabel} on ${hostLabel}.`,
-            remedy: entryIssue.remedy(pName),
-            ageMs: null,
-          };
-        }
-        const reason = role === "designreview"
-          ? "Uses its direct seat (falls back to Planner if unavailable)."
-          : role === "scenarios"
-            ? "Uses its direct seat (falls back to QA if unavailable)."
-            : "Uses its direct seat.";
+        const fallbackRole: AgentKey | undefined = role === "designreview" ? "plan" : role === "scenarios" ? "qa" : undefined;
+        const decision = chooseDirectAuxSeat({
+          role: role as "designreview" | "scenarios" | "comparison",
+          exec: effRole.exec,
+          fallbackRole,
+          fallbackExec: fallbackRole !== undefined ? eff.roles[fallbackRole].exec : undefined,
+          permissionMode: activePermissionMode,
+          hostLabel: hostNames.get(hid) ?? hid,
+          stateByProvider: stateByHost.get(hid),
+          supportedModesByProvider: permissionModesByHost.get(hid),
+        });
+        const chosenSt = stateByHost.get(hid)?.get(decision.providerId);
         return {
           role,
           label,
-          outcome: "direct",
-          providerId: entry.provider,
-          providerName: pName,
-          model: effRole.exec.model,
-          reasoningLevel: effRole.exec.reasoningLevel,
+          outcome: decision.outcome,
+          providerId: decision.providerId,
+          providerName: safeProviderLabel(decision.providerId, chosenSt?.displayName),
+          model: decision.model,
+          reasoningLevel: decision.reasoningLevel,
           hostId: hid,
           hostName: hostNames.get(hid) ?? hid,
           quotaSource: null,
-          reason,
-          remedy: null,
+          reason: decision.reason,
+          remedy: decision.outcome === "cannot_start" ? decision.remedy : null,
           ageMs: null,
         };
       }

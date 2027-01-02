@@ -623,11 +623,6 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       if (!providers.some((p) => p.id === item.provider && p.available)) {
         warnings.push(`Provider "${item.provider}" for ${item.label} is currently unavailable.`);
       }
-      const listed = providers.find((p) => p.id === item.provider);
-      const compat = checkProviderPermissionMode(item.provider, agentPermissions, listed?.capabilities?.permissionModes ?? null);
-      if (compat.state === "incompatible") {
-        warnings.push(compat.message);
-      }
       if (item.model === null && item.reasoningLevel === null) continue;
       if (!deps.providerModels) continue;
       if (!modelCache.has(item.provider)) modelCache.set(item.provider, await deps.providerModels(item.provider).catch(() => null));
@@ -653,19 +648,69 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         }
       }
     }
-    if (errors.length === 0 && currentRole) {
-      const effectiveProviders = entries && entries.length > 0 ? entries.map((e) => e.provider) : [exec.providerId];
-      const compats = effectiveProviders.map((pid) =>
-        checkProviderPermissionMode(pid, agentPermissions, providers.find((p) => p.id === pid)?.capabilities?.permissionModes ?? null),
+    return { errors, warnings };
+  }
+
+  /**
+   * Separate permission-mode impact check run on full before/after resolved snapshots.
+   * Never uses `entriesChanged ? entries : null` and never treats a single machine's catalog as proving multiple machines incompatible.
+   */
+  async function evaluatePermissionModeImpact(args: {
+    before: ResolvedSettings;
+    after: ResolvedSettings;
+    scopeLabel: string;
+    roleKeys: readonly AgentKey[];
+    rejectNewlyIncompatible: boolean;
+    providers?: ReadonlyArray<{ id: string; available: boolean; capabilities?: { permissionModes?: readonly string[] } }> | null;
+    multiHost?: boolean;
+  }): Promise<{ errors: SettingsError[]; warnings: string[] }> {
+    const errors: SettingsError[] = [];
+    const warnings: string[] = [];
+    if (!deps.listProviders) return { errors, warnings };
+    const providers = args.providers !== undefined ? args.providers : await deps.listProviders();
+    if (!providers || providers.length === 0) return { errors, warnings };
+    const providerMap = new Map(providers.map((p) => [p.id, p]));
+    const mode = args.after.scalars.agentPermissions;
+    let multiHost = args.multiHost;
+    if (multiHost === undefined) {
+      if (args.after.scalars.machinePool.length > 1) {
+        multiHost = true;
+      } else if (args.after.scalars.machinePool.length === 1) {
+        multiHost = false;
+      } else if (deps.listHosts) {
+        const hosts = await deps.listHosts().catch(() => null);
+        multiHost = hosts !== null && hosts.filter((h) => h.status === "connected" && h.lifecycle.phase === "active").length > 1;
+      } else {
+        multiHost = false;
+      }
+    }
+    const applicableProviders = (resolved: ResolvedSettings, role: AgentKey): string[] => {
+      const r = resolved.roles[role];
+      if ((role === "designreview" || role === "scenarios") && !r.routesViaChain) {
+        const alt: AgentKey = role === "designreview" ? "plan" : "qa";
+        return [r.exec.providerId, resolved.roles[alt].exec.providerId];
+      }
+      return r.effectiveChain.length > 0 ? r.effectiveChain.map((e) => e.provider) : [r.exec.providerId];
+    };
+    for (const role of args.roleKeys) {
+      const prevPath = applicableProviders(args.before, role);
+      const nextPath = applicableProviders(args.after, role);
+      const compats = nextPath.map((pid) =>
+        checkProviderPermissionMode(pid, mode, providerMap.get(pid)?.capabilities?.permissionModes ?? null),
       );
+      const anyIncompatible = compats.some((c) => c.state === "incompatible");
       const allIncompatible = compats.length > 0 && compats.every((c) => c.state === "incompatible");
-      const prevKey = JSON.stringify([currentRole.exec.providerId, currentRole.explicitEntries?.map((e) => e.provider) ?? null]);
-      const nextKey = JSON.stringify([exec.providerId, entries?.map((e) => e.provider) ?? null]);
-      if (allIncompatible && prevKey !== nextKey) {
-        const first = compats[0]!;
-        if (first.state === "incompatible") {
-          errors.push({ field: role, code: "incompatible_permission_mode", message: `${first.message} ${first.remedy}` });
-        }
+      const pathChanged = JSON.stringify(prevPath) !== JSON.stringify(nextPath);
+      const firstIncompat = compats.find((c): c is Extract<typeof c, { state: "incompatible" }> => c.state === "incompatible");
+      if (allIncompatible && pathChanged && args.rejectNewlyIncompatible && !multiHost && firstIncompat) {
+        errors.push({
+          field: role,
+          code: "incompatible_permission_mode",
+          message: `${firstIncompat.message} ${firstIncompat.remedy}`,
+        });
+      } else if (anyIncompatible && firstIncompat) {
+        const hostNote = multiHost ? " (checked one machine; other machines may differ)" : "";
+        warnings.push(`${args.scopeLabel} · ${AGENT_LABELS[role]}: ${firstIncompat.message}${hostNote}`);
       }
     }
     return { errors, warnings };
@@ -852,11 +897,28 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       const unchangedProjects: string[] = [];
       const overlaps: Array<{ scope: string; result: OverlapResult }> = [];
       const checkOverlap = changedKeys.has("build") || changedKeys.has("review1");
+      const presetRolesToCheck = new Set<AgentKey>(changedKeys);
+      if (changedKeys.has("plan")) presetRolesToCheck.add("designreview");
+      if (changedKeys.has("qa")) presetRolesToCheck.add("scenarios");
+      const presetRoleList = [...presetRolesToCheck];
       if (scope.kind === "defaults" && checkOverlap) {
         const ovBefore = builderReview1Overlap(currentSnapshot.resolved);
         const ovAfter = builderReview1Overlap(resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster }));
         if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: "Defaults", result: ovAfter });
         else if (ovAfter.overlaps) warnings.push(`Defaults: ${ovAfter.detail}`);
+      }
+      if (scope.kind === "defaults" && presetRoleList.length > 0) {
+        const afterDefaults = resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster });
+        const permCheck = await evaluatePermissionModeImpact({
+          before: currentSnapshot.resolved,
+          after: afterDefaults,
+          scopeLabel: "Defaults",
+          roleKeys: presetRoleList,
+          rejectNewlyIncompatible: true,
+          providers: catalog.providers,
+        });
+        if (permCheck.errors.length > 0) return { ok: false, errors: permCheck.errors };
+        warnings.push(...permCheck.warnings);
       }
       for (const f of activeFactories) {
         if (scope.kind === "project" && f.prefix !== scope.prefix) { unchangedProjects.push(f.prefix); continue; }
@@ -870,6 +932,18 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
             const ovAfter = builderReview1Overlap(after);
             if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: f.prefix, result: ovAfter });
             else if (ovAfter.overlaps) warnings.push(`${f.prefix}: ${ovAfter.detail}`);
+          }
+          if (presetRoleList.length > 0) {
+            const permCheck = await evaluatePermissionModeImpact({
+              before,
+              after,
+              scopeLabel: f.prefix,
+              roleKeys: presetRoleList,
+              rejectNewlyIncompatible: scope.kind === "project",
+              providers: catalog.providers,
+            });
+            if (permCheck.errors.length > 0) return { ok: false, errors: permCheck.errors };
+            warnings.push(...permCheck.warnings);
           }
         } else unchangedProjects.push(f.prefix);
       }
@@ -940,7 +1014,28 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
           if (stableJson(before.scalars[key]) !== stableJson(after.scalars[key])) {
             affectedProjects.push(f.prefix);
             if (key === "quotaPolicy") { const ovAfter = builderReview1Overlap(after); if (ovAfter.overlaps && !builderReview1Overlap(before).overlaps) overlaps.push({ scope: f.prefix, result: ovAfter }); }
+            if (key === "agentPermissions" || key === "quotaPolicy") {
+              const permCheck = await evaluatePermissionModeImpact({
+                before,
+                after,
+                scopeLabel: f.prefix,
+                roleKeys: AGENT_KEYS,
+                rejectNewlyIncompatible: false,
+              });
+              warnings.push(...permCheck.warnings);
+            }
           } else unchangedProjects.push(f.prefix);
+        }
+        if (key === "agentPermissions" || key === "quotaPolicy") {
+          const afterDefaults = resolveEffectiveSettings({ native: nextNative, factoryDefaults: nextDefaults, roster: state.roster });
+          const permCheck = await evaluatePermissionModeImpact({
+            before: currentSnapshot.resolved,
+            after: afterDefaults,
+            scopeLabel: "Defaults",
+            roleKeys: AGENT_KEYS,
+            rejectNewlyIncompatible: false,
+          });
+          warnings.push(...permCheck.warnings);
         }
         const impact: SettingsImpact = { affectedProjects, unchangedProjects, displacedChoices, warnings, overlaps, trialChange: isTrialKey(key) ? `Shared trial setting ${key} changes for ${affectedProjects.length} inheriting project(s).` : null };
         const plan: WritePlan = isNativeInheritableKey(key) ? { nativePatch: { [key]: key === "machinePool" ? formatMachinePool(nextValue as string[]) : nextValue } } : { factoryDefaultsPatch: { [key]: nextValue } as Partial<FactoryDefaults> };
@@ -983,6 +1078,16 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       const changed = stableJson(before.scalars[key]) !== stableJson(after.scalars[key]) || (change.kind === "reset" && before.sources[key] === "project") || (change.kind === "set" && before.sources[key] !== "project");
       const overlaps: Array<{ scope: string; result: OverlapResult }> = [];
       if (key === "quotaPolicy") { const ovAfter = builderReview1Overlap(after); if (ovAfter.overlaps && !builderReview1Overlap(before).overlaps) overlaps.push({ scope: factory.prefix, result: ovAfter }); }
+      if (key === "agentPermissions" || key === "quotaPolicy") {
+        const permCheck = await evaluatePermissionModeImpact({
+          before,
+          after,
+          scopeLabel: factory.prefix,
+          roleKeys: AGENT_KEYS,
+          rejectNewlyIncompatible: false,
+        });
+        warnings.push(...permCheck.warnings);
+      }
       const pauseKv: "set" | "delete" | undefined = key === "prReviews" ? (clearLegacyPause ? "delete" : "set") : undefined;
       return finishEvaluation(revision, scope, change, { affectedProjects: changed ? [factory.prefix] : [], unchangedProjects: activeFactories.filter((f) => f.prefix !== factory.prefix || !changed).map((f) => f.prefix), displacedChoices, warnings, overlaps, trialChange }, { projectPatch: { prefix: factory.prefix, nextOverrides: cleanEmptyOverrides(nextOverrides), pauseKv, needsPrivateTrial } }, trans.confirmReasons);
     }
@@ -1059,33 +1164,67 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       const affectedProjects: string[] = [];
       const unchangedProjects: string[] = [];
       const overlaps: Array<{ scope: string; result: OverlapResult }> = [];
+      const rolesToCheck: AgentKey[] = [role];
+      if (role === "plan") rolesToCheck.push("designreview");
+      if (role === "qa") rolesToCheck.push("scenarios");
+      const rejectPerm = change.kind !== "reset";
       if (isDefaults) {
+        const afterDefaults = resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster });
         if (role === "build" || role === "review1") {
           const ovBefore = builderReview1Overlap(currentSnapshot.resolved);
-          const ovAfter = builderReview1Overlap(resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster }));
+          const ovAfter = builderReview1Overlap(afterDefaults);
           if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: "Defaults", result: ovAfter });
           else if (ovAfter.overlaps) warnings.push(`Defaults: ${ovAfter.detail}`);
         }
+        const defaultPermCheck = await evaluatePermissionModeImpact({
+          before: currentSnapshot.resolved,
+          after: afterDefaults,
+          scopeLabel: "Defaults",
+          roleKeys: rolesToCheck,
+          rejectNewlyIncompatible: rejectPerm,
+        });
+        if (defaultPermCheck.errors.length > 0) return { ok: false, errors: defaultPermCheck.errors };
+        warnings.push(...defaultPermCheck.warnings);
         for (const f of activeFactories) {
           if (f.settingsOverrides?.roles?.[role] !== undefined) { unchangedProjects.push(f.prefix); continue; }
           affectedProjects.push(f.prefix);
+          const beforeF = resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true });
+          const afterF = resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true });
           if (role === "build" || role === "review1") {
-            const ovBefore = builderReview1Overlap(resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true }));
-            const ovAfter = builderReview1Overlap(resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true }));
+            const ovBefore = builderReview1Overlap(beforeF);
+            const ovAfter = builderReview1Overlap(afterF);
             if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: f.prefix, result: ovAfter });
             else if (ovAfter.overlaps) warnings.push(`${f.prefix}: ${ovAfter.detail}`);
           }
+          const projPermCheck = await evaluatePermissionModeImpact({
+            before: beforeF,
+            after: afterF,
+            scopeLabel: f.prefix,
+            roleKeys: rolesToCheck,
+            rejectNewlyIncompatible: false,
+          });
+          warnings.push(...projPermCheck.warnings);
         }
         if (isTrialKey(role)) trialChange = `Shared trial role ${AGENT_LABELS[role]} changes for ${affectedProjects.length} inheriting project(s).`;
       } else {
         affectedProjects.push(factory!.prefix);
         unchangedProjects.push(...activeFactories.filter((f) => f.prefix !== factory!.prefix).map((f) => f.prefix));
+        const afterF = resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: { ...factory!, settingsOverrides: previewOverrides }, legacyPaused });
         if (role === "build" || role === "review1") {
           const ovBefore = builderReview1Overlap(currentSnapshot.resolved);
-          const ovAfter = builderReview1Overlap(resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: { ...factory!, settingsOverrides: previewOverrides }, legacyPaused }));
+          const ovAfter = builderReview1Overlap(afterF);
           if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: factory!.prefix, result: ovAfter });
           else if (ovAfter.overlaps) warnings.push(`${factory!.prefix}: ${ovAfter.detail}`);
         }
+        const projPermCheck = await evaluatePermissionModeImpact({
+          before: currentSnapshot.resolved,
+          after: afterF,
+          scopeLabel: factory!.prefix,
+          roleKeys: rolesToCheck,
+          rejectNewlyIncompatible: rejectPerm,
+        });
+        if (projPermCheck.errors.length > 0) return { ok: false, errors: projPermCheck.errors };
+        warnings.push(...projPermCheck.warnings);
       }
       const plan: WritePlan = isDefaults
         ? { rosterPatch: nextRoster, ...(nextProviderChains !== state.native.providerChains ? { nativePatch: { providerChains: nextProviderChains } } : {}) }

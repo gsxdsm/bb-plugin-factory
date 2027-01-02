@@ -21759,6 +21759,312 @@ test('SF-13 QA F8: permission-mode compatibility is shared across save, warning,
   }
 });
 
+test('SF-13 PR 2 round 8: permission-mode parity across direct aux seats, unchanged fallback edits, multi-host, Risk, quotaSource, and affinity', async t => {
+  const { buildRoleDraftFromRow } = await import('./settings-page-helpers.ts');
+  const { editRoleDraft, buildDraftApplyPayload } = await import('./role-ownership.ts');
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  const mkFx = async ({
+    quotaPolicy = 'off',
+    agentPermissions = 'auto',
+    providerChains = {},
+    rolesPatch = {},
+    hostModes,
+    machinePool = '',
+    holdoutsEnabled = false,
+  }) => {
+    const defaultModes = {
+      'acp-gamma': ['accept-edits', 'full'],
+      codex: ['auto', 'accept-edits', 'full'],
+      'claude-code': ['auto', 'accept-edits', 'full'],
+      'acp-cursor': ['accept-edits', 'full'],
+    };
+    const hosts = hostModes
+      ? Object.keys(hostModes).map((id) => ({ id, name: id.toUpperCase(), status: 'connected', lifecycle: { phase: 'active' } }))
+      : [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }];
+    const fx = await fixture(t, false, { agents: [], holdoutsEnabled }, {
+      settings: { quotaPolicy, agentPermissions, machinePool, providerChains: JSON.stringify(providerChains) },
+      hostRpc: async ({ method }) => {
+        if (method === 'inspect_repo') {
+          return { exists: true, isGitRepo: true, commitCount: 1, sourceDirs: [], detectedMode: 'brownfield', files: { agentsMd: null, constitution: null, specs: null, roadmap: null }, existingDocs: [], xcodeDirs: [] };
+        }
+        if (method === 'machine_check') return { platform: 'linux', problems: [] };
+        return undefined;
+      },
+      providers: {
+        list: async (input) => {
+          const modesMap = (hostModes && input?.hostId ? hostModes[input.hostId] : null) ?? defaultModes;
+          return Object.entries(modesMap).map(([id, modes]) => ({
+            id,
+            available: true,
+            ...(modes === undefined ? {} : { capabilities: { permissionModes: modes } }),
+          }));
+        },
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: providerId === 'acp-gamma'
+            ? [{ id: 'gamma-1', model: 'gamma-1', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] }]
+            : [{ id: 'default-m', model: 'default-m', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] }],
+          selectedOnlyModels: [],
+        }),
+      },
+      projects: { get: async () => ({ sources: hosts.map((h, i) => ({ hostId: h.id, ...(i === 0 ? { isDefault: true } : {}), path: '/r' })) }) },
+      routingSdk: {
+        hosts: { list: async () => hosts },
+        system: {
+          providerStates: async () => ({
+            providers: Object.keys(defaultModes).map((pid) => ({
+              providerId: pid, displayName: pid, status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null,
+            })),
+          }),
+          usageLimits: async () => Object.fromEntries(
+            Object.keys(defaultModes).map((pid) => [pid, { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] }]),
+          ),
+        },
+      },
+    });
+    const baseRoles = {
+      lead: { providerId: 'codex', model: null, reasoningLevel: null },
+      plan: { providerId: 'codex', model: null, reasoningLevel: null },
+      explore: { providerId: 'codex', model: null, reasoningLevel: null },
+      build: { providerId: 'codex', model: null, reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'codex', model: null, reasoningLevel: null },
+      review1: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review2: { providerId: 'codex', model: null, reasoningLevel: null },
+      security: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      shadow: { providerId: 'acp-cursor', model: null, reasoningLevel: null },
+      designreview: { providerId: 'codex', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'codex', model: null, reasoningLevel: null },
+      comparison: { providerId: 'codex', model: null, reasoningLevel: null },
+      risk: { providerId: 'codex', model: null, reasoningLevel: null },
+      ...rolesPatch,
+    };
+    await fx.bb.storage.kv.set('agents', { roles: baseRoles, shadowCustomModel: null });
+    return fx;
+  };
+
+  // R8-1a: Scenario writer falls back to QA (codex) on incompatible permission mode in BOTH preview and real start.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'off',
+      holdoutsEnabled: true,
+      rolesPatch: {
+        scenarios: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+        qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const sc = now.roles.find((r) => r.role === 'scenarios');
+    assert.equal(sc.outcome, 'direct');
+    assert.equal(sc.providerId, 'codex');
+    assert.match(sc.reason, /does not support "Ask first"/);
+    assert.match(sc.reason, /Falls back to QA's seat/);
+    assert.equal(fx.spawns.length, 0);
+
+    await assignBuild(fx.harness);
+    const qaRes = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+    assert.equal(qaRes.exitCode, 0, qaRes.stderr);
+    const writerSpawn = fx.spawns.find((s) => s.pluginMetadata?.role === 'scenarios');
+    assert.ok(writerSpawn, 'expected scenario writer spawn');
+    assert.equal(writerSpawn.providerId, 'codex');
+    assert.equal(writerSpawn.permissionMode, 'auto');
+  }
+
+  // R8-1b: When BOTH Scenario writer and QA are incompatible, preview says cannot_start and writer does NOT spawn on acp-gamma.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'off',
+      holdoutsEnabled: true,
+      rolesPatch: {
+        scenarios: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+        qa: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+      },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(now.roles.find((r) => r.role === 'scenarios').outcome, 'cannot_start');
+    assert.equal(now.roles.find((r) => r.role === 'comparison').outcome, 'direct');
+    await assignBuild(fx.harness);
+    const qaRes = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+    assert.notEqual(qaRes.exitCode, 0);
+    assert.equal(fx.spawns.filter((s) => s.pluginMetadata?.role === 'scenarios').length, 0);
+  }
+
+  // R8-1c: Design reviewer falls back to Planner (codex) on incompatible permission mode in preview; both incompatible stops; comparison has no alternate.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'off',
+      rolesPatch: {
+        designreview: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+        plan: { providerId: 'codex', model: null, reasoningLevel: null },
+        comparison: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+      },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const dr = now.roles.find((r) => r.role === 'designreview');
+    assert.equal(dr.outcome, 'direct');
+    assert.equal(dr.providerId, 'codex');
+    assert.match(dr.reason, /Planner's seat/);
+    assert.equal(now.roles.find((r) => r.role === 'comparison').outcome, 'cannot_start');
+    assert.equal(fx.spawns.length, 0);
+  }
+
+  // R8-2a: Editing Gamma's reasoning level on unchanged ["acp-gamma", "codex"] MUST succeed with warning (not incompatible_permission_mode).
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'balanced',
+      agentPermissions: 'auto',
+      providerChains: { build: ['acp-gamma', 'codex'] },
+      rolesPatch: { build: { providerId: 'acp-gamma', model: 'gamma-1', reasoningLevel: 'medium' } },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const buildRow = snap.rows.find((r) => r.key === 'build');
+    const edited = editRoleDraft(buildRoleDraftFromRow('build', buildRow, 'balanced'), ['reasoningLevel', 0, 'low']);
+    const built = buildDraftApplyPayload(edited, { role: 'build' });
+    assert.equal(built.ok, true);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'build', value: built.payload },
+    }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    assert.deepEqual(applied.snapshot.rows.find((r) => r.key === 'build').effective.entries, ['acp-gamma', 'codex']);
+    assert.ok(applied.impact.warnings.some((w) => /acp-gamma|Gamma/i.test(w) && /Ask first/.test(w)));
+  }
+
+  // R8-2b: Multi-host catalog cannot prove all machines incompatible -> warns instead of rejecting.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'balanced',
+      agentPermissions: 'auto',
+      providerChains: { build: ['codex'] },
+      machinePool: 'h1,h2',
+      hostModes: {
+        h1: { 'acp-gamma': ['accept-edits', 'full'], codex: ['auto', 'accept-edits', 'full'], 'claude-code': ['auto'], 'acp-cursor': ['accept-edits', 'full'] },
+        h2: { 'acp-gamma': ['auto', 'accept-edits', 'full'], codex: ['auto', 'accept-edits', 'full'], 'claude-code': ['auto'], 'acp-cursor': ['accept-edits', 'full'] },
+      },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'build', value: { providerId: 'acp-gamma', model: null, reasoningLevel: null, entries: ['acp-gamma'] } },
+    }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    assert.ok(applied.impact.warnings.some((w) => /other machines may differ/i.test(w)));
+  }
+
+  // R8 table row 6: Risk warnings are included in settings_read AND tightening flags Risk.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'off',
+      agentPermissions: 'full',
+      rolesPatch: { risk: { providerId: 'acp-gamma', model: null, reasoningLevel: null } },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const tightened = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'agentPermissions', value: 'auto' },
+    }, caller);
+    assert.equal(tightened.kind, 'ok', JSON.stringify(tightened));
+    assert.ok(tightened.impact.warnings.some((w) => /Risk/i.test(w) && /Ask first/.test(w)));
+    assert.ok(tightened.snapshot.warnings.some((w) => /Risk/i.test(w) && /Ask first/.test(w)));
+  }
+
+  // R8 table row 1: separate quotaSource is NOT checked instead of executor.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'balanced',
+      agentPermissions: 'auto',
+      providerChains: { build: [{ provider: 'codex', model: 'default-m', quotaSource: 'acp-gamma' }] },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find((r) => r.role === 'build');
+    assert.equal(build.outcome, 'start');
+    assert.equal(build.providerId, 'codex');
+    assert.equal(build.quotaSource, 'acp-gamma');
+  }
+
+  // R8-1d: Real designreview spawn via plan-ready falls back from incompatible acp-gamma to Planner's codex at auto.
+  {
+    const fx = await fixture(t, false, { agents: [], designReviewEnabled: true }, {
+      settings: { quotaPolicy: 'off', agentPermissions: 'auto', machinePool: '' },
+      providers: {
+        list: async () => [
+          { id: 'acp-gamma', available: true, capabilities: { permissionModes: ['accept-edits', 'full'] } },
+          { id: 'codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'acp-gamma', displayName: 'Gamma Agent', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            ],
+          }),
+          usageLimits: async () => ({ 'acp-gamma': { status: 'ok', windows: [] }, codex: { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    const baseRoles = {
+      lead: { providerId: 'codex', model: null, reasoningLevel: null },
+      plan: { providerId: 'codex', model: null, reasoningLevel: null },
+      explore: { providerId: 'codex', model: null, reasoningLevel: null },
+      build: { providerId: 'codex', model: null, reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'codex', model: null, reasoningLevel: null },
+      review1: { providerId: 'codex', model: null, reasoningLevel: null },
+      review2: { providerId: 'codex', model: null, reasoningLevel: null },
+      security: { providerId: 'codex', model: null, reasoningLevel: null },
+      shadow: { providerId: 'codex', model: null, reasoningLevel: null },
+      designreview: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'codex', model: null, reasoningLevel: null },
+      comparison: { providerId: 'codex', model: null, reasoningLevel: null },
+      risk: { providerId: 'codex', model: null, reasoningLevel: null },
+    };
+    await fx.bb.storage.kv.set('agents', { roles: baseRoles, shadowCustomModel: null });
+    await fx.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'plan', instructions: null });
+    fx.comments.push({
+      ...planningDocument,
+      threadId: 'thr_spawned_1',
+      body: `${planningDocument.body}\n## Success checks\nTests pass.`,
+    });
+    const ready = await fx.harness.behavior.runCli(['plan-ready', 'TEST-1', '--comment', 'plan_comment'], { threadId: 'thr_spawned_1' });
+    assert.equal(ready.exitCode, 0, JSON.stringify(ready));
+    const drSpawns = fx.spawns.filter((s) => s.pluginMetadata?.role === 'designreview');
+    assert.ok(drSpawns.length > 0, 'expected designreview lens spawns');
+    assert.ok(drSpawns.every((s) => s.providerId === 'codex' && s.permissionMode === 'auto'));
+  }
+
+  // R8-2c: Project role reset back to an incompatible default succeeds with warning instead of refusing reset.
+  {
+    const fx = await mkFx({
+      quotaPolicy: 'off',
+      agentPermissions: 'auto',
+      rolesPatch: { build: { providerId: 'acp-gamma', model: null, reasoningLevel: null } },
+    });
+    const pSnap1 = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+    const setOverride = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'project', prefix: 'TEST' },
+      revision: pSnap1.revision,
+      change: { kind: 'set', key: 'build', value: { providerId: 'codex', model: null, reasoningLevel: null, entries: null } },
+    }, caller);
+    assert.equal(setOverride.kind, 'ok', JSON.stringify(setOverride));
+    const resetRes = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'project', prefix: 'TEST' },
+      revision: setOverride.snapshot.revision,
+      change: { kind: 'reset', key: 'build' },
+    }, caller);
+    assert.equal(resetRes.kind, 'ok', JSON.stringify(resetRes));
+    assert.ok(resetRes.impact.warnings.some((w) => /acp-gamma|Gamma/i.test(w) && /Ask first/.test(w)));
+  }
+});
+
 test('SF-13 PR 2 round 3 (R1-3): settings_now placement parity matrix across pool/platform/fresh/policy/load', async t => {
   // Exact R1-3 failing case: platform linux, no pool, both hosts paused -> both off and balanced say cannot_start
   for (const policy of ['off', 'balanced']) {
