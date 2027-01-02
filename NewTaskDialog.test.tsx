@@ -226,34 +226,81 @@ describe("QuickAdd", () => {
     expect(onCreated).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the textarea editable while saving and preserves text typed during the save", async () => {
+  it("keeps the textarea editable while saving, strips exact saved prefix, and preserves cursor", async () => {
     const first = deferred<ReturnType<typeof createdTask>>();
     rpcCallMock
       .mockReturnValueOnce(first.promise)
-      .mockResolvedValueOnce(createdTask({ title: "Second typed while saving" }));
+      .mockResolvedValueOnce(createdTask({ title: "Second task" }));
+    const onCreated = vi.fn();
+    render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" }) as HTMLTextAreaElement;
+    input.focus();
+    fireEvent.change(input, { target: { value: "First in flight" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input).not.toHaveAttribute("readonly");
+
+    // User keeps typing after the sent text while the first save is still pending.
+    fireEvent.change(input, { target: { value: "First in flightSecond task" } });
+    input.setSelectionRange(21, 21); // cursor inside "Second"
+    first.resolve(createdTask({ title: "First in flight" }));
+
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(input).toHaveValue("Second task"));
+    // Cursor shifts back by length of stripped prefix ("First in flight" = 15): 21 - 15 = 6.
+    expect(input.selectionStart).toBe(6);
+    expect(input.selectionEnd).toBe(6);
+
+    // After the first save settles, Enter submits only the remaining second task.
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(2));
+    expect(rpcCallMock).toHaveBeenLastCalledWith("task_create", {
+      prefix: "DEMO",
+      title: "Second task",
+    });
+    await waitFor(() => expect(input).toHaveValue(""));
+  });
+
+  it("leaves the field alone after a slow save if the user edited the saved prefix", async () => {
+    const first = deferred<ReturnType<typeof createdTask>>();
+    rpcCallMock.mockReturnValueOnce(first.promise);
     const onCreated = vi.fn();
     render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
 
     const input = screen.getByRole("textbox", { name: "New task title" });
     fireEvent.change(input, { target: { value: "First in flight" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(input).not.toHaveAttribute("readonly");
 
-    // User immediately types the next task while the first save is still pending.
-    fireEvent.change(input, { target: { value: "Second typed while saving" } });
+    // User edits the start so it no longer begins with the sent text.
+    fireEvent.change(input, { target: { value: "Edited first task" } });
     first.resolve(createdTask({ title: "First in flight" }));
 
     await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
-    expect(input).toHaveValue("Second typed while saving");
+    expect(input).toHaveValue("Edited first task");
+  });
 
-    // After the first save settles, Enter submits the preserved second task.
+  it("defers stripping the saved prefix until IME composition ends", async () => {
+    const first = deferred<ReturnType<typeof createdTask>>();
+    rpcCallMock.mockReturnValueOnce(first.promise);
+    const onCreated = vi.fn();
+    render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    fireEvent.change(input, { target: { value: "First " } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(2));
-    expect(rpcCallMock).toHaveBeenLastCalledWith("task_create", {
-      prefix: "DEMO",
-      title: "Second typed while saving",
-    });
-    await waitFor(() => expect(input).toHaveValue(""));
+
+    // Start composing the next word before the first save resolves.
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "First nihon" } });
+    first.resolve(createdTask({ title: "First" }));
+
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    // Field must not be mutated mid-composition.
+    expect(input).toHaveValue("First nihon");
+
+    // Once composition ends, the exact sent prefix is stripped cleanly.
+    fireEvent.compositionEnd(input, { data: "日本" });
+    expect(input).toHaveValue("nihon");
   });
 
   it("creates only one task on double tap when the save fails, and keeps the text for retry", async () => {

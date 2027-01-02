@@ -166,6 +166,8 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   const clearedUntilEditRef = useRef(false);
   const composingRef = useRef(false);
   const submittedWhileComposingRef = useRef<string | null>(null);
+  const pendingPrefixStripRef = useRef<string | null>(null);
+  const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
   // Track real hardware Shift presses: iOS Safari reports shiftKey=true on Enter
   // whenever auto-capitalization lights the on-screen Shift key (e.g. after ". ").
   const shiftKeyDownRef = useRef(false);
@@ -185,6 +187,31 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   useEffect(() => {
     if (!pending) inFlightRef.current = false;
   }, [pending]);
+
+  useEffect(() => {
+    const sel = pendingSelectionRef.current;
+    const el = textareaRef.current;
+    if (sel === null || el === null) return;
+    pendingSelectionRef.current = null;
+    if (document.activeElement === el) {
+      el.setSelectionRange(sel.start, sel.end);
+    }
+  }, [title]);
+
+  const stripPrefixKeepCursor = (submittedText: string, el: HTMLTextAreaElement | null) => {
+    const liveText = el?.value ?? titleRef.current;
+    if (!liveText.startsWith(submittedText)) return;
+    const remainder = liveText.slice(submittedText.length);
+    const start = el?.selectionStart ?? liveText.length;
+    const end = el?.selectionEnd ?? liveText.length;
+    pendingSelectionRef.current = {
+      start: Math.max(0, start - submittedText.length),
+      end: Math.max(0, end - submittedText.length),
+    };
+    if (el !== null) el.value = remainder;
+    titleRef.current = remainder;
+    setTitle(remainder);
+  };
 
   const submit = async () => {
     if (clearedUntilEditRef.current || inFlightRef.current) return;
@@ -206,8 +233,8 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           ? { prefix, title: plan.title }
           : { prefix, title: plan.title, description: plan.description };
       const created = await rpc.call("task_create", payload);
-      const liveText = textareaRef.current?.value ?? titleRef.current;
-      // Only clear if the user has not typed new text while the save was pending.
+      const el = textareaRef.current;
+      const liveText = el?.value ?? titleRef.current;
       if (liveText === currentText) {
         // Tapping Add keeps focus (mousedown prevented), so Chrome may drop an open
         // composition without firing compositionend. Reset composingRef here and
@@ -216,10 +243,18 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           submittedWhileComposingRef.current = currentText;
         }
         composingRef.current = false;
+        pendingPrefixStripRef.current = null;
         clearedUntilEditRef.current = true;
-        if (textareaRef.current !== null) textareaRef.current.value = "";
+        if (el !== null) el.value = "";
         titleRef.current = "";
         setTitle("");
+      } else if (liveText.startsWith(currentText)) {
+        if (composingRef.current) {
+          // Defer stripping until composition ends so IME state is not corrupted.
+          pendingPrefixStripRef.current = currentText;
+        } else {
+          stripPrefixKeepCursor(currentText, el);
+        }
       }
       if (plan.split) setNotice(QUICK_ADD_SPLIT_NOTICE);
       onCreated(created);
@@ -301,6 +336,11 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   const handleBlur = () => {
     composingRef.current = false;
     submittedWhileComposingRef.current = null;
+    const deferredPrefix = pendingPrefixStripRef.current;
+    if (deferredPrefix !== null) {
+      pendingPrefixStripRef.current = null;
+      stripPrefixKeepCursor(deferredPrefix, textareaRef.current);
+    }
     shiftKeyDownRef.current = false;
     allowLineBreakRef.current = false;
     suppressBreakRef.current = false;
@@ -318,6 +358,12 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
       if (event.data === stale || event.currentTarget.value === stale) {
         setTitle("");
       }
+      return;
+    }
+    const deferredPrefix = pendingPrefixStripRef.current;
+    if (deferredPrefix !== null) {
+      pendingPrefixStripRef.current = null;
+      stripPrefixKeepCursor(deferredPrefix, event.currentTarget);
     }
   };
 
@@ -333,7 +379,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           {notice}
         </p>
       )}
-      <div className="flex items-start gap-1.5">
+      <div className="flex items-start gap-1 sm:gap-1.5">
         <textarea
           ref={textareaRef}
           rows={1}
@@ -354,7 +400,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           onBlur={handleBlur}
           onCompositionStart={handleCompositionStart}
           onCompositionEnd={handleCompositionEnd}
-          placeholder="+ Add a task"
+          placeholder="Add a task"
           aria-label="New task title"
           aria-invalid={error !== null || undefined}
           aria-describedby={error !== null ? errorId : notice !== null ? noticeId : undefined}
@@ -362,8 +408,12 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           enterKeyHint="done"
           autoComplete="off"
           className={cn(
-            "h-8 min-h-8 w-full min-w-0 flex-1 resize-none rounded-md border border-input bg-transparent px-2.5 py-1.5 text-xs leading-[18px] placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 max-md:pointer-coarse:h-10 max-md:pointer-coarse:min-h-10 max-md:pointer-coarse:py-2 max-md:pointer-coarse:text-base max-md:pointer-coarse:leading-[22px]",
-            /[\r\n]/.test(title) ? "overflow-y-auto whitespace-pre" : "overflow-x-auto overflow-y-hidden whitespace-nowrap",
+            "h-8 min-h-8 w-full min-w-0 flex-1 resize-none rounded-md border border-input bg-transparent px-2 py-1.5 text-xs leading-[18px] placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 max-md:pointer-coarse:h-10 max-md:pointer-coarse:min-h-10 max-md:pointer-coarse:px-2 max-md:pointer-coarse:py-2 max-md:pointer-coarse:text-base max-md:pointer-coarse:leading-[22px]",
+            /[\r\n]/.test(title)
+              ? "overflow-y-auto whitespace-pre"
+              : title === ""
+                ? "overflow-hidden whitespace-nowrap"
+                : "overflow-x-auto overflow-y-hidden whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
           )}
         />
         <Button
@@ -379,7 +429,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           // on iOS Safari with a short board, closing the keyboard shifts the
           // button away mid-tap so click misses it.
           onMouseDown={(event) => event.preventDefault()}
-          className="h-8 shrink-0 px-2.5 text-xs aria-disabled:cursor-not-allowed aria-disabled:opacity-50 max-md:pointer-coarse:h-10 max-md:pointer-coarse:px-2.5"
+          className="h-8 shrink-0 px-2.5 text-xs aria-disabled:cursor-not-allowed aria-disabled:opacity-50 max-md:pointer-coarse:h-10 max-md:pointer-coarse:px-2"
         >
           {pending ? "Adding…" : "Add"}
         </Button>
