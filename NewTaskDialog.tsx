@@ -216,8 +216,13 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   const submit = async () => {
     if (clearedUntilEditRef.current || inFlightRef.current) return;
     const currentText = textareaRef.current?.value ?? titleRef.current;
-    if (currentText.trim() === "") return;
-    const plan = planQuickAdd(currentText);
+    const deferredPrefix = pendingPrefixStripRef.current;
+    const textToSend =
+      deferredPrefix !== null && currentText.startsWith(deferredPrefix)
+        ? currentText.slice(deferredPrefix.length)
+        : currentText;
+    if (textToSend.trim() === "") return;
+    const plan = planQuickAdd(textToSend);
     if (!plan.ok) {
       setNotice(null);
       setError(plan.error);

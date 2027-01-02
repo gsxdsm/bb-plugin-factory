@@ -303,6 +303,161 @@ describe("QuickAdd", () => {
     expect(input).toHaveValue("nihon");
   });
 
+  it("sends only the suffix when tapping Add with a deferred prefix strip still pending and empty suffix sends nothing", async () => {
+    const first = deferred<ReturnType<typeof createdTask>>();
+    rpcCallMock
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(createdTask({ title: "Bob" }));
+    const onCreated = vi.fn();
+    render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    const addBtn = screen.getByRole("button", { name: "Add task" });
+    fireEvent.change(input, { target: { value: "Buy milk" } });
+    fireEvent.click(addBtn);
+
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "Buy milkBob" } });
+    first.resolve(createdTask({ title: "Buy milk" }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(addBtn).not.toHaveAttribute("aria-busy"));
+
+    // Tap Add while "Bob" is still composing (no compositionend): must send only "Bob".
+    fireEvent.click(addBtn);
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(2));
+    expect(rpcCallMock.mock.calls.map((c) => (c[1] as { title: string }).title)).toEqual([
+      "Buy milk",
+      "Bob",
+    ]);
+    await waitFor(() => expect(input).toHaveValue(""));
+
+    // If nothing remains after removing the deferred prefix, tapping Add sends nothing.
+    const second = deferred<ReturnType<typeof createdTask>>();
+    rpcCallMock.mockReturnValueOnce(second.promise);
+    fireEvent.change(input, { target: { value: "Only" } });
+    fireEvent.click(addBtn);
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "Only   " } });
+    second.resolve(createdTask({ title: "Only" }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(input).not.toHaveAttribute("aria-busy"));
+    expect(rpcCallMock).toHaveBeenCalledTimes(3);
+    fireEvent.click(addBtn);
+    expect(rpcCallMock).toHaveBeenCalledTimes(3);
+  });
+
+  type SubmitTrigger = "enter" | "beforeinput" | "add";
+  type SubmitState = "idle" | "saving" | "deferred_strip" | "failed";
+  const MATRIX_CASES: Array<{
+    state: SubmitState;
+    composing: boolean;
+    trigger: SubmitTrigger;
+    expectedTitles: string[];
+  }> = [
+    // idle
+    { state: "idle", composing: false, trigger: "enter", expectedTitles: ["hello"] },
+    { state: "idle", composing: false, trigger: "beforeinput", expectedTitles: ["hello"] },
+    { state: "idle", composing: false, trigger: "add", expectedTitles: ["hello"] },
+    { state: "idle", composing: true, trigger: "enter", expectedTitles: [] },
+    { state: "idle", composing: true, trigger: "beforeinput", expectedTitles: [] },
+    { state: "idle", composing: true, trigger: "add", expectedTitles: ["hello"] },
+    // saving (first save in flight)
+    { state: "saving", composing: false, trigger: "enter", expectedTitles: ["first"] },
+    { state: "saving", composing: false, trigger: "beforeinput", expectedTitles: ["first"] },
+    { state: "saving", composing: false, trigger: "add", expectedTitles: ["first"] },
+    { state: "saving", composing: true, trigger: "enter", expectedTitles: ["first"] },
+    { state: "saving", composing: true, trigger: "beforeinput", expectedTitles: ["first"] },
+    { state: "saving", composing: true, trigger: "add", expectedTitles: ["first"] },
+    // deferred_strip (first save finished while composing; composing=false ends composition first)
+    { state: "deferred_strip", composing: false, trigger: "enter", expectedTitles: ["Buy milk", "Bob"] },
+    { state: "deferred_strip", composing: false, trigger: "beforeinput", expectedTitles: ["Buy milk", "Bob"] },
+    { state: "deferred_strip", composing: false, trigger: "add", expectedTitles: ["Buy milk", "Bob"] },
+    { state: "deferred_strip", composing: true, trigger: "enter", expectedTitles: ["Buy milk"] },
+    { state: "deferred_strip", composing: true, trigger: "beforeinput", expectedTitles: ["Buy milk"] },
+    { state: "deferred_strip", composing: true, trigger: "add", expectedTitles: ["Buy milk", "Bob"] },
+    // failed (first save rejected, field keeps text)
+    { state: "failed", composing: false, trigger: "enter", expectedTitles: ["retry", "retry"] },
+    { state: "failed", composing: false, trigger: "beforeinput", expectedTitles: ["retry", "retry"] },
+    { state: "failed", composing: false, trigger: "add", expectedTitles: ["retry", "retry"] },
+    { state: "failed", composing: true, trigger: "enter", expectedTitles: ["retry"] },
+    { state: "failed", composing: true, trigger: "beforeinput", expectedTitles: ["retry"] },
+    { state: "failed", composing: true, trigger: "add", expectedTitles: ["retry", "retry"] },
+  ];
+
+  it.each(MATRIX_CASES)(
+    "submit matrix: state=$state composing=$composing trigger=$trigger -> $expectedTitles",
+    async ({ state, composing, trigger, expectedTitles }) => {
+      const onCreated = vi.fn();
+      render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
+      const input = screen.getByRole("textbox", { name: "New task title" });
+      const addBtn = screen.getByRole("button", { name: "Add task" });
+
+      const fireTrigger = () => {
+        if (trigger === "enter") {
+          fireEvent.keyDown(input, { key: "Enter" });
+        } else if (trigger === "beforeinput") {
+          input.dispatchEvent(
+            new InputEvent("beforeinput", {
+              inputType: "insertLineBreak",
+              isComposing: composing,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        } else {
+          fireEvent.click(addBtn);
+        }
+      };
+
+      if (state === "idle") {
+        rpcCallMock.mockResolvedValueOnce(createdTask({ title: "hello" }));
+        if (composing) fireEvent.compositionStart(input);
+        fireEvent.change(input, { target: { value: "hello" } });
+      } else if (state === "saving") {
+        const pending = deferred<ReturnType<typeof createdTask>>();
+        rpcCallMock.mockReturnValueOnce(pending.promise);
+        fireEvent.change(input, { target: { value: "first" } });
+        fireEvent.click(addBtn);
+        expect(rpcCallMock).toHaveBeenCalledTimes(1);
+        if (composing) fireEvent.compositionStart(input);
+        fireEvent.change(input, { target: { value: "first more" } });
+      } else if (state === "deferred_strip") {
+        const first = deferred<ReturnType<typeof createdTask>>();
+        rpcCallMock
+          .mockReturnValueOnce(first.promise)
+          .mockResolvedValueOnce(createdTask({ title: "Bob" }));
+        fireEvent.change(input, { target: { value: "Buy milk" } });
+        fireEvent.click(addBtn);
+        fireEvent.compositionStart(input);
+        fireEvent.change(input, { target: { value: "Buy milkBob" } });
+        first.resolve(createdTask({ title: "Buy milk" }));
+        await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+        // Let React commit pending=false and release inFlightRef before firing the trigger.
+        await waitFor(() => expect(input).not.toHaveAttribute("aria-busy"));
+        if (!composing) {
+          fireEvent.compositionEnd(input, { data: "Bob" });
+          await waitFor(() => expect(input).toHaveValue("Bob"));
+        }
+      } else {
+        rpcCallMock
+          .mockRejectedValueOnce(new Error("boom"))
+          .mockResolvedValueOnce(createdTask({ title: "retry" }));
+        fireEvent.change(input, { target: { value: "retry" } });
+        fireEvent.click(addBtn);
+        expect(await screen.findByRole("alert")).toHaveTextContent("boom");
+        await waitFor(() => expect(input).not.toHaveAttribute("aria-busy"));
+        if (composing) fireEvent.compositionStart(input);
+      }
+
+      fireTrigger();
+      // Give any async submit microtask/state update a chance to settle.
+      await waitFor(() => {
+        const titles = rpcCallMock.mock.calls.map((c) => (c[1] as { title: string }).title);
+        expect(titles).toEqual(expectedTitles);
+      });
+    },
+  );
+
   it("creates only one task on double tap when the save fails, and keeps the text for retry", async () => {
     rpcCallMock.mockRejectedValueOnce(new Error("Tracker down"));
     render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
