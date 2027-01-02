@@ -41,6 +41,7 @@ import { TOKEN_OUTCOME_LABELS, shareBarWidth, sharePercent } from "./token-profi
 import { holdoutCounts, holdoutPassRate } from "./holdout-text";
 import { SettingsPage } from "./SettingsPage";
 import { buildSettingsSubPath, parseFactorySubPath } from "./settings-page-helpers";
+import { CLICKABLE_METRICS, MetricDialog, buildMetricViews, type MetricKey, type MetricView } from "./MetricDialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -803,7 +804,7 @@ function FactoryPage({ subPath }: { subPath: string }) {
           <Alert>{actionError}</Alert>
         </div>
       )}
-      {known ? <FactoryView key={selected} prefix={selected} /> : null}
+      {known ? <FactoryView key={selected} prefix={selected} showFactory={factories.length > 1} /> : null}
       {dialogs}
     </div>
   );
@@ -945,16 +946,33 @@ function DeleteFactoryDialog({
   );
 }
 
-function FactoryView({ prefix }: { prefix: string }) {
+function FactoryView({ prefix, showFactory }: { prefix: string; showFactory: boolean }) {
   const rpc = useRpc<typeof rpcContract>();
   const { board, setBoard, error, setError, refetch } = useBoard(prefix);
   const { doctor, setDoctor, refetchDoctor } = useDoctor(prefix);
   const live = useLiveAgents(board?.agents ?? EMPTY_AGENTS, board?.liveThreads ?? EMPTY_LIVE_THREADS);
   const navigate = useBbNavigate();
   const [openTaskId, setOpenTaskId] = useState<string | null>(null);
+  const [openMetricKey, setOpenMetricKey] = useState<MetricKey | null>(null);
+  const metricTriggerRefs = useRef<Partial<Record<MetricKey, HTMLButtonElement | null>>>({});
   const [showAlignment, setShowAlignment] = useState(false);
   const [showRuns, setShowRuns] = useState(false);
   const [showHealth, setShowHealth] = useState(false);
+
+  const metricViews = useMemo(
+    () =>
+      board === null
+        ? []
+        : buildMetricViews({
+            factory: board.factory,
+            tasks: board.tasks,
+            live,
+            doctor,
+            getAgentState: agentState,
+          }),
+    [board, live, doctor],
+  );
+  const openMetric = metricViews.find((view) => view.key === openMetricKey) ?? null;
 
   const move = useCallback(
     (taskId: string, column: Column) => {
@@ -984,7 +1002,14 @@ function FactoryView({ prefix }: { prefix: string }) {
       <div className="shrink-0 space-y-3 px-4 pt-4 md:px-5">
         <AgentsStrip factory={board.factory} doctor={doctor} live={live} liveError={board.liveThreadsError === true} onStarted={refreshAll} />
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <Metrics tasks={board.tasks} live={live} />
+          <Metrics
+            items={metricViews}
+            openMetric={openMetricKey}
+            onOpenMetric={setOpenMetricKey}
+            registerTrigger={(key, element) => {
+              metricTriggerRefs.current[key] = element;
+            }}
+          />
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="secondary" onClick={() => setShowHealth(true)}>
               Health
@@ -1016,6 +1041,15 @@ function FactoryView({ prefix }: { prefix: string }) {
         onMove={move}
         onOpen={setOpenTaskId}
         onCreated={refreshAll}
+      />
+      <MetricDialog
+        metric={openMetric}
+        showFactory={showFactory}
+        liveThreadsError={board.liveThreadsError === true}
+        boardError={error}
+        onOpenTask={setOpenTaskId}
+        onClose={() => setOpenMetricKey(null)}
+        getTriggerElement={(key) => metricTriggerRefs.current[key] ?? null}
       />
       <TaskDialog
         task={openTask}
@@ -2078,27 +2112,45 @@ function AlignmentDialog({
   );
 }
 
-function Metrics({ tasks, live }: { tasks: BoardTask[]; live: LiveAgent[] }) {
-  const working = live.filter((entry) => agentState(entry.thread).tone === "working").length;
-  const needsYou = live.filter((entry) => agentState(entry.thread).tone === "attention").length;
-  const count = (column: Column) => tasks.filter((task) => task.column === column).length;
-  const items: { label: string; value: number; tone?: string }[] = [
-    { label: "agents working", value: working, tone: working > 0 ? TONE_TEXT.working : undefined },
-    { label: "need you", value: needsYou, tone: needsYou > 0 ? TONE_TEXT.attention : undefined },
-    { label: "in flight", value: count("in_progress") + count("in_review") },
-    { label: "blocked", value: count("blocked"), tone: count("blocked") > 0 ? "text-destructive" : undefined },
-    { label: "done", value: count("done") },
-  ];
+function Metrics({
+  items,
+  openMetric,
+  onOpenMetric,
+  registerTrigger,
+}: {
+  items: MetricView[];
+  openMetric: MetricKey | null;
+  onOpenMetric: (key: MetricKey) => void;
+  registerTrigger: (key: MetricKey, element: HTMLButtonElement | null) => void;
+}) {
   return (
-    <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted-foreground">
-      {items.map((item) => (
-        <span key={item.label}>
-          <span className={cn("mr-1 text-sm font-semibold tabular-nums text-foreground", item.tone)}>
-            {item.value}
+    <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-xs text-muted-foreground">
+      {items.map((item) =>
+        CLICKABLE_METRICS.has(item.key) ? (
+          <button
+            key={item.key}
+            ref={(element) => registerTrigger(item.key, element)}
+            type="button"
+            aria-haspopup="dialog"
+            aria-expanded={openMetric === item.key}
+            aria-label={`${item.count} ${item.label}. Show details`}
+            onClick={() => onOpenMetric(item.key)}
+            className="-mx-1.5 inline-flex min-h-9 cursor-pointer items-center rounded px-1.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className={cn("mr-1 text-sm font-semibold tabular-nums text-foreground", item.tone)}>
+              {item.count}
+            </span>
+            {item.label}
+          </button>
+        ) : (
+          <span key={item.key} className="inline-flex min-h-9 items-center">
+            <span className={cn("mr-1 text-sm font-semibold tabular-nums text-foreground", item.tone)}>
+              {item.count}
+            </span>
+            {item.label}
           </span>
-          {item.label}
-        </span>
-      ))}
+        ),
+      )}
     </div>
   );
 }
