@@ -1584,4 +1584,80 @@ describe("SettingsPage UI", () => {
     await waitFor(() => expect(applies).toHaveLength(2));
     expect(applies[1]!.change).toEqual({ kind: "set", key: "shadowBlocks", value: true });
   });
+
+  it("F9: keeps focus on machine checkbox, quota radio after arrow key, and origin control after Save anyway", async () => {
+    const user = userEvent.setup();
+
+    // (a) Machine checkbox keeps focus on the exact toggled checkbox after save settles.
+    let mSnap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    rpcCallMock.mockImplementation(async (name: string, payload: { change?: { value?: string[] } }) => {
+      if (name === "settings_read") return mSnap;
+      const next = structuredClone(mSnap);
+      const row = next.rows.find((r) => r.key === "machinePool")!;
+      row.effective = payload.change?.value ?? [];
+      row.source = "project";
+      mSnap = next;
+      return { kind: "ok", snapshot: next, impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+    });
+    render(
+      <SettingsPage scope={{ kind: "project", prefix: "SHOP" }} section="machines" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const buildBoxCb = await screen.findByRole("checkbox", { name: "Build box" });
+    buildBoxCb.focus();
+    await user.keyboard(" ");
+    await waitFor(() => expect(document.activeElement).toBe(buildBoxCb));
+    cleanup();
+
+    // (b) Quota radio arrow key keeps focus on the newly selected quota choice after save settles.
+    let qSnap = makeSnapshot({ scope: { kind: "defaults" } });
+    qSnap.rows.find((r) => r.key === "quotaPolicy")!.effective = "off";
+    rpcCallMock.mockImplementation(async (name: string, payload: { change?: { value?: string } }) => {
+      if (name === "settings_read") return qSnap;
+      const next = structuredClone(qSnap);
+      next.rows.find((r) => r.key === "quotaPolicy")!.effective = payload.change?.value ?? "off";
+      qSnap = next;
+      return { kind: "ok", snapshot: next, impact: { affectedProjects: [], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+    });
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="quota" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const offRadio = await screen.findByRole("radio", { name: /Always use the first choice/i });
+    const orderedRadio = screen.getByRole("radio", { name: /Go in order/i });
+    offRadio.focus();
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() => expect(orderedRadio).toBeChecked());
+    await waitFor(() => expect(document.activeElement).toBe(orderedRadio));
+    cleanup();
+
+    // (c) "Save anyway" on confirmation restores focus to the control that opened it (or nearest surviving control in that row).
+    let cSnap = makeSnapshot({ scope: { kind: "defaults" } });
+    cSnap.rows.find((r) => r.key === "quotaPolicy")!.effective = "off";
+    let callNum = 0;
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return cSnap;
+      callNum += 1;
+      if (callNum === 1) {
+        return {
+          kind: "preview",
+          impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null },
+          challenge: { token: "tok-q", reasons: ["Builder and Reviewer 1 share Codex."], suggestions: ["Pick another provider."], impactHash: "h" },
+        };
+      }
+      const next = structuredClone(cSnap);
+      next.rows.find((r) => r.key === "quotaPolicy")!.effective = "balanced";
+      cSnap = next;
+      return { kind: "ok", snapshot: next, impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+    });
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="quota" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const offR = await screen.findByRole("radio", { name: /Always use the first choice/i });
+    const ordR = screen.getByRole("radio", { name: /Go in order/i });
+    offR.focus();
+    await user.click(ordR);
+    const saveAnyway = await screen.findByRole("button", { name: "Save anyway" });
+    await user.click(saveAnyway);
+    await waitFor(() => expect(ordR).toBeChecked());
+    await waitFor(() => expect(document.activeElement).toBe(ordR));
+  });
 });

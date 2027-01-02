@@ -328,6 +328,9 @@ export function SettingsPage({
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
   const challengeRef = useRef<HTMLDivElement | null>(null);
   const lastActionRowRef = useRef<string | null>(null);
+  const lastFocusedElRef = useRef<HTMLElement | null>(null);
+  const lastFocusedSelectorRef = useRef<string | null>(null);
+  const challengeOriginRef = useRef<{ rowKey: string; el: HTMLElement | null; selector: string | null } | null>(null);
   const prevBusyRef = useRef<string | null>(null);
   const readReqRef = useRef(0);
   const nowReqRef = useRef(0);
@@ -420,6 +423,27 @@ export function SettingsPage({
     const reqId = ++saveReqRef.current;
     const targetScopeKey = scopeKey(scope);
     const keyLabel = change.kind === "preset" ? "preset" : change.key;
+    if (!options?.ownedByDialog) {
+      if (options?.confirm && challengeOriginRef.current !== null) {
+        lastActionRowRef.current = challengeOriginRef.current.rowKey;
+        lastFocusedElRef.current = challengeOriginRef.current.el;
+        lastFocusedSelectorRef.current = challengeOriginRef.current.selector;
+      } else {
+        const activeEl = typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+        const aria = activeEl?.getAttribute("aria-label");
+        const quotaModeAttr = activeEl?.getAttribute("data-quota-mode");
+        const selector = quotaModeAttr
+          ? `input[data-quota-mode="${quotaModeAttr.replace(/"/g, '\\"')}"]`
+          : aria
+            ? `[aria-label="${aria.replace(/"/g, '\\"')}"]`
+            : null;
+        lastActionRowRef.current = keyLabel;
+        lastFocusedElRef.current = activeEl;
+        lastFocusedSelectorRef.current = selector;
+      }
+    }
     setBusyKey(keyLabel);
     setActionError(null);
     setNotice(null);
@@ -436,7 +460,10 @@ export function SettingsPage({
       }
       if (outcome.kind === "ok") {
         setSnapshot(outcome.snapshot);
-        if (!options?.ownedByDialog) setPendingChallenge(null);
+        if (!options?.ownedByDialog) {
+          setPendingChallenge(null);
+          challengeOriginRef.current = null;
+        }
         const msg = formatImpactNotice(outcome.impact, projectNames);
         if (msg) setNotice(msg);
         if (activeSection === "quota" && scope.kind === "project") {
@@ -446,6 +473,11 @@ export function SettingsPage({
       }
       if (outcome.kind === "preview") {
         if (outcome.challenge && !options?.ownedByDialog) {
+          challengeOriginRef.current = {
+            rowKey: lastActionRowRef.current ?? keyLabel,
+            el: lastFocusedElRef.current,
+            selector: lastFocusedSelectorRef.current,
+          };
           setPendingChallenge({ change, challenge: outcome.challenge, impact: outcome.impact });
         }
         return { ok: false, kind: "preview", impact: outcome.impact, challenge: outcome.challenge };
@@ -498,14 +530,30 @@ export function SettingsPage({
     prevBusyRef.current = busyKey;
     if (wasBusy && busyKey === null && lastActionRowRef.current !== null) {
       const targetKey = lastActionRowRef.current;
+      const savedEl = lastFocusedElRef.current;
+      const savedSelector = lastFocusedSelectorRef.current;
       lastActionRowRef.current = null;
+      lastFocusedElRef.current = null;
+      lastFocusedSelectorRef.current = null;
       if (pendingChallenge !== null || actionError !== null) return;
-      if (typeof document !== "undefined" && document.activeElement !== document.body && document.activeElement !== null) return;
       const timer = setTimeout(() => {
         if (typeof document === "undefined") return;
         const container = document.querySelector(`[data-setting-row="${targetKey}"]`);
+        const stillFocusedElsewhere = document.activeElement !== document.body && document.activeElement !== null;
+        if (stillFocusedElsewhere && savedEl !== document.activeElement) return;
+        if (savedEl && document.contains(savedEl) && !(savedEl as HTMLButtonElement).disabled) {
+          savedEl.focus();
+          return;
+        }
+        if (savedSelector) {
+          const bySel = (container ?? document).querySelector<HTMLElement>(`${savedSelector}:not([disabled])`);
+          if (bySel) {
+            bySel.focus();
+            return;
+          }
+        }
         const focusable = container?.querySelector<HTMLElement>(
-          '[role="switch"]:not([disabled]), button:not([disabled]), select:not([disabled]), input:not([disabled])',
+          '[role="switch"]:not([disabled]), [role="checkbox"]:not([disabled]), input[type="radio"]:not([disabled]), button:not([disabled]), select:not([disabled]), input:not([disabled])',
         );
         focusable?.focus();
       }, 0);
@@ -2184,11 +2232,12 @@ function QuotaSection({
           <h2 className="text-base font-semibold">When a provider runs low</h2>
           <p className="text-xs text-muted-foreground">Checked each time an agent starts. This is not a spending limit.</p>
         </div>
-        <div className="divide-y divide-border rounded-lg border border-border bg-card">
+        <div data-setting-row="quotaPolicy" className="divide-y divide-border rounded-lg border border-border bg-card">
           <label className="flex min-h-10 cursor-pointer items-start gap-3 p-4">
             <input
               type="radio"
               name="quota-mode"
+              data-quota-mode="off"
               checked={mode === "off"}
               disabled={busy}
               onChange={() => selectMode("off")}
@@ -2204,6 +2253,7 @@ function QuotaSection({
             <input
               type="radio"
               name="quota-mode"
+              data-quota-mode="ordered"
               checked={mode === "ordered"}
               disabled={busy}
               onChange={() => selectMode("ordered")}
@@ -2240,6 +2290,7 @@ function QuotaSection({
             <input
               type="radio"
               name="quota-mode"
+              data-quota-mode="most_quota"
               checked={mode === "most_quota"}
               disabled={busy}
               onChange={() => selectMode("most_quota")}
@@ -2503,7 +2554,7 @@ function MachinesSection({
             New Builder, Explorer and Designer work is shared between the machines you tick. Everything else stays on the project&apos;s own machine.
           </p>
         </div>
-        <div className="divide-y divide-border rounded-lg border border-border bg-card">
+        <div data-setting-row="machinePool" className="divide-y divide-border rounded-lg border border-border bg-card">
           {snapshot.machines.length === 0 ? (
             <div className="p-4 text-xs text-muted-foreground">No machines reported.</div>
           ) : (
