@@ -10260,79 +10260,239 @@ async function runBoardWatchOnce(harness) {
   await service.done;
 }
 
-test('SF-27 classifier matches standalone startup/connection errors narrowly and separates permanent errors', () => {
-  for (const sample of [
-    SF25_STARTUP_ERROR,
-    'Error: net/http: TLS handshake timeout',
-    'Get "https://api.example.com/v1/models": net/http: TLS handshake timeout',
-    'failed to initialize session: connection reset by peer',
-    'failed to fetch models: context deadline exceeded',
-    '503 Service Unavailable',
-    'Error: ECONNREFUSED',
-    'stream disconnected before completion',
-    'unexpected EOF',
-  ]) {
-    const result = classifyCompletedErrorReply(sample);
-    assert.equal(result?.kind, 'retryable', `expected retryable for: ${sample}`);
-  }
-
-  for (const [sample, category, expectedText] of [
-    ['insufficient quota', 'billing', 'insufficient quota'],
-    ['402 Payment Required', 'billing', '402 Payment Required'],
-    ['failed to construct executor: billing limit reached', 'billing', 'billing limit reached'],
-    ['Error: 401 Unauthorized', 'auth', '401 Unauthorized'],
-    ['Error: invalid API key', 'auth', 'invalid API key'],
-    ['failed to construct executor: invalid API key', 'auth', 'invalid API key'],
-    ['invalid api key: sk-fake-test-0000', 'auth', 'invalid api key'],
-    ['not logged in', 'auth', 'not logged in'],
-    ['Not logged in · Please run /login', 'auth', 'Not logged in · Please run /login'],
-    ['Error: Invalid API key. Please run /login', 'auth', 'Invalid API key'],
-    ['Error: Invalid API key. Please check FAKEKEY888', 'auth', 'Invalid API key'],
-    ['Error: Your credit balance is too low to access the API', 'billing', 'Your credit balance is too low to access the API'],
-    ['permission denied', 'permission', 'permission denied'],
-    ['403 Forbidden', 'permission', '403 Forbidden'],
-    ['failed to construct executor: permission denied', 'permission', 'permission denied'],
-    ['content policy violation', 'policy', 'content policy violation'],
-    ['blocked by policy', 'policy', 'blocked by policy'],
-    ['failed to construct executor: blocked by policy', 'policy', 'blocked by policy'],
-  ]) {
-    const result = classifyCompletedErrorReply(sample);
-    assert.deepEqual(result, { kind: 'permanent', category, errorText: expectedText }, `expected permanent ${category} for: ${sample}`);
-  }
-
-  // URLs in retryable startup errors are reduced to scheme + host (no userinfo, path, or query string), including parens/quotes.
-  const urlErr = classifyCompletedErrorReply('Post "https://user:pass@api.example.invalid/v1/models?key=FAKEKEY123": net/http: TLS handshake timeout');
-  assert.equal(urlErr?.kind, 'retryable');
-  assert.equal(urlErr?.errorText.includes('FAKEKEY123'), false);
-  assert.equal(urlErr?.errorText.includes('user:pass'), false);
-  assert.equal(urlErr?.errorText.includes('/v1/models'), false);
-  assert.match(urlErr?.errorText ?? '', /https:\/\/api\.example\.invalid/);
-
-  const parenUrlErr = classifyCompletedErrorReply('Get "https://api.example.invalid/v1/models(x)?key=FAKEKEY999": connection refused');
-  assert.equal(parenUrlErr?.kind, 'retryable');
-  assert.equal(parenUrlErr?.errorText.includes('FAKEKEY999'), false);
-  assert.equal(parenUrlErr?.errorText.includes('/v1/models'), false);
-  assert.equal(parenUrlErr?.errorText, 'Get "https://api.example.invalid": connection refused');
-
-  // Quoted, wrapped, multi-line, or prose reports must never be classified as failed.
-  for (const safe of [
-    null,
+test('SF-27 classifier splits replies into known parts, handles wrappers, and rejects reports', () => {
+  const permanentLists = {
+    billing: [
+      'insufficient_quota', 'quota_exceeded', 'billing_error', 'billing_limit_reached',
+      'billing_hard_limit_reached', 'billing_not_active', 'billing_disabled', 'payment_required',
+      'credit_balance_too_low', 'insufficient_credits', 'insufficient_funds', 'insufficient_balance', 'out_of_credits',
+    ],
+    auth: [
+      'unauthorized', 'unauthenticated', 'authentication_error', 'authentication_failed',
+      'authentication_required', 'invalid_authentication', 'invalid_api_key', 'api_key_invalid',
+      'api_key_expired', 'api_key_missing', 'invalid_credentials', 'invalid_token',
+      'token_expired', 'token_revoked', 'access_token_expired', 'auth_token_expired',
+      'not_logged_in', 'not_authenticated', 'login_required', 'sign_in_required', 'reauth_required', 'oauth_error',
+    ],
+    permission: [
+      'permission_denied', 'permission_error', 'access_denied', 'insufficient_permissions', 'not_authorized', 'forbidden',
+    ],
+    policy: [
+      'policy_violation', 'content_policy_violation', 'usage_policy_violation', 'safety_policy_violation',
+      'terms_of_service_violation', 'blocked_by_policy', 'request_blocked', 'account_suspended',
+      'account_disabled', 'account_deactivated',
+    ],
+  };
+  const transientCodes = [
+    'connection_error', 'connect_error', 'connection_refused', 'connection_reset', 'connection_closed',
+    'connection_aborted', 'connection_timed_out', 'connection_timeout', 'connect_timeout', 'network_error',
+    'network_unreachable', 'fetch_failed', 'request_timed_out', 'request_timeout', 'timeout_error',
+    'deadline_exceeded', 'service_unavailable', 'bad_gateway', 'gateway_timeout', 'stream_disconnected',
+    'socket_hang_up', 'broken_pipe', 'unexpected_eof', 'tls_handshake_timeout', 'ssl_handshake_failed', 'no_such_host',
+  ];
+  const exactCodes = [
+    'ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
+    'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_SOCKET',
+  ];
+  const url = 'https://user:FAKEPASS@api-gateway.example.invalid:8443/model_list?key=FAKEKEY123';
+  const wrappers = [
     '',
-    '   ',
-    `The error was: ${SF25_STARTUP_ERROR}`,
-    `${SF25_STARTUP_ERROR} — I retried and fixed it.`,
-    `> ${SF25_STARTUP_ERROR}`,
-    `\`${SF25_STARTUP_ERROR}\``,
-    `"${SF25_STARTUP_ERROR}"`,
-    `${SF25_STARTUP_ERROR}\nEverything else passed.`,
-    'I investigated the TLS handshake timeout in auth.ts and added a retry.',
-    'connection refused when running npm test',
-    'EOF',
-    '502',
-    'failed to construct executor: unknown model key ' + 'x'.repeat(500) + ': model not found',
-  ]) {
-    assert.equal(classifyCompletedErrorReply(safe), null, `expected null for: ${String(safe)}`);
+    'Error: ',
+    'API Error: ',
+    'request failed: ',
+    'failed to construct executor: ',
+    'failed to resume session: ',
+    'failed to list models: ',
+    'failed to connect to api-gateway.example.invalid:8443: ',
+    `failed to connect to ${url}: `,
+    `Get "${url}": `,
+    `Post "${url}": `,
+    'dial tcp api-gateway.example.invalid:443: ',
+    'dial tcp 192.0.2.1:443: connect: ',
+    `failed to list models: Get "${url}": `,
+    `failed to construct executor: Get "${url}": `,
+  ];
+  const formsOf = code => [...new Set([code, code.replaceAll('_', ' '), code.replaceAll('_', '-'), code.toUpperCase()])];
+  const reportsOf = x => [
+    `I fixed ${x}.`,
+    `The error was: ${x}`,
+    `${x}: handled in auth.ts`,
+    `${x}: fixed`,
+    `${x} is now handled`,
+    `${x} — I retried and fixed it.`,
+    `\`${x}\``,
+    `"${x}"`,
+    `> ${x}`,
+    `- ${x}`,
+    `${x}\nSecond line.`,
+  ];
+  const mismatches = [];
+  const check = (input, want) => {
+    const got = classifyCompletedErrorReply(input);
+    const ok = want === null ? got === null : want === 'unrecognized' ? got?.kind === 'unrecognized' : want === 'retryable' ? got?.kind === 'retryable' : got?.kind === 'permanent' && got.category === want;
+    if (!ok) mismatches.push(`${JSON.stringify(input)}: got ${JSON.stringify(got)}, want ${want}`);
+    if (got && 'errorText' in got) {
+      for (const secret of ['FAKEPASS', '/model_list', 'FAKEKEY123', 'sk-fake-test-0000', 'FAKEKEY888']) {
+        if (got.errorText.includes(secret)) mismatches.push(`${JSON.stringify(input)}: leaked ${secret} in ${got.errorText}`);
+      }
+    }
+  };
+
+  for (const [category, codes] of Object.entries(permanentLists)) {
+    for (const code of codes) {
+      for (const form of formsOf(code)) {
+        for (const wrapper of wrappers) {
+          const x = `${wrapper}${form}`;
+          check(x, category);
+          for (const report of reportsOf(x)) check(report, null);
+        }
+      }
+    }
   }
+  for (const code of transientCodes) {
+    for (const form of formsOf(code)) {
+      for (const wrapper of wrappers) {
+        const x = `${wrapper}${form}`;
+        check(x, 'retryable');
+        for (const report of reportsOf(x)) check(report, null);
+      }
+    }
+  }
+  for (const code of exactCodes) {
+    for (const wrapper of wrappers) {
+      const x = `${wrapper}${code}`;
+      check(x, 'retryable');
+      for (const report of reportsOf(x)) check(report, null);
+    }
+  }
+
+  // Single cases: original incident, QA strings, unrecognized, and must-not-match.
+  check(SF25_STARTUP_ERROR, 'retryable');
+  check('failed to list models: Get "https://api-gateway.example.invalid/v1/models": authentication-error', 'auth');
+  check('failed to list models: Get "https://api-gateway.example.invalid/v1/models": insufficient-quota', 'billing');
+  check('failed to list models: insufficient_quota', 'billing');
+  check('failed to connect to api-gateway.example.invalid:8443: permission-denied', 'permission');
+  check('failed to connect to https://api-gateway.example.invalid:8443/v1/models: policy-violation', 'policy');
+  check('Get "https://api-gateway.example.invalid/v1/models": tls-handshake-timeout', 'retryable');
+  check('failed to list models: Get "https://api-gateway.example.invalid/v1/models": connection-timeout', 'retryable');
+  check('Get "https://api-gateway.example.invalid/v1/models": connection_refused', 'retryable');
+  check('insufficient_quota: billing limit reached', 'billing');
+  check('insufficient_quota: You exceeded your current quota, please check your plan and billing details.', 'billing');
+  check('authentication_error: invalid x-api-key', 'auth');
+  check('401 Unauthorized: please sign in again', 'auth');
+  check('503 service_unavailable', 'retryable');
+  check('invalid_api_key: sk-fake-test-0000', 'auth');
+  check('Error: Invalid API key. Please run /login', 'auth');
+  check('Error: Invalid API key. Please check FAKEKEY888', 'auth');
+  check('Not logged in · Please run /login', 'auth');
+  check('Error: Your credit balance is too low to access the API', 'billing');
+  check('connection_error: connection refused', 'retryable');
+  check('Error: provider threw an unknown wobble', 'unrecognized');
+  check('API Error: 500 internal glitch', 'unrecognized');
+  check('failed to list models: weird state', 'unrecognized');
+  check('Get "https://api.example.invalid/v1/models": unexpected status 418', 'unrecognized');
+  for (const skip of [
+    null, '', '   ', 'model_not_found', 'rate_limit_exceeded', 'overloaded_error', 'resource_exhausted',
+    'not_found_error', 'invalid_request_error', 'unavailable', 'timeout', '502', 'EOF',
+    'permission denied: server.ts:2165', 'Error: permission denied for model x',
+    'API Error: 401 {"error":{"type":"authentication_error"}}',
+    'eai-again', 'und-err-connect-timeout', 'und-err-headers-timeout', 'und-err-socket',
+    'failed to construct executor: unknown model key ' + 'x'.repeat(500) + ': model not found',
+  ]) check(skip, null);
+
+  assert.equal(mismatches.length, 0, `${mismatches.length} mismatches:\n${mismatches.slice(0, 30).join('\n')}`);
+});
+
+test('SF-27 idle classification routes wrapped permanent, transient, unrecognized, and report replies', async t => {
+  const cases = [
+    { name: 'permanent behind failed to list models', role: 'build', reply: 'failed to list models: Get "https://api-gateway.example.invalid/v1/models": authentication-error', status: 'escalated', blocked: 1, lead: 1, resends: 0 },
+    { name: 'permanent behind failed to connect to host', role: 'build', reply: 'failed to connect to api-gateway.example.invalid:8443: permission-denied', status: 'escalated', blocked: 1, lead: 1, resends: 0 },
+    { name: 'transient behind failed to list models', role: 'build', reply: 'failed to list models: Get "https://api-gateway.example.invalid/v1/models": connection-timeout', status: 'waiting', blocked: 0, lead: 0, resends: 0 },
+    { name: 'unrecognized Builder', role: 'build', reply: 'Error: unexpected wobble FAKEKEY777', status: 'escalated', unrecognized: true, blocked: 0, lead: 1, resends: 0, hideText: 'FAKEKEY777' },
+    { name: 'unrecognized Scenario writer', role: 'scenarios', reply: 'Error: unexpected wobble FAKEKEY777', status: 'escalated', unrecognized: true, blocked: 0, lead: 1, resends: 0, hideText: 'FAKEKEY777', hideThread: true },
+    { name: 'report quoting error (prose)', role: 'build', reply: 'Error: permission denied for model x', status: undefined, blocked: 0, lead: 0, resends: 0 },
+    { name: 'report quoting error (file line)', role: 'build', reply: 'permission denied: server.ts:2165', status: undefined, blocked: 0, lead: 0, resends: 0 },
+  ];
+  for (const c of cases) await t.test(c.name, async () => {
+    const sent = [];
+    const blocked = [];
+    const threadId = c.role === 'scenarios' ? 'thr_writer_unrec' : 'thr_builder';
+    const init = c.role === 'scenarios'
+      ? { holdoutsEnabled: true, agents: [{ threadId, role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }], holdouts: [{ taskKey: 'TEST-1', writerThreadId: threadId, startedAt: '', writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [] }] }
+      : {};
+    const { bb, harness } = await fixture(t, false, init, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId: id }) => makeThreadResponse({ id, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_ic0', c.reply)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: threadId, status: 'idle', providerId: 'codex' }),
+      lastAssistantText: c.reply,
+    });
+    const rec = await bb.storage.kv.get(`startup-retry:${threadId}`);
+    assert.equal(rec?.status, c.status);
+    if (c.unrecognized) assert.equal(rec?.unrecognized, true);
+    assert.equal(blocked.length, c.blocked);
+    assert.equal(sent.filter(m => m.threadId === threadId).length, c.resends);
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead');
+    assert.equal(leadMsgs.length, c.lead);
+    if (c.hideText) {
+      assert.equal(JSON.stringify(rec).includes(c.hideText), false);
+      assert.equal(leadMsgs[0].input[0].text.includes(c.hideText), false);
+    }
+    if (c.hideThread) assert.equal(leadMsgs[0].input[0].text.includes(threadId), false);
+  });
+});
+
+test('SF-27 retry ending in an unrecognized error posts no recovery note and tells Lead once', async t => {
+  const sent = [];
+  const comments = [];
+  const blocked = [];
+  const eventsByThread = new Map();
+  const { bb, harness } = await fixture(t, false, {}, {
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'decision.get') return null;
+      if (method === 'listTasks') return { tasks: [] };
+      if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+      if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+      return undefined;
+    },
+    threads: {
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+      events: { list: mockEventsList(id => eventsByThread.get(id)) },
+      queuedMessages: { list: async () => [] },
+      send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+    },
+  });
+  await bb.storage.kv.set('startup-retry:thr_builder', {
+    threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+    requestId: 'req_u_retry0', attempts: 1, errorText: SF25_STARTUP_ERROR,
+    permanentCategory: null, unrecognized: false, sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+  });
+  const reloaded = await harness.lifecycle.reload(plugin);
+  eventsByThread.set('thr_builder', idleTurnEvents('req_u_retry1', 'Error: unexpected wobble FAKEKEY777'));
+  await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+    thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+    lastAssistantText: 'Error: unexpected wobble FAKEKEY777',
+  });
+  const rec = await reloaded.bb.storage.kv.get('startup-retry:thr_builder');
+  assert.equal(rec.status, 'escalated');
+  assert.equal(rec.unrecognized, true);
+  assert.equal(JSON.stringify(rec).includes('FAKEKEY777'), false);
+  assert.equal(comments.some(body => body.includes('Automatic recovery')), false);
+  assert.equal(blocked.length, 0);
+  const leadMsgs = sent.filter(m => m.threadId === 'thr_lead');
+  assert.equal(leadMsgs.length, 1);
+  assert.equal(leadMsgs[0].input[0].text.includes('FAKEKEY777'), false);
 });
 
 test('SF-27 analyzeIdleTurn requires zero work in the latest turn and preserves earlier-turn work safety', () => {
@@ -12108,364 +12268,6 @@ test('SF-27 round 5: busy waits instead of dropping, self-started turns count as
     assert.equal((await bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled');
   });
 });
-
-test('SF-27 round 5: classifier matches error-code spellings and tightens trailing text', async t => {
-  const permanentLists = {
-    billing: [
-      'insufficient_quota', 'quota_exceeded', 'billing_error', 'billing_limit_reached',
-      'billing_hard_limit_reached', 'billing_not_active', 'billing_disabled', 'payment_required',
-      'credit_balance_too_low', 'insufficient_credits', 'insufficient_funds', 'insufficient_balance', 'out_of_credits',
-    ],
-    auth: [
-      'unauthorized', 'unauthenticated', 'authentication_error', 'authentication_failed',
-      'authentication_required', 'invalid_authentication', 'invalid_api_key', 'api_key_invalid',
-      'api_key_expired', 'api_key_missing', 'invalid_credentials', 'invalid_token',
-      'token_expired', 'token_revoked', 'access_token_expired', 'auth_token_expired',
-      'not_logged_in', 'not_authenticated', 'login_required', 'sign_in_required', 'reauth_required', 'oauth_error',
-    ],
-    permission: [
-      'permission_denied', 'permission_error', 'access_denied', 'insufficient_permissions', 'not_authorized', 'forbidden',
-    ],
-    policy: [
-      'policy_violation', 'content_policy_violation', 'usage_policy_violation', 'safety_policy_violation',
-      'terms_of_service_violation', 'blocked_by_policy', 'request_blocked', 'account_suspended',
-      'account_disabled', 'account_deactivated',
-    ],
-  };
-  const transientCodes = [
-    'connection_error', 'connect_error', 'connection_refused', 'connection_reset', 'connection_closed',
-    'connection_aborted', 'connection_timed_out', 'connection_timeout', 'connect_timeout', 'network_error',
-    'network_unreachable', 'fetch_failed', 'request_timed_out', 'request_timeout', 'timeout_error',
-    'deadline_exceeded', 'service_unavailable', 'bad_gateway', 'gateway_timeout', 'stream_disconnected',
-    'socket_hang_up', 'broken_pipe', 'unexpected_eof', 'tls_handshake_timeout', 'ssl_handshake_failed', 'no_such_host',
-  ];
-  const exactTransientCodes = [
-    'ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
-    'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_SOCKET',
-  ];
-
-  // 1. Every code in _, -, and upper-case form, alone or after Error: / failed to construct executor:
-  for (const [category, codes] of Object.entries(permanentLists)) {
-    for (const code of codes) {
-      for (const form of [code, code.replaceAll('_', '-'), code.toUpperCase()]) {
-        for (const prefix of ['', 'Error: ', 'failed to construct executor: ']) {
-          const sample = `${prefix}${form}`;
-          const res = classifyCompletedErrorReply(sample);
-          assert.equal(res?.kind, 'permanent', `expected permanent for ${sample}`);
-          assert.equal(res?.category, category, `expected ${category} for ${sample}`);
-        }
-      }
-    }
-  }
-  for (const code of transientCodes) {
-    for (const form of [code, code.replaceAll('_', '-'), code.toUpperCase()]) {
-      for (const prefix of ['', 'Error: ', 'failed to construct executor: ']) {
-        const sample = `${prefix}${form}`;
-        assert.equal(classifyCompletedErrorReply(sample)?.kind, 'retryable', `expected retryable for ${sample}`);
-      }
-    }
-  }
-  for (const code of exactTransientCodes) {
-    for (const prefix of ['', 'Error: ', 'failed to construct executor: ']) {
-      assert.equal(classifyCompletedErrorReply(`${prefix}${code}`)?.kind, 'retryable', `expected retryable for ${prefix}${code}`);
-    }
-  }
-  for (const wrongForm of ['eai-again', 'und-err-connect-timeout', 'und-err-headers-timeout', 'und-err-socket']) {
-    assert.equal(classifyCompletedErrorReply(wrongForm), null, `exact-form code must not match ${wrongForm}`);
-  }
-
-  // 2. QA failure case through thread.idle: no resend, one Blocked mark, one Lead message.
-  {
-    const sent = [];
-    const blocked = [];
-    const { bb, harness } = await fixture(t, false, {}, {
-      tasksRpc: async ({ method, input }) => {
-        if (method === 'decision.get') return null;
-        if (method === 'listTasks') return { tasks: [] };
-        if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
-        return undefined;
-      },
-      threads: {
-        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_qa_b', 'insufficient_quota: billing limit reached')) },
-        queuedMessages: { list: async () => [] },
-        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
-      },
-    });
-    await harness.behavior.emitThreadEvent('thread.idle', {
-      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: 'insufficient_quota: billing limit reached',
-    });
-    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 0);
-    assert.equal(blocked.length, 1);
-    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
-    assert.equal((await bb.storage.kv.get('startup-retry:thr_builder')).permanentCategory, 'billing');
-  }
-
-  // 3. Real pairs.
-  assert.equal(classifyCompletedErrorReply('insufficient_quota: You exceeded your current quota, please check your plan and billing details.')?.category, 'billing');
-  assert.equal(classifyCompletedErrorReply('authentication_error: invalid x-api-key')?.category, 'auth');
-  assert.equal(classifyCompletedErrorReply('401 Unauthorized: please sign in again')?.category, 'auth');
-  assert.equal(classifyCompletedErrorReply('503 service_unavailable')?.kind, 'retryable');
-  assert.equal(classifyCompletedErrorReply('connection_error: connection refused')?.kind, 'retryable');
-
-  // 4. Key-bearing token dropped from saved text.
-  const keyErr = classifyCompletedErrorReply('invalid_api_key: sk-fake-test-0000');
-  assert.equal(keyErr?.kind, 'permanent');
-  assert.equal(keyErr?.category, 'auth');
-  assert.equal(keyErr?.errorText.includes('sk-fake-test-0000'), false);
-
-  // 5. Quoted/prose/code-report forms return null for every code with _ (in both _ and - form).
-  const allUnderscoreCodes = [...Object.values(permanentLists).flat(), ...transientCodes].filter(c => c.includes('_'));
-  for (const code of allUnderscoreCodes) {
-    for (const form of [code, code.replaceAll('_', '-')]) {
-      for (const safe of [
-        `${form}: handled in billing.ts`,
-        `${form}: fixed`,
-        `${form} is now handled`,
-        `I fixed the ${form} case.`,
-        `The error was: ${form}`,
-        `\`${form}\``,
-        `"${form}"`,
-        `${form}\nSecond line.`,
-      ]) {
-        assert.equal(classifyCompletedErrorReply(safe), null, `expected null for report: ${safe}`);
-      }
-    }
-  }
-
-  // 6. Tightened permanent tails reject prose after colon.
-  assert.equal(classifyCompletedErrorReply('permission denied: handled in auth.ts'), null);
-  assert.equal(classifyCompletedErrorReply('quota exceeded: fixed'), null);
-
-  // 7. Must not match list.
-  for (const skip of ['model_not_found', 'rate_limit_exceeded', 'overloaded_error', 'resource_exhausted', 'not_found_error', 'invalid_request_error', 'unavailable', 'timeout']) {
-    assert.equal(classifyCompletedErrorReply(skip), null, `must not match ${skip}`);
-  }
-});
-
-test('SF-27 round 6: error-code spellings work with URLs and host names while reports stay ignored', async t => {
-  const permanentLists = {
-    billing: [
-      'insufficient_quota', 'quota_exceeded', 'billing_error', 'billing_limit_reached',
-      'billing_hard_limit_reached', 'billing_not_active', 'billing_disabled', 'payment_required',
-      'credit_balance_too_low', 'insufficient_credits', 'insufficient_funds', 'insufficient_balance', 'out_of_credits',
-    ],
-    auth: [
-      'unauthorized', 'unauthenticated', 'authentication_error', 'authentication_failed',
-      'authentication_required', 'invalid_authentication', 'invalid_api_key', 'api_key_invalid',
-      'api_key_expired', 'api_key_missing', 'invalid_credentials', 'invalid_token',
-      'token_expired', 'token_revoked', 'access_token_expired', 'auth_token_expired',
-      'not_logged_in', 'not_authenticated', 'login_required', 'sign_in_required', 'reauth_required', 'oauth_error',
-    ],
-    permission: [
-      'permission_denied', 'permission_error', 'access_denied', 'insufficient_permissions', 'not_authorized', 'forbidden',
-    ],
-    policy: [
-      'policy_violation', 'content_policy_violation', 'usage_policy_violation', 'safety_policy_violation',
-      'terms_of_service_violation', 'blocked_by_policy', 'request_blocked', 'account_suspended',
-      'account_disabled', 'account_deactivated',
-    ],
-  };
-  const transientCodes = [
-    'connection_error', 'connect_error', 'connection_refused', 'connection_reset', 'connection_closed',
-    'connection_aborted', 'connection_timed_out', 'connection_timeout', 'connect_timeout', 'network_error',
-    'network_unreachable', 'fetch_failed', 'request_timed_out', 'request_timeout', 'timeout_error',
-    'deadline_exceeded', 'service_unavailable', 'bad_gateway', 'gateway_timeout', 'stream_disconnected',
-    'socket_hang_up', 'broken_pipe', 'unexpected_eof', 'tls_handshake_timeout', 'ssl_handshake_failed', 'no_such_host',
-  ];
-  const exactTransientCodes = [
-    'ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
-    'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_SOCKET',
-  ];
-  const addresses = [
-    ['none', ''],
-    ['plain', 'Get "https://api.example.invalid/v1/models": '],
-    ['hyphenated', 'Get "https://api-gateway.example.invalid/v1/models": '],
-    ['underscore-path-query', 'Get "https://api.example.invalid/model_list?access_mode=full": '],
-    ['port', 'Get "https://api-gateway.example.invalid:8443/v1/models": '],
-  ];
-  const formsOf = code => [...new Set([code.replaceAll('_', ' '), code, code.replaceAll('_', '-')])];
-  const checkRedaction = (res, sample) => {
-    for (const secret of ['/v1/models', '/model_list', 'access_mode=full']) {
-      assert.equal(res.errorText.includes(secret), false, `leaked ${secret} for ${sample}: ${res.errorText}`);
-    }
-  };
-
-  for (const [category, codes] of Object.entries(permanentLists)) {
-    for (const code of codes) {
-      for (const form of formsOf(code)) {
-        for (const [label, prefix] of addresses) {
-          const sample = `${prefix}${form}`;
-          const res = classifyCompletedErrorReply(sample);
-          assert.equal(res?.kind, 'permanent', `${label}: expected permanent for ${sample}`);
-          assert.equal(res?.category, category, `${label}: expected ${category} for ${sample}`);
-          checkRedaction(res, sample);
-          for (const report of [
-            `I fixed ${sample}.`,
-            `The error was: ${sample}`,
-            `${sample}: handled in auth.ts`,
-            `\`${sample}\``,
-            `${sample}\nEverything else passed.`,
-          ]) {
-            assert.equal(classifyCompletedErrorReply(report), null, `${label}: report must not match ${report}`);
-          }
-        }
-      }
-    }
-  }
-
-  for (const code of transientCodes) {
-    for (const form of formsOf(code)) {
-      for (const [label, prefix] of addresses) {
-        const sample = `${prefix}${form}`;
-        const res = classifyCompletedErrorReply(sample);
-        assert.equal(res?.kind, 'retryable', `${label}: expected retryable for ${sample}`);
-        checkRedaction(res, sample);
-        for (const report of [
-          `I fixed ${sample}.`,
-          `The error was: ${sample}`,
-          `${sample}: handled in transport.ts`,
-          `\`${sample}\``,
-          `${sample}\nEverything else passed.`,
-        ]) {
-          assert.equal(classifyCompletedErrorReply(report), null, `${label}: report must not match ${report}`);
-        }
-      }
-    }
-  }
-
-  for (const code of exactTransientCodes) {
-    for (const [label, prefix] of addresses) {
-      const sample = `${prefix}${code}`;
-      const res = classifyCompletedErrorReply(sample);
-      assert.equal(res?.kind, 'retryable', `${label}: expected retryable for ${sample}`);
-      checkRedaction(res, sample);
-      assert.equal(classifyCompletedErrorReply(`The error was: ${sample}`), null, `${label}: report must not match ${sample}`);
-    }
-  }
-
-  // Hostname with port (no scheme) preserves the host name untouched during normalization.
-  assert.equal(classifyCompletedErrorReply('failed to connect to api-gateway.example.invalid:8443: connection_refused')?.kind, 'retryable');
-  assert.equal(classifyCompletedErrorReply('dial tcp api-gateway.example.invalid:443: connection-refused')?.kind, 'retryable');
-  assert.equal(classifyCompletedErrorReply('The error was: dial tcp api-gateway.example.invalid:443: connection-refused'), null);
-
-  // QA repro end to end through thread.idle: saved as waiting, redacted, and retried once.
-  for (const reply of [
-    'Get "https://api-gateway.example.invalid/v1/models": tls-handshake-timeout',
-    'failed to list models: Get "https://api-gateway.example.invalid/v1/models": connection-timeout',
-    'Get "https://api-gateway.example.invalid/v1/models": connection_refused',
-  ]) {
-    const sent = [];
-    const { bb, harness } = await fixture(t, false, {}, {
-      tasksRpc: async ({ method }) => method === 'decision.get' ? null : method === 'listTasks' ? { tasks: [] } : undefined,
-      threads: {
-        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_url_0', reply)) },
-        queuedMessages: { list: async () => [] },
-        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
-      },
-    });
-    await harness.behavior.emitThreadEvent('thread.idle', {
-      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: reply,
-    });
-    const rec = await bb.storage.kv.get('startup-retry:thr_builder');
-    assert.equal(rec?.status, 'waiting', `expected waiting for ${reply}`);
-    assert.equal(rec.errorText.includes('https://api-gateway.example.invalid'), true);
-    assert.equal(rec.errorText.includes('/v1/models'), false);
-    assert.equal(sent.length, 0);
-  }
-});
-
-
-// ----- Verdict commit binding (SF-18) -----
-
-async function verdictFixture(t, {
-  headSha = FULL_A,
-  liveHead = FULL_B,
-  mergePolicy = 'when-green',
-  scans = [],
-  reviews = [],
-  settings = {},
-  isDraft = false,
-  deep = false,
-  shadow = false,
-  qa = null,
-  scanStatus = 'completed',
-  evidenceContract = false,
-  sendFails = null,
-} = {}) {
-  const ghCalls = [];
-  const pr = prRecord({
-    headSha,
-    isDraft,
-    deep,
-    shadow,
-    readyRequested: !isDraft,
-    readySha: isDraft ? null : headSha,
-    scans,
-    reviews,
-    qa,
-  });
-  const agents = [
-    leadAgent,
-    builderAgent,
-    { threadId: 'thr_r1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
-    { threadId: 'thr_sec', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
-    { threadId: 'thr_shadow', role: 'shadow', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
-  ];
-  const fetchMock = t.mock.method(globalThis, 'fetch', async () =>
-    new Response(
-      JSON.stringify(scanStatus === 'completed'
-        ? { status: 'completed', markdown: 'ok', issues: [] }
-        : { status: 'failed', error: 'scanner timeout' }),
-      { status: 200 },
-    ),
-  );
-  t.after(() => fetchMock.mock.restore());
-  const result = await fixture(t, false, {
-    repo: 'owner/repo',
-    mergePolicy,
-    evidenceContract,
-    qaResults: {},
-    agents,
-    prs: [pr],
-  }, {
-    threads: {
-      list: async () => [{ id: 'thr_builder', environmentBranchName: 'build' }],
-      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
-      output: async () => ({ output: 'Shadow security review: finding at src/a.ts:1' }),
-      ...(sendFails === null ? {} : { send: async (args) => { if (sendFails(args)) throw new Error('thread gone'); return {}; } }),
-    },
-    hostRpc: async ({ method, input }) => {
-      if (method !== 'gh') return { path: `/tmp/${input.name ?? 'report.json'}` };
-      ghCalls.push(input.args);
-      if (input.args[1] === 'list') {
-        return { code: 0, stderr: '', stdout: ghList([{ headRefOid: liveHead, isDraft }]) };
-      }
-      if (input.args[1] === 'view' && input.args.at(-1) === 'state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup') {
-        return { code: 0, stderr: '', stdout: JSON.stringify(liveView({ headRefOid: liveHead, statusCheckRollup: greenChecks })) };
-      }
-      if (input.args[1] === 'view' && input.args.at(-1) === 'title,files,commits,headRefOid,statusCheckRollup,mergeable,mergeStateStatus') {
-        return { code: 0, stderr: '', stdout: JSON.stringify({ title: 'Fix', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', headRefOid: liveHead, commits: [{ oid: FULL_A }, { oid: liveHead }], files: [{ path: 'src/a.ts', additions: 1, deletions: 1 }], statusCheckRollup: greenChecks }) };
-      }
-      if (input.args[1] === 'checks') {
-        return { code: 1, stdout: '', stderr: "no required checks reported on the 'build' branch" };
-      }
-      if (input.args[1] === 'view') {
-        return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'src/a.ts' }], changedFiles: 1 }) };
-      }
-      return { code: 0, stdout: '', stderr: '' };
-    },
-  });
-  await result.harness.behavior.setSettings({ prReviews: true, rafterApiKey: 'k', ...settings });
-  const cards = () => result.harness.behavior.pendingInteractions.filter(entry => entry.rendererId === 'merge-review');
-  const merges = () => ghCalls.filter(args => args[1] === 'merge');
-  const verdict = (role, sha, decision = 'approve', threadId = role === 'review1' ? 'thr_r1' : role === 'security' ? 'thr_sec' : 'thr_shadow') =>
-    result.harness.behavior.runCli(['verdict', 'TEST-1', '--role', role, '--verdict', decision, '--pr', '7', ...(sha === null ? [] : ['--sha', sha])], { threadId });
-  return { ...result, ghCalls, cards, merges, verdict };
-}
 
 test('SF16-1a: a scan of commit A finishing after push B records its request for A, and Security approval stays on A', async t => {
   const { bb, harness, verdict, messages } = await verdictFixture(t, {

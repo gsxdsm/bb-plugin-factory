@@ -186,18 +186,29 @@ turn, bb can still mark the turn **completed** with no retry queued (for example
 `thread.idle`, the factory inspects the latest turn narrowly: it only matches
 single-line standalone startup/connection errors with zero work items in that
 turn (`commandExecution`, `fileChange`, `toolCall`, `fileRead`, `reasoning`,
-etc.), no mid-turn messages, and at most one `agentMessage`. Error codes are
-matched either as written or with `_`/`-` between letters read as spaces
-(leaving web addresses, host names, and words with digits such as keys or model
-IDs untouched, and keeping exact-form-only Node/Undici codes like `EAI_AGAIN`
-and `UND_ERR_*` as written); permanent errors also match Go-style URL prefixes
-and allow only another permanent phrase (optionally `, please check your plan
-and billing details`), `please sign/log in`, or a single digit-bearing token
-after a colon (dropped from saved text), and transient errors allow only another
-transient phrase. Multi-line replies, markdown quotes, backticks, or prose
-quoting an error are never treated as failed, and a turn that did any work is
-never repeated. Error text is redacted once when classified: URLs are reduced to
-scheme and host, and permanent errors drop any free-form tail.
+etc.), no mid-turn messages, and at most one `agentMessage`. A reply is split
+at `: ` into parts, and each part must be an opener (`Error`, `API Error`,
+`request failed`, `failed to construct executor`, `failed to resume session`,
+`Get "<url>"`, `dial tcp <address>`), a self-standing opener (`failed to list
+models`, `failed to connect to <address>`), a filler (`net/http`, `tls`,
+`connect`, `read`, `write`, `lookup <host>`, `model not found`, a bare status
+number, `please sign/log in`, `please run /login`), or an error phrase from the
+billing, sign-in, permission, policy, or transient lists (plus one key-like
+token after a permanent phrase, never saved). Phrase spellings read `_`/`-`
+between letters as spaces only when testing a phrase, never on an address or
+host name, and keep exact-form-only Node/Undici codes (`EAI_AGAIN`, `UND_ERR_*`)
+as written. If all parts are known and at least one permanent phrase appears,
+the reply is permanent (winning over transient); if all parts are known and a
+transient phrase or self-standing opener appears, it is retryable. A reply
+that starts with an opener and contains no known error phrase anywhere is
+escalated as `unrecognized`: never retried, never marked Blocked, and never
+copying the reply text (notifying the person for the Lead thread, omitting the
+Scenario writer's thread ID, and letting QA's `relayFinal` filter handle QA).
+Any other reply — including multi-line replies, markdown quotes, backticks, or
+prose quoting an error — is treated as normal, and a turn that did any work is
+never repeated. Error text is redacted once when classified: permanent errors
+save only the permanent phrases, and transient errors reduce URLs to scheme and
+host.
 
 For a retryable error, the factory persists a small `startup-retry:<threadId>`
 record in plugin KV (re-reading the original prompt from `client/turn/requested`

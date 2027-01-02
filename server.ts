@@ -2164,45 +2164,38 @@ const HANDOFF_ROLES = ["lead", "build", "qa", "plan", "review1", "review2", "des
 export type PermanentReplyCategory = "billing" | "auth" | "permission" | "policy";
 export type CompletedErrorClassification =
   | { kind: "retryable"; errorText: string }
-  | { kind: "permanent"; category: PermanentReplyCategory; errorText: string };
+  | { kind: "permanent"; category: PermanentReplyCategory; errorText: string }
+  | { kind: "unrecognized" };
 
-const ERROR_REPLY_PREFIX = "(?:(?:error|provider error|api error|internal error|executor error|request failed|upstream error):\\s*)?";
-const STARTUP_WRAPPER_PREFIX = "(?:failed to (?:construct executor|initialize (?:session|executor|client|agent|provider)|start (?:session|executor|agent|provider)|resume session):\\s*)?";
-const PERMANENT_HTTP_PREFIX = "(?:(?:http\\s+)?(?:401|402|403)(?::|\\s+)\\s*)?";
-const PERMANENT_CLAUSES: Record<PermanentReplyCategory, string> = {
-  billing: "insufficient quota|quota exceeded|(?:you )?exceeded your current quota|billing (?:hard limit|limit|error|issue|required|disabled|inactive|not active)(?: reached)?|payment required|(?:your )?credit balance (?:is )?too low(?: to access [\\w .-]+)?|out of credits|insufficient (?:credits|funds|balance)|account (?:has )?no credits|(?:http\\s+)?402",
-  auth: "unauthorized|unauthenticated|authentication (?:failed|required|error)|(?:(?:access|auth(?:entication)?) )?token (?:expired|invalid|revoked|missing)|invalid (?:api[_ ]?key|x[- ]api[- ]key|credentials|token|auth(?:entication)?)|api[_ ]?key (?:invalid|expired|revoked|missing|not found|required)|(?:not|no longer) (?:logged in(?:\\s*[·:-]\\s*please run \\/login)?|signed in|authenticated)|(?:login|sign[- ]?in|re-?authenticate|re-?auth) required|oauth (?:error|failed|token expired|invalid)|(?:http\\s+)?401",
-  permission: "permission (?:denied|error)|forbidden|access denied|insufficient permissions?|not authorized(?: to (?:access|use|call|run) [\\w./:-]+)?|(?:http\\s+)?403",
-  policy: "policy violation|(?:content|safety|usage) policy(?: violation)?|blocked by (?:content |safety |usage |organization )?policy|violat(?:es|ed) (?:our |the )?(?:content |safety |usage )?policy|terms of service violation|account (?:suspended|banned|disabled|deactivated)|request blocked(?: by (?:policy|safety|content filter))?",
-};
-const GO_NET_PREFIX = `(?:(?:Get|Post|Put|Delete)\\s+"https?://[^\\s"]+":\\s+)?(?:dial tcp\\s+[^\\s:]+(?::\\d+)?:\\s+)?`;
-const ALL_PERMANENT_BODY = Object.values(PERMANENT_CLAUSES).join("|");
-const PERMANENT_REPLY_TAIL = `(?:\\.\\s*please (?:run \\/login|check [\\w .-]+)|:\\s*(?:(?:${ALL_PERMANENT_BODY})(?:,\\s*please check your plan and billing details)?|please (?:sign|log) in(?: again)?|(?=\\S*\\d)\\S+))?\\.?$`;
-const permanentReplyRe = (body: string) =>
-  new RegExp(`^${ERROR_REPLY_PREFIX}${STARTUP_WRAPPER_PREFIX}${GO_NET_PREFIX}(${PERMANENT_HTTP_PREFIX}(?:${body}))${PERMANENT_REPLY_TAIL}`, "i");
+const PLAIN_ADDR = "[^\\s/@?]+";
+const URL_ADDR = `https?:\\/\\/[^\\s"]+`;
+const OPENER_RE = new RegExp(
+  `^(?:error|provider error|api error|internal error|executor error|request failed|upstream error|failed to (?:construct executor|initialize (?:session|executor|client|agent|provider)|start (?:session|executor|agent|provider)|resume session)|(?:get|post|put|delete)\\s+"${URL_ADDR}"|dial tcp\\s+${PLAIN_ADDR})$`,
+  "i",
+);
+const SELF_OPENER_RE = new RegExp(
+  `^failed to (?:(?:fetch|load|list|get) models?|connect(?:\\s+to\\s+(?:${URL_ADDR}|${PLAIN_ADDR}))?)$`,
+  "i",
+);
+const FILLER_RE = new RegExp(
+  `^(?:net\\/http|tls|connect|read|write|lookup\\s+${PLAIN_ADDR}|model not found|(?:http\\s+)?[45]\\d\\d|please (?:sign|log) in(?:\\s+again)?|please run \\/login|please check your plan and billing details)$`,
+  "i",
+);
+const STATUS_PREFIX_RE = /^(?:http\s+)?(?:401|402|403|502|503|504)\s+/i;
+const KEY_TOKEN_RE = /^(?=.*\d)[A-Za-z0-9_-]{8,}$/;
+const PERMANENT_TRAILING_RE = /(?:\.\s*please (?:run \/login|check [\w .-]+)|,\s*please check your plan and billing details)$/i;
 
-const PERMANENT_REPLY_PATTERNS: readonly [PermanentReplyCategory, RegExp][] = (Object.entries(PERMANENT_CLAUSES) as [PermanentReplyCategory, string][])
-  .map(([category, body]) => [category, permanentReplyRe(body)]);
-
-const TRANSPORT_ERROR_CLAUSE = [
-  "(?:net/http:\\s*)?tls handshake timeout|tls:\\s*handshake failure|ssl handshake (?:failed|timeout|timed out)",
-  "connection (?:refused|reset(?: by peer)?|closed(?: unexpectedly)?|aborted|timed out|timeout)|connect(?:ion)? error|connect timeout",
-  "upstream connect error(?: or disconnect/reset before headers)?|server closed the connection(?: unexpectedly)?|stream disconnected(?: before completion)?",
-  "unexpected eof|socket hang up|(?:write:\\s*)?broken pipe|read:\\s*connection reset by peer",
-  "i/o timeout|(?:context )?deadline exceeded|request (?:timed out|timeout)|timeout (?:error|awaiting response headers)",
-  "no such host|temporary failure in name resolution|network (?:is )?unreachable|network error|fetch failed",
-  "econnrefused|econnreset|econnaborted|etimedout|enotfound|eai_again|epipe|ehostunreach|enetunreach|und_err_connect_timeout|und_err_headers_timeout|und_err_socket",
-  "http\\s+502(?:\\s+bad gateway)?|502\\s+bad gateway|http\\s+503(?:\\s+service unavailable)?|503\\s+service unavailable|http\\s+504(?:\\s+gateway timeout)?|504\\s+gateway timeout|bad gateway|service unavailable|gateway timeout",
-  "failed to connect(?: to [A-Za-z0-9._:/-]+)?|model list (?:request )?(?:failed|timed out)",
-].join("|");
-const TRANSPORT_TAIL = `(?::\\s*(?:${TRANSPORT_ERROR_CLAUSE}))?\\.?$`;
-
-const RETRYABLE_REPLY_PATTERNS: readonly RegExp[] = [
-  new RegExp(`^${ERROR_REPLY_PREFIX}failed to construct executor:\\s+unknown model key\\s+[A-Za-z0-9._:/-]+:\\s+model not found\\.?$`, "i"),
-  new RegExp(`^${ERROR_REPLY_PREFIX}failed to (?:construct executor|initialize (?:session|executor|client|agent|provider)|start (?:session|executor|agent|provider)|resume session):\\s+${GO_NET_PREFIX}(?:${TRANSPORT_ERROR_CLAUSE})${TRANSPORT_TAIL}`, "i"),
-  new RegExp(`^${ERROR_REPLY_PREFIX}failed to (?:fetch|load|list|get) models?(?::\\s+${GO_NET_PREFIX}(?:${TRANSPORT_ERROR_CLAUSE}))?${TRANSPORT_TAIL}`, "i"),
-  new RegExp(`^${ERROR_REPLY_PREFIX}${GO_NET_PREFIX}(?:${TRANSPORT_ERROR_CLAUSE})${TRANSPORT_TAIL}`, "i"),
+const PERMANENT_PHRASES: readonly [PermanentReplyCategory, RegExp][] = [
+  ["billing", /^(?:insufficient quota|quota exceeded|(?:you )?exceeded your current quota|billing (?:hard limit|limit|error|issue|required|disabled|inactive|not active)(?: reached)?|payment required|(?:your )?credit balance (?:is )?too low(?: to access [\w .-]+)?|out of credits|insufficient (?:credits|funds|balance)|account (?:has )?no credits|(?:http\s+)?402)$/i],
+  ["auth", /^(?:unauthorized|unauthenticated|authentication (?:failed|required|error)|(?:(?:access|auth(?:entication)?) )?token (?:expired|invalid|revoked|missing)|invalid (?:api[_ ]?key|x[- ]api[- ]key|credentials|token|auth(?:entication)?)|api[_ ]?key (?:invalid|expired|revoked|missing|not found|required)|(?:not|no longer) (?:logged in(?:\s*[·:-]\s*please run \/login)?|signed in|authenticated)|(?:login|sign[- ]?in|re-?authenticate|re-?auth) required|oauth (?:error|failed|token expired|invalid)|(?:http\s+)?401)$/i],
+  ["permission", /^(?:permission (?:denied|error)|forbidden|access denied|insufficient permissions?|not authorized(?: to (?:access|use|call|run) [\w./:-]+)?|(?:http\s+)?403)$/i],
+  ["policy", /^(?:policy violation|(?:content|safety|usage) policy(?: violation)?|blocked by (?:content |safety |usage |organization )?policy|violat(?:es|ed) (?:our |the )?(?:content |safety |usage )?policy|terms of service violation|account (?:suspended|banned|disabled|deactivated)|request blocked(?: by (?:policy|safety|content filter))?)$/i],
 ];
+const TRANSIENT_PHRASE_RE = /^(?:(?:net\/http:\s*)?tls handshake timeout|tls:\s*handshake failure|ssl handshake (?:failed|timeout|timed out)|connection (?:refused|reset(?: by peer)?|closed(?: unexpectedly)?|aborted|timed out|timeout)|connect(?:ion)? error|connect timeout|upstream connect error(?: or disconnect\/reset before headers)?|server closed the connection(?: unexpectedly)?|stream disconnected(?: before completion)?|unexpected eof|socket hang up|(?:write:\s*)?broken pipe|read:\s*connection reset by peer|i\/o timeout|(?:context )?deadline exceeded|request (?:timed out|timeout)|timeout (?:error|awaiting response headers)|no such host|temporary failure in name resolution|network (?:is )?unreachable|network error|fetch failed|econnrefused|econnreset|econnaborted|etimedout|enotfound|eai_again|epipe|ehostunreach|enetunreach|und_err_connect_timeout|und_err_headers_timeout|und_err_socket|http\s+502(?:\s+bad gateway)?|502\s+bad gateway|http\s+503(?:\s+service unavailable)?|503\s+service unavailable|http\s+504(?:\s+gateway timeout)?|504\s+gateway timeout|bad gateway|service unavailable|gateway timeout|model list (?:request )?(?:failed|timed out)|unknown model key\s+[A-Za-z0-9._:/-]+)$/i;
+const KNOWN_PHRASE_SCAN_RE = new RegExp(
+  `\\b(?:${[...PERMANENT_PHRASES.map(([, re]) => re.source), TRANSIENT_PHRASE_RE.source].map((s) => s.slice(1, -1)).join("|")})\\b`,
+  "i",
+);
 
 function redactErrorUrls(text: string): string {
   return text.replace(/https?:\/\/[^\s"]+/gi, (raw) => {
@@ -2215,39 +2208,62 @@ function redactErrorUrls(text: string): string {
   });
 }
 
-function normalizeErrorCodeWords(text: string): string {
-  return text.replace(/https?:\/\/[^\s"]+|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d+)?|[^\s:;,.?!"'()[\]`]+/gi, (token) => {
-    if (/^https?:\/\//i.test(token) || /^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d+)?$/i.test(token) || /\d/.test(token)) {
-      return token;
-    }
-    return token.replace(/(?<=[A-Za-z])[_-](?=[A-Za-z])/g, " ");
-  });
+function phraseWords(part: string): string {
+  return part.replace(/(?<=[A-Za-z])[_-](?=[A-Za-z])/g, " ");
 }
 
-function matchCompletedErrorReply(candidate: string): CompletedErrorClassification | null {
-  for (const [category, pattern] of PERMANENT_REPLY_PATTERNS) {
-    const match = pattern.exec(candidate);
-    if (match !== null) return { kind: "permanent", category, errorText: redactErrorUrls(match[1]) };
-  }
-  for (const pattern of RETRYABLE_REPLY_PATTERNS) {
-    if (pattern.test(candidate)) return { kind: "retryable", errorText: redactErrorUrls(candidate) };
+function matchPermanentPart(part: string): { category: PermanentReplyCategory; text: string } | null {
+  const cleaned = part.replace(PERMANENT_TRAILING_RE, "");
+  for (const candidate of [cleaned, phraseWords(cleaned)]) {
+    const bare = candidate.replace(STATUS_PREFIX_RE, "");
+    for (const [category, re] of PERMANENT_PHRASES) {
+      if (re.test(candidate) || (bare !== candidate && re.test(bare))) return { category, text: candidate };
+    }
   }
   return null;
 }
 
-/**
- * Classifies a completed turn's entire reply narrowly and returns redacted diagnostic text.
- * Permanent errors drop any free-form tail; retryable errors reduce URLs to scheme and host.
- */
+function isTransientPart(part: string): boolean {
+  for (const candidate of [part, phraseWords(part)]) {
+    if (TRANSIENT_PHRASE_RE.test(candidate)) return true;
+    const bare = candidate.replace(STATUS_PREFIX_RE, "");
+    if (bare !== candidate && TRANSIENT_PHRASE_RE.test(bare)) return true;
+  }
+  return false;
+}
+
+// A normal report that quotes an error never matches.
 export function classifyCompletedErrorReply(text: string | null | undefined): CompletedErrorClassification | null {
   if (typeof text !== "string") return null;
   const trimmed = text.trim();
   if (trimmed === "" || trimmed.length > STARTUP_RETRY_MAX_TEXT || /[\r\n]/.test(trimmed)) return null;
   if (/^[>#`*_\[]|^-\s/.test(trimmed)) return null;
-  const direct = matchCompletedErrorReply(trimmed);
-  if (direct !== null) return direct;
-  const normalized = normalizeErrorCodeWords(trimmed);
-  return normalized === trimmed ? null : matchCompletedErrorReply(normalized);
+  const parts = trimmed.replace(/\.$/, "").split(": ");
+  let allKnown = true;
+  const permanent: { category: PermanentReplyCategory; text: string }[] = [];
+  let sawTransient = false;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    if (part === "") { allKnown = false; break; }
+    const perm = matchPermanentPart(part);
+    if (perm !== null) { permanent.push(perm); continue; }
+    if (isTransientPart(part) || SELF_OPENER_RE.test(part)) { sawTransient = true; continue; }
+    if (OPENER_RE.test(part) || FILLER_RE.test(part)) continue;
+    if (i === parts.length - 1 && permanent.length > 0 && KEY_TOKEN_RE.test(part)) continue;
+    allKnown = false;
+    break;
+  }
+  if (allKnown && permanent.length > 0) {
+    return { kind: "permanent", category: permanent[0]!.category, errorText: redactErrorUrls(permanent.map((p) => p.text).join(": ")) };
+  }
+  if (allKnown && sawTransient) {
+    return { kind: "retryable", errorText: redactErrorUrls(trimmed) };
+  }
+  const startsWithOpener = OPENER_RE.test(parts[0]!) || SELF_OPENER_RE.test(parts[0]!);
+  if (startsWithOpener && !KNOWN_PHRASE_SCAN_RE.test(trimmed) && !KNOWN_PHRASE_SCAN_RE.test(phraseWords(trimmed))) {
+    return { kind: "unrecognized" };
+  }
+  return null;
 }
 
 const startupRetryRecordSchema = z.object({
@@ -2260,6 +2276,7 @@ const startupRetryRecordSchema = z.object({
   attempts: z.number().int().min(0).max(MAX_STARTUP_RETRIES),
   errorText: z.string(),
   permanentCategory: z.enum(["billing", "auth", "permission", "policy"]).nullable().default(null),
+  unrecognized: z.boolean().default(false),
   sendAt: z.number().nullable(),
   status: z.enum(["waiting", "sent", "recovered", "handed-off", "escalated", "cancelled"]),
   blocked: z.boolean().default(false),
@@ -8621,8 +8638,21 @@ ${findings}`;
   async function deliverStartupEscalation(factory: Factory, agent: Agent, record: StartupRetryRecord): Promise<void> {
     if (record.escalatedAt !== null) return;
     await suppressRoleStallSignals(factory, agent);
-    const shortError = asSentence(record.errorText, 240);
     const who = `${ROLES[agent.role].label}${agent.taskKey === null ? "" : ` for ${agent.taskKey}`}${agent.role === "scenarios" ? "" : ` (\`${agent.threadId}\`)`}`;
+    if (record.unrecognized) {
+      const message = `${who} did no work and stopped with a short reply that looks like an unrecognized error. The reply text is omitted because it may contain a secret; inspect the thread.`;
+      if (agent.role === "lead" || agent.taskKey === null) {
+        bb.log.warn(`startup recovery: ${message}`);
+        await notifyPageAction({ title: `${factory.prefix}: ${ROLES[agent.role].label} stopped`, body: message, threadId: null }, false);
+        await saveStartupRetry({ ...record, escalatedAt: new Date().toISOString() });
+        return;
+      }
+      if (await tellLead(factory, `[factory] ${message}`)) {
+        await saveStartupRetry({ ...record, escalatedAt: new Date().toISOString() });
+      }
+      return;
+    }
+    const shortError = asSentence(record.errorText, 240);
     const tried = record.permanentCategory !== null
       ? `a ${record.permanentCategory} error (not retried)`
       : `a provider startup/connection error (${record.attempts} automatic ${record.attempts === 1 ? "retry" : "retries"} failed${record.note ? `; ${record.note}` : ""})`;
@@ -8889,12 +8919,18 @@ ${findings}`;
           await noteStartupRecovery(factory, agent, existing);
           return "recovered";
         }
+        if (quick.kind === "unrecognized" && agent.role === "qa" && agent.relayFinal === true) {
+          await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
+          return "normal";
+        }
         const failed: StartupRetryRecord = {
           threadId, prefix: factory.prefix, taskKey: agent.taskKey, role: agent.role, pr: agent.pr,
-          requestId: nextRequestId, attempts: existing.attempts, errorText: quick.errorText,
+          requestId: nextRequestId, attempts: existing.attempts,
+          errorText: quick.kind === "unrecognized" ? "" : quick.errorText,
           permanentCategory: quick.kind === "permanent" ? quick.category : null,
+          unrecognized: quick.kind === "unrecognized",
           sendAt: null, status: "escalated", blocked: false, escalatedAt: null,
-          note: quick.kind === "permanent" ? null : "retry ended in an error after work or a mid-turn message",
+          note: quick.kind === "permanent" || quick.kind === "unrecognized" ? null : "retry ended in an error after work or a mid-turn message",
         };
         await saveStartupRetry(failed);
         await stepStartupRetry(failed);
@@ -8953,16 +8989,30 @@ ${findings}`;
           await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
         }
       };
-      const baseRecord: Omit<StartupRetryRecord, "attempts" | "permanentCategory" | "sendAt" | "status" | "note"> = {
+      const baseRecord: Omit<StartupRetryRecord, "attempts" | "permanentCategory" | "unrecognized" | "sendAt" | "status" | "note"> = {
         threadId, prefix: factory.prefix, taskKey: agent.taskKey, role: agent.role, pr: agent.pr, requestId,
-        errorText: classification.errorText, blocked: false, escalatedAt: null,
+        errorText: classification.kind === "unrecognized" ? "" : classification.errorText, blocked: false, escalatedAt: null,
       };
+      if (classification.kind === "unrecognized") {
+        if (agent.role === "qa" && agent.relayFinal === true) {
+          await cancelPending();
+          return "normal";
+        }
+        if (standing?.kind === "newer" || standing?.kind === "gone") {
+          await cancelPending();
+          return standing.kind === "gone" ? "normal" : "retry-pending";
+        }
+        const record: StartupRetryRecord = { ...baseRecord, attempts: 0, permanentCategory: null, unrecognized: true, sendAt: null, status: "escalated", note: null };
+        await saveStartupRetry(record);
+        await stepStartupRetry(record);
+        return "escalated";
+      }
       if (classification.kind === "permanent") {
         if (standing?.kind === "newer" || standing?.kind === "gone") {
           await cancelPending();
           return standing.kind === "gone" ? "normal" : "retry-pending";
         }
-        const record: StartupRetryRecord = { ...baseRecord, attempts: 0, permanentCategory: classification.category, sendAt: null, status: "escalated", note: null };
+        const record: StartupRetryRecord = { ...baseRecord, attempts: 0, permanentCategory: classification.category, unrecognized: false, sendAt: null, status: "escalated", note: null };
         await saveStartupRetry(record);
         await stepStartupRetry(record);
         return "escalated";
@@ -8976,12 +9026,12 @@ ${findings}`;
       if (priorAttempts < MAX_STARTUP_RETRIES && hasInput) {
         const attempt = priorAttempts + 1;
         const waitMs = attempt === 1 ? STARTUP_RETRY_WAIT_MS : STARTUP_RETRY_SECOND_WAIT_MS;
-        await saveStartupRetry({ ...baseRecord, attempts: attempt, permanentCategory: null, sendAt: Date.now() + waitMs, status: "waiting", note: null });
+        await saveStartupRetry({ ...baseRecord, attempts: attempt, permanentCategory: null, unrecognized: false, sendAt: Date.now() + waitMs, status: "waiting", note: null });
         bb.log.info(`startup recovery: scheduled retry ${attempt}/${MAX_STARTUP_RETRIES} for ${ROLES[agent.role].label} ${threadId} in ${Math.round(waitMs / 1000)}s (${asSentence(classification.errorText, 160)})`);
         return "retry-pending";
       }
 
-      const exhausted: StartupRetryRecord = { ...baseRecord, attempts: priorAttempts, permanentCategory: null, sendAt: null, status: "escalated", note: hasInput ? null : "original request input unavailable" };
+      const exhausted: StartupRetryRecord = { ...baseRecord, attempts: priorAttempts, permanentCategory: null, unrecognized: false, sendAt: null, status: "escalated", note: hasInput ? null : "original request input unavailable" };
       if (hasInput) {
         try {
           const handoff = await tryStartupHandoff(factory, agent, exhausted);
