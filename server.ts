@@ -562,37 +562,46 @@ export function sortChecks(reported: CheckRun[], required: ReadonlySet<string> |
   };
 }
 
+/** Every reason `bb factory merge` refuses a PR. A test fails until each one has a way out that the factory tells someone about. */
+export const MERGE_HOLDS = ["state", "draft", "conflict", "mac", "not-approved", "approved-older", "shadow", "scan", "no-checks", "ci", "branch-rules", "reopened", "push-unseen", "base", "qa"] as const;
+type MergeHold = (typeof MERGE_HOLDS)[number];
+/** Collects blockers. `name` is only for the type check: it makes every new hold join MERGE_HOLDS, and so the test. */
+function holdList(start: readonly string[] = []): { blockers: readonly string[]; hold: (name: MergeHold, text: string) => void } {
+  const blockers = [...start];
+  return { blockers, hold: (_name, text) => { blockers.push(text); } };
+}
+
 export function mergeBlockers(
   pr: Pick<Pr, "deep" | "reviews" | "scans" | "shadow"> & { pushFollowUp?: Pr["pushFollowUp"]; wrongMachine?: Pr["wrongMachine"] },
   view: z.infer<typeof prMergeViewSchema>,
   shadowBlocks: boolean,
   shadowMode = "off",
   required: ReadonlySet<string> | null = null,
-): string[] {
-  const blockers: string[] = [];
-  if (view.state !== "OPEN") blockers.push(`it is ${view.state.toLowerCase()}`);
-  if (view.isDraft) blockers.push("it is still a draft");
-  if (view.mergeable !== "MERGEABLE") blockers.push(`GitHub reports it as ${view.mergeable.toLowerCase()}`);
-  if (pr.wrongMachine != null) blockers.push("it needs a Mac and isn't confirmed to be built on one");
+): readonly string[] {
+  const { blockers, hold } = holdList();
+  if (view.state !== "OPEN") hold("state", `it is ${view.state.toLowerCase()}`);
+  if (view.isDraft) hold("draft", "it is still a draft");
+  if (view.mergeable !== "MERGEABLE") hold("conflict", `GitHub reports it as ${view.mergeable.toLowerCase()}`);
+  if (pr.wrongMachine != null) hold("mac", "it needs a Mac and isn't confirmed to be built on one");
   for (const role of requiredReviewRoles(pr)) {
     const review = latestReview(pr, role);
-    if (review?.verdict !== "approve") blockers.push(`${ROLES[role].label} has not approved`);
-    else if (review.sha !== view.headRefOid) blockers.push(`${ROLES[role].label} approved ${review.sha.slice(0, 7)}, not the head ${view.headRefOid.slice(0, 7)}`);
+    if (review?.verdict !== "approve") hold("not-approved", `${ROLES[role].label} has not approved`);
+    else if (review.sha !== view.headRefOid) hold("approved-older", `${ROLES[role].label} approved ${review.sha.slice(0, 7)}, not the head ${view.headRefOid.slice(0, 7)}`);
   }
   if (shadowHolds(pr, shadowBlocks, shadowMode, view.headRefOid)) {
     const shadow = latestReview(pr, "shadow");
-    blockers.push(shadow?.verdict === "approve" && shadow.sha !== view.headRefOid
+    hold("shadow", shadow?.verdict === "approve" && shadow.sha !== view.headRefOid
       ? `the shadow reviewer approved ${shadow.sha.slice(0, 7)}, not the head ${view.headRefOid.slice(0, 7)}`
       : "the shadow reviewer's block is open");
   }
-  if (pr.scans.some((scan) => scan.status === "running")) blockers.push("a Rafter scan is still running");
+  if (pr.scans.some((scan) => scan.status === "running")) hold("scan", "a Rafter scan is still running");
   const sorted = sortChecks(view.statusCheckRollup ?? [], required);
   // A head just pushed has no checks yet, so none is not the same as green.
-  if (required === null && sorted.counted.length === 0) blockers.push("no CI checks are reported on the head");
-  if (sorted.failing.length > 0) blockers.push(`CI isn't green: ${sorted.failing.slice(0, 5).map(cleanCheckName).join(", ")}`);
+  if (required === null && sorted.counted.length === 0) hold("no-checks", "no CI checks are reported on the head");
+  if (sorted.failing.length > 0) hold("ci", `CI isn't green: ${sorted.failing.slice(0, 5).map(cleanCheckName).join(", ")}`);
   // Said only when nothing above explains it: a failing or running required check also makes it BLOCKED.
   const held = branchRulesHold(view.mergeStateStatus);
-  if (held !== null && sorted.failing.length === 0 && view.mergeable === "MERGEABLE" && !view.isDraft) blockers.push(held);
+  if (held !== null && sorted.failing.length === 0 && view.mergeable === "MERGEABLE" && !view.isDraft) hold("branch-rules", held);
   return blockers;
 }
 
@@ -1286,9 +1295,9 @@ export function mergeDecision(args: {
   shadowMode: string;
   byLead: boolean;
   reviewsPaused?: boolean;
-}): { blockers: string[]; hint: string; counted: CheckRun[]; waiting: MergeWaiting } {
+}): { blockers: readonly string[]; hint: string; counted: CheckRun[]; waiting: MergeWaiting } {
   const { factory, pr, view, required, shadowBlocks, shadowMode, byLead, reviewsPaused } = args;
-  const blockers = mergeBlockers(pr, view, shadowBlocks, shadowMode, required);
+  const { blockers, hold } = holdList(mergeBlockers(pr, view, shadowBlocks, shadowMode, required));
   const sorted = sortChecks(view.statusCheckRollup ?? [], required);
   const running = stillRunningChecks(sorted.counted);
   const hasFailingCheck = sorted.failing.some((name) => !running.includes(name));
@@ -1300,9 +1309,9 @@ export function mergeDecision(args: {
   const reopened = pr.state === "closed" && view.state === "OPEN";
   const headMoved = view.headRefOid !== pr.headSha;
   const baseHold = baseBranchMismatch(pr, view, { reviewsPaused, prefix: factory.prefix });
-  if (reopened) blockers.push("it was reopened and the factory hasn't caught up yet, so try again in a couple of minutes");
-  if (headMoved) blockers.push("the factory hasn't processed the latest push yet, so try again in a couple of minutes");
-  if (baseHold !== null) blockers.push(baseHold.reason);
+  if (reopened) hold("reopened", "it was reopened and the factory hasn't caught up yet, so try again in a couple of minutes");
+  if (headMoved) hold("push-unseen", "the factory hasn't processed the latest push yet, so try again in a couple of minutes");
+  if (baseHold !== null) hold("base", baseHold.reason);
   const staleApproval = requiredReviewRoles(pr).some((role) => {
     const review = latestReview(pr, role);
     return review?.verdict === "approve" && review.sha !== view.headRefOid;
@@ -1314,7 +1323,7 @@ export function mergeDecision(args: {
     ? "For an approval on an older head, wait: once all required verdicts are approvals, the factory asks that reviewer to check the delta. A verdict recorded without that request stays on the older commit."
     : null;
   const qa = mergeQaHold(factory, pr, view.headRefOid, byLead);
-  if (qa !== null) blockers.push(qa.reason);
+  if (qa !== null) hold("qa", qa.reason);
   const hint = [baseHold === null ? null : baseHold.next, qa === null ? null : qa.next, reviewHint].filter((part) => part !== null).join(" ");
   let waiting: MergeWaiting = null;
   if (blockers.length > 0) {
