@@ -10137,8 +10137,8 @@ test('SF-27 permanent error on superseded, closed-PR, archived, or deleted threa
     // Deferred escalation for a superseded thread is cancelled on board-watch without blocking or messaging Lead.
     await bb.storage.kv.set('startup-retry:thr_old_builder', {
       threadId: 'thr_old_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
-      requestId: 'req_stale', originalRequestId: 'req_stale', attempts: 0, errorText: 'Error: 401 Unauthorized',
-      permanentCategory: 'auth', sendAt: null, status: 'permanent', sentAt: null, recoveryNotedAt: null, escalatedAt: null, note: null,
+      requestId: 'req_stale', attempts: 0, errorText: 'Error: 401 Unauthorized',
+      permanentCategory: 'auth', sendAt: null, status: 'permanent', escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
     await runBoardWatchOnce(reloaded.harness);

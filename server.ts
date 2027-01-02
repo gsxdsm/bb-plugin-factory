@@ -2119,101 +2119,35 @@ const ERROR_REPLY_PREFIX = "(?:(?:error|provider error|api error|internal error|
 const STARTUP_WRAPPER_PREFIX = "(?:failed to (?:construct executor|initialize (?:session|executor|client|agent|provider)|start (?:session|executor|agent|provider)|resume session):\\s*)?";
 const PERMANENT_HTTP_PREFIX = "(?:(?:http\\s+)?(?:401|402|403)(?::|\\s+)\\s*)?";
 const PERMANENT_REPLY_TAIL = "(?::\\s*[\\w ./:@-]+)?\\.?$";
+const permanentReplyRe = (body: string) =>
+  new RegExp(`^${ERROR_REPLY_PREFIX}${STARTUP_WRAPPER_PREFIX}${PERMANENT_HTTP_PREFIX}(?:${body})${PERMANENT_REPLY_TAIL}`, "i");
 
 const PERMANENT_REPLY_PATTERNS: readonly [PermanentReplyCategory, RegExp][] = [
-  [
-    "billing",
-    new RegExp(
-      `^${ERROR_REPLY_PREFIX}${STARTUP_WRAPPER_PREFIX}${PERMANENT_HTTP_PREFIX}(?:insufficient quota|quota exceeded|exceeded your current quota|billing (?:hard limit|limit|error|issue|required|disabled|inactive|not active)(?: reached)?|payment required|(?:your )?credit balance (?:is )?too low(?: to access [\\w .-]+)?|out of credits|insufficient (?:credits|funds|balance)|account (?:has )?no credits|(?:http\\s+)?402)${PERMANENT_REPLY_TAIL}`,
-      "i",
-    ),
-  ],
-  [
-    "auth",
-    new RegExp(
-      `^${ERROR_REPLY_PREFIX}${STARTUP_WRAPPER_PREFIX}${PERMANENT_HTTP_PREFIX}(?:unauthorized|unauthenticated|authentication (?:failed|required|error)|auth(?:entication)? token (?:expired|invalid|revoked|missing)|invalid (?:api[_ ]?key|credentials|token|auth)(?:\\.\\s*please (?:run \\/login|check [\\w .-]+))?|api[_ ]?key (?:invalid|expired|revoked|missing|not found|required)|(?:not|no longer) (?:logged in(?:\\s*[·:-]\\s*please run \\/login)?|signed in|authenticated)|(?:login|sign[- ]?in|re-?authenticate|re-?auth) required|oauth (?:error|failed|token expired|invalid)|(?:http\\s+)?401)${PERMANENT_REPLY_TAIL}`,
-      "i",
-    ),
-  ],
-  [
-    "permission",
-    new RegExp(
-      `^${ERROR_REPLY_PREFIX}${STARTUP_WRAPPER_PREFIX}${PERMANENT_HTTP_PREFIX}(?:permission denied|forbidden|access denied|insufficient permissions?|not authorized(?: to (?:access|use|call|run) [\\w./:-]+)?|(?:http\\s+)?403)${PERMANENT_REPLY_TAIL}`,
-      "i",
-    ),
-  ],
-  [
-    "policy",
-    new RegExp(
-      `^${ERROR_REPLY_PREFIX}${STARTUP_WRAPPER_PREFIX}${PERMANENT_HTTP_PREFIX}(?:policy violation|(?:content|safety|usage) policy(?: violation)?|blocked by (?:content |safety |usage |organization )?policy|violat(?:es|ed) (?:our |the )?(?:content |safety |usage )?policy|terms of service violation|account (?:suspended|banned|disabled)|request blocked(?: by (?:policy|safety|content filter))?)${PERMANENT_REPLY_TAIL}`,
-      "i",
-    ),
-  ],
+  ["billing", permanentReplyRe("insufficient quota|quota exceeded|exceeded your current quota|billing (?:hard limit|limit|error|issue|required|disabled|inactive|not active)(?: reached)?|payment required|(?:your )?credit balance (?:is )?too low(?: to access [\\w .-]+)?|out of credits|insufficient (?:credits|funds|balance)|account (?:has )?no credits|(?:http\\s+)?402")],
+  ["auth", permanentReplyRe("unauthorized|unauthenticated|authentication (?:failed|required|error)|auth(?:entication)? token (?:expired|invalid|revoked|missing)|invalid (?:api[_ ]?key|credentials|token|auth)(?:\\.\\s*please (?:run \\/login|check [\\w .-]+))?|api[_ ]?key (?:invalid|expired|revoked|missing|not found|required)|(?:not|no longer) (?:logged in(?:\\s*[·:-]\\s*please run \\/login)?|signed in|authenticated)|(?:login|sign[- ]?in|re-?authenticate|re-?auth) required|oauth (?:error|failed|token expired|invalid)|(?:http\\s+)?401")],
+  ["permission", permanentReplyRe("permission denied|forbidden|access denied|insufficient permissions?|not authorized(?: to (?:access|use|call|run) [\\w./:-]+)?|(?:http\\s+)?403")],
+  ["policy", permanentReplyRe("policy violation|(?:content|safety|usage) policy(?: violation)?|blocked by (?:content |safety |usage |organization )?policy|violat(?:es|ed) (?:our |the )?(?:content |safety |usage )?policy|terms of service violation|account (?:suspended|banned|disabled)|request blocked(?: by (?:policy|safety|content filter))?")],
 ];
 
 const TRANSPORT_ERROR_CLAUSE = [
-  "net/http:\\s*TLS handshake timeout",
-  "tls handshake timeout",
-  "tls:\\s*handshake failure",
-  "ssl handshake (?:failed|timeout|timed out)",
-  "connection refused",
-  "connection reset(?: by peer)?",
-  "connection closed(?: unexpectedly)?",
-  "connection aborted",
-  "connection timed out",
-  "connect(?:ion)? error",
-  "upstream connect error(?: or disconnect/reset before headers)?",
-  "server closed the connection(?: unexpectedly)?",
-  "stream disconnected(?: before completion)?",
-  "unexpected eof",
-  "socket hang up",
-  "broken pipe",
-  "read:\\s*connection reset by peer",
-  "write:\\s*broken pipe",
-  "i/o timeout",
-  "context deadline exceeded",
-  "request timed out",
-  "timeout awaiting response headers",
-  "no such host",
-  "temporary failure in name resolution",
-  "network (?:is )?unreachable",
-  "network error",
-  "fetch failed",
-  "econnrefused",
-  "econnreset",
-  "etimedout",
-  "enotfound",
-  "epipe",
-  "ehostunreach",
-  "enetunreach",
-  "http\\s+502(?:\\s+bad gateway)?",
-  "502\\s+bad gateway",
-  "http\\s+503(?:\\s+service unavailable)?",
-  "503\\s+service unavailable",
-  "http\\s+504(?:\\s+gateway timeout)?",
-  "504\\s+gateway timeout",
-  "bad gateway",
-  "service unavailable",
-  "gateway timeout",
-  "failed to connect(?: to [A-Za-z0-9._:/-]+)?",
-  "model list (?:request )?(?:failed|timed out)",
+  "(?:net/http:\\s*)?tls handshake timeout|tls:\\s*handshake failure|ssl handshake (?:failed|timeout|timed out)",
+  "connection (?:refused|reset(?: by peer)?|closed(?: unexpectedly)?|aborted|timed out)|connect(?:ion)? error",
+  "upstream connect error(?: or disconnect/reset before headers)?|server closed the connection(?: unexpectedly)?|stream disconnected(?: before completion)?",
+  "unexpected eof|socket hang up|(?:write:\\s*)?broken pipe|read:\\s*connection reset by peer",
+  "i/o timeout|context deadline exceeded|request timed out|timeout awaiting response headers",
+  "no such host|temporary failure in name resolution|network (?:is )?unreachable|network error|fetch failed",
+  "econnrefused|econnreset|etimedout|enotfound|epipe|ehostunreach|enetunreach",
+  "http\\s+502(?:\\s+bad gateway)?|502\\s+bad gateway|http\\s+503(?:\\s+service unavailable)?|503\\s+service unavailable|http\\s+504(?:\\s+gateway timeout)?|504\\s+gateway timeout|bad gateway|service unavailable|gateway timeout",
+  "failed to connect(?: to [A-Za-z0-9._:/-]+)?|model list (?:request )?(?:failed|timed out)",
 ].join("|");
+const GO_NET_PREFIX = `(?:(?:Get|Post|Put|Delete)\\s+"https?://[^\\s"]+":\\s+)?(?:dial tcp\\s+[^\\s:]+(?::\\d+)?:\\s+)?`;
 
 const RETRYABLE_REPLY_PATTERNS: readonly RegExp[] = [
   // Exact Antigravity/ACP executor lookup failure seen when model listing times out on resume.
   new RegExp(`^${ERROR_REPLY_PREFIX}failed to construct executor:\\s+unknown model key\\s+[A-Za-z0-9._:/-]+:\\s+model not found\\.?$`, "i"),
-  new RegExp(
-    `^${ERROR_REPLY_PREFIX}failed to (?:construct executor|initialize (?:session|executor|client|agent|provider)|start (?:session|executor|agent|provider)|resume session):\\s+(?:(?:Get|Post|Put|Delete)\\s+"https?://[^\\s"]+":\\s+)?(?:dial tcp\\s+[^\\s:]+(?::\\d+)?:\\s+)?(?:${TRANSPORT_ERROR_CLAUSE})\\.?$`,
-    "i",
-  ),
-  new RegExp(
-    `^${ERROR_REPLY_PREFIX}failed to (?:fetch|load|list|get) models?(?::\\s+(?:(?:Get|Post|Put|Delete)\\s+"https?://[^\\s"]+":\\s+)?(?:dial tcp\\s+[^\\s:]+(?::\\d+)?:\\s+)?(?:${TRANSPORT_ERROR_CLAUSE}))?\\.?$`,
-    "i",
-  ),
-  new RegExp(
-    `^${ERROR_REPLY_PREFIX}(?:(?:Get|Post|Put|Delete)\\s+"https?://[^\\s"]+":\\s+)?(?:dial tcp\\s+[^\\s:]+(?::\\d+)?:\\s+)?(?:${TRANSPORT_ERROR_CLAUSE})\\.?$`,
-    "i",
-  ),
+  new RegExp(`^${ERROR_REPLY_PREFIX}failed to (?:construct executor|initialize (?:session|executor|client|agent|provider)|start (?:session|executor|agent|provider)|resume session):\\s+${GO_NET_PREFIX}(?:${TRANSPORT_ERROR_CLAUSE})\\.?$`, "i"),
+  new RegExp(`^${ERROR_REPLY_PREFIX}failed to (?:fetch|load|list|get) models?(?::\\s+${GO_NET_PREFIX}(?:${TRANSPORT_ERROR_CLAUSE}))?\\.?$`, "i"),
+  new RegExp(`^${ERROR_REPLY_PREFIX}${GO_NET_PREFIX}(?:${TRANSPORT_ERROR_CLAUSE})\\.?$`, "i"),
 ];
 
 /**
@@ -2242,14 +2176,11 @@ const startupRetryRecordSchema = z.object({
   role: z.enum(ROLE_IDS),
   pr: z.number().nullable(),
   requestId: z.string(),
-  originalRequestId: z.string(),
   attempts: z.number().int().min(0).max(MAX_STARTUP_RETRIES),
   errorText: z.string(),
   permanentCategory: z.enum(["billing", "auth", "permission", "policy"]).nullable().default(null),
   sendAt: z.number().nullable(),
   status: z.enum(["waiting", "sent", "recovered", "handed-off", "escalated", "permanent", "cancelled"]),
-  sentAt: z.number().nullable().default(null),
-  recoveryNotedAt: z.string().nullable().default(null),
   escalatedAt: z.string().nullable().default(null),
   note: z.string().nullable().default(null),
 });
@@ -8285,9 +8216,8 @@ ${findings}`;
   }
 
   async function noteStartupRecovery(factory: Factory, agent: Agent, record: StartupRetryRecord): Promise<void> {
-    if (record.recoveryNotedAt !== null) return;
-    const notedAt = new Date().toISOString();
-    await saveStartupRetry({ ...record, status: "recovered", sendAt: null, recoveryNotedAt: notedAt });
+    if (record.status === "recovered") return;
+    await saveStartupRetry({ ...record, status: "recovered", sendAt: null });
     if (agent.role === "scenarios" && agent.taskKey !== null) {
       let cleared = false;
       await mutateFactory(factory.prefix, (current) => {
@@ -8356,55 +8286,30 @@ ${findings}`;
       }
 
       const { requestId, hasInput, classification } = analysis;
+      const idleActiveThread = async () => {
+        if (!isRetryableAssignment(factory, agent)) return null;
+        const current = await bb.sdk.threads.get({ threadId }).catch(() => null);
+        return current !== null && current.status === "idle" && current.archivedAt === null && current.deletedAt === null ? current : null;
+      };
       if (existing !== null && existing.requestId === requestId) {
         if (existing.status === "waiting") return "retry-pending";
         if (existing.status === "handed-off") return "handed-off";
-        if (existing.status === "permanent") {
-          if (existing.escalatedAt === null && isRetryableAssignment(factory, agent)) {
-            const currentThread = await bb.sdk.threads.get({ threadId }).catch(() => null);
-            if (currentThread !== null && currentThread.status === "idle" && currentThread.archivedAt === null && currentThread.deletedAt === null) {
-              await deliverStartupEscalation(factory, agent, existing);
-            }
-          }
-          return "permanent";
+        if (existing.status === "permanent" || existing.status === "escalated") {
+          if (existing.escalatedAt === null && (await idleActiveThread()) !== null) await deliverStartupEscalation(factory, agent, existing);
+          return existing.status;
         }
-        if (existing.status === "escalated") {
-          if (existing.escalatedAt === null && isRetryableAssignment(factory, agent)) {
-            const currentThread = await bb.sdk.threads.get({ threadId }).catch(() => null);
-            if (currentThread !== null && currentThread.status === "idle" && currentThread.archivedAt === null && currentThread.deletedAt === null) {
-              await deliverStartupEscalation(factory, agent, existing);
-            }
-          }
-          return "escalated";
-        }
-        if (existing.status === "sent" || existing.status === "cancelled" || existing.status === "recovered") return "normal";
-      }
-
-      if (!isRetryableAssignment(factory, agent)) return "normal";
-      const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
-      if (thread === null || thread.status !== "idle" || thread.archivedAt !== null || thread.deletedAt !== null) {
         return "normal";
       }
 
+      const thread = await idleActiveThread();
+      if (thread === null) return "normal";
+
+      const baseRecord: Omit<StartupRetryRecord, "attempts" | "permanentCategory" | "sendAt" | "status" | "note"> = {
+        threadId, prefix: factory.prefix, taskKey: agent.taskKey, role: agent.role, pr: agent.pr, requestId,
+        errorText: classification.errorText, escalatedAt: null,
+      };
       if (classification.kind === "permanent") {
-        const record: StartupRetryRecord = {
-          threadId,
-          prefix: factory.prefix,
-          taskKey: agent.taskKey,
-          role: agent.role,
-          pr: agent.pr,
-          requestId,
-          originalRequestId: requestId,
-          attempts: 0,
-          errorText: classification.errorText,
-          permanentCategory: classification.category,
-          sendAt: null,
-          status: "permanent",
-          sentAt: null,
-          recoveryNotedAt: null,
-          escalatedAt: null,
-          note: null,
-        };
+        const record: StartupRetryRecord = { ...baseRecord, attempts: 0, permanentCategory: classification.category, sendAt: null, status: "permanent", note: null };
         await saveStartupRetry(record);
         await deliverStartupEscalation(factory, agent, record);
         return "permanent";
@@ -8415,53 +8320,16 @@ ${findings}`;
       if (queue === null || queue.length > 0) return "normal";
       if (await hasProviderRetryDecision(threadId, requestId)) return "normal";
 
-      const isContinuation = existing !== null && existing.status === "sent" && existing.requestId !== requestId;
-      const priorAttempts = isContinuation ? existing.attempts : 0;
-      const originalRequestId = isContinuation ? existing.originalRequestId : requestId;
-
+      const priorAttempts = existing !== null && existing.status === "sent" && existing.requestId !== requestId ? existing.attempts : 0;
       if (priorAttempts < MAX_STARTUP_RETRIES && hasInput) {
         const attempt = priorAttempts + 1;
         const waitMs = attempt === 1 ? STARTUP_RETRY_WAIT_MS : STARTUP_RETRY_SECOND_WAIT_MS;
-        await saveStartupRetry({
-          threadId,
-          prefix: factory.prefix,
-          taskKey: agent.taskKey,
-          role: agent.role,
-          pr: agent.pr,
-          requestId,
-          originalRequestId,
-          attempts: attempt,
-          errorText: classification.errorText,
-          permanentCategory: null,
-          sendAt: Date.now() + waitMs,
-          status: "waiting",
-          sentAt: null,
-          recoveryNotedAt: null,
-          escalatedAt: null,
-          note: null,
-        });
+        await saveStartupRetry({ ...baseRecord, attempts: attempt, permanentCategory: null, sendAt: Date.now() + waitMs, status: "waiting", note: null });
         bb.log.info(`startup recovery: scheduled retry ${attempt}/${MAX_STARTUP_RETRIES} for ${ROLES[agent.role].label} ${threadId} in ${Math.round(waitMs / 1000)}s (${asSentence(classification.errorText, 160)})`);
         return "retry-pending";
       }
 
-      const exhausted: StartupRetryRecord = {
-        threadId,
-        prefix: factory.prefix,
-        taskKey: agent.taskKey,
-        role: agent.role,
-        pr: agent.pr,
-        requestId,
-        originalRequestId,
-        attempts: priorAttempts,
-        errorText: classification.errorText,
-        permanentCategory: null,
-        sendAt: null,
-        status: "escalated",
-        sentAt: null,
-        recoveryNotedAt: null,
-        escalatedAt: null,
-        note: hasInput ? null : "original request input unavailable",
-      };
+      const exhausted: StartupRetryRecord = { ...baseRecord, attempts: priorAttempts, permanentCategory: null, sendAt: null, status: "escalated", note: hasInput ? null : "original request input unavailable" };
       if (hasInput) {
         try {
           const handoff = await tryStartupHandoff(factory, agent, exhausted);
@@ -8552,7 +8420,7 @@ ${findings}`;
           return;
         }
         // Persist before dispatch so a restart mid-send never repeats the retry.
-        await saveStartupRetry({ ...record, status: "sent", sendAt: null, sentAt: Date.now() });
+        await saveStartupRetry({ ...record, status: "sent", sendAt: null });
         try {
           await bb.sdk.threads.send({
             threadId: record.threadId,

@@ -162,6 +162,43 @@ are not atomic: after a crash or dispatch error check the thread queue, Factory
 board and worktree before retrying manually. Use `bb factory recover-agent`
 for an unregistered successor. The routing log shows provider and host choices.
 
+### Provider startup and connection errors
+
+When a provider hits a startup or connection error while starting or resuming a
+turn, bb can still mark the turn **completed** with no retry queued (for example
+`failed to construct executor: unknown model key ...: model not found`). On
+`thread.idle`, the factory inspects the latest turn narrowly: it only matches
+single-line standalone startup/connection errors with zero work items in that
+turn (`commandExecution`, `fileChange`, `toolCall`, `fileRead`, `reasoning`,
+etc.) and at most one `agentMessage`. Multi-line replies, markdown quotes,
+backticks, or prose quoting an error are never treated as failed, and a turn that
+did any work is never repeated.
+
+For a retryable error, the factory persists a small `startup-retry:<threadId>`
+record in plugin KV (re-reading the original prompt from `client/turn/requested`
+on dispatch) and uses the existing `board-watch` service to resend the same
+message after a short wait (15 s, then 30 s; at most twice). It skips retrying
+if the thread is no longer the active assignment, is not idle, is archived or
+deleted, has queued messages, has a pending BB Provider Retry decision, or moved
+on to a newer request. State is persisted before dispatch so a factory restart
+during the wait neither loses nor repeats the retry. When a retry succeeds, the
+factory posts one `Automatic recovery` note on the task and stays silent to the
+Lead.
+
+If both retries fail, the factory reuses the existing handoff path (same entry
+and quota-source skipping) for roles that allow handoff when quota routing is
+on. Otherwise it marks the task Blocked (except Lead, Scenario writer, Risk
+reviewer, and Shadow security) and tells the Lead once with the error and what
+was tried. Billing, sign-in, permission, and policy errors are never retried and
+go straight to the Lead (or a person notification for the Lead thread itself),
+guarded by the same active-assignment and idle-thread checks. Coverage includes
+all factory roles: design reviewers suppress quiet alerts while retrying or
+escalated, Scenario writers withhold `writerEndedAt` while retrying, never leak
+their thread ID, clear `writerStartFailed`/`waived` on recovery, and skip a
+duplicate Lead alert if `writerStartFailed.notifiedAt` is already set, QA
+holdout relay holds back error replies until a retry succeeds, and PR reviewers
+suppress duplicate stall alerts.
+
 ## Settings
 
 Settings → Plugins → Factory, or `bb plugin config desvio-factory`:
