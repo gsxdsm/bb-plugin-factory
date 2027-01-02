@@ -180,6 +180,89 @@ describe("QuickAdd", () => {
     expect(onCreated).toHaveBeenCalledTimes(1);
   });
 
+  it("creates only one task on double tap when the save finishes at once, and allows re-typing the same text", async () => {
+    const onCreated = vi.fn();
+    rpcCallMock.mockResolvedValue(createdTask({ title: "Same task" }));
+    render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    const button = screen.getByRole("button", { name: "Add task" });
+    fireEvent.change(input, { target: { value: "Same task" } });
+
+    fireEvent.click(button);
+    // Allow a fast RPC to resolve and clear inFlightRef before the second tap lands.
+    await Promise.resolve();
+    await Promise.resolve();
+    fireEvent.click(button);
+
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(rpcCallMock).toHaveBeenCalledTimes(1);
+    expect(onCreated).toHaveBeenCalledTimes(1);
+
+    // Typing the exact same text again after success creates a second task.
+    fireEvent.change(input, { target: { value: "Same task" } });
+    fireEvent.click(button);
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(2));
+    expect(onCreated).toHaveBeenCalledTimes(2);
+  });
+
+  it("creates only one task on double tap when the save takes a second", async () => {
+    const pending = deferred<ReturnType<typeof createdTask>>();
+    rpcCallMock.mockReturnValueOnce(pending.promise);
+    const onCreated = vi.fn();
+    render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    const button = screen.getByRole("button", { name: "Add task" });
+    fireEvent.change(input, { target: { value: "Slow task" } });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(rpcCallMock).toHaveBeenCalledTimes(1);
+
+    pending.resolve(createdTask({ title: "Slow task" }));
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(rpcCallMock).toHaveBeenCalledTimes(1);
+    expect(onCreated).toHaveBeenCalledTimes(1);
+  });
+
+  it("creates only one task on double tap when the save fails, and keeps the text for retry", async () => {
+    rpcCallMock.mockRejectedValueOnce(new Error("Tracker down"));
+    render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    const button = screen.getByRole("button", { name: "Add task" });
+    fireEvent.change(input, { target: { value: "Retry me" } });
+    fireEvent.click(button);
+    fireEvent.click(button);
+
+    expect(rpcCallMock).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Tracker down");
+    expect(input).toHaveValue("Retry me");
+
+    // Explicit retry after failure succeeds.
+    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "Retry me" }));
+    fireEvent.click(button);
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(input).toHaveValue(""));
+  });
+
+  it("creates only one task when Enter and a tap on Add happen together", async () => {
+    const onCreated = vi.fn();
+    rpcCallMock.mockResolvedValue(createdTask({ title: "Enter plus tap" }));
+    render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    const button = screen.getByRole("button", { name: "Add task" });
+    fireEvent.change(input, { target: { value: "Enter plus tap" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await Promise.resolve();
+    fireEvent.click(button);
+
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(rpcCallMock).toHaveBeenCalledTimes(1);
+    expect(onCreated).toHaveBeenCalledTimes(1);
+  });
+
   it("ignores Enter while IME composition is active", () => {
     render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
     const input = screen.getByRole("textbox", { name: "New task title" });
@@ -676,6 +759,67 @@ describe("NewTaskDialog", () => {
     expect(rpcCallMock).toHaveBeenCalledTimes(1);
     pending.resolve(createdTask({ title: "Once only" }));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
+  it("creates only one task on double click of Create task when save finishes at once, slows down, or fails", async () => {
+    const onClose = vi.fn();
+    const onCreated = vi.fn();
+    rpcCallMock.mockResolvedValue(createdTask({ title: "Instant dialog task" }));
+
+    const { rerender } = render(
+      <NewTaskDialog
+        open
+        prefix="DEMO"
+        projectName="Demo Project"
+        onCreated={onCreated}
+        onClose={onClose}
+      />,
+    );
+
+    const title = screen.getByLabelText(/Title/i);
+    const createBtn = screen.getByRole("button", { name: "Create task" });
+    fireEvent.change(title, { target: { value: "Instant dialog task" } });
+    fireEvent.click(createBtn);
+    await Promise.resolve();
+    await Promise.resolve();
+    fireEvent.click(createBtn);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(rpcCallMock).toHaveBeenCalledTimes(1);
+
+    // Reopen with the exact same text: must save a second task.
+    rerender(
+      <NewTaskDialog open={false} prefix="DEMO" projectName="Demo Project" onCreated={onCreated} onClose={onClose} />,
+    );
+    rerender(
+      <NewTaskDialog open prefix="DEMO" projectName="Demo Project" onCreated={onCreated} onClose={onClose} />,
+    );
+    const slow = deferred<ReturnType<typeof createdTask>>();
+    rpcCallMock.mockReturnValueOnce(slow.promise);
+    const slowTitle = screen.getByLabelText(/Title/i);
+    const slowBtn = screen.getByRole("button", { name: "Create task" });
+    fireEvent.change(slowTitle, { target: { value: "Instant dialog task" } });
+    fireEvent.click(slowBtn);
+    fireEvent.click(slowBtn);
+    expect(rpcCallMock).toHaveBeenCalledTimes(2);
+    slow.resolve(createdTask({ title: "Instant dialog task" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(2));
+
+    // Reopen and double click on a failing save: one call, keeps draft for retry.
+    rerender(
+      <NewTaskDialog open={false} prefix="DEMO" projectName="Demo Project" onCreated={onCreated} onClose={onClose} />,
+    );
+    rerender(
+      <NewTaskDialog open prefix="DEMO" projectName="Demo Project" onCreated={onCreated} onClose={onClose} />,
+    );
+    rpcCallMock.mockRejectedValueOnce(new Error("Save boom"));
+    const failTitle = screen.getByLabelText(/Title/i);
+    const failBtn = screen.getByRole("button", { name: "Create task" });
+    fireEvent.change(failTitle, { target: { value: "Fail twice tap" } });
+    fireEvent.click(failBtn);
+    fireEvent.click(failBtn);
+    expect(rpcCallMock).toHaveBeenCalledTimes(3);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Save boom");
+    expect(screen.getByLabelText(/Title/i)).toHaveValue("Fail twice tap");
   });
 
   it("rejects titles over 500 characters with a Move to description button that preserves all text", async () => {

@@ -158,6 +158,10 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   const [notice, setNotice] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const inFlightRef = useRef(false);
+  // Set synchronously on a successful save and cleared only on the next edit,
+  // so a second tap arriving after a fast RPC resolves (before React commits
+  // title="") can never submit the same text twice.
+  const clearedUntilEditRef = useRef(false);
   const composingRef = useRef(false);
   const submittedWhileComposingRef = useRef<string | null>(null);
   // Track real hardware Shift presses: iOS Safari reports shiftKey=true on Enter
@@ -177,8 +181,10 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   }, [error, notice]);
 
   const submit = async () => {
-    if (title.trim() === "" || inFlightRef.current) return;
-    const plan = planQuickAdd(title);
+    if (clearedUntilEditRef.current || inFlightRef.current) return;
+    const currentText = textareaRef.current?.value ?? title;
+    if (currentText.trim() === "") return;
+    const plan = planQuickAdd(currentText);
     if (!plan.ok) {
       setNotice(null);
       setError(plan.error);
@@ -198,9 +204,11 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
       // composition without firing compositionend. Reset composingRef here and
       // remember the submitted text so a late compositionend cannot restore it.
       if (composingRef.current) {
-        submittedWhileComposingRef.current = title;
+        submittedWhileComposingRef.current = currentText;
       }
       composingRef.current = false;
+      clearedUntilEditRef.current = true;
+      if (textareaRef.current !== null) textareaRef.current.value = "";
       setTitle("");
       if (plan.split) setNotice(QUICK_ADD_SPLIT_NOTICE);
       onCreated(created);
@@ -325,6 +333,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
               if (event.target.value === submittedWhileComposingRef.current) return;
               submittedWhileComposingRef.current = null;
             }
+            clearedUntilEditRef.current = false;
             setTitle(event.target.value);
             if (error !== null) setError(null);
             if (notice !== null) setNotice(null);
@@ -390,6 +399,7 @@ export function NewTaskDialog({
   const [error, setError] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const inFlightRef = useRef(false);
+  const submittedDialogRef = useRef(false);
   const shouldFocusTitleRef = useRef(false);
   const focusAfterErrorRef = useRef(false);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
@@ -437,6 +447,7 @@ export function NewTaskDialog({
       reset();
       return;
     }
+    submittedDialogRef.current = false;
     shouldFocusTitleRef.current = true;
     const frame = requestAnimationFrame(() => focusTitleIfReady(titleInputRef.current));
     focusTitleIfReady(titleInputRef.current);
@@ -518,7 +529,7 @@ export function NewTaskDialog({
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (inFlightRef.current) return;
+    if (inFlightRef.current || submittedDialogRef.current) return;
     const titleError = validateTaskTitle(title);
     if (titleError !== null) {
       setError(titleError);
@@ -540,6 +551,7 @@ export function NewTaskDialog({
         description,
         priority,
       });
+      submittedDialogRef.current = true;
       reset();
       onCreated(created);
       onClose();
