@@ -2849,7 +2849,10 @@ export default async function plugin(bb: BbPluginApi) {
       for (const entry of hosts) hostNames.set(entry.id, entry.name);
       if (sharded) {
         for (const id of pool) {
-          if (!hosts.some(h => h.id === id) && !unknownMachines.includes(id)) unknownMachines.push(id);
+          if (!hosts.some(h => h.id === id) && !unknownMachines.includes(id)) {
+            unknownMachines.push(id);
+            machineReasons.push({ hostId: id, name: nameOf(id), reason: "unknown machine" });
+          }
         }
         if (unknownMachines.length > 0) {
           bb.log.warn(`Unknown machine(s) in machinePool for ${factory.prefix}: ${unknownMachines.join(", ")}; fresh worktrees will not use them.`);
@@ -2917,7 +2920,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (unknownProviders.size > 0) parts.push(`unknown provider(s): ${[...unknownProviders].join(", ")}`);
       return parts.length > 0 ? ` (${parts.join("; ")})` : "";
     };
-    if (sharded && ids.length === 0) {
+    if (sharded && requiredPlatform === null && ids.length === 0) {
       throw new Error(`No eligible machine/provider for ${role}${unknownNote()}; check the pool, logins, models and quota policy.`);
     }
 
@@ -6077,7 +6080,8 @@ export default async function plugin(bb: BbPluginApi) {
     const checkedWorktree = affinity === null || requiredPlatform === null
       ? null
       : await assertWorktreeMachine(factory, args.role, task.key, affinity.environmentId, requiredPlatform);
-    const quotaOff = (await effectiveSettings(factory)).scalars.quotaPolicy === "off";
+    const assignEff = await effectiveSettings(factory);
+    const quotaOff = assignEff.scalars.quotaPolicy === "off";
     const affinityHostId = affinity === null
       ? undefined
       : (checkedWorktree?.hostId ?? (
