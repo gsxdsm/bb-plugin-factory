@@ -9605,6 +9605,7 @@ ${sections.join("\n\n---\n\n")}`;
       if (shadow?.verdict === "pending") await maybeReportShadowStall(factory, hostId, repo, pr, shadow);
       return;
     }
+    // shortcut: the head comes from this pass's PR list, so a push during the pass can mark an unreviewed commit ready; mergePr still refuses it. Read the head again here if being ready ever allows a merge.
     await gh(hostId, ["pr", "ready", String(pr.number), "--repo", repo]);
     await mutateFactory(factory.prefix, (current) => {
       const target = current.prs.find((candidate) => candidate.number === pr.number);
