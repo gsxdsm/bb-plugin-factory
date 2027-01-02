@@ -2794,6 +2794,7 @@ export default async function plugin(bb: BbPluginApi) {
   type MachineReservation = { hostId: string; threadId: string | null; at: number };
   type ReservationHandle = { bind(threadId: string): void; release(): void };
   type MachineLoadSnapshot = {
+    runningKnown: boolean;
     runningIds: Set<string>;
     runningByHost: Map<string, number>;
     limitsByHost: Map<string, number | null>;
@@ -2802,11 +2803,12 @@ export default async function plugin(bb: BbPluginApi) {
   type HostLoadStats = {
     hostId: string;
     limit: number | null;
-    running: number;
+    running: number | null;
     reserved: number;
     used: number;
     free: number | null;
   };
+  type LoadReasonMode = "most_free" | "all_full" | "unknown_limit" | "unknown_running";
   const RESERVATION_TTL_MS = 2 * 60 * 1000;
   const RUNNING_THREAD_STATUSES = new Set(["active", "starting", "pending", "stopping"]);
   const cursors = new Map<string, number>();
@@ -2815,14 +2817,17 @@ export default async function plugin(bb: BbPluginApi) {
   function parsePoolIds(raw: string): string[] {
     return [...new Set(raw.split(",").map(id => id.trim()).filter(Boolean))];
   }
-  function pruneAndCountReservations(runningIds: Set<string>, now = Date.now()): Map<string, number> {
+  function countReservations(runningIds: Set<string>, now = Date.now()): Map<string, number> {
     const reservedByHost = new Map<string, number>();
     for (let i = reservations.length - 1; i >= 0; i--) {
       const entry = reservations[i]!;
-      if (now - entry.at >= RESERVATION_TTL_MS || (entry.threadId !== null && runningIds.has(entry.threadId))) {
+      // Delete only on release or TTL expiry; skip entries already seen in this caller's snapshot
+      // so concurrent callers holding an older listRunning() snapshot still count the reservation.
+      if (now - entry.at >= RESERVATION_TTL_MS) {
         reservations.splice(i, 1);
         continue;
       }
+      if (entry.threadId !== null && runningIds.has(entry.threadId)) continue;
       reservedByHost.set(entry.hostId, (reservedByHost.get(entry.hostId) ?? 0) + 1);
     }
     return reservedByHost;
@@ -2863,15 +2868,17 @@ export default async function plugin(bb: BbPluginApi) {
         error => ({ ok: false as const, error }),
       ),
     ]);
+    const runningKnown = runningResult.ok;
     if (runningResult.ok) {
       for (const thread of runningResult.value) {
-        runningIds.add(thread.id);
+        // Keep reservations active for running threads whose hostId is not yet assigned.
         if (thread.hostId !== null) {
+          runningIds.add(thread.id);
           runningByHost.set(thread.hostId, (runningByHost.get(thread.hostId) ?? 0) + 1);
         }
       }
     } else {
-      warnings.push(`Factory could not read running threads; using in-flight reservations only (${String(runningResult.error)}).`);
+      warnings.push(`Factory could not read running threads; treating load as unknown (${String(runningResult.error)}).`);
     }
     if (limitsResult.ok) {
       const configured = new Map<string, number | null>();
@@ -2891,29 +2898,31 @@ export default async function plugin(bb: BbPluginApi) {
     } else {
       warnings.push(`Factory could not read machine thread limits; comparing by busy thread count (${String(limitsResult.error)}).`);
     }
-    return { runningIds, runningByHost, limitsByHost, warnings };
+    return { runningKnown, runningIds, runningByHost, limitsByHost, warnings };
   }
   function computeHostLoadStats(hostIds: string[], snapshot: MachineLoadSnapshot): Map<string, HostLoadStats> {
-    const reservedByHost = pruneAndCountReservations(snapshot.runningIds);
+    const reservedByHost = countReservations(snapshot.runningIds);
     const stats = new Map<string, HostLoadStats>();
     for (const hostId of hostIds) {
       const limit = snapshot.limitsByHost.get(hostId) ?? null;
-      const running = snapshot.runningByHost.get(hostId) ?? 0;
+      const running = snapshot.runningKnown ? (snapshot.runningByHost.get(hostId) ?? 0) : null;
       const reserved = reservedByHost.get(hostId) ?? 0;
-      const used = running + reserved;
-      stats.set(hostId, { hostId, limit, running, reserved, used, free: limit === null ? null : limit - used });
+      const used = (running ?? 0) + reserved;
+      const free = running === null || limit === null ? null : limit - used;
+      stats.set(hostId, { hostId, limit, running, reserved, used, free });
     }
     return stats;
   }
-  function compareHostLoad(a: HostLoadStats, b: HostLoadStats, hasUnknownLimit: boolean): number {
-    if (hasUnknownLimit) return a.used - b.used;
+  function compareHostLoad(a: HostLoadStats, b: HostLoadStats, loadUnknown: boolean): number {
+    if (loadUnknown) return a.used - b.used;
     const shareDiff = (b.free! * a.limit!) - (a.free! * b.limit!);
     if (shareDiff !== 0) return shareDiff;
     return b.free! - a.free!;
   }
-  function formatLoadReason(stats: HostLoadStats): string {
-    if (stats.limit === null) return `fewest busy: ${stats.used} busy`;
-    if (stats.free! < 0) return `all full: ${stats.used} of ${stats.limit} slots`;
+  function formatLoadReason(stats: HostLoadStats, mode: LoadReasonMode): string {
+    if (mode === "unknown_running") return `running threads unavailable; ${stats.reserved} reserved`;
+    if (mode === "unknown_limit") return `fewest busy: ${stats.used} busy`;
+    if (mode === "all_full") return `all full: ${stats.used} of ${stats.limit} slots`;
     return `most free: ${stats.free} of ${stats.limit} slots`;
   }
 
@@ -3046,13 +3055,14 @@ export default async function plugin(bb: BbPluginApi) {
           return null;
         }
       }));
+      const execution = await executionFor(role, chain[0]!.provider);
       const loadSnapshot = multiHost ? await machineLoad(ids) : null;
       if (loadSnapshot !== null) {
         for (const warning of loadSnapshot.warnings) bb.log.warn(warning);
       }
-      const execution = await executionFor(role, chain[0]!.provider);
       let selectedHost: string | undefined;
       let loadStats: HostLoadStats | null = null;
+      let loadMode: LoadReasonMode = "most_free";
       let reservation: ReservationHandle | null = null;
       if (loadSnapshot !== null) {
         const statsByHost = computeHostLoadStats(ids, loadSnapshot);
@@ -3066,7 +3076,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (activeIds.length === 0) throwNoMachine();
         const readySet = new Set(readyHosts.filter((id): id is string => id !== null));
         let poolHosts = activeIds.filter(id => readySet.has(id));
-        const allLimitsKnown = poolHosts.every(id => statsByHost.get(id)!.limit !== null);
+        const allLimitsKnown = loadSnapshot.runningKnown && poolHosts.every(id => statsByHost.get(id)!.limit !== null);
         if (allLimitsKnown && poolHosts.some(id => statsByHost.get(id)!.free! > 0)) {
           poolHosts = poolHosts.filter(id => statsByHost.get(id)!.free! > 0);
         }
@@ -3075,9 +3085,17 @@ export default async function plugin(bb: BbPluginApi) {
         const rotatedSet = new Set(poolHosts);
         const ordered = rotatedIds.filter(id => rotatedSet.has(id));
         const hasUnknownLimit = ordered.some(id => statsByHost.get(id)!.limit === null);
-        selectedHost = ordered.sort((a, b) => compareHostLoad(statsByHost.get(a)!, statsByHost.get(b)!, hasUnknownLimit))[0];
+        const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
+        selectedHost = ordered.sort((a, b) => compareHostLoad(statsByHost.get(a)!, statsByHost.get(b)!, loadUnknown))[0];
         if (selectedHost !== undefined) {
           loadStats = statsByHost.get(selectedHost)!;
+          loadMode = !loadSnapshot.runningKnown
+            ? "unknown_running"
+            : hasUnknownLimit
+              ? "unknown_limit"
+              : loadStats.free! <= 0
+                ? "all_full"
+                : "most_free";
           cursors.set(factory.bbProjectId, ids.indexOf(selectedHost) + 1);
           reservation = reserveHost(selectedHost);
         }
@@ -3088,7 +3106,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (selectedHost !== undefined) {
         const baseReason = `quotaPolicy=off; ${requiredPlatform !== null ? `matched ${requiredPlatform}` : "sharded"}`;
-        const reason = loadStats === null ? baseReason : `${baseReason}; ${formatLoadReason(loadStats)}`;
+        const reason = loadStats === null ? baseReason : `${baseReason}; ${formatLoadReason(loadStats, loadMode)}`;
         const log = () => logStart(factory.prefix, role, execution, reason, selectedHost);
         if (!options?.deferLog) log();
         return {
@@ -3102,7 +3120,7 @@ export default async function plugin(bb: BbPluginApi) {
           log,
         };
       }
-      if (requiredPlatform !== null) throwNoMachine();
+      if (multiHost) throwNoMachine();
       throw new Error(`No eligible machine/provider for ${role}; check the pool, logins, models and quota policy.`);
     }
 
@@ -3329,6 +3347,7 @@ export default async function plugin(bb: BbPluginApi) {
     // Synchronous load-filtering, provider/machine selection, and reservation (no await below).
     let selected: EligibleCandidate | undefined;
     let selectedLoad: HostLoadStats | null = null;
+    let loadMode: LoadReasonMode = "most_free";
     let reservation: ReservationHandle | null = null;
     if (loadSnapshot !== null) {
       const statsByHost = computeHostLoadStats(ids, loadSnapshot);
@@ -3341,7 +3360,7 @@ export default async function plugin(bb: BbPluginApi) {
       });
       if (activeIds.length === 0) throwNoMachine();
       let candidateIds = activeIds.filter(id => (eligibleByHost.get(id) ?? []).length > 0);
-      const allLimitsKnown = candidateIds.every(id => statsByHost.get(id)!.limit !== null);
+      const allLimitsKnown = loadSnapshot.runningKnown && candidateIds.every(id => statsByHost.get(id)!.limit !== null);
       if (allLimitsKnown && candidateIds.some(id => statsByHost.get(id)!.free! > 0)) {
         candidateIds = candidateIds.filter(id => statsByHost.get(id)!.free! > 0);
       }
@@ -3351,17 +3370,28 @@ export default async function plugin(bb: BbPluginApi) {
       const ordered = rotatedIds.filter(id => allowedSet.has(id)).flatMap(hostId => eligibleByHost.get(hostId) ?? []);
       const winner = ordered.slice().sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
       if (winner) {
-        // shortcut: 10-point quota tolerance stops small differences between readings of one shared account from deciding the machine, remove once SF-2 identifies shared accounts on every provider.
-        const tied = ordered.filter(c =>
-          c.rank === winner.rank &&
-          (winner.remainingPercent === null
-            ? c.remainingPercent === null
-            : c.remainingPercent !== null && c.score >= winner.score - 10),
-        );
+        // Apply the known/unknown split and 10-point tolerance only for most_quota; other policies tie on rank alone.
+        const tied = config.quotaPolicy === "most_quota"
+          ? ordered.filter(c =>
+              c.rank === winner.rank &&
+              (winner.remainingPercent === null
+                ? c.remainingPercent === null
+                // shortcut: 10-point quota tolerance stops small differences between readings of one shared account from deciding the machine; remove once shared-account pooling covers every provider without accountEmail.
+                : c.remainingPercent !== null && c.score >= winner.score - 10),
+            )
+          : ordered.filter(c => c.rank === winner.rank);
         const hasUnknownLimit = tied.some(c => statsByHost.get(c.hostId)!.limit === null);
-        selected = tied.sort((a, b) => compareHostLoad(statsByHost.get(a.hostId)!, statsByHost.get(b.hostId)!, hasUnknownLimit))[0];
+        const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
+        selected = tied.sort((a, b) => compareHostLoad(statsByHost.get(a.hostId)!, statsByHost.get(b.hostId)!, loadUnknown))[0];
         if (selected) {
           selectedLoad = statsByHost.get(selected.hostId)!;
+          loadMode = !loadSnapshot.runningKnown
+            ? "unknown_running"
+            : hasUnknownLimit
+              ? "unknown_limit"
+              : selectedLoad.free! <= 0
+                ? "all_full"
+                : "most_free";
           cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
           reservation = reserveHost(selected.hostId);
         }
@@ -3384,7 +3414,7 @@ export default async function plugin(bb: BbPluginApi) {
           ? `${config.quotaPolicy}: ${selected.remainingPercent}% remaining${sourceNote}`
           : `${config.quotaPolicy}: unknown fallback (${unknownCodes || "unknown"})${sourceNote}`)
         : `${config.quotaPolicy}${unknownCodes ? ` (unknown: ${unknownCodes})` : ""}${selected.quotaSource !== selected.entry.provider ? ` (quota: ${selected.quotaSource})` : ""}`;
-      const reason = selectedLoad === null ? baseReason : `${baseReason}; ${formatLoadReason(selectedLoad)}`;
+      const reason = selectedLoad === null ? baseReason : `${baseReason}; ${formatLoadReason(selectedLoad, loadMode)}`;
       const log = () => logStart(factory.prefix, role, selected.execution, reason, selected.hostId);
       if (!options?.deferLog) log();
       return {
@@ -3398,7 +3428,7 @@ export default async function plugin(bb: BbPluginApi) {
         log,
       };
     }
-    if (requiredPlatform !== null) {
+    if (multiHost) {
       for (const ready of readyHosts) {
         if ((eligibleByHost.get(ready.hostId) ?? []).length === 0) {
           machineReasons.push({
@@ -3604,10 +3634,12 @@ export default async function plugin(bb: BbPluginApi) {
       return inspected.xcodeDirs;
     }
     const project = (await bb.sdk.projects.get({ projectId: factory.bbProjectId })) as {
+      gitRemoteUrl?: string | null;
       sources?: { hostId: string; path?: string | null; isDefault?: boolean }[];
     };
     const sources = project.sources ?? [];
     if (!sources.some(source => typeof source.path === "string" && source.path.trim() !== "")) return [];
+    const repo = parseGithubRepoFromRemote(project.gitRemoteUrl ?? null);
     const hosts = await bb.sdk.hosts.list();
     const hostNames = new Map(hosts.map(entry => [entry.id, entry.name ?? entry.id]));
     const defaultSource = sources.find(source => source.isDefault) ?? sources[0];
@@ -3626,6 +3658,19 @@ export default async function plugin(bb: BbPluginApi) {
       const hostEntry = hosts.find(entry => entry.id === hostId);
       if (!hostEntry || hostEntry.status !== "connected" || hostEntry.lifecycle.phase !== "active") {
         reasons.push(`${name}: disconnected`);
+        continue;
+      }
+      let checked: { platform: MachinePlatform; problems: MachineCheckProblem[] };
+      try {
+        checked = await host.call("machine_check", { projectPath, repo, xcode: false }, { hostId, timeoutMs: 30_000 });
+      } catch {
+        reasons.push(`${name}: machine did not answer`);
+        continue;
+      }
+      // Signed-out gh does not affect local repository files.
+      const blockingProblems = checked.problems.filter(problem => problem !== "gh_signed_out");
+      if (blockingProblems.length > 0) {
+        reasons.push(`${name}: ${blockingProblems.map(describeMachineProblem).join(", ")}`);
         continue;
       }
       try {
@@ -3818,15 +3863,24 @@ export default async function plugin(bb: BbPluginApi) {
     const { next, clearQa, cleared } = nextWrongMachineState(existingWrongMachine, answer);
     return { snapshot, nextTaskPlatform, wrongMachine: next, clearQa, cleared };
   }
-  function seedWrongMachineHold(current: Factory, taskKey: string | null): void {
+  function seedWrongMachineHold(current: Factory, taskKey: string | null, prevEffectiveByPr: Map<number, Platform>): void {
     for (const pr of current.prs) {
       if (pr.state !== "open") continue;
       if (taskKey === null ? current.taskPlatforms[pr.taskKey] !== undefined : pr.taskKey !== taskKey) continue;
       const effective = current.taskPlatforms[pr.taskKey]?.platform ?? current.platform ?? "any";
-      if (effective === "mac" && pr.wrongMachine === null) {
+      if (effective === "mac" && prevEffectiveByPr.get(pr.number) !== "mac" && pr.wrongMachine === null) {
         pr.wrongMachine = { confirmed: false, notifiedAt: null };
       }
     }
+  }
+  function snapshotEffectivePlatforms(current: Factory, taskKey: string | null): Map<number, Platform> {
+    const out = new Map<number, Platform>();
+    for (const pr of current.prs) {
+      if (pr.state !== "open") continue;
+      if (taskKey === null ? current.taskPlatforms[pr.taskKey] !== undefined : pr.taskKey !== taskKey) continue;
+      out.set(pr.number, current.taskPlatforms[pr.taskKey]?.platform ?? current.platform ?? "any");
+    }
+    return out;
   }
   async function refreshOpenPrWrongMachine(prefix: string, taskKey: string | null): Promise<void> {
     const factory = await findFactory(prefix);
@@ -6110,7 +6164,27 @@ export default async function plugin(bb: BbPluginApi) {
     if (args.role === "build" || args.role === "design") {
       const latest = factory.agents.filter((agent) => agent.role === args.role && agent.taskKey === task.key).at(-1);
       if (latest !== undefined) {
-        const existingThread = await bb.sdk.threads.get({ threadId: latest.threadId }).catch(() => null);
+        let existingThread: Awaited<ReturnType<typeof bb.sdk.threads.get>> | null = null;
+        try {
+          existingThread = await bb.sdk.threads.get({ threadId: latest.threadId });
+        } catch (error) {
+          const err = error as { status?: number; code?: string; serverCode?: string };
+          const message = String(error);
+          const notFound =
+            err?.status === 404 ||
+            err?.code === "not_found" ||
+            err?.serverCode === "not_found" ||
+            /\bnot found\b/i.test(message);
+          if (!notFound) {
+            throw new PluginCliError(
+              `Could not check whether the latest ${role.label} for ${task.key} (thread ${latest.threadId}) is still running: ${message}`,
+              {
+                code: "agent_status_unknown",
+                hint: `Retry once bb answers, or inspect thread \`${latest.threadId}\`.`,
+              },
+            );
+          }
+        }
         if (existingThread !== null && existingThread.deletedAt === null && RUNNING_THREAD_STATUSES.has(existingThread.status)) {
           throw new PluginCliError(
             `A ${role.label} is already running for ${task.key} (thread ${latest.threadId}).`,
@@ -11433,8 +11507,9 @@ ${findings}`;
               }
               const to: Platform | null = requested === "clear" ? null : (requested as Platform);
               await mutateFactory(factory.prefix, (current) => {
+                const prev = snapshotEffectivePlatforms(current, null);
                 current.platform = to;
-                seedWrongMachineHold(current, null);
+                seedWrongMachineHold(current, null, prev);
               });
               await refreshOpenPrWrongMachine(factory.prefix, null);
               bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
@@ -11477,9 +11552,10 @@ ${findings}`;
                   hint: `Only the person can make this change, from outside an agent thread: \`bb factory platform ${task.key} ${requested}\`.`,
                 });
               }
+              const prev = snapshotEffectivePlatforms(current, task.key);
               if (to === null) delete current.taskPlatforms[task.key];
               else current.taskPlatforms[task.key] = { platform: to, by: who, at: new Date().toISOString() };
-              seedWrongMachineHold(current, task.key);
+              seedWrongMachineHold(current, task.key, prev);
             });
             await refreshOpenPrWrongMachine(factory.prefix, task.key);
             await comment(task.id, `Platform: **${to ?? "cleared"}**, set by ${who === "person" ? "the person" : "the Lead"}.`);
