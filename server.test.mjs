@@ -12271,6 +12271,8 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     ['machine_check', 'replaced-agent'],
     ['machine_check', 'active'],
     ['routing', 'active'],
+    ['routing', 'task-platform'],
+    ['routing', 'factory-platform'],
   ]) await t.test(`3b: handoff race during ${waitAt} (${race}) spawns no successor`, async () => {
     const sent = [];
     const blocked = [];
@@ -12289,13 +12291,20 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
         queue = [{ id: 'q_mc', state: 'queued', payload: { kind: 'inline' } }];
       } else if (race === 'active') {
         threadStatus = 'active';
+      } else if (race === 'task-platform') {
+        const res = await current.harness.behavior.runCli(['platform', 'TEST-1', 'mac']);
+        assert.equal(res.exitCode, 0, res.stderr);
+      } else if (race === 'factory-platform') {
+        const res = await current.harness.behavior.runCli(['platform', 'TEST', 'mac']);
+        assert.equal(res.exitCode, 0, res.stderr);
       } else {
         await current.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
       }
     };
-    const fx = await fixture(t, false, {
-      taskPlatforms: { 'TEST-1': { platform: 'linux', by: 'person', at: '2027-01-01T00:00:00.000Z' } },
-    }, routed({
+    const initialPlatform = race === 'factory-platform'
+      ? { platform: 'linux', taskPlatforms: {} }
+      : { taskPlatforms: { 'TEST-1': { platform: 'linux', by: 'person', at: '2027-01-01T00:00:00.000Z' } } };
+    const fx = await fixture(t, false, initialPlatform, routed({
       extra: {
         routingSdk: {
           environments: { get: async () => ({ hostId: 'b' }) },
@@ -12343,12 +12352,14 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
       thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
       lastAssistantText: SF25_STARTUP_ERROR,
     });
+    const isPlatformRace = race === 'task-platform' || race === 'factory-platform';
     assert.equal(raced, true, `${waitAt}/${race}: race hook must fire`);
     assert.equal(machineChecked, true, `${waitAt}/${race}: machine_check must run`);
     assert.equal(fx.spawns.length, race === 'replaced-agent' ? 1 : 0, `${waitAt}/${race}: must not spawn a handoff successor`);
-    assert.equal(blocked.length, 0, `${waitAt}/${race}: must not block task`);
-    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0, `${waitAt}/${race}: must not alert Lead`);
-    const expectedStatus = race === 'queued' || race === 'active' ? 'escalated' : 'cancelled';
+    assert.equal(blocked.length, isPlatformRace ? 1 : 0, `${waitAt}/${race}: unexpected blocked count`);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, isPlatformRace ? 1 : 0, `${waitAt}/${race}: unexpected Lead message count`);
+    if (isPlatformRace) assert.match(sent.find(m => m.threadId === 'thr_lead').input[0].text, /the required platform changed/);
+    const expectedStatus = race === 'queued' || race === 'active' || isPlatformRace ? 'escalated' : 'cancelled';
     assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, expectedStatus, `${waitAt}/${race}: expected ${expectedStatus}`);
   });
 

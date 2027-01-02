@@ -9496,6 +9496,8 @@ ${findings}`;
     const current = await findFactory(factory.prefix);
     if (await held(current.prefix)) return { ok: false, reason: "factory is held" };
     if (!currentAssignment(current, agent)) return { ok: false, reason: "assignment changed" };
+    const pinned = (f: Factory) => (agent.taskKey === null ? undefined : f.taskPlatforms[agent.taskKey]?.platform) ?? f.platform ?? "any";
+    if (pinned(current) !== pinned(factory)) return { ok: false, reason: "the required platform changed" };
     if ((await settings.get()).quotaPolicy === "off") return { ok: false, reason: "handoff off (quotaPolicy=off)" };
     if (await bb.storage.kv.get("handoff:" + threadId) === record.requestId) {
       return { ok: false, reason: "handoff already attempted for this turn" };
@@ -9510,7 +9512,7 @@ ${findings}`;
     const spawned = await spawnHandoffSuccessor({
       factory: current,
       agent,
-      old,
+      old: check,
       routed: handoff.routed,
       triedProviders: handoff.triedProviders,
       triedEntries: handoff.triedEntries,
