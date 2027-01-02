@@ -152,11 +152,25 @@ Providers can incur charges; this is not a spending limit.
   `bb factory holdouts-waive <TASK> --reason "<why>"`. Every start logs the
   role, provider, model and reason.
 - **Fresh worktree machine IDs** takes comma-separated BB host IDs. Only
-  connected, active hosts with a source for this project are eligible. Configure
-  the checkouts first. Blank keeps the default machine. Each new Builder,
-  Explorer or Designer gets one worktree; parallel assignments are the shards,
-  not duplicate attempts at the same task. QA, PR checks and continuing Builders
-  stay on the worktree. Planning and coordination stay on the default host.
+  connected, active hosts with a source for this project that pass
+  `machine_check` are eligible. Configure the checkouts first. Blank keeps the
+  default machine for `any` work. When a list is set, Xcode detection inspects
+  healthy allowed machines (so an offline default machine does not block work
+  when another allowed machine is up), machines whose thread limit is `0` are
+  paused and skipped (`no_machine` if none remain), and among machines offering
+  the chosen provider entry (within 10 quota points of its best under
+  `most_quota`, or every machine offering that entry under the other policies),
+  the factory picks the largest free share of thread slots (using
+  `threads.listRunning()`, `concurrency-limit`'s `getConfiguration`, and
+  short-lived in-flight reservations so concurrent assignments spread out). If
+  any tied machine has an unknown limit, it compares by fewest running plus
+  reserved threads instead.
+  Each new Builder, Explorer or Designer gets one worktree; a second Builder or
+  Designer for the same task is refused with `agent_running` while the latest
+  one is active, starting, pending or stopping. A failed start releases its
+  reservation and never tries another machine. QA, PR checks and continuing
+  Builders stay on the worktree. Planning and coordination stay on the default
+  host.
 
 ### Platform rules (Mac-only builds)
 
@@ -491,11 +505,24 @@ look for the scenarios or use `bb plugin rpc` on the factory.
 ## Merge policy
 
 Each factory has one written rule for who may merge, and only you can change it,
-from outside an agent thread: `bb factory merge-policy APP [person|when-green]`.
+from outside an agent thread: `bb factory merge-policy APP [person|when-green|when-green-all]`.
 
 - **`person`** (the default): the Lead tells you when a PR is ready, and you merge.
 - **`when-green`**: the Lead merges with `bb factory merge APP-12`, then reports it.
   Large or sensitive PRs, the ones that need Reviewer 2, stay with you.
+- **`when-green-all`**: the Lead merges every PR without asking you, at any hour,
+  including while you're away — large and sensitive PRs, and changes to agent rules or CI.
+  Every required approval and check that counts must still pass on that exact commit, and
+  large or sensitive PRs also need a QA pass on that exact commit (never a skip or an older
+  pass). The factory tells the Lead when a PR can merge, if something blocks it for 10
+  minutes, or if a check or scan is still running after 30 minutes, and reports each merge itself with a notification, a task comment (including the
+  checks that counted) and how to undo it. To stop it: `bb factory merge-policy APP person`,
+  or click **Person** in Settings.
+
+"Green" means every check GitHub requires on the base branch passed (or every check, if the
+base branch requires none), and GitHub counts `NEUTRAL` and `SKIPPED` as passing too. The
+factory can't tell whether your GitHub checks run your tests. If a commit has no checks at
+all, the factory refuses to merge it and tells the Lead why.
 
 `bb factory merge` squash-merges only when the PR is open and not a draft, GitHub
 reports it mergeable, every required reviewer approved the exact head, any shadow
@@ -504,7 +531,7 @@ branch all passed on the head. If the base branch requires none, every check cou
 failing optional check doesn't hold a merge, and when a check ran more than once on the head, only its latest run counts. GitHub's own branch rules must also allow it:
 a PR GitHub reports as blocked (for example a required check that hasn't started yet) or
 behind its base isn't merged. It pins the merge to that head and records who ran it. You can run it
-too under either policy, or merge on GitHub yourself.
+too under any policy, or merge on GitHub yourself.
 
 **Merge card.** When a PR is ready for you to merge, with its required checks passing and no conflict on GitHub, the factory shows a card in the
 Lead's chat and sends a notification to your phone and desktop. The card lists the
@@ -520,7 +547,7 @@ for that exact PR and commit is showing. Still, the card isn't a lock: while it 
 an agent could make the same call.
 
 **This is not a security boundary.** Agents use your `gh` login, so an agent could
-still run `gh pr merge` directly, and a merge may happen overnight under `when-green`.
+still run `gh pr merge` directly, and a merge may happen overnight under `when-green` or `when-green-all`.
 The policy replaces conflicting instructions with one rule; it doesn't stop an agent
 determined to ignore it.
 
@@ -768,8 +795,8 @@ When the same lesson appears on a second task, the factory tells the Lead once. 
 Lead creates a task and assigns the Planner, who checks the rule against the cited
 PRs and picks the strongest way to enforce it: a type, lint rule, test or CI check where
 one can express it, and wording in `AGENTS.md` or the Constitution only when none can. A
-Builder makes the PR, which goes through normal review, and you decide whether to merge
-it. The rule never reaches the repository without that PR.
+Builder makes the PR, which goes through normal review and merges under the factory's merge policy.
+The rule never reaches the repository without that PR.
 
 ## Nightly check
 

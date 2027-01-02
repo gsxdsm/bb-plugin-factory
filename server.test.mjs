@@ -10,13 +10,13 @@ registerHooks({ resolve(specifier, context, next) {
   }
   return next(specifier, context);
 } });
-const { default: plugin, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, holdsPlan, carriedFindings, planCarried, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
+const { default: plugin, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, holdsPlan, carriedFindings, planCarried, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, mergeQaHold, mergeDecision, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
 const { revertedPrNumbers, ciVerdict, computeOutcomeHealth, outcomeHealthLine, cleanOutcomeNote, OUTCOME_WINDOW_MS } = await import('./outcomes.ts');
 const { lastAction, describeQuietAgent } = await import('./silence.ts');
 const { isUiPath } = await import('./risk.ts');
 const { riskFacts, riskFlags, riskSummary, overallRisk, verificationRating, cleanRiskReason, riskComment, isSecurityPath, RISK_REASON_MAX } = await import('./risk.ts');
 const { shareBarWidth, sharePercent } = await import('./token-profile.ts');
-const { leadCharter, leadPrompt, reReviewMessage, workerPrompt, workerReminder, designReviewPrompt, parseHoldoutScenarios, formatHoldoutScenarios, scenarioWriterPrompt, WORKER_ROLE_IDS } = await import('./roles.ts');
+const { leadCharter, leadPrompt, reReviewMessage, workerPrompt, workerReminder, designReviewPrompt, parseHoldoutScenarios, formatHoldoutScenarios, scenarioWriterPrompt, WORKER_ROLE_IDS, MERGE_CHOICES, mergeChoice } = await import('./roles.ts');
 const { holdoutCounts, holdoutPassRate } = await import('./holdout-text.ts');
 const { createFactoryStorage } = await import('./factory-storage.ts');
 
@@ -59,6 +59,7 @@ async function fixture(t, fallback = false, initial = {}, overrides = {}) {
       threads: {
         get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }),
         list: async () => [],
+        listRunning: async () => [],
         spawn: async args => {
           spawns.push(args);
           if (fallback && args.environment.type === 'host') throw new Error('No worktree');
@@ -68,11 +69,12 @@ async function fixture(t, fallback = false, initial = {}, overrides = {}) {
         retry: async () => { failureEffects.push('retry'); return {}; },
         ...overrides.threads,
       },
-      plugins: { callRpc: async ({ method, input }) => {
+      plugins: { callRpc: async ({ pluginId, method, input }) => {
         if (overrides.tasksRpc) {
-          const custom = await overrides.tasksRpc({ method, input });
+          const custom = await overrides.tasksRpc({ pluginId, method, input });
           if (custom !== undefined) return custom;
         }
+        if (pluginId === 'concurrency-limit' && method === 'getConfiguration') return { hosts: [] };
         if (method === 'listComments') return { comments };
         if (method === 'getTaskByKey') return { task };
         if (method === 'createComment') return { comment: { id: 'comment', kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
@@ -1175,7 +1177,7 @@ test('the Lead hears one merge rule, matching the factory policy', () => {
   assert.match(person, /merge policy is `person`/);
   assert.match(person, /saved notes don't change this/);
   assert.doesNotMatch(person, /bb factory merge </);
-  const green = leadCharter({ factoryName: 'F', prefix: 'T', mergePolicy: 'when-green' });
+  const green = leadCharter({ factoryName: 'F', prefix: 'T', mergeChoice: 'when-green' });
   assert.match(green, /bb factory merge <KEY>/);
   assert.match(green, /never `gh pr merge`/);
   assert.doesNotMatch(green, /merge policy is `person`/);
@@ -1350,7 +1352,7 @@ test('under when-green the Lead cannot merge a sensitive PR, and the person stil
 });
 
 test('the Lead hears that large or sensitive PRs stay with the person under when-green', () => {
-  const green = leadCharter({ factoryName: 'F', prefix: 'T', mergePolicy: 'when-green' });
+  const green = leadCharter({ factoryName: 'F', prefix: 'T', mergeChoice: 'when-green' });
   assert.match(green, /Large or sensitive PRs are the person's to merge/);
   assert.ok(green.length < 4096);
 });
@@ -2607,7 +2609,7 @@ test('role prompts carry the contract only when it is on, and standing rules sta
   const lead = (evidenceContract) => leadPrompt({ evidenceContract, factoryName: 'F', prefix: 'T', goal: null });
   assert.match(lead(true), /qa-skip/);
   assert.match(lead(false), /Small, low-risk changes can skip QA/);
-  assert.ok(leadCharter({ factoryName: 'F', prefix: 'T', mergePolicy: 'when-green', evidenceContract: true }).length < 4096);
+  assert.ok(leadCharter({ factoryName: 'F', prefix: 'T', mergeChoice: 'when-green', evidenceContract: true }).length < 4096);
 });
 
 test('a factory created now has the contract on', async t => {
@@ -4776,7 +4778,7 @@ test('the Factory page can tighten a factory\'s guards, and only the CLI can loo
 });
 
 test('tracks reach the prompts and standing rules, within bb\'s limit', () => {
-  const on = leadCharter({ factoryName: 'BusinessOS', prefix: 'BOS', mergePolicy: 'person', evidenceContract: true, tracks: true });
+  const on = leadCharter({ factoryName: 'BusinessOS', prefix: 'BOS', mergeChoice: 'person', evidenceContract: true, tracks: true });
   assert.ok(on.length < 4096, `${on.length}`);
   assert.match(on, /bb factory track <KEY> direct\|plan\|explore/);
   assert.doesNotMatch(leadCharter({ factoryName: 'B', prefix: 'B', tracks: false }), /factory track/);
@@ -5215,7 +5217,7 @@ test('design review off: no reviewers, no success checks required, and only the 
 });
 
 test('design review reaches the prompts and standing rules, within bb\'s limit', () => {
-  const charter = leadCharter({ factoryName: 'BusinessOS', prefix: 'BOS', mergePolicy: 'person', evidenceContract: true, tracks: true, designReview: true });
+  const charter = leadCharter({ factoryName: 'BusinessOS', prefix: 'BOS', mergeChoice: 'person', evidenceContract: true, tracks: true, designReview: true });
   assert.ok(charter.length < 4096, `${charter.length}`);
   assert.match(charter, /`bb factory design-decide` or `bb factory plan-answer`/);
   assert.match(leadPrompt({ factoryName: 'F', prefix: 'F', goal: null, designReview: true }), /## Design review[\s\S]*design-accept/);
@@ -6088,7 +6090,7 @@ test('bb factory lead-context shows the Lead\'s context, the threshold and the l
 
 test('the Lead reads evidence, not code, and workers keep their final message short', async t => {
   const { leadCharter, workerReminder, WORKER_ROLE_IDS, FINAL_MESSAGE } = await import('./roles.ts');
-  const charter = leadCharter({ factoryName: 'F', prefix: 'F', mergePolicy: 'when-green', evidenceContract: true, tracks: true, designReview: true });
+  const charter = leadCharter({ factoryName: 'F', prefix: 'F', mergeChoice: 'when-green', evidenceContract: true, tracks: true, designReview: true });
   assert.match(charter, /Don't read source files or diffs yourself: read the task's comments, and send a specialist when code needs a look\./);
   assert.match(charter, /Check an agent's claim against its evidence \(QA's verdict, CI, a task comment, `git diff --stat`\), not its report; ask QA or a reviewer to look deeper\./);
   assert.doesNotMatch(charter, /against the diff/);
@@ -6232,8 +6234,8 @@ test('roster changes and a factory deleted from the page tell the person', async
 
 test('every agent is told never to use bb plugin rpc on the factory', async () => {
   const { leadCharter, workerReminder, WORKER_ROLE_IDS, NO_PAGE_CALLS } = await import('./roles.ts');
-  for (const mergePolicy of ['person', 'when-green']) {
-    const charter = leadCharter({ factoryName: 'F', prefix: 'F', mergePolicy, evidenceContract: true, tracks: true, designReview: true });
+  for (const mergeChoice of ['person', 'when-green']) {
+    const charter = leadCharter({ factoryName: 'F', prefix: 'F', mergeChoice, evidenceContract: true, tracks: true, designReview: true });
     assert.ok(charter.includes(NO_PAGE_CALLS), 'the same rule, word for word, as every worker');
     assert.ok(charter.length <= 4096, `${charter.length}`);
   }
@@ -7127,7 +7129,7 @@ test('the merge card shows holdouts only while they are on, and without the cont
 });
 
 test('the Lead\'s standing rules carry holdouts and stay under bb\'s limit for long factory names', () => {
-  const charter = (name, holdouts) => leadCharter({ factoryName: name, prefix: 'ALW', mergePolicy: 'when-green', evidenceContract: true, tracks: true, designReview: true, holdouts });
+  const charter = (name, holdouts) => leadCharter({ factoryName: name, prefix: 'ALW', mergeChoice: 'when-green', evidenceContract: true, tracks: true, designReview: true, holdouts });
   assert.match(charter('F', true), /holdout scenarios only QA and the person read\. Never ask for or relay them/);
   assert.ok(!charter('F', false).includes('holdout'));
   for (const name of ['BusinessOS', 'Live Caption Studio', 'Alpha Learning website', 'A factory name of forty characters long']) {
@@ -8258,6 +8260,125 @@ test('SF-38: every agent instruction and the software-factory skill require hidd
   assert.match(skill, expected);
   assert.match(skill, archive);
 });
+
+// Every thread the factory can hide reaches the person when it waits for an answer,
+// fails for good or finishes with a result only its thread holds. A failure may go
+// to the Lead instead, but only while the thread's parent is the factory's current,
+// live Lead.
+const HIDDEN_LEAD_STATES = [
+  { name: 'live Lead', lead: 'live', archiveOldLead: false, switchLead: false },
+  { name: 'archived Lead', lead: 'archived', archiveOldLead: true, switchLead: false },
+  { name: 'archived Lead, new one started', lead: 'archived-new', archiveOldLead: true, switchLead: true },
+  { name: 'Lead replaced by a quota handoff', lead: 'handoff', archiveOldLead: false, switchLead: true },
+];
+for (const state of HIDDEN_LEAD_STATES) {
+  test(`hidden threads reach somebody: ${state.name}`, async t => {
+    const { HIDEABLE_ROLES, PARENTLESS_ROLES } = await import('./roles.ts');
+    const parentless = new Set(PARENTLESS_ROLES);
+    const now = Date.now();
+    const startedAt = now - ONE_HOUR;
+    const startedIso = new Date(startedAt).toISOString();
+    const threads = {
+      thr_lead_1: makeThreadResponse({ id: 'thr_lead_1', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', pinnedAt: 100, createdAt: startedAt, updatedAt: startedAt, statusChangedAt: startedAt, latestAttentionAt: startedAt }),
+    };
+    const agents = [
+      { threadId: 'thr_lead_1', role: 'lead', taskKey: null, providerId: 'codex', createdAt: startedIso, pr: null },
+    ];
+    if (state.switchLead) {
+      threads.thr_lead_2 = makeThreadResponse({ id: 'thr_lead_2', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', pinnedAt: 100, createdAt: startedAt, updatedAt: startedAt, statusChangedAt: startedAt, latestAttentionAt: startedAt });
+      agents.push({ threadId: 'thr_lead_2', role: 'lead', taskKey: null, providerId: 'codex', createdAt: startedIso, pr: null });
+    }
+    const metadataById = {};
+    const rows = [];
+    let taskNumber = 1;
+    for (const role of HIDEABLE_ROLES) {
+      const isParentless = parentless.has(role);
+      for (const outcome of ['waiting', 'failed', 'finished']) {
+        const id = `thr_${role.replace(/-/g, '_')}_${outcome}`;
+        const taskKey = isParentless && role === 'trial-comparison' ? null : `TEST-${taskNumber++}`;
+        threads[id] = makeThreadResponse({
+          id,
+          originPluginId: 'desvio',
+          parentThreadId: isParentless ? null : 'thr_lead_1',
+          visibility: 'hidden',
+          status: 'active',
+          hasPendingInteraction: false,
+          createdAt: startedAt,
+          updatedAt: startedAt,
+          statusChangedAt: startedAt,
+          latestAttentionAt: startedAt,
+        });
+        if (role === 'trial-comparison') {
+          metadataById[id] = { factory: 'TEST', role };
+        } else {
+          agents.push({ threadId: id, role, taskKey, providerId: 'codex', createdAt: startedIso, pr: null });
+        }
+        rows.push({ id, role, outcome, isParentless });
+      }
+    }
+    const bb = bbWrites(threads);
+    const notices = [];
+    const fx = await fixture(t, false, {
+      repo: 'owner/repo',
+      leadThreadId: 'thr_lead_1',
+      agents,
+    }, {
+      settings: { superviseAgents: false },
+      threads: {
+        get: async ({ threadId }) => threads[threadId],
+        list: async ({ includeHidden }) => {
+          assert.equal(includeHidden, true);
+          return Object.values(threads).filter(thread => thread.archivedAt === null);
+        },
+        getPluginMetadata: async ({ threadId }) => ({ metadata: metadataById[threadId] ?? {} }),
+        interactions: { list: async ({ threadId }) => threads[threadId]?.hasPendingInteraction ? [{ id: `ask_${threadId}` }] : [] },
+        queuedMessages: { list: async () => [] },
+        update: async ({ threadId, ...set }) => { bb.update(threadId, set); return {}; },
+      },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const pass = async () => {
+      const service = fx.harness.behavior.runService('helper-visibility-watch');
+      await new Promise(resolve => setTimeout(resolve, 60));
+      service.controller.abort();
+      await service.done;
+    };
+    const seenAll = () => Object.fromEntries(rows.map(({ id }) => [id, `${threads[id].visibility} ${notices.filter(notice => notice.threadId === id).length}`]));
+
+    // Pass 1: every thread is seen hidden and working before anything changes.
+    await pass();
+    assert.deepEqual(seenAll(), Object.fromEntries(rows.map(({ id }) => [id, 'hidden 0'])), 'healthy pass');
+
+    if (state.archiveOldLead) {
+      bb.archive('thr_lead_1');
+      for (const { id } of rows) assert.equal(threads[id].parentThreadId, null, `archive clears parent on ${id}`);
+    }
+    if (state.switchLead) {
+      const storage = createFactoryStorage(fx.bb.storage, value => value);
+      const saved = await storage.read('TEST');
+      await storage.write({ ...saved, leadThreadId: 'thr_lead_2' });
+    }
+    for (const { id, outcome } of rows) {
+      if (outcome === 'waiting') bb.update(id, { hasPendingInteraction: true });
+      else if (outcome === 'failed') bb.status(id, 'error');
+      else bb.status(id, 'idle');
+    }
+    const expected = Object.fromEntries(rows.map(({ id, role, outcome, isParentless }) => {
+      if (outcome === 'waiting') return [id, 'visible 1'];
+      if (outcome === 'failed') return [id, !isParentless && state.lead === 'live' ? 'hidden 0' : 'visible 1'];
+      return [id, role === 'trial-comparison' ? 'hidden 1' : 'hidden 0'];
+    }));
+
+    // Passes 2 and 3: every outcome reaches the right route exactly once.
+    await pass();
+    assert.deepEqual(seenAll(), expected, 'after transition');
+    await pass();
+    assert.deepEqual(seenAll(), expected, 'repeat pass');
+  });
+}
 
 // ----- Builder stop reports -----
 const { computeStopReportHealth, stopReportHealthLine } = await import('./server.ts');
@@ -9584,10 +9705,20 @@ function routed(options = {}) {
       }
       return defaultHostRpc(args);
     },
-    tasksRpc: extra.tasksRpc
-      ? async (args) => extra.tasksRpc(args)
-      : undefined,
-    threads: extra.threads ? { ...extra.threads } : undefined,
+    tasksRpc: async (args) => {
+      if (extra.tasksRpc) {
+        const custom = await extra.tasksRpc(args);
+        if (custom !== undefined) return custom;
+      }
+      if (args.pluginId === 'concurrency-limit' && args.method === 'getConfiguration') {
+        return options.limits ? options.limits() : { hosts: [] };
+      }
+      return undefined;
+    },
+    threads: {
+      listRunning: async () => options.running ? options.running() : [],
+      ...(extra.threads ?? {}),
+    },
   };
 }
 const assignBuild = h=>h.behavior.callRpc('task_assign',{taskKey:'TEST-1',role:'build',instructions:null});
@@ -13433,7 +13564,21 @@ function mixedFixture(options = {}) {
         }
         return { code: 0, stdout: '[]', stderr: '' };
       },
-      ...(options.extra ?? {}),
+      tasksRpc: async (args) => {
+        if (options.extra?.tasksRpc) {
+          const custom = await options.extra.tasksRpc(args);
+          if (custom !== undefined) return custom;
+        }
+        if (args.pluginId === 'concurrency-limit' && args.method === 'getConfiguration') {
+          return options.limits ? options.limits() : { hosts: [] };
+        }
+        return undefined;
+      },
+      threads: {
+        listRunning: async () => options.running ? options.running() : [],
+        ...(options.extra?.threads ?? {}),
+      },
+      ...(options.extra ? Object.fromEntries(Object.entries(options.extra).filter(([k]) => k !== 'tasksRpc' && k !== 'threads')) : {}),
     },
   };
 }
@@ -14725,4 +14870,2018 @@ test('SF-13 PR 2 R1: settings_read exposes built-in effectiveChain, explicitList
     }, { experimental_caller: { kind: 'client' } }),
     /Settings changed/,
   );
+});
+
+// ----- SF-4 PR 2: Load balancing -----
+
+function poolFixture(options = {}) {
+  const hosts = options.hosts ?? [
+    { id: 'a', name: 'Host A', status: 'connected', lifecycle: { phase: 'active' } },
+    { id: 'b', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+  ];
+  const sources = options.sources ?? hosts.map((h, i) => ({ hostId: h.id, isDefault: i === 0, path: `/repo/${h.id}` }));
+  const checkedHosts = [];
+  const inspectedHosts = [];
+  let limitCalls = 0;
+  let runningCalls = 0;
+  const overrides = {
+    settings: { quotaPolicy: 'most_quota', machinePool: 'a,b', ...options.settings },
+    projects: {
+      get: async () => ({
+        name: 'Pool',
+        gitRemoteUrl: 'https://github.com/owner/pool.git',
+        sources,
+      }),
+    },
+    routingSdk: {
+      environments: { get: async () => ({ hostId: 'a' }) },
+      hosts: { list: async () => hosts },
+      system: {
+        providerStates: async ({ hostId }) => ({
+          providers: (options.providersByHost?.[hostId] ?? ['codex', 'claude-code']).map(providerId => ({ providerId, status: 'ready' })),
+        }),
+        usageLimits: async ({ hostId }) => options.usage ? options.usage(hostId) : {},
+      },
+    },
+    hostRpc: async (req) => {
+      if (req.method === 'inspect_repo') {
+        inspectedHosts.push(req.hostId);
+        if (options.inspectErrorHosts?.includes(req.hostId)) throw new Error('Host is not connected');
+        return emptyInspect(options.xcodeDirs ?? []);
+      }
+      if (req.method === 'machine_check') {
+        checkedHosts.push(req.hostId);
+        if (options.unansweredHosts?.includes(req.hostId)) throw new Error('timeout');
+        return {
+          platform: options.platforms?.[req.hostId] ?? 'linux',
+          problems: options.problems?.[req.hostId] ?? [],
+        };
+      }
+      return undefined;
+    },
+    tasksRpc: async ({ pluginId, method, input }) => {
+      if (pluginId === 'concurrency-limit' && method === 'getConfiguration') {
+        limitCalls++;
+        if (options.limitsError) throw new Error(options.limitsError);
+        const list = typeof options.limits === 'function' ? options.limits() : (options.limits ?? []);
+        return { hosts: list };
+      }
+      if (method === 'getTaskByKey' && options.tasksByKey) {
+        const found = options.tasksByKey[input.taskKey];
+        if (found) return { task: found };
+      }
+      return undefined;
+    },
+    threads: {
+      listRunning: async () => {
+        runningCalls++;
+        return typeof options.running === 'function' ? options.running() : (options.running ?? []);
+      },
+      ...(options.threads ?? {}),
+    },
+  };
+  return {
+    checkedHosts,
+    inspectedHosts,
+    get limitCalls() { return limitCalls; },
+    get runningCalls() { return runningCalls; },
+    overrides,
+  };
+}
+
+function makeRunning(counts) {
+  const list = [];
+  let idx = 0;
+  for (const [hostId, count] of Object.entries(counts)) {
+    for (let i = 0; i < count; i++) list.push({ id: `other_${hostId}_${++idx}`, hostId });
+  }
+  return list;
+}
+
+test('SF-4 PR 2 (9): picks largest free share, flips on other-project load, honors 10-point quota window and free-slot tie-break', async t => {
+  // Limits 10 and 28 with 5 and 7 running -> b wins (21/28 = 75% > 5/10 = 50%).
+  let running = makeRunning({ a: 5, b: 7 });
+  const pf = poolFixture({
+    limits: [
+      { id: 'a', effectiveLimit: 10 },
+      { id: 'b', effectiveLimit: 28 },
+    ],
+    running: () => running,
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: null }] } }),
+  });
+  const { bb, harness, spawns, logs } = await fixture(t, false, { agents: [] }, pf.overrides);
+  await assignBuild(harness);
+  assert.equal(spawns[0].environment.hostId, 'b');
+  const f1 = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.match(f1.agents[0].machine.why, /most free: 21 of 28 slots/);
+  assert.ok(logs.some(line => line.includes('most free: 21 of 28 slots')));
+
+  // Add threads from another project on b until its free share drops below a's (13/28 < 5/10).
+  running = makeRunning({ a: 5, b: 15 });
+  await assignBuild(harness);
+  assert.equal(spawns[1].environment.hostId, 'a');
+  const f2 = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.match(f2.agents[1].machine.why, /most free: 5 of 10 slots/);
+
+  // Within 10 quota points (80% vs 75%): free share wins.
+  const within = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+    running: makeRunning({ a: 8, b: 2 }),
+    usage: (hostId) => ({
+      codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: hostId === 'a' ? 20 : 25, resetsAt: null }] },
+    }),
+  });
+  const wRun = await fixture(t, false, { agents: [] }, within.overrides);
+  await assignBuild(wRun.harness);
+  assert.equal(wRun.spawns[0].environment.hostId, 'b', '75% with 8/10 free beats 80% with 2/10 free');
+
+  // Outside 10 quota points (95% vs 50%): higher quota wins.
+  const outside = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+    running: makeRunning({ a: 9, b: 0 }),
+    usage: (hostId) => ({
+      codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: hostId === 'a' ? 5 : 50, resetsAt: null }] },
+    }),
+  });
+  const oRun = await fixture(t, false, { agents: [] }, outside.overrides);
+  await assignBuild(oRun.harness);
+  assert.equal(oRun.spawns[0].environment.hostId, 'a', '95% beats 50% even with fewer free slots');
+
+  // Equal free share (1/2 vs 5/10): most free slots wins.
+  const tie = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 2 }, { id: 'b', effectiveLimit: 10 }],
+    running: makeRunning({ a: 1, b: 5 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: null }] } }),
+  });
+  const tRun = await fixture(t, false, { agents: [] }, tie.overrides);
+  await assignBuild(tRun.harness);
+  assert.equal(tRun.spawns[0].environment.hostId, 'b', '5 free slots beats 1 free slot at equal 50% share');
+});
+
+test('SF-4 PR 2 (9b): runs machine_check for every machinePool machine even for any work', async t => {
+  const pf = poolFixture({
+    problems: { a: ['wrong_repo'] },
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const { harness, spawns } = await fixture(t, false, {
+    agents: [],
+    taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
+  }, pf.overrides);
+  await assignBuild(harness);
+  assert.deepEqual([...new Set(pf.checkedHosts)].sort(), ['a', 'b']);
+  assert.equal(spawns[0].environment.hostId, 'b');
+});
+
+test('SF-4 PR 2 (10): six concurrent assignments across unequal limit-1 and limit-5 machines split 1 and 5', async t => {
+  const tasksByKey = {};
+  for (let i = 1; i <= 6; i++) {
+    const key = `TEST-${i}`;
+    tasksByKey[key] = { id: `task_${i}`, key, projectId: 'tracker', title: `Task ${i}`, description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' };
+  }
+  const pf = poolFixture({
+    tasksByKey,
+    limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 5 }],
+    running: [],
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
+  await Promise.all([1, 2, 3, 4, 5, 6].map(i =>
+    harness.behavior.callRpc('task_assign', { taskKey: `TEST-${i}`, role: 'build', instructions: null }),
+  ));
+  assert.equal(spawns.length, 6);
+  const counts = { a: 0, b: 0 };
+  for (const s of spawns) counts[s.environment.hostId]++;
+  assert.deepEqual(counts, { a: 1, b: 5 });
+});
+
+test('SF-4 PR 2 (11): full, limit-0 paused, unreadable/missing limits, quotaPolicy off, and blank machinePool default', async t => {
+  // One full (with higher quota), one with free slot -> picks the one with free slot.
+  const oneFull = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+    running: makeRunning({ a: 4, b: 3 }),
+    usage: (hostId) => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: hostId === 'a' ? 5 : 50, resetsAt: null }] } }),
+  });
+  const rOneFull = await fixture(t, false, { agents: [] }, oneFull.overrides);
+  await assignBuild(rOneFull.harness);
+  assert.equal(rOneFull.spawns[0].environment.hostId, 'b');
+
+  // All full -> keeps them and picks the least overloaded.
+  const allFull = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+    running: makeRunning({ a: 5, b: 4 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rAllFull = await fixture(t, false, { agents: [] }, allFull.overrides);
+  await assignBuild(rAllFull.harness);
+  assert.equal(rAllFull.spawns[0].environment.hostId, 'b');
+
+  // One at limit 0 with the rest full -> limit 0 machine is never chosen.
+  const zeroAndFull = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 2 }],
+    running: makeRunning({ a: 0, b: 2 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rZeroFull = await fixture(t, false, { agents: [] }, zeroAndFull.overrides);
+  await assignBuild(rZeroFull.harness);
+  assert.equal(rZeroFull.spawns[0].environment.hostId, 'b');
+
+  // All at limit 0 -> no_machine with paused reason.
+  const allZero = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 0 }],
+    running: [],
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rAllZero = await fixture(t, false, { agents: [] }, allZero.overrides);
+  await assert.rejects(
+    assignBuild(rAllZero.harness),
+    (err) => /No eligible machine/.test(err.message) && /paused: its thread limit is 0/.test(err.message),
+  );
+  assert.equal(rAllZero.spawns.length, 0);
+
+  // Unreadable limits -> warns once per choice and compares by fewest running + reserved.
+  const unreadable = poolFixture({
+    limitsError: 'plugin unavailable',
+    running: makeRunning({ a: 5, b: 1 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rUnreadable = await fixture(t, false, { agents: [] }, unreadable.overrides);
+  await assignBuild(rUnreadable.harness);
+  assert.equal(rUnreadable.spawns[0].environment.hostId, 'b');
+  assert.equal(rUnreadable.logs.filter(l => l.includes('could not read machine thread limits')).length, 1);
+
+  // One machine missing from limits -> warns once and compares by fewest running + reserved.
+  const missingOne = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 4 }],
+    running: makeRunning({ a: 4, b: 1 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rMissing = await fixture(t, false, { agents: [] }, missingOne.overrides);
+  await assignBuild(rMissing.harness);
+  assert.equal(rMissing.spawns[0].environment.hostId, 'b');
+  assert.equal(rMissing.logs.filter(l => l.includes('thread limit is unknown for b')).length, 1);
+
+  // quotaPolicy off with machinePool still load-balances and drops limit 0.
+  const offPool = poolFixture({
+    settings: { quotaPolicy: 'off', machinePool: 'a,b' },
+    limits: [{ id: 'a', effectiveLimit: 0 }, { id: 'b', effectiveLimit: 4 }],
+    running: makeRunning({ b: 1 }),
+  });
+  const rOffPool = await fixture(t, false, { agents: [] }, offPool.overrides);
+  await assignBuild(rOffPool.harness);
+  assert.equal(rOffPool.spawns[0].environment.hostId, 'b');
+
+  // Blank machinePool with any task stays on default machine even when b is emptier, without reading load.
+  const blankPool = poolFixture({
+    settings: { quotaPolicy: 'most_quota', machinePool: '' },
+    limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+    running: makeRunning({ a: 9, b: 0 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rBlank = await fixture(t, false, { agents: [] }, blankPool.overrides);
+  await assignBuild(rBlank.harness);
+  assert.equal(rBlank.spawns[0].environment.hostId, 'a');
+  assert.equal(blankPool.limitCalls, 0);
+  assert.equal(blankPool.runningCalls, 0);
+});
+
+test('SF-4 PR 2 (12): concurrent Builder assignments spawn one thread; running Builder/Designer refused; failed start releases reservation; single count across listRunning', async t => {
+  // Concurrent Builder assignments for the same task -> one spawned, second refused with agent_running.
+  const threadStatuses = new Map();
+  let spawnCounter = 0;
+  const pf = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+    running: [],
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    threads: {
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadStatuses.get(threadId) ?? 'idle' }),
+      spawn: async (args) => {
+        const id = `thr_spawned_${++spawnCounter}`;
+        threadStatuses.set(id, 'active');
+        sharedSpawns.push(args);
+        await new Promise(resolve => setTimeout(resolve, 25));
+        return makeThreadResponse({ id, status: 'active' });
+      },
+    },
+  });
+  const sharedSpawns = [];
+  const { harness } = await fixture(t, false, { agents: [] }, pf.overrides);
+  const results = await Promise.allSettled([assignBuild(harness), assignBuild(harness)]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(results.filter(r => r.status === 'rejected').length, 1);
+  assert.match(results.find(r => r.status === 'rejected').reason.message, /already running/);
+  assert.equal(sharedSpawns.length, 1);
+
+  // Builder and Designer refused in active/starting/pending/stopping.
+  for (const role of ['build', 'design']) {
+    for (const status of ['active', 'starting', 'pending', 'stopping']) {
+      const r = await fixture(t, false, {
+        agents: [{ threadId: 'thr_live', role, taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      }, {
+        threads: { get: async () => makeThreadResponse({ id: 'thr_live', status }) },
+      });
+      const res = await r.harness.behavior.runCli(['assign', 'TEST-1', '--role', role]);
+      assert.notEqual(res.exitCode, 0, `${role} ${status}`);
+      assert.match(res.stderr, /already running/);
+      assert.equal(r.spawns.length, 0);
+    }
+  }
+
+  // Failed start never tries another machine and releases its reservation.
+  let failNext = true;
+  const tasksByKey = {
+    'TEST-1': { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'One', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-2': { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: 'Two', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+  };
+  const failSpawns = [];
+  const fFail = poolFixture({
+    tasksByKey,
+    limits: [{ id: 'a', effectiveLimit: 2 }, { id: 'b', effectiveLimit: 2 }],
+    running: makeRunning({ b: 1 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    threads: {
+      spawn: async (args) => {
+        failSpawns.push(args);
+        if (failNext) {
+          failNext = false;
+          throw new Error('worktree failed');
+        }
+        return makeThreadResponse({ id: `thr_ok_${failSpawns.length}` });
+      },
+    },
+  });
+  const rFail = await fixture(t, false, { agents: [] }, fFail.overrides);
+  await assert.rejects(assignBuild(rFail.harness), /worktree failed/);
+  assert.equal(failSpawns.length, 1, 'must not try another machine');
+  assert.equal(failSpawns[0].environment.hostId, 'a');
+  // Reservation on a was released, so a is still 2/2 free (beats b at 1/2 free).
+  await rFail.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(failSpawns[1].environment.hostId, 'a', 'released reservation frees slot on a');
+
+  // Started thread is counted once, before and after it appears in listRunning().
+  const tasks3 = {
+    'TEST-1': { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'One', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-2': { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: 'Two', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-3': { id: 'task_3', key: 'TEST-3', projectId: 'tracker', title: 'Three', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+  };
+  let liveRunning = [];
+  const fCount = poolFixture({
+    tasksByKey: tasks3,
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+    running: () => liveRunning,
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rCount = await fixture(t, false, { agents: [] }, fCount.overrides);
+  await rCount.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  assert.equal(rCount.spawns[0].environment.hostId, 'a');
+  // Before thr_spawned_1 appears in listRunning(): counted once as reserved (a: 3/4, b: 4/4).
+  await rCount.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(rCount.spawns[1].environment.hostId, 'b');
+  // Now thr_spawned_1 appears in listRunning(): reservation dropped, still counted once (a: 3/4, b: 3/4).
+  liveRunning = [{ id: 'thr_spawned_1', hostId: 'a' }];
+  await rCount.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-3', role: 'build', instructions: null });
+  const fAfter = await createFactoryStorage(rCount.bb.storage, v => v).read('TEST');
+  const thirdWhy = fAfter.agents.find(a => a.taskKey === 'TEST-3').machine.why;
+  assert.match(thirdWhy, /most free: 3 of 4 slots/, 'thread must be counted once, not twice');
+});
+
+test('SF-4 PR 2 regression: merge is refused while task or project switch to mac waits on a slow machine', async t => {
+  for (const mode of ['task', 'project']) {
+    let releaseCheck;
+    let checkStartedResolve;
+    const checkStarted = new Promise(resolve => { checkStartedResolve = resolve; });
+    const checkGate = new Promise(resolve => { releaseCheck = resolve; });
+    let mergeCalled = false;
+    const mixed = mixedFixture({
+      envHost: { env_builder: 'linux1' },
+      settings: { prReviews: true, mergePolicy: 'when-green' },
+      hostRpc: async (req) => {
+        if (req.method === 'machine_check') {
+          checkStartedResolve();
+          await checkGate;
+          return { platform: 'linux', problems: [] };
+        }
+        if (req.method === 'gh') {
+          if (req.input.args[1] === 'view') {
+            return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'OPEN', isDraft: false, headRefOid: FULL_A, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }] }) };
+          }
+          if (req.input.args[1] === 'merge') {
+            mergeCalled = true;
+            throw new Error('merge must not be called while platform switch is checking');
+          }
+          return { code: 0, stderr: '', stdout: '' };
+        }
+        return undefined;
+      },
+      extra: {
+        threads: {
+          list: async () => [makeThreadResponse({ id: 'thr_b', environmentId: 'env_builder', environmentBranchName: 'feat' })],
+        },
+      },
+    });
+    const { bb, harness } = await fixture(t, false, {
+      repo: 'owner/mixed',
+      evidenceContract: false,
+      mergePolicy: 'when-green',
+      qaResults: { 'TEST-1': { verdict: 'pass', threadId: 'thr_qa', sha: FULL_A, at: '' } },
+      agents: [{ threadId: 'thr_b', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'linux1', name: 'Linux Box', platform: null, why: 'default' } }],
+      prs: [{
+        number: 7, url: 'https://github.com/owner/mixed/pull/7', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+        isDraft: false, state: 'open', deep: false, readyRequested: true, readySha: FULL_A, openedAt: '',
+        wrongMachine: null,
+        qa: { verdict: 'pass', threadId: 'thr_qa', sha: FULL_A, at: '' },
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+        ],
+        scans: [],
+      }],
+    }, mixed.overrides);
+
+    const switchTarget = mode === 'task' ? 'TEST-1' : 'TEST';
+    const switchPromise = harness.behavior.runCli(['platform', switchTarget, 'mac']);
+    await checkStarted;
+
+    // Platform is already saved as mac while machine_check is still paused.
+    const shown = await harness.behavior.runCli(['platform', switchTarget]);
+    assert.equal(shown.exitCode, 0, shown.stderr);
+    assert.match(shown.stdout, /mac/i);
+
+    const mergeRes = await harness.behavior.runCli(['merge', 'TEST-1']);
+    assert.notEqual(mergeRes.exitCode, 0, `${mode}: merge must be refused while check waits`);
+    assert.match(mergeRes.stderr, /needs a Mac and isn't confirmed to be built on one/);
+    assert.equal(mergeCalled, false);
+
+    releaseCheck();
+    const switchRes = await switchPromise;
+    assert.equal(switchRes.exitCode, 0, switchRes.stderr);
+
+    const f = await createFactoryStorage(bb.storage, v => v).read('TEST');
+    assert.equal(f.prs[0].wrongMachine?.confirmed, true, `${mode}: confirmed after slow Linux check`);
+    assert.equal(f.prs[0].qa, null, `${mode}: QA cleared once confirmed wrong`);
+  }
+});
+
+test('SF-4 PR 2 regression: offline default machine with machinePool set inspects healthy allowed machine', async t => {
+  // Default host a is offline, b is healthy and in machinePool -> inspect b, start on b.
+  const pf = poolFixture({
+    hosts: [
+      { id: 'a', name: 'Host A', status: 'disconnected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+    ],
+    limits: [{ id: 'b', effectiveLimit: 4 }],
+    running: [],
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
+  await assignBuild(harness);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].environment.hostId, 'b');
+  assert.deepEqual(pf.inspectedHosts, ['b'], 'must not inspect offline default host a');
+
+  // Default host a is NOT in machinePool -> never inspected even if connected.
+  const excludedDefault = poolFixture({
+    settings: { machinePool: 'b' },
+    hosts: [
+      { id: 'a', name: 'Host A', status: 'connected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+    ],
+    limits: [{ id: 'b', effectiveLimit: 4 }],
+    running: [],
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rEx = await fixture(t, false, { agents: [] }, excludedDefault.overrides);
+  await assignBuild(rEx.harness);
+  assert.equal(rEx.spawns[0].environment.hostId, 'b');
+  assert.deepEqual(excludedDefault.inspectedHosts, ['b']);
+
+  // All pool machines offline -> fails closed with platform_unknown naming each machine.
+  const allOffline = poolFixture({
+    hosts: [
+      { id: 'a', name: 'Host A', status: 'disconnected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Host B', status: 'disconnected', lifecycle: { phase: 'active' } },
+    ],
+  });
+  const rOff = await fixture(t, false, { agents: [] }, allOffline.overrides);
+  await assert.rejects(
+    assignBuild(rOff.harness),
+    (err) => /Could not inspect TEST/.test(err.message) && /Host A: disconnected/.test(err.message) && /Host B: disconnected/.test(err.message),
+  );
+  assert.equal(rOff.spawns.length, 0);
+});
+
+test('SF-4 PR 2 review: readXcodeDirs checks repo via machine_check before trusting checkout (including .swift PR and gh_signed_out)', async t => {
+  // Wrong checkout listed first (a: wrong_repo, []); real checkout second (b: valid, ['ios']).
+  const wrongFirst = poolFixture({
+    problems: { a: ['wrong_repo'] },
+    hostRpcOverride: async (req) => req.method === 'inspect_repo' ? emptyInspect(req.hostId === 'a' ? [] : ['ios']) : undefined,
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  // Patch hostRpc to return per-host xcodeDirs
+  const origHostRpc = wrongFirst.overrides.hostRpc;
+  wrongFirst.overrides.hostRpc = async (req) => {
+    if (req.method === 'inspect_repo') {
+      wrongFirst.inspectedHosts.push(req.hostId);
+      return emptyInspect(req.hostId === 'a' ? [] : ['ios']);
+    }
+    return origHostRpc(req);
+  };
+  const rWrong = await fixture(t, false, { agents: [] }, wrongFirst.overrides);
+  await assert.rejects(
+    assignBuild(rWrong.harness),
+    (err) => /needs a platform before Builder can start \(Xcode project in: ios\)/.test(err.message),
+  );
+  assert.equal(rWrong.spawns.length, 0);
+  assert.deepEqual(wrongFirst.inspectedHosts, ['b'], 'wrong_repo host a must never be trusted or inspected');
+
+  // gh_signed_out alone does not block readXcodeDirs from trusting a valid checkout.
+  const ghOut = poolFixture({
+    problems: { a: ['gh_signed_out'] },
+    xcodeDirs: ['ios'],
+  });
+  const rGhOut = await fixture(t, false, { agents: [] }, ghOut.overrides);
+  await assert.rejects(
+    assignBuild(rGhOut.harness),
+    (err) => /needs a platform before Builder can start \(Xcode project in: ios\)/.test(err.message),
+  );
+  assert.deepEqual(ghOut.inspectedHosts, ['a']);
+
+  // All pool machines fail machine_check (wrong_repo / no_checkout) -> platform_unknown with reasons.
+  const allBad = poolFixture({
+    problems: { a: ['wrong_repo'], b: ['no_checkout'] },
+  });
+  const rAllBad = await fixture(t, false, { agents: [] }, allBad.overrides);
+  await assert.rejects(
+    assignBuild(rAllBad.harness),
+    (err) => /Could not inspect TEST/.test(err.message) && /remote does not match/.test(err.message) && /no checkout at the registered path/.test(err.message),
+  );
+  assert.equal(rAllBad.spawns.length, 0);
+
+  // Watcher: PR changing only a .swift file with wrong checkout listed first is still set to mac and held.
+  const watcherChecked = [];
+  const mixed = mixedFixture({
+    settings: { machinePool: 'a,b', prReviews: true },
+    hosts: [
+      { id: 'a', name: 'Wrong A', status: 'connected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Real B', status: 'connected', lifecycle: { phase: 'active' } },
+      { id: 'linux1', name: 'Default', status: 'connected', lifecycle: { phase: 'active' } },
+    ],
+    sources: [
+      { hostId: 'a', isDefault: false, path: '/wrong' },
+      { hostId: 'b', isDefault: false, path: '/real' },
+      { hostId: 'linux1', isDefault: true, path: '/default' },
+    ],
+    envHost: { env_b: 'b' },
+    hostRpc: async (req) => {
+      if (req.method === 'machine_check') {
+        watcherChecked.push(req.hostId);
+        return { platform: 'linux', problems: req.hostId === 'a' ? ['wrong_repo'] : [] };
+      }
+      if (req.method === 'inspect_repo') {
+        return emptyInspect(req.hostId === 'a' ? [] : ['ios']);
+      }
+      if (req.method === 'gh') {
+        if (req.input.args[1] === 'list') {
+          return { code: 0, stderr: '', stdout: JSON.stringify([{ number: 9, url: 'https://github.com/owner/mixed/pull/9', title: 'Swift only', headRefName: 'feat', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 0, isCrossRepository: false }]) };
+        }
+        if (req.input.args[1] === 'diff') {
+          return { code: 0, stderr: '', stdout: 'Sources/App.swift\n' };
+        }
+        if (req.input.args[1] === 'view') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'OPEN', isDraft: false, headRefOid: FULL_A, statusCheckRollup: [], files: [{ path: 'Sources/App.swift' }] }) };
+        }
+        return { code: 0, stderr: '', stdout: '' };
+      }
+      return undefined;
+    },
+    extra: {
+      threads: { list: async () => [makeThreadResponse({ id: 'thr_b', environmentId: 'env_b', environmentBranchName: 'feat' })] },
+    },
+  });
+  const rSwift = await fixture(t, false, {
+    repo: 'owner/mixed',
+    agents: [{ threadId: 'thr_b', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'b', name: 'Real B', platform: 'linux', why: 'default' } }],
+  }, mixed.overrides);
+  await runPasses(rSwift.harness, 1);
+  const fSwift = await createFactoryStorage(rSwift.bb.storage, v => v).read('TEST');
+  assert.equal(fSwift.taskPlatforms['TEST-1']?.platform, 'mac', '.swift-only PR must set task to mac');
+  assert.equal(fSwift.prs[0].wrongMachine?.confirmed, true, 'PR built on Linux must be held');
+  assert.ok(watcherChecked.includes('a') && watcherChecked.includes('b'));
+});
+
+test('SF-4 PR 2 review: reservation survives concurrent newer snapshot, off waits before load, and null hostId keeps reservation', async t => {
+  const mkTasks = () => ({
+    'TEST-1': { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'One', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-2': { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: 'Two', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-3': { id: 'task_3', key: 'TEST-3', projectId: 'tracker', title: 'Three', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+  });
+
+  // Case A: most_quota slow limits call — TEST-3 sees TEST-2 running, must NOT delete TEST-2's reservation before TEST-1 resumes.
+  let releaseFirstLimits;
+  let firstLimitsEnteredResolve;
+  const firstLimitsEntered = new Promise(resolve => { firstLimitsEnteredResolve = resolve; });
+  const firstLimitsGate = new Promise(resolve => { releaseFirstLimits = resolve; });
+  let limitsCallCount = 0;
+  let running = makeRunning({ b: 4 });
+  const spawnsA = [];
+  const fA = poolFixture({
+    tasksByKey: mkTasks(),
+    limits: () => [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 10 }],
+    running: () => running,
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    threads: {
+      spawn: async (args) => {
+        spawnsA.push(args);
+        const id = `thr_a_${spawnsA.length}`;
+        if (spawnsA.length === 1) running = [...running, { id, hostId: args.environment.hostId }];
+        return makeThreadResponse({ id });
+      },
+    },
+  });
+  const origTasksRpcA = fA.overrides.tasksRpc;
+  fA.overrides.tasksRpc = async (args) => {
+    if (args.pluginId === 'concurrency-limit' && args.method === 'getConfiguration') {
+      limitsCallCount++;
+      if (limitsCallCount === 1) {
+        firstLimitsEnteredResolve();
+        await firstLimitsGate;
+      }
+      return { hosts: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 10 }] };
+    }
+    return origTasksRpcA(args);
+  };
+  const rA = await fixture(t, false, { agents: [] }, fA.overrides);
+  const p1 = rA.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  await firstLimitsEntered;
+  // TEST-2 takes a's only slot and starts running.
+  await rA.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(spawnsA[0].environment.hostId, 'a');
+  // TEST-3 sees TEST-2 in listRunning() and picks b.
+  await rA.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-3', role: 'build', instructions: null });
+  assert.equal(spawnsA[1].environment.hostId, 'b');
+  // TEST-1 resumes with its old empty snapshot; must still see TEST-2's reservation on a and pick b!
+  releaseFirstLimits();
+  await p1;
+  assert.equal(spawnsA[2].environment.hostId, 'b', 'TEST-1 must not steal full machine a');
+
+  // Case B: quotaPolicy off slow executionFor (providers.models) — load is read AFTER executionFor.
+  let releaseModels;
+  let modelsEnteredResolve;
+  const modelsEntered = new Promise(resolve => { modelsEnteredResolve = resolve; });
+  const modelsGate = new Promise(resolve => { releaseModels = resolve; });
+  let modelCalls = 0;
+  let runningOff = makeRunning({ b: 4 });
+  const spawnsOff = [];
+  const fOff = poolFixture({
+    settings: { quotaPolicy: 'off', machinePool: 'a,b' },
+    tasksByKey: mkTasks(),
+    limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 10 }],
+    running: () => runningOff,
+    threads: {
+      spawn: async (args) => {
+        spawnsOff.push(args);
+        const id = `thr_off_${spawnsOff.length}`;
+        if (spawnsOff.length === 1) runningOff = [...runningOff, { id, hostId: args.environment.hostId }];
+        return makeThreadResponse({ id });
+      },
+    },
+  });
+  fOff.overrides.providers = {
+    models: async () => {
+      modelCalls++;
+      if (modelCalls === 1) {
+        modelsEnteredResolve();
+        await modelsGate;
+      }
+      return { modelLoadError: null, models: [], selectedOnlyModels: [] };
+    },
+  };
+  const rOff = await fixture(t, false, { agents: [] }, fOff.overrides);
+  const pOff1 = rOff.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  await modelsEntered;
+  await rOff.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(spawnsOff[0].environment.hostId, 'a');
+  await rOff.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-3', role: 'build', instructions: null });
+  assert.equal(spawnsOff[1].environment.hostId, 'b');
+  releaseModels();
+  await pOff1;
+  assert.equal(spawnsOff[2].environment.hostId, 'b', 'off branch must read load after executionFor');
+
+  // Case C: running thread with hostId: null keeps its reservation active on host a.
+  let runningNullHost = [];
+  const fNull = poolFixture({
+    tasksByKey: mkTasks(),
+    limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 1 }],
+    running: () => runningNullHost,
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rNull = await fixture(t, false, { agents: [] }, fNull.overrides);
+  await rNull.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  assert.equal(rNull.spawns[0].environment.hostId, 'a');
+  runningNullHost = [{ id: 'thr_spawned_1', hostId: null }];
+  await rNull.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(rNull.spawns[1].environment.hostId, 'b', 'reservation must remain active while thread hostId is null');
+});
+
+test('SF-4 PR 2 review: all active quota policies balance by free slots when one machine quota is unreadable', async t => {
+  for (const policy of ['most_quota', 'exhausted', 'balanced', 'save_quota', 'critical_ops']) {
+    const pf = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: 'a,b' },
+      limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+      running: makeRunning({ a: 9, b: 0 }),
+      usage: (hostId) => hostId === 'a'
+        ? { codex: { status: 'error' } }
+        : { codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } },
+    });
+    const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
+    await assignBuild(harness);
+    assert.equal(spawns[0].environment.hostId, 'b', `${policy} must pick idle host b`);
+  }
+});
+
+test('SF-4 PR 2 review: failed thread read refuses second Builder/Designer unless thread is gone', async t => {
+  for (const role of ['build', 'design']) {
+    const rTimeout = await fixture(t, false, {
+      agents: [{ threadId: 'thr_live', role, taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+    }, {
+      threads: { get: async () => { throw new Error('request timed out'); } },
+    });
+    const res = await rTimeout.harness.behavior.runCli(['assign', 'TEST-1', '--role', role]);
+    assert.notEqual(res.exitCode, 0, `${role}: timeout must refuse`);
+    assert.match(res.stderr, /Could not check whether the latest/);
+    assert.equal(rTimeout.spawns.length, 0);
+  }
+
+  const rGone = await fixture(t, false, {
+    agents: [{ threadId: 'thr_gone', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+  }, {
+    threads: { get: async () => { const err = new Error('HTTP 404: Thread not found'); err.code = 'thread_not_found'; throw err; } },
+  });
+  const ok = await rGone.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.equal(ok.exitCode, 0, ok.stderr);
+  assert.equal(rGone.spawns.length, 1);
+
+  // Unrelated error text containing "not found" must still refuse.
+  const rHostNotFound = await fixture(t, false, {
+    agents: [{ threadId: 'thr_live', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+  }, {
+    threads: { get: async () => { throw new Error('host not found'); } },
+  });
+  const refusedHost = await rHostNotFound.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.notEqual(refusedHost.exitCode, 0);
+  assert.match(refusedHost.stderr, /Could not check whether the latest/);
+  assert.equal(rHostNotFound.spawns.length, 0);
+});
+
+test('SF-4 PR 2 review: accurate load reasons, listRunning failure, any-work reasons, and re-saving mac on confirmed PR', async t => {
+  // listRunning() failure treats load as unknown (never "most free").
+  const listFail = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    threads: { listRunning: async () => { throw new Error('rpc down'); } },
+  });
+  const rListFail = await fixture(t, false, { agents: [] }, listFail.overrides);
+  await assignBuild(rListFail.harness);
+  const fListFail = await createFactoryStorage(rListFail.bb.storage, v => v).read('TEST');
+  assert.match(fListFail.agents[0].machine.why, /running threads unavailable/);
+  assert.doesNotMatch(fListFail.agents[0].machine.why, /most free/);
+
+  // All exactly full -> says "all full", not "most free: 0 of 4 slots".
+  const exactFull = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+    running: makeRunning({ a: 4, b: 4 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rExact = await fixture(t, false, { agents: [] }, exactFull.overrides);
+  await assignBuild(rExact.harness);
+  const fExact = await createFactoryStorage(rExact.bb.storage, v => v).read('TEST');
+  assert.match(fExact.agents[0].machine.why, /all full: 4 of 4 slots/);
+
+  // Tied machine has unknown limit -> says "fewest busy", not "most free".
+  const mixedLimit = poolFixture({
+    limits: [{ id: 'a', effectiveLimit: 10 }],
+    running: makeRunning({ a: 1, b: 3 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rMixed = await fixture(t, false, { agents: [] }, mixedLimit.overrides);
+  await assignBuild(rMixed.harness);
+  const fMixed = await createFactoryStorage(rMixed.bb.storage, v => v).read('TEST');
+  assert.match(fMixed.agents[0].machine.why, /fewest busy: 1 busy/);
+  assert.doesNotMatch(fMixed.agents[0].machine.why, /most free/);
+
+  // For any work with machinePool and no ready provider under off, most_quota, or exhausted, per-machine reasons are preserved.
+  for (const policy of ['off', 'most_quota', 'exhausted']) {
+    const noProv = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: 'a,b' },
+      problems: { a: ['wrong_repo'] },
+      providersByHost: { b: [] },
+      limits: [{ id: 'b', effectiveLimit: 4 }],
+    });
+    const rNoProv = await fixture(t, false, {
+      agents: [],
+      taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    }, noProv.overrides);
+    await assert.rejects(
+      assignBuild(rNoProv.harness),
+      (err) => /remote does not match/.test(err.message) && /chosen provider is not ready/.test(err.message),
+      `${policy}: must include per-machine reasons`,
+    );
+  }
+  // When both machines pass machine_check but neither has a signed-in provider under most_quota.
+  const bothSignedOut = poolFixture({
+    settings: { quotaPolicy: 'most_quota', machinePool: 'a,b' },
+    providersByHost: { a: [], b: [] },
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
+  });
+  const rSignedOut = await fixture(t, false, {
+    agents: [],
+    taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
+  }, bothSignedOut.overrides);
+  await assert.rejects(
+    assignBuild(rSignedOut.harness),
+    (err) => /Host A: chosen provider is not ready/.test(err.message) && /Host B: chosen provider is not ready/.test(err.message),
+  );
+
+  // Re-saving mac on a task already mac with a PR confirmed on a Mac must not seed a hold.
+  let releaseCheck;
+  let checkStartedResolve;
+  const checkStarted = new Promise(resolve => { checkStartedResolve = resolve; });
+  const checkGate = new Promise(resolve => { releaseCheck = resolve; });
+  const mixedMac = mixedFixture({
+    envHost: { env_mac: 'mac1' },
+    hostRpc: async (req) => {
+      if (req.method === 'machine_check') {
+        checkStartedResolve();
+        await checkGate;
+        return { platform: 'mac', problems: [] };
+      }
+      return undefined;
+    },
+    extra: {
+      threads: { list: async () => [makeThreadResponse({ id: 'thr_mac', environmentId: 'env_mac', environmentBranchName: 'feat' })] },
+    },
+  });
+  const rResave = await fixture(t, false, {
+    taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'lead', at: '2027-01-01T00:00:00Z' } },
+    agents: [{ threadId: 'thr_mac', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'mac1', name: 'Mac Box', platform: null, why: 'matched mac' } }],
+    prs: [{
+      number: 7, url: 'https://github.com/owner/mixed/pull/7', taskKey: 'TEST-1', branch: 'feat', headSha: FULL_A,
+      isDraft: false, state: 'open', deep: false, readyRequested: true, readySha: FULL_A, openedAt: '',
+      wrongMachine: null, reviews: [], scans: [],
+    }],
+  }, mixedMac.overrides);
+  const resavePromise = rResave.harness.behavior.runCli(['platform', 'TEST-1', 'mac']);
+  await checkStarted;
+  const during = await createFactoryStorage(rResave.bb.storage, v => v).read('TEST');
+  assert.equal(during.prs[0].wrongMachine, null, 're-saving mac must not put a hold on an already-mac task PR');
+  releaseCheck();
+  await resavePromise;
+});
+
+test('SF-4 PR 2 + SF-13: project machinePool override governs Xcode check, routing, and load balancing', async t => {
+  // Server default machinePool is blank, project overrides machinePool to ['b', 'c'] and excludes default 'a'.
+  const pf = poolFixture({
+    settings: { quotaPolicy: 'most_quota', machinePool: '' },
+    hosts: [
+      { id: 'a', name: 'Host A', status: 'disconnected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+      { id: 'c', name: 'Host C', status: 'connected', lifecycle: { phase: 'active' } },
+    ],
+    limits: [{ id: 'b', effectiveLimit: 10 }, { id: 'c', effectiveLimit: 10 }],
+    running: makeRunning({ b: 8, c: 1 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const { bb, harness, spawns } = await fixture(t, false, {
+    agents: [],
+    settingsOverrides: { initialized: true, values: { machinePool: ['b', 'c'], holdoutsEnabled: false } },
+  }, pf.overrides);
+  await assignBuild(harness);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].environment.hostId, 'c', 'project override must balance between b and c and pick emptier c');
+  assert.deepEqual(pf.inspectedHosts, ['b'], 'readXcodeDirs must inspect project override pool (b), never excluded default a');
+  const stored = await createFactoryStorage(bb.storage, v => v).read('TEST');
+  assert.match(stored.agents[0].machine.why, /most free: 9 of 10 slots/);
+
+  // Server default machinePool is 'a', project overrides machinePool to ['b'] and quotaPolicy to 'off'.
+  const pfOff = poolFixture({
+    settings: { quotaPolicy: 'most_quota', machinePool: 'a' },
+    hosts: [
+      { id: 'a', name: 'Host A', status: 'connected', lifecycle: { phase: 'active' } },
+      { id: 'b', name: 'Host B', status: 'connected', lifecycle: { phase: 'active' } },
+    ],
+    limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 4 }],
+    running: makeRunning({ b: 1 }),
+    usage: () => { throw new Error('usageLimits must not be called when project overrides quotaPolicy to off'); },
+  });
+  const rOff = await fixture(t, false, {
+    agents: [],
+    settingsOverrides: { initialized: true, values: { machinePool: ['b'], quotaPolicy: 'off', holdoutsEnabled: false } },
+  }, pfOff.overrides);
+  await assignBuild(rOff.harness);
+  assert.equal(rOff.spawns[0].environment.hostId, 'b', 'project override must restrict placement to b');
+  assert.deepEqual(pfOff.inspectedHosts, ['b'], 'readXcodeDirs must inspect project override b, not server default a');
+  const storedOff = await createFactoryStorage(rOff.bb.storage, v => v).read('TEST');
+  assert.match(storedOff.agents[0].machine.why, /quotaPolicy=off; sharded; most free: 3 of 4 slots/);
+});
+
+test('SF-4 PR 2 QA defect: ended thread releases its reservation within 2 minutes while pending keeps counting', async t => {
+  const mkTasks = () => ({
+    'TEST-1': { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'One', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-2': { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: 'Two', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+    'TEST-3': { id: 'task_3', key: 'TEST-3', projectId: 'tracker', title: 'Three', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+  });
+
+  // Cover all terminal events: idle, failed, archived, deleted, and turn.failed.
+  for (const kind of ['thread.idle', 'thread.failed', 'thread.archived', 'thread.deleted', 'turn.failed']) {
+    let running = makeRunning({ b: 1 });
+    const pf = poolFixture({
+      tasksByKey: mkTasks(),
+      limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 3 }],
+      running: () => running,
+      usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+    });
+    const { bb, harness, spawns } = await fixture(t, false, {
+      agents: [],
+      settingsOverrides: { initialized: true, values: { holdoutsEnabled: false } },
+    }, pf.overrides);
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+    assert.equal(spawns[0].environment.hostId, 'a', `${kind}: task 1 takes A (1/1 free vs B 2/3 free)`);
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+    assert.equal(spawns[1].environment.hostId, 'b', `${kind}: task 2 takes B (A reserved)`);
+    running = [...running, { id: 'thr_spawned_2', hostId: 'b' }];
+
+    // Emit terminal event for task 1's Builder within the 2-minute window.
+    if (kind === 'turn.failed') {
+      await harness.behavior.emitThreadEvent('turn.failed', { ...failure('connection-failed'), threadId: 'thr_spawned_1' });
+    } else if (kind === 'thread.idle') {
+      await harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_spawned_1' }), lastAssistantText: 'Done' });
+    } else {
+      await harness.behavior.emitThreadEvent(kind, { thread: makeThreadResponse({ id: 'thr_spawned_1' }) });
+    }
+
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-3', role: 'build', instructions: null });
+    assert.equal(spawns[2].environment.hostId, 'a', `${kind}: task 3 must reuse freed A instead of busy B`);
+    const stored = await createFactoryStorage(bb.storage, v => v).read('TEST');
+    assert.match(stored.agents.find(a => a.taskKey === 'TEST-3').machine.why, /most free: 1 of 1 slots/, `${kind}: reason`);
+  }
+
+  // Limits 1 and 1: task 1 ends -> task 3 takes empty A instead of stalling on full B.
+  let running11 = [];
+  const pf11 = poolFixture({
+    tasksByKey: mkTasks(),
+    limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 1 }],
+    running: () => running11,
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const r11 = await fixture(t, false, {
+    agents: [],
+    settingsOverrides: { initialized: true, values: { holdoutsEnabled: false } },
+  }, pf11.overrides);
+  await r11.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  await r11.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  running11 = [{ id: 'thr_spawned_2', hostId: 'b' }];
+  await r11.harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_spawned_1' }), lastAssistantText: null });
+  await r11.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-3', role: 'build', instructions: null });
+  assert.equal(r11.spawns[2].environment.hostId, 'a');
+  const s11 = await createFactoryStorage(r11.bb.storage, v => v).read('TEST');
+  assert.match(s11.agents.find(a => a.taskKey === 'TEST-3').machine.why, /most free: 1 of 1 slots/);
+
+  // Pending thread (not in listRunning(), no terminal event) keeps counting its reservation.
+  const pfPending = poolFixture({
+    tasksByKey: mkTasks(),
+    limits: [{ id: 'a', effectiveLimit: 1 }, { id: 'b', effectiveLimit: 3 }],
+    running: () => makeRunning({ b: 1 }),
+    usage: () => ({ codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } }),
+  });
+  const rPend = await fixture(t, false, {
+    agents: [],
+    settingsOverrides: { initialized: true, values: { holdoutsEnabled: false } },
+  }, pfPending.overrides);
+  await rPend.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  assert.equal(rPend.spawns[0].environment.hostId, 'a');
+  // TEST-1 is still pending (not in listRunning() and no terminal event fired).
+  await rPend.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-2', role: 'build', instructions: null });
+  assert.equal(rPend.spawns[1].environment.hostId, 'b', 'pending thread on A must keep holding its slot');
+});
+
+// ----- SF-35: when-green-all (automatic merging of large PRs) -----
+
+const MERGE_OID = '9999999999999999999999999999999999999999';
+const OLD_OID = '1111111111111111111111111111111111111111';
+const NEW_OID = '2222222222222222222222222222222222222222';
+const fullDeepPr = (over = {}) => ({
+  number: 7, taskKey: 'TEST-1', url: 'https://example.org/7', headSha: FULL_A, branch: 'feat',
+  state: 'open', isDraft: false, deep: true, readyRequested: true, readySha: FULL_A, openedAt: '',
+  approvedNotifiedSha: FULL_A, scans: [],
+  reviews: [approved('review1', FULL_A), approved('review2', FULL_A), approved('security', FULL_A)],
+  qa: { verdict: 'pass', sha: FULL_A, by: 'qa', threadId: 'thr_qa', reason: null, at: '2027-01-01T00:00:00.000Z' },
+  ...over,
+});
+const sf35View = (over = {}) => ({
+  state: 'OPEN', isDraft: false, headRefOid: FULL_A, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+  statusCheckRollup: [{ name: 'ci', conclusion: 'SUCCESS', state: 'COMPLETED' }],
+  ...over,
+});
+const qaCount = (text) => (text.match(/\bQA\b/g) ?? []).length;
+
+function sf35Fixture(t, { initial = {}, view = sf35View(), required = null, settings = {}, onGh, onNotify, onComment } = {}) {
+  const ghCalls = [];
+  const comments = [];
+  const notices = [];
+  const agents = [
+    { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+    { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ...(initial.agents ?? []),
+  ];
+  const prs = initial.prs ?? [fullDeepPr()];
+  return fixture(t, false, { repo: 'owner/repo', mergePolicy: 'when-green', mergeLarge: true, evidenceContract: true, ...initial, agents, prs }, {
+    settings,
+    threads: { list: async () => [{ id: 'thr_builder', environmentBranchName: 'feat' }] },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'createComment') {
+        if (onComment) await onComment(input.body);
+        comments.push(input.body);
+        return { comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
+      }
+      if (method === 'notifications.send') {
+        if (onNotify) await onNotify(input);
+        notices.push(input);
+        return { ok: true };
+      }
+      if (method === 'listTasks') return { tasks: [{ id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' }] };
+      if (method === 'updateTask') return { task: { id: input.taskId, key: 'TEST-1', status: input.status, labelIds: [] } };
+      return undefined;
+    },
+    hostRpc: async ({ method, input }) => {
+      if (method !== 'gh') throw new Error(`Unexpected host call: ${method}`);
+      ghCalls.push(input.args);
+      if (onGh) {
+        const custom = await onGh(input.args, ghCalls);
+        if (custom !== undefined) return custom;
+      }
+      if (input.args[1] === 'list') {
+        const v = typeof view === 'function' ? view() : view;
+        return { code: 0, stderr: '', stdout: v.state === 'OPEN' ? ghList([{ number: 7, headRefOid: v.headRefOid, isDraft: v.isDraft, headRefName: 'feat' }]) : '[]' };
+      }
+      if (input.args[1] === 'view') {
+        const jsonArg = input.args[input.args.indexOf('--json') + 1] ?? '';
+        const v = typeof view === 'function' ? view() : view;
+        if (jsonArg === 'mergeCommit,mergedAt,baseRefName') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ mergeCommit: { oid: MERGE_OID }, mergedAt: '2027-01-01T01:00:00.000Z', baseRefName: 'desvio' }) };
+        }
+        if (jsonArg === 'state,headRefOid,mergedAt') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ state: v.state, headRefOid: v.headRefOid, mergedAt: v.mergedAt ?? (v.state === 'MERGED' ? new Date().toISOString() : null) }) };
+        }
+        return { code: 0, stderr: '', stdout: JSON.stringify(v) };
+      }
+      if (input.args[1] === 'checks' && input.args.includes('--required')) {
+        return required === null
+          ? { code: 1, stdout: '', stderr: 'no required checks reported' }
+          : { code: 0, stdout: JSON.stringify(required.map(name => ({ name }))), stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  }).then(res => ({
+    ...res,
+    ghCalls,
+    comments,
+    notices,
+    merges: () => ghCalls.filter(args => args[1] === 'merge'),
+    readFactory: () => createFactoryStorage(res.bb.storage, v => v).read('TEST'),
+  }));
+}
+
+test('SF-35: mergeChoice and leadMayMerge cover every combination', () => {
+  assert.deepEqual(MERGE_CHOICES, ['person', 'when-green', 'when-green-all']);
+  assert.equal(mergeChoice({ mergePolicy: 'person', mergeLarge: false }), 'person');
+  assert.equal(mergeChoice({ mergePolicy: 'person', mergeLarge: true }), 'person');
+  assert.equal(mergeChoice({ mergePolicy: 'when-green', mergeLarge: false }), 'when-green');
+  assert.equal(mergeChoice({ mergePolicy: 'when-green' }), 'when-green');
+  assert.equal(mergeChoice({ mergePolicy: 'when-green', mergeLarge: true }), 'when-green-all');
+
+  assert.equal(leadMayMerge({ mergePolicy: 'person', mergeLarge: false }, { deep: false }), false);
+  assert.equal(leadMayMerge({ mergePolicy: 'person', mergeLarge: true }, { deep: true }), false);
+  assert.equal(leadMayMerge({ mergePolicy: 'when-green', mergeLarge: false }, { deep: false }), true);
+  assert.equal(leadMayMerge({ mergePolicy: 'when-green', mergeLarge: false }, { deep: true }), false);
+  assert.equal(leadMayMerge({ mergePolicy: 'when-green', mergeLarge: true }, { deep: false }), true);
+  assert.equal(leadMayMerge({ mergePolicy: 'when-green', mergeLarge: true }, { deep: true }), true);
+});
+
+test('SF-35: when-green-all enforces exact-commit QA pass for deep Lead merges across every QA state', async t => {
+  const cases = [
+    { name: 'pass on older commit', qa: { verdict: 'pass', sha: OLD_OID, by: 'qa', threadId: 'thr_qa', reason: null, at: '' }, agents: [], match: /QA passed on 1111111, not this commit/ },
+    { name: 'pass with no usable commit', qa: { verdict: 'pass', sha: 'abc', by: 'qa', threadId: 'thr_qa', reason: null, at: '' }, agents: [], match: /QA passed with no recorded commit/ },
+    { name: 'fail', qa: { verdict: 'fail', sha: FULL_A, by: 'qa', threadId: 'thr_qa', reason: null, at: '' }, agents: [], match: /QA failed/ },
+    { name: 'none, QA assigned', qa: null, agents: [{ threadId: 'thr_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }], match: /QA hasn't recorded a verdict for this PR/ },
+    { name: 'none, QA not assigned', qa: null, agents: [], match: /QA wasn't assigned/ },
+    { name: 'skipped by lead', qa: { verdict: 'skipped', sha: FULL_A, by: 'lead', threadId: 'thr_lead', reason: 'small', at: '' }, agents: [], match: /QA was skipped, and the Lead can't merge a large PR on a skip/ },
+    { name: 'skipped by person', qa: { verdict: 'skipped', sha: FULL_A, by: 'person', threadId: null, reason: 'ok', at: '' }, agents: [], match: /QA was skipped, and the Lead can't merge a large PR on a skip/ },
+  ];
+  for (const evidenceContract of [true, false]) {
+    for (const c of cases) {
+      const f = await sf35Fixture(t, { initial: { evidenceContract, agents: c.agents, prs: [fullDeepPr({ qa: c.qa })] } });
+      const lead = await f.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+      assert.notEqual(lead.exitCode, 0, `${c.name} (evidenceContract=${evidenceContract})`);
+      assert.match(lead.stderr, c.match);
+      const reasonLine = lead.stderr.split('\n')[0].split('. (')[0];
+      assert.equal(qaCount(reasonLine), 1, `refusal should name QA once: ${reasonLine}`);
+      assert.equal(f.merges().length, 0);
+    }
+  }
+  // No checks still blocks Lead merge under when-green-all
+  const noChecks = await sf35Fixture(t, { view: sf35View({ statusCheckRollup: [] }) });
+  const ncRes = await noChecks.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(ncRes.exitCode, 0);
+  assert.match(ncRes.stderr, /no CI checks are reported on the head/);
+  assert.equal(noChecks.merges().length, 0);
+
+  // Every existing blocker still refuses a deep PR under when-green-all
+  const blockerCases = [
+    { name: 'draft', view: sf35View({ isDraft: true }), pr: {}, match: /still a draft/ },
+    { name: 'conflict', view: sf35View({ mergeable: 'CONFLICTING' }), pr: {}, match: /conflicting/ },
+    { name: 'failing check', view: sf35View({ statusCheckRollup: [{ name: 'ci', conclusion: 'FAILURE', state: 'COMPLETED' }] }), pr: {}, match: /CI isn't green: ci/ },
+    { name: 'running check', view: sf35View({ statusCheckRollup: [{ name: 'ci', conclusion: '', state: 'IN_PROGRESS' }] }), pr: {}, match: /CI isn't green: ci/ },
+    { name: 'branch rules BLOCKED', view: sf35View({ mergeStateStatus: 'BLOCKED' }), pr: {}, match: /rules for the base branch block it/ },
+    { name: 'branch rules BEHIND', view: sf35View({ mergeStateStatus: 'BEHIND' }), pr: {}, match: /behind the base branch/ },
+    { name: 'new head', view: sf35View({ headRefOid: NEW_OID }), pr: {}, match: /hasn't processed the latest push/ },
+    { name: 'Reviewer 2 missing', view: sf35View(), pr: { reviews: [approved('review1', FULL_A), approved('security', FULL_A)] }, match: /Reviewer 2 has not approved/ },
+    { name: 'Reviewer 2 older commit', view: sf35View(), pr: { reviews: [approved('review1', FULL_A), approved('review2', OLD_OID), approved('security', FULL_A)] }, match: /Reviewer 2 approved 1111111/ },
+    { name: 'Security changes', view: sf35View(), pr: { reviews: [approved('review1', FULL_A), approved('review2', FULL_A), approved('security', FULL_A, 'changes')] }, match: /Security has not approved/ },
+    { name: 'running Rafter scan', view: sf35View(), pr: { scans: [{ phase: 'ready', status: 'running', sha: FULL_A, scanId: 's1', startedAt: '', error: null }] }, match: /Rafter scan is still running/ },
+    { name: 'wrong machine', view: sf35View(), pr: { wrongMachine: { confirmed: true, notifiedAt: '' } }, match: /needs a Mac/ },
+  ];
+  for (const bc of blockerCases) {
+    const fx = await sf35Fixture(t, { initial: { prs: [fullDeepPr(bc.pr)] }, view: bc.view });
+    const res = await fx.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+    assert.notEqual(res.exitCode, 0, bc.name);
+    assert.match(res.stderr, bc.match, bc.name);
+    assert.equal(fx.merges().length, 0, bc.name);
+    assert.equal((await fx.readFactory()).prs[0].autoMerge, null, bc.name);
+  }
+
+  // Person can still merge a deep PR with skipped QA under today's rules
+  const skipped = await sf35Fixture(t, { initial: { prs: [fullDeepPr({ qa: { verdict: 'skipped', sha: FULL_A, by: 'person', threadId: null, reason: 'ok', at: '' } })] } });
+  const person = await skipped.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.equal(person.exitCode, 0, person.stderr);
+  assert.equal(skipped.merges().length, 1);
+  assert.equal(skipped.comments.length, 1);
+  assert.match(skipped.comments[0], /Merged \[PR #7\]/);
+});
+
+test('SF-35: when-green keeps existing behavior for deep PRs', async t => {
+  // evidenceContract off, no QA -> merge_needs_person
+  const offNoQa = await sf35Fixture(t, { initial: { mergeLarge: false, evidenceContract: false, prs: [fullDeepPr({ qa: null })] } });
+  const r1 = await offNoQa.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(r1.exitCode, 0);
+  assert.match(r1.stderr, /only the person can merge it/);
+  assert.equal(offNoQa.merges().length, 0);
+
+  // evidenceContract on, QA passed on older commit -> merge_needs_person
+  const onOldQa = await sf35Fixture(t, { initial: { mergeLarge: false, evidenceContract: true, prs: [fullDeepPr({ qa: { verdict: 'pass', sha: OLD_OID, by: 'qa', threadId: 'thr_qa', reason: null, at: '' } })] } });
+  const r2 = await onOldQa.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(r2.exitCode, 0);
+  assert.match(r2.stderr, /only the person can merge it/);
+  assert.equal(onOldQa.merges().length, 0);
+
+  // evidenceContract on, QA missing or failed -> merge_blocked, naming QA once
+  for (const qa of [null, { verdict: 'fail', sha: FULL_A, by: 'qa', threadId: 'thr_qa', reason: null, at: '' }]) {
+    const f = await sf35Fixture(t, { initial: { mergeLarge: false, evidenceContract: true, prs: [fullDeepPr({ qa })] } });
+    const res = await f.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+    assert.notEqual(res.exitCode, 0);
+    assert.equal(qaCount(res.stderr.split('\n')[0].split('. (')[0]), 1);
+    assert.match(res.stderr, /can't merge yet/);
+    assert.equal(f.merges().length, 0);
+  }
+});
+
+test('SF-35: only the person CLI enables when-green-all, prints warning, and both ways turn it off', async t => {
+  const f = await sf35Fixture(t, { initial: { mergePolicy: 'person', mergeLarge: false } });
+  // Agent refused
+  const byAgent = await f.harness.behavior.runCli(['merge-policy', 'TEST', 'when-green-all'], { threadId: 'thr_lead' });
+  assert.notEqual(byAgent.exitCode, 0);
+  assert.match(byAgent.stderr, /Only the person can change a merge policy/);
+
+  // Page RPC cannot send when-green-all
+  await assert.rejects(
+    f.harness.behavior.callRpc('factory_set_option', { prefix: 'TEST', change: { kind: 'mergePolicy', policy: 'when-green-all' } }, { experimental_caller: { kind: 'client' } }),
+  );
+
+  // Person CLI turns it on and prints full notice
+  const enabled = await f.harness.behavior.runCli(['merge-policy', 'TEST', 'when-green-all']);
+  assert.equal(enabled.exitCode, 0, enabled.stderr);
+  assert.match(enabled.stdout, /while you're away/);
+  assert.match(enabled.stdout, /agent rules or CI/);
+  assert.match(enabled.stdout, /bb factory merge-policy TEST person/);
+  assert.equal((await f.harness.behavior.runCli(['merge-policy', 'TEST'])).stdout, 'TEST: when-green-all');
+  assert.match((await f.harness.behavior.runCli(['status', 'TEST'])).stdout, /Merge policy when-green-all/);
+
+  // Turn off via page
+  await f.harness.behavior.callRpc('factory_set_option', { prefix: 'TEST', change: { kind: 'mergePolicy', policy: 'person' } }, { experimental_caller: { kind: 'client' } });
+  let stored = await f.readFactory();
+  assert.deepEqual([stored.mergePolicy, stored.mergeLarge], ['person', false]);
+
+  // Turn on again, then off via CLI when-green
+  assert.equal((await f.harness.behavior.runCli(['merge-policy', 'TEST', 'when-green-all'])).exitCode, 0);
+  assert.equal((await f.harness.behavior.runCli(['merge-policy', 'TEST', 'when-green'])).exitCode, 0);
+  stored = await f.readFactory();
+  assert.deepEqual([stored.mergePolicy, stored.mergeLarge], ['when-green', false]);
+});
+
+test('SF-35: prompts, contributeInstructions, startLead and charter length under when-green-all', async t => {
+  const name40 = 'A'.repeat(40);
+  const full = leadCharter({ factoryName: name40, prefix: 'ALW', mergeChoice: 'when-green-all', evidenceContract: true, tracks: true, designReview: true, holdouts: true });
+  assert.ok(full.length < 4096, `charter length ${full.length}`);
+  assert.match(full, /merge policy is `when-green-all`/);
+  assert.match(full, /large or sensitive ones included/);
+  const prompt = leadPrompt({ factoryName: 'F', prefix: 'T', goal: null, mergeChoice: 'when-green-all' });
+  assert.match(prompt, /When the factory says it can merge, run `bb factory merge <KEY>`; the factory reports it to the person/);
+  assert.match(prompt, /only through a reviewed PR; never add it yourself/);
+
+  const spawns = [];
+  const f = await sf35Fixture(t, { initial: { leadThreadId: null, agents: [] } });
+  // contributeInstructions with existing lead thread
+  const f2 = await sf35Fixture(t);
+  const contributed = f2.harness.registrations.instructionProvider({ threadId: 'thr_lead' });
+  assert.match(String(contributed), /merge policy is `when-green-all`/);
+  // startLead prompt check via spawn capture
+  const f3 = await fixture(t, false, { mergePolicy: 'when-green', mergeLarge: true, leadThreadId: null, agents: [] }, {
+    threads: { spawn: async (args) => { spawns.push(args); return makeThreadResponse({ id: 'thr_new_lead' }); } },
+  });
+  await f3.harness.behavior.callRpc('lead_start', { prefix: 'TEST', goal: null });
+  assert.match(spawns[0].prompt, /merge policy is `when-green-all`/);
+  void f;
+});
+
+test('SF-35: Lead merge reports once with checks and undo steps, and skips old one-line comment', async t => {
+  const f = await sf35Fixture(t, {
+    initial: {
+      prs: [fullDeepPr({
+        risk: {
+          sha: FULL_A, facts: { files: 3, lines: 120, sensitive: 1, migrations: 0, dependencies: 0, config: 0, tests: 1, code: 2, deep: true, qa: 'pass', qaGate: true, ui: 0, proof: true },
+          threadId: null, startedAt: '', review: null, reviewedAt: null, overall: 'medium', source: 'facts', settledAt: '', commentedAt: null, qaRefreshedAt: null, postedAt: null, updateReason: null,
+        },
+      })],
+    },
+    view: sf35View({ statusCheckRollup: [{ name: 'CodeRabbit', conclusion: 'NEUTRAL', state: 'COMPLETED' }] }),
+  });
+  const res = await f.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.equal(res.exitCode, 0, res.stderr);
+  assert.match(res.stdout, /Merged PR #7 at/);
+  assert.match(res.stdout, /git revert/);
+  assert.equal(f.merges().length, 1);
+  assert.equal(f.comments.length, 1);
+  assert.match(f.comments[0], /automatically by the Lead under `when-green-all` \(large or sensitive\)/);
+  assert.match(f.comments[0], /CodeRabbit: neutral/);
+  assert.match(f.comments[0], /Merge risk:\*\* medium/);
+  assert.match(f.comments[0], /git revert 9999999999999999999999999999999999999999/);
+  assert.doesNotMatch(f.comments[0], /^Merged \[PR #7\]\([^)]+\) at `[0-9a-f]+` with /);
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0].body, /Revert on the PR/);
+  const stored = await f.readFactory();
+  assert.equal(stored.prs[0].merge.policy, 'when-green');
+  assert.equal(stored.prs[0].autoMerge.state, 'reported');
+});
+
+test('SF-35: timeout, restart, comment failure, missing merge commit, and recovery races', async t => {
+  // 1) gh pr merge times out after GitHub merged, with outcomesEnabled: false
+  let viewState = 'OPEN';
+  const timeout = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false },
+    view: () => sf35View({ state: viewState }),
+    onGh: (args) => {
+      if (args[1] === 'merge') { viewState = 'MERGED'; return { code: 1, stdout: '', stderr: 'timeout' }; }
+      return undefined;
+    },
+  });
+  const failed = await timeout.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(failed.exitCode, 0);
+  assert.equal((await timeout.readFactory()).prs[0].autoMerge.state, 'started');
+  await runPasses(timeout.harness, 1);
+  assert.equal((await timeout.readFactory()).prs[0].autoMerge.state, 'reported');
+  assert.equal(timeout.comments.filter(c => c.includes('when-green-all')).length, 1);
+  assert.equal(timeout.notices.length, 1);
+
+  // 2) Restart before report + task comment fails once + no merge commit at first
+  let failComment = true;
+  let hasCommit = false;
+  const restart = await sf35Fixture(t, {
+    initial: {
+      outcomesEnabled: false,
+      prs: [fullDeepPr({ state: 'merged', autoMerge: { sha: FULL_A, at: new Date().toISOString(), checks: ['ci: success'], state: 'started' } })],
+    },
+    view: sf35View({ state: 'MERGED' }),
+    onGh: (args) => {
+      if (args[1] === 'view' && args.includes('mergeCommit,mergedAt,baseRefName')) {
+        return { code: 0, stderr: '', stdout: JSON.stringify({ mergeCommit: hasCommit ? { oid: MERGE_OID } : null, mergedAt: null, baseRefName: 'desvio' }) };
+      }
+      return undefined;
+    },
+    onComment: () => { if (failComment) { failComment = false; throw new Error('tasks down'); } },
+  });
+  await runPasses(restart.harness, 1);
+  assert.equal((await restart.readFactory()).prs[0].autoMerge.state, 'started', 'waits when mergeCommit missing');
+  hasCommit = true;
+  await runPasses(restart.harness, 1);
+  assert.equal((await restart.readFactory()).prs[0].autoMerge.state, 'started', 'keeps started when comment fails');
+  await runPasses(restart.harness, 1);
+  assert.equal((await restart.readFactory()).prs[0].autoMerge.state, 'reported');
+  assert.equal(restart.comments.filter(c => c.includes('when-green-all')).length, 1);
+
+  // 3) No merge commit after 10 min -> reports without git revert
+  const staleAt = new Date(Date.now() - 11 * 60_000).toISOString();
+  const staleCommit = await sf35Fixture(t, {
+    initial: {
+      outcomesEnabled: false,
+      prs: [fullDeepPr({ state: 'merged', autoMerge: { sha: FULL_A, at: staleAt, checks: ['ci: success'], state: 'started' } })],
+    },
+    view: sf35View({ state: 'MERGED', mergedAt: new Date(Date.parse(staleAt) + 60_000).toISOString() }),
+    onGh: (args) => args[1] === 'view' && args.includes('mergeCommit,mergedAt,baseRefName')
+      ? { code: 0, stderr: '', stdout: JSON.stringify({ mergeCommit: null, mergedAt: null, baseRefName: 'desvio' }) }
+      : undefined,
+  });
+  await runPasses(staleCommit.harness, 1);
+  assert.equal(staleCommit.comments.filter(c => c.includes('when-green-all')).length, 1);
+  assert.doesNotMatch(staleCommit.comments[0], /git revert/);
+
+  // 4) Recovery read fails once, then succeeds on next pass
+  let failRecoveryRead = true;
+  const retryRead = await sf35Fixture(t, {
+    initial: {
+      outcomesEnabled: false,
+      prs: [fullDeepPr({ state: 'merged', autoMerge: { sha: FULL_A, at: new Date().toISOString(), checks: ['ci: success'], state: 'started' } })],
+    },
+    view: sf35View({ state: 'MERGED' }),
+    onGh: (args) => {
+      if (args[1] === 'view' && args.includes('state,headRefOid,mergedAt') && failRecoveryRead) {
+        failRecoveryRead = false;
+        return { code: 1, stdout: '', stderr: 'transient' };
+      }
+      return undefined;
+    },
+  });
+  await runPasses(retryRead.harness, 1);
+  assert.equal((await retryRead.readFactory()).prs[0].autoMerge.state, 'started');
+  await runPasses(retryRead.harness, 1);
+  assert.equal((await retryRead.readFactory()).prs[0].autoMerge.state, 'reported');
+
+  // 5) Not reported as Lead's: merged at newer commit, or closed
+  for (const [state, head] of [['MERGED', NEW_OID], ['CLOSED', FULL_A]]) {
+    const other = await sf35Fixture(t, {
+      initial: {
+        outcomesEnabled: false,
+        prs: [fullDeepPr({ state: 'merged', autoMerge: { sha: FULL_A, at: new Date().toISOString(), checks: ['ci: success'], state: 'started' } })],
+      },
+      view: sf35View({ state, headRefOid: head }),
+    });
+    await runPasses(other.harness, 1);
+    assert.equal((await other.readFactory()).prs[0].autoMerge, null);
+    assert.equal(other.comments.filter(c => c.includes('when-green-all')).length, 0);
+  }
+
+  // 6) Not reported as Lead's: failed Lead merge followed by person merge
+  const personAfterFail = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: new Date().toISOString(), checks: ['ci: success'], state: 'started' } })] },
+  });
+  const pm = await personAfterFail.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.equal(pm.exitCode, 0, pm.stderr);
+  assert.equal((await personAfterFail.readFactory()).prs[0].autoMerge, null);
+  assert.equal(personAfterFail.comments.filter(c => c.includes('when-green-all')).length, 0);
+
+  // 6b) Not reported as Lead's: failed Lead merge followed by merge by card
+  const cardAfterFail = await sf35Fixture(t, {
+    initial: { mergeLarge: false, outcomesEnabled: false, prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: new Date().toISOString(), checks: ['ci: success'], state: 'started' } })] },
+    settings: { mergeCards: true },
+  });
+  await runPasses(cardAfterFail.harness, 1);
+  const cm = await cardAfterFail.harness.behavior.callRpc('merge_from_card', { prefix: 'TEST', pr: 7, headSha: FULL_A }, { experimental_caller: { kind: 'client' } });
+  assert.equal(cm.ok, true, cm.message);
+  assert.equal((await cardAfterFail.readFactory()).prs[0].autoMerge, null);
+  assert.equal(cardAfterFail.comments.filter(c => c.includes('when-green-all')).length, 0);
+
+  // 6c) Lead retry completes BEFORE stale recovery finishes -> at comparison preserves the new autoMerge
+  const oldAt = new Date(Date.now() - 10 * 60_000).toISOString();
+  let releaseRecoveryView;
+  let recoveryViewStarted;
+  const recoveryViewP = new Promise(r => { recoveryViewStarted = r; });
+  const raceRetry = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: oldAt, checks: ['ci: success'], state: 'started' } })] },
+    onGh: async (args) => {
+      if (args[1] === 'view' && args.includes('state,headRefOid,mergedAt')) {
+        recoveryViewStarted();
+        await new Promise(r => { releaseRecoveryView = r; });
+        return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'OPEN', headRefOid: FULL_A, mergedAt: null }) };
+      }
+      if (args[1] === 'merge') {
+        return { code: 1, stdout: '', stderr: 'merge failed' };
+      }
+      return undefined;
+    },
+  });
+  const passPromise = runPasses(raceRetry.harness, 1);
+  await recoveryViewP;
+  // Wait for retry to complete completely (removing itself from autoMergeBusy) before recovery resumes.
+  const retryRes = await raceRetry.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(retryRes.exitCode, 0);
+  releaseRecoveryView();
+  await passPromise;
+  const afterRace = (await raceRetry.readFactory()).prs[0].autoMerge;
+  assert.ok(afterRace !== null && afterRace.state === 'started' && afterRace.at !== oldAt, 'new retry autoMerge must survive stale recovery clear');
+
+  // 6d) Recovery compares mergedAt against autoMerge.at: late manual merge is cleared, timely merge is reported later
+  const hourAgo = new Date(Date.now() - 60 * 60_000).toISOString();
+  const lateMerge = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: hourAgo, checks: ['ci: success'], state: 'started' } })] },
+    view: sf35View({ state: 'MERGED', mergedAt: new Date().toISOString() }),
+  });
+  await runPasses(lateMerge.harness, 1);
+  assert.equal((await lateMerge.readFactory()).prs[0].autoMerge, null, 'late manual merge must not be reported as Lead merge');
+  assert.equal(lateMerge.comments.filter(c => c.includes('when-green-all')).length, 0);
+  assert.equal(lateMerge.notices.length, 0);
+
+  const timelyAt = new Date(Date.parse(hourAgo) + 2 * 60_000).toISOString();
+  const timelyMerge = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: hourAgo, checks: ['ci: success'], state: 'started' } })] },
+    view: sf35View({ state: 'MERGED', mergedAt: timelyAt }),
+  });
+  await runPasses(timelyMerge.harness, 1);
+  assert.equal((await timelyMerge.readFactory()).prs[0].autoMerge.state, 'reported', 'timely Lead merge must still report after downtime');
+  assert.equal(timelyMerge.comments.filter(c => c.includes('when-green-all')).length, 1);
+
+  // 6d-queue) Recorded Lead merge reports whatever mergedAt says (merge queue 6m later, or clock 5m ahead)
+  for (const [label, offsetMs] of [['merge queue +6m', 6 * 60_000], ['clock ahead -5m', -5 * 60_000]]) {
+    const queueMerge = await sf35Fixture(t, {
+      initial: {
+        outcomesEnabled: false,
+        prs: [fullDeepPr({
+          merge: { by: 'lead', threadId: 'thr_lead', sha: FULL_A, policy: 'when-green', at: hourAgo, via: 'command' },
+          autoMerge: { sha: FULL_A, at: hourAgo, checks: ['ci: success'], state: 'started' },
+        })],
+      },
+      view: sf35View({ state: 'MERGED', mergedAt: new Date(Date.parse(hourAgo) + offsetMs).toISOString() }),
+    });
+    await runPasses(queueMerge.harness, 1);
+    assert.equal((await queueMerge.readFactory()).prs[0].autoMerge.state, 'reported', label);
+    assert.equal(queueMerge.comments.filter(c => c.includes('when-green-all')).length, 1, label);
+    assert.equal(queueMerge.notices.length, 1, label);
+  }
+
+  // 6d-race) pr.merge recorded as Lead's while recovery awaits gh pr view outside window -> reported, not cleared
+  let releaseLateView;
+  let lateViewStarted;
+  const lateViewP = new Promise(r => { lateViewStarted = r; });
+  const queueRace = await sf35Fixture(t, {
+    initial: {
+      outcomesEnabled: false,
+      prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: hourAgo, checks: ['ci: success'], state: 'started' } })],
+    },
+    onGh: async (args) => {
+      if (args[1] === 'view' && args.includes('state,headRefOid,mergedAt')) {
+        lateViewStarted();
+        await new Promise(r => { releaseLateView = r; });
+        return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'MERGED', headRefOid: FULL_A, mergedAt: new Date(Date.parse(hourAgo) + 10 * 60_000).toISOString() }) };
+      }
+      return undefined;
+    },
+  });
+  const qrPass = runPasses(queueRace.harness, 1);
+  await lateViewP;
+  const qrState = await queueRace.readFactory();
+  qrState.prs[0].merge = { by: 'lead', threadId: 'thr_lead', sha: FULL_A, policy: 'when-green', at: hourAgo, via: 'command' };
+  await createFactoryStorage(queueRace.bb.storage, v => v).write(qrState);
+  releaseLateView();
+  await qrPass;
+  assert.equal((await queueRace.readFactory()).prs[0].autoMerge.state, 'reported');
+  assert.equal(queueRace.comments.filter(c => c.includes('when-green-all')).length, 1);
+
+  // 6e) Stale OPEN recovery clears leadMergeNotice once; always-failing merge stops after 2 attempts even across restarts
+  const realNow = Date.now;
+  let loopNow = realNow();
+  t.mock.method(Date, 'now', () => loopNow);
+  const alwaysFail = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ leadMergeNotice: null, autoMerge: null })] },
+    onGh: (args) => args[1] === 'merge' ? { code: 1, stdout: '', stderr: 'Base branch was modified' } : undefined,
+  });
+  let mergeCalls = 0;
+  let seenPrompts = 0;
+  for (let i = 0; i < 20; i++) {
+    await runPasses(alwaysFail.harness, 1);
+    const prompts = alwaysFail.messages.filter(m => m.input[0].text.includes('can merge now')).length;
+    if (prompts > seenPrompts) {
+      seenPrompts = prompts;
+      mergeCalls += 1;
+      await alwaysFail.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+    }
+    loopNow += 6 * 60_000;
+  }
+  assert.equal(seenPrompts, 2, 'must re-prompt at most once per commit');
+  assert.equal(mergeCalls, 2);
+  const failedTwiceMsgs = alwaysFail.messages.filter(m => m.input[0].text.includes('after two attempts'));
+  assert.equal(failedTwiceMsgs.length, 1, 'must tell Lead to involve person once after 2 failures');
+  assert.match(failedTwiceMsgs[0].input[0].text, /Tell the person/);
+  const afStored = await alwaysFail.readFactory();
+  assert.deepEqual(afStored.prs[0].autoMergeFailures, { sha: FULL_A, count: 2, notified: true });
+  // Simulate restart with persisted autoMergeFailures: still no new prompts
+  const afterRestart = await sf35Fixture(t, {
+    initial: {
+      outcomesEnabled: false,
+      prs: [afStored.prs[0]],
+    },
+  });
+  await runPasses(afterRestart.harness, 2);
+  assert.equal(afterRestart.messages.filter(m => m.input[0].text.includes('can merge now')).length, 0);
+  assert.equal(afterRestart.messages.filter(m => m.input[0].text.includes('after two attempts')).length, 0);
+
+  // 7) Lead watcher pass during merge only posts one report (autoMergeBusy)
+  let releaseMerge;
+  let mergeStarted;
+  const mergeStartedP = new Promise(r => { mergeStarted = r; });
+  const duringMerge = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false },
+    onGh: async (args) => {
+      if (args[1] === 'merge') {
+        mergeStarted();
+        await new Promise(r => { releaseMerge = r; });
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return undefined;
+    },
+  });
+  const mergeCall = duringMerge.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  await mergeStartedP;
+  await runPasses(duringMerge.harness, 1);
+  releaseMerge();
+  const mergeDone = await mergeCall;
+  assert.equal(mergeDone.exitCode, 0, mergeDone.stderr);
+  assert.equal(duringMerge.comments.filter(c => c.includes('when-green-all')).length, 1);
+  assert.equal(duringMerge.notices.length, 1);
+
+  // 8) Watcher listed PR as open before merge finished -> recovery still reports
+  const staleList = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ state: 'open', autoMerge: { sha: FULL_A, at: new Date().toISOString(), checks: ['ci: success'], state: 'started' } })] },
+    view: sf35View({ state: 'MERGED' }),
+    onGh: (args) => args[1] === 'list' ? { code: 0, stderr: '', stdout: ghList([{ number: 7, headRefOid: FULL_A, isDraft: false, headRefName: 'feat' }]) } : undefined,
+  });
+  await runPasses(staleList.harness, 1);
+  assert.equal((await staleList.readFactory()).prs[0].autoMerge.state, 'reported');
+  assert.equal(staleList.comments.filter(c => c.includes('when-green-all')).length, 1);
+});
+
+test('SF-35: Lead merge prompt covers running->green, manual scan, cleared approvals, hold, QA, and 10-min no-checks', async t => {
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  t.mock.method(Date, 'now', () => fakeNow);
+
+  // Running check -> nothing sent; turns green -> ready sent once; no repeat
+  let checks = [{ name: 'ci', conclusion: '', state: 'IN_PROGRESS' }];
+  const green = await sf35Fixture(t, { view: () => sf35View({ statusCheckRollup: checks }) });
+  await runPasses(green.harness, 1);
+  assert.equal(green.messages.filter(m => m.input[0].text.includes('can merge now')).length, 0);
+  checks = [{ name: 'ci', conclusion: 'SUCCESS', state: 'COMPLETED' }];
+  await runPasses(green.harness, 2);
+  assert.equal(green.messages.filter(m => m.input[0].text.includes('can merge now')).length, 1);
+
+  // Manual Rafter scan started after ready sent, then finishes -> told again
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ status: 'running' }), { status: 200 }));
+  const scanFx = await sf35Fixture(t, { settings: { rafterApiKey: 'test-key' } });
+  await runPasses(scanFx.harness, 1);
+  assert.equal(scanFx.messages.filter(m => m.input[0].text.includes('can merge now')).length, 1);
+  await createFactoryStorage(scanFx.bb.storage, v => v).write({
+    ...(await scanFx.readFactory()),
+    prs: [{ ...(await scanFx.readFactory()).prs[0], scans: [{ phase: 'ready', status: 'running', sha: FULL_A, scanId: 's1', startedAt: '', error: null }] }],
+  });
+  await runPasses(scanFx.harness, 1);
+  assert.equal((await scanFx.readFactory()).prs[0].leadMergeNotice, null);
+  await createFactoryStorage(scanFx.bb.storage, v => v).write({
+    ...(await scanFx.readFactory()),
+    prs: [{ ...(await scanFx.readFactory()).prs[0], scans: [{ phase: 'ready', status: 'completed', sha: FULL_A, scanId: 's1', startedAt: '', error: null }] }],
+  });
+  await runPasses(scanFx.harness, 1);
+  assert.equal(scanFx.messages.filter(m => m.input[0].text.includes('can merge now')).length, 2);
+
+  // Shadow block, requested changes, and close+reopen cleared on the same commit -> told again
+  const reannounce = async (label, initialOver, mutateBlock, mutateClear) => {
+    const fx = await sf35Fixture(t, { initial: initialOver, settings: { shadowBlocks: true, shadowMode: 'all' } });
+    await runPasses(fx.harness, 1);
+    assert.equal(fx.messages.filter(m => m.input[0].text.includes('can merge now')).length, 1, `${label}: initial`);
+    const blockedState = await fx.readFactory();
+    mutateBlock(blockedState);
+    await createFactoryStorage(fx.bb.storage, v => v).write(blockedState);
+    await runPasses(fx.harness, 1);
+    assert.equal((await fx.readFactory()).prs[0].leadMergeNotice, null, `${label}: notice cleared`);
+    const clearedState = await fx.readFactory();
+    mutateClear(clearedState);
+    await createFactoryStorage(fx.bb.storage, v => v).write(clearedState);
+    await runPasses(fx.harness, 1);
+    assert.equal(fx.messages.filter(m => m.input[0].text.includes('can merge now')).length, 2, `${label}: prompted again`);
+  };
+  await reannounce(
+    'shadow block',
+    { prs: [fullDeepPr({ reviews: [approved('review1', FULL_A), approved('review2', FULL_A), approved('security', FULL_A), approved('shadow', FULL_A)] })] },
+    (f) => { f.prs[0].reviews.push(approved('shadow', FULL_A, 'changes')); },
+    (f) => { f.prs[0].reviews.push(approved('shadow', FULL_A, 'approve')); },
+  );
+  await reannounce(
+    'requested changes',
+    { prs: [fullDeepPr({ reviews: [approved('review1', FULL_A), approved('review2', FULL_A), approved('security', FULL_A), approved('shadow', FULL_A)] })] },
+    (f) => { f.prs[0].reviews.push(approved('review1', FULL_A, 'changes')); },
+    (f) => { f.prs[0].reviews.push(approved('review1', FULL_A, 'approve')); },
+  );
+  await reannounce(
+    'close and reopen',
+    { prs: [fullDeepPr({ reviews: [approved('review1', FULL_A), approved('review2', FULL_A), approved('security', FULL_A), approved('shadow', FULL_A)] })] },
+    (f) => { f.prs[0].state = 'closed'; },
+    (f) => { f.prs[0].qa = { verdict: 'pass', sha: FULL_A, by: 'qa', threadId: 'thr_qa', reason: null, at: '' }; },
+  );
+
+  // New QA assignment clears approvedNotifiedSha and leadMergeNotice; once QA passes again, told again
+  const qaRe = await fixture(t, false, {
+    repo: 'owner/repo',
+    mergePolicy: 'when-green',
+    mergeLarge: true,
+    evidenceContract: true,
+    prs: [fullDeepPr({ leadMergeNotice: `${FULL_A}|ready` })],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_builder', environmentBranchName: 'feat' }],
+      get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }),
+      spawn: async () => makeThreadResponse({ id: 'thr_qa_new' }),
+    },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'updateTask') return { task: { id: input.taskId, key: 'TEST-1', status: input.status, labelIds: [] } };
+      if (method === 'createComment') return { comment: { id: 'c_qa', kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
+      return undefined;
+    },
+    hostRpc: async ({ input }) => {
+      if (input.args[1] === 'list') return { code: 0, stderr: '', stdout: ghList([{ number: 7, headRefOid: FULL_A, isDraft: false, headRefName: 'feat' }]) };
+      if (input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify(sf35View()) };
+      if (input.args[0] === 'api') return { code: 1, stdout: '', stderr: 'Branch not protected' };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  const assignQa = await qaRe.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa'], { threadId: 'thr_lead' });
+  assert.equal(assignQa.exitCode, 0, assignQa.stderr);
+  const qaCleared = await createFactoryStorage(qaRe.bb.storage, v => v).read('TEST');
+  assert.equal(qaCleared.prs[0].approvedNotifiedSha, null);
+  assert.equal(qaCleared.prs[0].leadMergeNotice, null);
+  qaCleared.prs[0].qa = { verdict: 'pass', sha: FULL_A, by: 'qa', threadId: 'thr_qa_new', reason: null, at: '' };
+  await createFactoryStorage(qaRe.bb.storage, v => v).write(qaCleared);
+  await runPasses(qaRe.harness, 1);
+  assert.equal(qaRe.messages.filter(m => m.input[0].text.includes('can merge now')).length, 1);
+
+  // Migration hold -> nothing sent
+  const heldFix = await sf35Fixture(t, { settings: { migrationHold: 'TEST' } });
+  await runPasses(heldFix.harness, 1);
+  assert.equal(heldFix.messages.length, 0);
+
+  // No checks -> nothing before 10 min, exact message once at 10 min
+  const noChecks = await sf35Fixture(t, { view: sf35View({ statusCheckRollup: [] }) });
+  await runPasses(noChecks.harness, 1);
+  assert.equal(noChecks.messages.length, 0);
+  fakeNow += 10 * 60_000 + 1;
+  await runPasses(noChecks.harness, 2);
+  const ncMsgs = noChecks.messages.filter(m => m.input[0].text.includes('GitHub reports no checks on its latest commit'));
+  assert.equal(ncMsgs.length, 1);
+  assert.match(ncMsgs[0].input[0].text, /Either add a GitHub check, or they merge it on GitHub/);
+
+  // Required check not reported (BLOCKED) -> after 10 min told once (truly using gh pr checks --required)
+  const blocked = await sf35Fixture(t, { required: ['ci'], view: sf35View({ statusCheckRollup: [], mergeStateStatus: 'BLOCKED' }) });
+  await runPasses(blocked.harness, 1);
+  assert.equal(blocked.messages.length, 0);
+  fakeNow += 10 * 60_000 + 1;
+  await runPasses(blocked.harness, 2);
+  const blockedMsgs = blocked.messages.filter(m => m.input[0].text.includes('blocked from merging for 10 minutes'));
+  assert.equal(blockedMsgs.length, 1);
+  assert.doesNotMatch(blockedMsgs[0].input[0].text, /no CI checks are reported/);
+  assert.match(blockedMsgs[0].input[0].text, /rules for the base branch block it/);
+
+  // Stale 10-minute timer clears on early return (UNKNOWN -> changes requested -> re-approved 1h later)
+  const timerReset = await sf35Fixture(t, { view: sf35View({ mergeable: 'UNKNOWN' }) });
+  await runPasses(timerReset.harness, 1);
+  assert.equal(timerReset.messages.length, 0);
+  const trState = await timerReset.readFactory();
+  trState.prs[0].reviews.push(approved('review1', FULL_A, 'changes'));
+  await createFactoryStorage(timerReset.bb.storage, v => v).write(trState);
+  await runPasses(timerReset.harness, 1);
+  fakeNow += 60 * 60_000;
+  const trBack = await timerReset.readFactory();
+  trBack.prs[0].reviews.push(approved('review1', FULL_A, 'approve'));
+  await createFactoryStorage(timerReset.bb.storage, v => v).write(trBack);
+  await runPasses(timerReset.harness, 1);
+  assert.equal(timerReset.messages.filter(m => m.input[0].text.includes('blocked from merging for 10 minutes')).length, 0);
+
+  // Planner amendment: running check/scan reported after 30 min (keyed by <sha>|running)
+  // 1) Check running 29 min -> no message; at 30 min -> one message, not repeated
+  // 2) Two running checks, one finishes at 20 min -> still fires at 30 min
+  // 4) After 30-min message, check passes -> one "can merge now" message
+  let twoChecks = [
+    { name: 'ci-a', conclusion: '', state: 'IN_PROGRESS' },
+    { name: 'ci-b', conclusion: '', state: 'IN_PROGRESS' },
+  ];
+  const runningFx = await sf35Fixture(t, { view: () => sf35View({ statusCheckRollup: twoChecks }) });
+  await runPasses(runningFx.harness, 1);
+  fakeNow += 20 * 60_000;
+  twoChecks = [
+    { name: 'ci-a', conclusion: 'SUCCESS', state: 'COMPLETED' },
+    { name: 'ci-b', conclusion: '', state: 'IN_PROGRESS' },
+  ];
+  await runPasses(runningFx.harness, 1);
+  fakeNow += 9 * 60_000;
+  await runPasses(runningFx.harness, 1);
+  assert.equal(runningFx.messages.filter(m => m.input[0].text.includes('after 30 minutes this is still running')).length, 0);
+  fakeNow += 60_000;
+  await runPasses(runningFx.harness, 2);
+  const runMsgs = runningFx.messages.filter(m => m.input[0].text.includes('after 30 minutes this is still running'));
+  assert.equal(runMsgs.length, 1);
+  assert.match(runMsgs[0].input[0].text, /still running: ci-b\./);
+  assert.doesNotMatch(runMsgs[0].input[0].text, /CI isn't green:/);
+  assert.match(runMsgs[0].input[0].text, /Check whether it's stuck\. If you can't restart it, tell the person\. You'll hear again when the PR can merge\./);
+  assert.equal((await runningFx.readFactory()).prs[0].leadMergeNotice, `${FULL_A}|running`);
+  twoChecks = [
+    { name: 'ci-a', conclusion: 'SUCCESS', state: 'COMPLETED' },
+    { name: 'ci-b', conclusion: 'SUCCESS', state: 'COMPLETED' },
+  ];
+  await runPasses(runningFx.harness, 1);
+  assert.equal(runningFx.messages.filter(m => m.input[0].text.includes('can merge now')).length, 1);
+
+  // 3) Final Rafter scan never finishes while approvedNotifiedSha is null -> one message at 30 min, not repeated
+  const stuckScan = await sf35Fixture(t, {
+    settings: { rafterApiKey: 'test-key' },
+    initial: {
+      prs: [fullDeepPr({
+        approvedNotifiedSha: null,
+        scans: [{ phase: 'ready', status: 'running', sha: FULL_A, scanId: 'stuck_1', startedAt: '', error: null }],
+      })],
+    },
+  });
+  await runPasses(stuckScan.harness, 1);
+  fakeNow += 30 * 60_000;
+  await runPasses(stuckScan.harness, 2);
+  const scanMsgs = stuckScan.messages.filter(m => m.input[0].text.includes('after 30 minutes this is still running'));
+  assert.equal(scanMsgs.length, 1);
+  assert.match(scanMsgs[0].input[0].text, /still running: a Rafter scan\./);
+
+  // 3b) Stuck final scan with QA passed on an earlier commit -> QA notice immediately, then 30-min scan notice after QA passes
+  const stuckScanOldQa = await sf35Fixture(t, {
+    settings: { rafterApiKey: 'test-key' },
+    initial: {
+      prs: [fullDeepPr({
+        approvedNotifiedSha: null,
+        qa: { verdict: 'pass', sha: OLD_OID, by: 'qa', threadId: 'thr_qa', reason: null, at: '' },
+        scans: [{ phase: 'ready', status: 'running', sha: FULL_A, scanId: 'stuck_qa', startedAt: '', error: null }],
+      })],
+    },
+  });
+  await runPasses(stuckScanOldQa.harness, 2);
+  const oldQaMsgs = stuckScanOldQa.messages.filter(m => m.input[0].text.includes('QA passed on 1111111'));
+  assert.equal(oldQaMsgs.length, 1, 'QA notice must go out immediately while final scan runs');
+  assert.match(oldQaMsgs[0].input[0].text, /bb factory qa TEST-1 --verdict pass\|fail --sha aaaaaaa/);
+  const ssoq = await stuckScanOldQa.readFactory();
+  ssoq.prs[0].qa = { verdict: 'pass', sha: FULL_A, by: 'qa', threadId: 'thr_qa', reason: null, at: '' };
+  await createFactoryStorage(stuckScanOldQa.bb.storage, v => v).write(ssoq);
+  await runPasses(stuckScanOldQa.harness, 1);
+  fakeNow += 30 * 60_000;
+  await runPasses(stuckScanOldQa.harness, 1);
+  assert.equal(stuckScanOldQa.messages.filter(m => m.input[0].text.includes('after 30 minutes this is still running')).length, 1);
+
+  // 5) Check that fails after running -> 10-minute rule applies from when it failed
+  let runThenFail = [{ name: 'ci', conclusion: '', state: 'IN_PROGRESS' }];
+  const rtf = await sf35Fixture(t, { view: () => sf35View({ statusCheckRollup: runThenFail }) });
+  await runPasses(rtf.harness, 1);
+  fakeNow += 25 * 60_000;
+  runThenFail = [{ name: 'ci', conclusion: 'FAILURE', state: 'COMPLETED' }];
+  await runPasses(rtf.harness, 1);
+  assert.equal(rtf.messages.filter(m => m.input[0].text.includes('blocked from merging for 10 minutes')).length, 0);
+  fakeNow += 9 * 60_000;
+  await runPasses(rtf.harness, 1);
+  assert.equal(rtf.messages.filter(m => m.input[0].text.includes('blocked from merging for 10 minutes')).length, 0);
+  fakeNow += 60_000;
+  await runPasses(rtf.harness, 2);
+  assert.equal(rtf.messages.filter(m => m.input[0].text.includes('blocked from merging for 10 minutes')).length, 1);
+
+  // QA on older commit fires right away even while check runs, and doesn't repeat when check finishes
+  let qaChecks = [{ name: 'ci', conclusion: '', state: 'IN_PROGRESS' }];
+  const qaWait = await sf35Fixture(t, {
+    initial: { prs: [fullDeepPr({ qa: { verdict: 'pass', sha: OLD_OID, by: 'qa', threadId: 'thr_qa', reason: null, at: '' } })] },
+    view: () => sf35View({ statusCheckRollup: qaChecks }),
+  });
+  await runPasses(qaWait.harness, 1);
+  assert.equal(qaWait.messages.filter(m => m.input[0].text.includes('QA passed on 1111111')).length, 1);
+  qaChecks = [{ name: 'ci', conclusion: 'SUCCESS', state: 'COMPLETED' }];
+  await runPasses(qaWait.harness, 1);
+  assert.equal(qaWait.messages.filter(m => m.input[0].text.includes('QA passed on 1111111')).length, 1);
+
+  // mergeDecision unit check: same commit/QA/running classification
+  const d = mergeDecision({
+    factory: { evidenceContract: true, agents: [], mergePolicy: 'when-green', mergeLarge: true },
+    pr: fullDeepPr({ qa: { verdict: 'pass', sha: FULL_A, by: 'qa', threadId: 'thr_qa', reason: null, at: '' } }),
+    view: sf35View(),
+    required: null, shadowBlocks: false, shadowMode: 'off', byLead: true,
+  });
+  assert.equal(d.waiting, null);
+  assert.equal(d.blockers.length, 0);
+  const dQa = mergeQaHold({ evidenceContract: false, agents: [], mergePolicy: 'when-green', mergeLarge: true }, fullDeepPr({ qa: null }), FULL_A, true);
+  assert.match(dQa.reason, /QA wasn't assigned/);
+});
+
+test('SF-35: rollback schema ignores mergeLarge, autoMerge and leadMergeNotice and reads when-green', async () => {
+  const { z } = await import('zod');
+  const oldFactorySchema = z.object({
+    prefix: z.string(),
+    mergePolicy: z.enum(['person', 'when-green']),
+    prs: z.array(z.object({
+      number: z.number(),
+      headSha: z.string(),
+      merge: z.object({ by: z.enum(['lead', 'person', 'page']), policy: z.enum(['person', 'when-green']) }).nullable(),
+    })),
+  });
+  const parsed = oldFactorySchema.parse({
+    prefix: 'TEST',
+    mergePolicy: 'when-green',
+    mergeLarge: true,
+    prs: [{ number: 7, headSha: FULL_A, autoMerge: { sha: FULL_A, at: '', checks: [], state: 'reported' }, autoMergeFailures: { sha: FULL_A, count: 2, notified: true }, leadMergeNotice: `${FULL_A}|ready`, merge: { by: 'lead', policy: 'when-green' } }],
+  });
+  assert.equal(parsed.mergePolicy, 'when-green');
+  assert.equal(parsed.prs[0].merge.policy, 'when-green');
+  assert.equal('mergeLarge' in parsed, false);
+  assert.equal('autoMerge' in parsed.prs[0], false);
+  assert.equal('autoMergeFailures' in parsed.prs[0], false);
+  assert.equal('leadMergeNotice' in parsed.prs[0], false);
+});
+
+test('SF-35 review fixes: evidenceContract off QA instructions, lesson message policy, and check name sanitization', async t => {
+  // 1) With evidenceContract off under when-green-all, QA still gets bb factory qa command in brief, reminder, and next step
+  const spawns = [];
+  const offQa = await fixture(t, false, {
+    repo: 'owner/repo',
+    mergePolicy: 'when-green',
+    mergeLarge: true,
+    evidenceContract: false,
+    prs: [fullDeepPr({ qa: null })],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_builder', environmentBranchName: 'feat' }],
+      get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }),
+      spawn: async (args) => { spawns.push(args); return makeThreadResponse({ id: 'thr_qa_off' }); },
+    },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'updateTask') return { task: { id: input.taskId, key: 'TEST-1', status: input.status, labelIds: [] } };
+      if (method === 'createComment') return { comment: { id: 'c_1', kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
+      return undefined;
+    },
+  });
+  const qaAssign = await offQa.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa'], { threadId: 'thr_lead' });
+  assert.equal(qaAssign.exitCode, 0, qaAssign.stderr);
+  assert.equal(spawns.length, 1);
+  assert.match(spawns[0].prompt, /bb factory qa TEST-1 --verdict pass\|fail/);
+  const qaReminder = offQa.harness.registrations.instructionProvider({ threadId: 'thr_qa_off' });
+  assert.match(String(qaReminder), /bb factory qa TEST-1 --verdict pass\|fail/);
+  const holdStep = mergeQaHold(
+    { evidenceContract: false, agents: [{ threadId: 'thr_qa_off', role: 'qa', taskKey: 'TEST-1' }], mergePolicy: 'when-green', mergeLarge: true },
+    fullDeepPr({ qa: null }),
+    FULL_A,
+    true,
+  );
+  assert.match(holdStep.next, /bb factory qa TEST-1 --verdict pass\|fail --sha aaaaaaa/);
+
+  // 2) Recurring lesson message follows merge policy
+  const runLesson = async (mergeLarge) => {
+    const fx = await fixture(t, false, {
+      repo: 'owner/repo',
+      mergePolicy: 'when-green',
+      mergeLarge,
+      prs: [fullDeepPr()],
+      agents: [
+        { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_r1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+        { threadId: 'thr_r2', role: 'review1', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: 8 },
+      ],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'getTaskByKey' && input?.taskKey === 'TEST-2') {
+          return { task: { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: 'Test 2', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' } };
+        }
+        return undefined;
+      },
+    });
+    const rule = 'Always check null inputs before indexing.';
+    const t1 = await fx.harness.behavior.runCli(['lesson', 'TEST-1', '--rule', rule], { threadId: 'thr_r1' });
+    assert.equal(t1.exitCode, 0, t1.stderr);
+    const idMatch = /lesson\s+(\d+)/i.exec(t1.stdout) ?? /#(\d+)/.exec(t1.stdout);
+    const lessonArgs = idMatch === null ? ['lesson', 'TEST-2', '--rule', rule] : ['lesson', 'TEST-2', '--same-as', idMatch[1]];
+    const t2 = await fx.harness.behavior.runCli(lessonArgs, { threadId: 'thr_r2' });
+    assert.equal(t2.exitCode, 0, t2.stderr);
+    return fx.messages.map(m => m.input[0].text).find(text => text.includes('Recurring review finding')) ?? '';
+  };
+  const allMsg = await runLesson(true);
+  assert.match(allMsg, /merges under `when-green-all`/);
+  assert.doesNotMatch(allMsg, /and the person merges it/);
+  const greenMsg = await runLesson(false);
+  assert.match(greenMsg, /and the person merges it/);
+
+  // 3) Check names strip backticks and newlines in autoMerge.checks, task report, blocked and running Lead messages
+  const sanitized = await sf35Fixture(t, {
+    view: sf35View({ statusCheckRollup: [{ name: 'ci `bad`\nname\r\nhere', conclusion: 'SUCCESS', state: 'COMPLETED' }] }),
+  });
+  const m = await sanitized.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.equal(m.exitCode, 0, m.stderr);
+  const stored = await sanitized.readFactory();
+  assert.deepEqual(stored.prs[0].autoMerge.checks, ['ci  bad name here: success']);
+  const blockedDecision = mergeDecision({
+    factory: { evidenceContract: true, agents: [], mergePolicy: 'when-green', mergeLarge: true },
+    pr: fullDeepPr(),
+    view: sf35View({ statusCheckRollup: [{ name: 'ci `bad`\nname\r\nhere', conclusion: 'FAILURE', state: 'COMPLETED' }] }),
+    required: null, shadowBlocks: false, shadowMode: 'off', byLead: true,
+  });
+  assert.deepEqual(blockedDecision.blockers, ["CI isn't green: ci  bad name here"]);
+});
+
+test('SF-35 after #7: settings overrides, effectiveSettings, no escalation, and QA wording fixes', async t => {
+  const { syncFactoryRecordFields, FACTORY_OWNED_DEFAULT_KEYS, SETTINGS_REGISTRY, factoryDefaultsSchema } = await import('./settings.ts');
+
+  // 1) #7 cannot turn on when-green-all or set mergeLarge through defaults or registry
+  assert.equal(FACTORY_OWNED_DEFAULT_KEYS.includes('mergeLarge'), false);
+  assert.equal('mergeLarge' in SETTINGS_REGISTRY, false);
+  assert.equal(factoryDefaultsSchema.safeParse({ mergePolicy: 'when-green-all' }).success, false);
+  assert.equal(SETTINGS_REGISTRY.mergePolicy.codec.safeParse('when-green-all').success, false);
+
+  // 2) syncFactoryRecordFields clears mergeLarge when mergePolicy becomes person
+  const synced = {
+    mergePolicy: 'when-green',
+    mergeLarge: true,
+    evidenceContract: true,
+    tracksEnabled: true,
+    designReviewEnabled: true,
+    designFixChecksEnabled: false,
+    holdoutsEnabled: true,
+    riskSummaryEnabled: true,
+    outcomesEnabled: true,
+    visualProofEnabled: true,
+    taskCleanupEnabled: true,
+    projectMode: 'auto',
+  };
+  syncFactoryRecordFields(synced, { ...synced, mergePolicy: 'person' });
+  assert.equal(synced.mergePolicy, 'person');
+  assert.equal(synced.mergeLarge, false);
+
+  // 3) factory_set_option refuses when-green-all even starting from when-green, and clears mergeLarge when switching to person
+  const pageFx = await sf35Fixture(t, { initial: { mergePolicy: 'when-green', mergeLarge: false } });
+  await assert.rejects(
+    pageFx.harness.behavior.callRpc('factory_set_option', { prefix: 'TEST', change: { kind: 'mergePolicy', policy: 'when-green-all' } }, { experimental_caller: { kind: 'client' } }),
+  );
+  const enabledFx = await sf35Fixture(t, { initial: { mergePolicy: 'when-green', mergeLarge: true } });
+  await enabledFx.harness.behavior.callRpc('factory_set_option', { prefix: 'TEST', change: { kind: 'mergePolicy', policy: 'person' } }, { experimental_caller: { kind: 'client' } });
+  const afterPerson = await enabledFx.readFactory();
+  assert.deepEqual([afterPerson.mergePolicy, afterPerson.mergeLarge], ['person', false]);
+
+  // 4) mergePr reads shadowBlocks/shadowMode through effectiveSettings(factory) (project override beats server default)
+  const shadowOv = await sf35Fixture(t, {
+    settings: { shadowBlocks: false, shadowMode: 'off' },
+    initial: {
+      settingsOverrides: {
+        initialized: true,
+        values: { mergePolicy: 'when-green', shadowBlocks: true, shadowMode: 'sensitive' },
+      },
+      prs: [fullDeepPr({
+        shadow: true,
+        reviews: [approved('review1', FULL_A), approved('review2', FULL_A), approved('security', FULL_A), approved('shadow', FULL_A, 'changes')],
+      })],
+    },
+  });
+  const blockedByOverride = await shadowOv.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(blockedByOverride.exitCode, 0);
+  assert.match(blockedByOverride.stderr, /shadow reviewer's block is open/);
+  assert.equal(shadowOv.merges().length, 0);
+
+  // 5) Factory with project override mergePolicy="when-green" and mergeLarge=true behaves the same as default-inheriting
+  const withOv = await sf35Fixture(t, {
+    initial: {
+      settingsOverrides: { initialized: true, values: { mergePolicy: 'when-green', evidenceContract: true } },
+    },
+  });
+  const ovMerge = await withOv.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.equal(ovMerge.exitCode, 0, ovMerge.stderr);
+  assert.equal(withOv.merges().length, 1);
+
+  // 6) QA wording fix: omit stale-approval hint when all approvals are current; keep it when one is stale
+  const currentApprovals = mergeDecision({
+    factory: { evidenceContract: true, agents: [], mergePolicy: 'when-green', mergeLarge: true },
+    pr: fullDeepPr(),
+    view: sf35View({ statusCheckRollup: [{ name: 'ci', conclusion: 'FAILURE', state: 'COMPLETED' }] }),
+    required: null, shadowBlocks: false, shadowMode: 'off', byLead: true,
+  });
+  assert.doesNotMatch(currentApprovals.hint, /approval on an older head/);
+  const staleApproval = mergeDecision({
+    factory: { evidenceContract: true, agents: [], mergePolicy: 'when-green', mergeLarge: true },
+    pr: fullDeepPr({ reviews: [approved('review1', OLD_OID), approved('review2', FULL_A), approved('security', FULL_A)] }),
+    view: sf35View(),
+    required: null, shadowBlocks: false, shadowMode: 'off', byLead: true,
+  });
+  assert.match(staleApproval.hint, /approval on an older head/);
 });

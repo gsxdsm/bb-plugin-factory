@@ -139,10 +139,14 @@ import {
   COVERAGE_FLAG,
   EXPLORE_TIMEBOX_MINUTES,
   MAX_EXPLORE_CANDIDATES,
+  MERGE_CHOICES,
   MERGE_POLICIES,
+  mergeChoice,
+  type MergePolicy,
   TASK_KINDS,
   TRACKS,
   type Track,
+  PARENTLESS_ROLES,
   PROJECT_MODES,
   PR_REVIEW_ROLES,
   ROLES,
@@ -154,6 +158,7 @@ import {
   workerPrompt,
   workerReminder,
   type AlignmentContext,
+  type HideableRole,
   type PrReviewRole,
   type ProjectMode,
   type RoleId,
@@ -363,6 +368,21 @@ const prSchema = z.object({
   closedAt: z.string().nullable().default(null),
   /** The head whose full set of approvals was last announced, so a ready PR that is approved again is announced too. */
   approvedNotifiedSha: z.string().nullable().default(null),
+  /** Tracks a Lead merge under `when-green-all` from right before `gh pr merge` until it's reported to the person. */
+  autoMerge: z.object({
+    sha: z.string(),
+    at: z.string(),
+    checks: z.array(z.string()),
+    state: z.enum(["started", "reported"]),
+  }).nullable().default(null),
+  /** Tracks failed automatic merge attempts on one commit so the Lead is re-prompted at most once. */
+  autoMergeFailures: z.object({
+    sha: z.string(),
+    count: z.number(),
+    notified: z.boolean(),
+  }).nullable().default(null),
+  /** The last merge-readiness or blocker message sent to the Lead under `when-green-all`: `<sha>|ready`, `<sha>|<QA reason>`, or `<sha>|<blockers>`. */
+  leadMergeNotice: z.string().nullable().default(null),
   /** The commit the factory last marked ready. A different head means the ready state no longer stands. */
   readySha: z.string().nullable().default(null),
   /** The head the Lead was last told about a QA hold on, so it hears once per commit. */
@@ -502,6 +522,19 @@ function shadowHolds(
 type CheckRun = NonNullable<z.infer<typeof prMergeViewSchema>["statusCheckRollup"]>[number];
 const checkName = (check: CheckRun) => check.name ?? check.context ?? "unnamed";
 const checkPassed = (check: CheckRun) => PASSING_CHECKS.includes(check.conclusion ?? check.state ?? "");
+function stillRunningChecks(counted: CheckRun[]): string[] {
+  return counted
+    .filter((check) => !checkPassed(check) && (check.conclusion ?? "") === "" && check.state !== "FAILURE" && check.state !== "ERROR")
+    .map(checkName);
+}
+function cleanCheckName(name: string): string {
+  return name.replace(/[`\r\n]+/g, " ").trim();
+}
+function summarizeCountedChecks(counted: CheckRun[]): string[] {
+  const shown = counted.slice(0, 5).map((check) => `${cleanCheckName(checkName(check)).slice(0, 100)}: ${(check.conclusion || check.state || "unknown").toLowerCase()}`);
+  if (counted.length > 5) shown.push(`and ${counted.length - 5} more`);
+  return shown;
+}
 
 /**
  * GitHub reports every run of a check on the commit, so a run cancelled when a newer one started is
@@ -566,7 +599,7 @@ export function mergeBlockers(
   const sorted = sortChecks(view.statusCheckRollup ?? [], required);
   // A head just pushed has no checks yet, so none is not the same as green.
   if (required === null && sorted.counted.length === 0) blockers.push("no CI checks are reported on the head");
-  if (sorted.failing.length > 0) blockers.push(`CI isn't green: ${sorted.failing.slice(0, 5).join(", ")}`);
+  if (sorted.failing.length > 0) blockers.push(`CI isn't green: ${sorted.failing.slice(0, 5).map(cleanCheckName).join(", ")}`);
   // Said only when nothing above explains it: a failing or running required check also makes it BLOCKED.
   const held = branchRulesHold(view.mergeStateStatus);
   if (held !== null && sorted.failing.length === 0 && view.mergeable === "MERGEABLE" && !view.isDraft) blockers.push(held);
@@ -908,9 +941,9 @@ export function designGate(factory: Pick<Factory, "plans" | "designRounds" | "de
   });
 }
 
-/** The factory's Lead merges only under `when-green`, and never a large or sensitive PR. */
-export function leadMayMerge(factory: Pick<Factory, "mergePolicy">, pr: Pick<Pr, "deep">): boolean {
-  return factory.mergePolicy === "when-green" && !pr.deep;
+/** The factory's Lead merges under `when-green`, and large or sensitive PRs only when `mergeLarge` (`when-green-all`) is also on. */
+export function leadMayMerge(factory: { mergePolicy: MergePolicy; mergeLarge?: boolean }, pr: Pick<Pr, "deep">): boolean {
+  return factory.mergePolicy === "when-green" && (!pr.deep || factory.mergeLarge === true);
 }
 
 // ----- Holdout scenarios -----
@@ -1101,8 +1134,110 @@ export function fixLoopAdvice(rounds: number): string {
   return "";
 }
 
+/**
+ * Why QA holds a merge at `head`, with the next step that fits that case. Under `when-green-all`, a Lead
+ * merge of a large or sensitive PR always requires a QA pass on that exact commit (even without the
+ * evidence contract), never a skip or a carried pass. Every other case matches `qaHold`/`qaNextStep`.
+ */
+export function mergeQaHold(
+  factory: QaState & { mergePolicy: MergePolicy; mergeLarge?: boolean },
+  pr: QaPr & Pick<Pr, "deep">,
+  head: string,
+  byLead: boolean,
+): { reason: string; next: string } | null {
+  const exactCommit = byLead && mergeChoice(factory) === "when-green-all" && pr.deep;
+  if (!exactCommit) {
+    const reason = qaHold(factory, { ...pr, headSha: head });
+    return reason === null ? null : { reason, next: qaNextStep(factory, { ...pr, headSha: head }) };
+  }
+  const result = pr.qa ?? null;
+  if (result?.verdict === "pass") {
+    const sha = typeof result.sha === "string" ? result.sha : "";
+    if (sha.length >= 7 && sameCommit(sha, head)) return null;
+    const reason = sha.length >= 7
+      ? `QA passed on ${sha.slice(0, 7)}, not this commit`
+      : "QA passed with no recorded commit";
+    return {
+      reason,
+      next: `Ask the task's latest QA thread to check the changes since then and record its verdict at the head with \`bb factory qa ${pr.taskKey} --verdict pass|fail --sha ${head.slice(0, 7)}\`. If that thread has stopped, assign QA again. With the evidence contract on, that returns the PR to draft until QA passes.`,
+    };
+  }
+  if (result?.verdict === "fail") {
+    return { reason: "QA failed", next: qaNextStep(factory, { ...pr, headSha: head }) };
+  }
+  if (result?.verdict === "skipped") {
+    return {
+      reason: "QA was skipped, and the Lead can't merge a large PR on a skip",
+      next: `Assign QA with \`bb factory assign ${pr.taskKey} --role qa\`, or the person merges it.`,
+    };
+  }
+  if (qaStarted(factory, pr.taskKey)) {
+    return {
+      reason: "QA hasn't recorded a verdict for this PR",
+      next: `${qaNextStep(factory, { ...pr, headSha: head })} Command: \`bb factory qa ${pr.taskKey} --verdict pass|fail --sha ${head.slice(0, 7)}\`.`,
+    };
+  }
+  return {
+    reason: "QA wasn't assigned",
+    next: `Assign QA with \`bb factory assign ${pr.taskKey} --role qa\`. A large PR can't be merged by the Lead on a skip.`,
+  };
+}
+
+export type MergeWaiting = "running" | "qa" | "other" | null;
+/**
+ * Shared merge decision used by both `mergePr` and the Lead merge prompt, with no waits.
+ * Keeps blocker order, wording and QA hints identical across both paths.
+ */
+export function mergeDecision(args: {
+  factory: QaState & { mergePolicy: MergePolicy; mergeLarge?: boolean };
+  pr: Pick<Pr, "deep" | "reviews" | "scans" | "shadow" | "state" | "headSha" | "number" | "taskKey" | "qa" | "pushFollowUp" | "wrongMachine">;
+  view: z.infer<typeof prMergeViewSchema>;
+  required: ReadonlySet<string> | null;
+  shadowBlocks: boolean;
+  shadowMode: string;
+  byLead: boolean;
+}): { blockers: string[]; hint: string; counted: CheckRun[]; waiting: MergeWaiting } {
+  const { factory, pr, view, required, shadowBlocks, shadowMode, byLead } = args;
+  const blockers = mergeBlockers(pr, view, shadowBlocks, shadowMode, required);
+  const sorted = sortChecks(view.statusCheckRollup ?? [], required);
+  const running = stillRunningChecks(sorted.counted);
+  const hasFailingCheck = sorted.failing.some((name) => !running.includes(name));
+  const hasNoChecks = required === null && sorted.counted.length === 0;
+  const onlyRunningSoFar = blockers.every((blocker) =>
+    blocker === "a Rafter scan is still running"
+    || (blocker.startsWith("CI isn't green: ") && !hasFailingCheck && running.length > 0 && !hasNoChecks)
+  );
+  const reopened = pr.state === "closed" && view.state === "OPEN";
+  const headMoved = view.headRefOid !== pr.headSha;
+  if (reopened) blockers.push("it was reopened and the factory hasn't caught up yet, so try again in a couple of minutes");
+  if (headMoved) blockers.push("the factory hasn't processed the latest push yet, so try again in a couple of minutes");
+  const staleApproval = requiredReviewRoles(pr).some((role) => {
+    const review = latestReview(pr, role);
+    return review?.verdict === "approve" && review.sha !== view.headRefOid;
+  }) || (shadowHolds(pr, shadowBlocks, shadowMode, view.headRefOid) && (() => {
+    const shadow = latestReview(pr, "shadow");
+    return shadow?.verdict === "approve" && shadow.sha !== view.headRefOid;
+  })());
+  const reviewHint = staleApproval
+    ? "For an approval on an older head, wait: once all required verdicts are approvals, the factory asks that reviewer to check the delta. A verdict recorded without that request stays on the older commit."
+    : null;
+  const qa = mergeQaHold(factory, pr, view.headRefOid, byLead);
+  if (qa !== null) blockers.push(qa.reason);
+  const hint = [qa === null ? null : qa.next, reviewHint].filter((part) => part !== null).join(" ");
+  let waiting: MergeWaiting = null;
+  if (blockers.length > 0) {
+    if (qa !== null && onlyRunningSoFar && !reopened && !headMoved) waiting = "qa";
+    else if (qa === null && onlyRunningSoFar && !reopened && !headMoved) waiting = "running";
+    else waiting = "other";
+  }
+  return { blockers, hint, counted: sorted.counted, waiting };
+}
+
 /** What to do with a PR whose approvals cover its head, for a message to the Lead. */
-function mergeInstruction(factory: Pick<Factory, "mergePolicy">, pr: Pick<Pr, "deep" | "taskKey">): string {
+function mergeInstruction(factory: { mergePolicy: MergePolicy; mergeLarge?: boolean }, pr: Pick<Pr, "deep" | "taskKey">): string {
+  if (mergeChoice(factory) === "when-green-all") {
+    return "The factory will tell you when `bb factory merge` can run, or if something blocks it.";
+  }
   if (leadMayMerge(factory, pr)) return `Merge it with \`bb factory merge ${pr.taskKey}\` once CI is green.`;
   return `${factory.mergePolicy === "when-green" ? "It's large or sensitive, so only the person can merge it. " : ""}Tell the person it's ready for them to merge.`;
 }
@@ -1592,6 +1727,8 @@ const factorySchema = z.object({
   /** Project mode override ("auto" detects Greenfield vs. Brownfield from the repository). */
   projectMode: z.enum(PROJECT_MODES).default("auto"),
   mergePolicy: z.enum(MERGE_POLICIES).default("person"),
+  /** Under `when-green`, also let the Lead merge large or sensitive PRs. Stored separately so older versions read the factory as `when-green`. */
+  mergeLarge: z.boolean().default(false),
   /** The evidence and review contract: on for new factories, and a person's choice for existing ones. */
   evidenceContract: z.boolean().default(false),
   /**
@@ -2876,7 +3013,149 @@ export default async function plugin(bb: BbPluginApi) {
     deferLog?: boolean;
     platform?: Platform;
   };
+  const concurrencyLimitConfigSchema = z.object({
+    hosts: z.array(z.object({
+      id: z.string(),
+      effectiveLimit: z.number().nullable().optional(),
+    })),
+  });
+  type MachineReservation = { hostId: string; threadId: string | null; at: number };
+  type ReservationHandle = { bind(threadId: string): void; release(): void };
+  type MachineLoadSnapshot = {
+    runningKnown: boolean;
+    runningIds: Set<string>;
+    runningByHost: Map<string, number>;
+    limitsByHost: Map<string, number | null>;
+    warnings: string[];
+  };
+  type HostLoadStats = {
+    hostId: string;
+    limit: number | null;
+    running: number | null;
+    reserved: number;
+    used: number;
+    free: number | null;
+  };
+  type LoadReasonMode = "most_free" | "all_full" | "unknown_limit" | "unknown_running";
+  const RESERVATION_TTL_MS = 2 * 60 * 1000;
+  const RUNNING_THREAD_STATUSES = new Set(["active", "starting", "pending", "stopping"]);
   const cursors = new Map<string, number>();
+  const reservations: MachineReservation[] = [];
+
+  function countReservations(runningIds: Set<string>, now = Date.now()): Map<string, number> {
+    const reservedByHost = new Map<string, number>();
+    for (let i = reservations.length - 1; i >= 0; i--) {
+      const entry = reservations[i]!;
+      // Delete only on release or TTL expiry; skip entries already seen in this caller's snapshot
+      // so concurrent callers holding an older listRunning() snapshot still count the reservation.
+      if (now - entry.at >= RESERVATION_TTL_MS) {
+        reservations.splice(i, 1);
+        continue;
+      }
+      if (entry.threadId !== null && runningIds.has(entry.threadId)) continue;
+      reservedByHost.set(entry.hostId, (reservedByHost.get(entry.hostId) ?? 0) + 1);
+    }
+    return reservedByHost;
+  }
+  function releaseReservationForThread(threadId: string): void {
+    for (let i = reservations.length - 1; i >= 0; i--) {
+      if (reservations[i]!.threadId === threadId) reservations.splice(i, 1);
+    }
+  }
+  function reserveHost(hostId: string): ReservationHandle {
+    const entry: MachineReservation = { hostId, threadId: null, at: Date.now() };
+    reservations.push(entry);
+    let settled = false;
+    return {
+      bind(threadId: string) {
+        if (settled) return;
+        entry.threadId = threadId;
+      },
+      release() {
+        if (settled) return;
+        settled = true;
+        const idx = reservations.indexOf(entry);
+        if (idx !== -1) reservations.splice(idx, 1);
+      },
+    };
+  }
+  async function machineLoad(hostIds: string[]): Promise<MachineLoadSnapshot> {
+    const warnings: string[] = [];
+    const runningIds = new Set<string>();
+    const runningByHost = new Map<string, number>();
+    const limitsByHost = new Map<string, number | null>(hostIds.map(id => [id, null]));
+    const [runningResult, limitsResult] = await Promise.all([
+      bb.sdk.threads.listRunning().then(
+        value => ({ ok: true as const, value }),
+        error => ({ ok: false as const, error }),
+      ),
+      bb.sdk.plugins.callRpc({
+        pluginId: "concurrency-limit",
+        method: "getConfiguration",
+        outputSchema: concurrencyLimitConfigSchema,
+      }).then(
+        value => ({ ok: true as const, value }),
+        error => ({ ok: false as const, error }),
+      ),
+    ]);
+    const runningKnown = runningResult.ok;
+    if (runningResult.ok) {
+      for (const thread of runningResult.value) {
+        // Keep reservations active for running threads whose hostId is not yet assigned.
+        if (thread.hostId !== null) {
+          runningIds.add(thread.id);
+          runningByHost.set(thread.hostId, (runningByHost.get(thread.hostId) ?? 0) + 1);
+        }
+      }
+    } else {
+      warnings.push(`Factory could not read running threads; treating load as unknown (${String(runningResult.error)}).`);
+    }
+    if (limitsResult.ok) {
+      const configured = new Map<string, number | null>();
+      for (const hostEntry of limitsResult.value.hosts) {
+        const raw = hostEntry.effectiveLimit;
+        configured.set(hostEntry.id, typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null);
+      }
+      const missing: string[] = [];
+      for (const hostId of hostIds) {
+        const limit = configured.get(hostId) ?? null;
+        limitsByHost.set(hostId, limit);
+        if (limit === null) missing.push(hostId);
+      }
+      if (missing.length > 0) {
+        warnings.push(`Factory thread limit is unknown for ${missing.join(", ")}; comparing by busy thread count.`);
+      }
+    } else {
+      warnings.push(`Factory could not read machine thread limits; comparing by busy thread count (${String(limitsResult.error)}).`);
+    }
+    return { runningKnown, runningIds, runningByHost, limitsByHost, warnings };
+  }
+  function computeHostLoadStats(hostIds: string[], snapshot: MachineLoadSnapshot): Map<string, HostLoadStats> {
+    const reservedByHost = countReservations(snapshot.runningIds);
+    const stats = new Map<string, HostLoadStats>();
+    for (const hostId of hostIds) {
+      const limit = snapshot.limitsByHost.get(hostId) ?? null;
+      const running = snapshot.runningKnown ? (snapshot.runningByHost.get(hostId) ?? 0) : null;
+      const reserved = reservedByHost.get(hostId) ?? 0;
+      const used = (running ?? 0) + reserved;
+      const free = running === null || limit === null ? null : limit - used;
+      stats.set(hostId, { hostId, limit, running, reserved, used, free });
+    }
+    return stats;
+  }
+  function compareHostLoad(a: HostLoadStats, b: HostLoadStats, loadUnknown: boolean): number {
+    if (loadUnknown) return a.used - b.used;
+    const shareDiff = (b.free! * a.limit!) - (a.free! * b.limit!);
+    if (shareDiff !== 0) return shareDiff;
+    return b.free! - a.free!;
+  }
+  function formatLoadReason(stats: HostLoadStats, mode: LoadReasonMode): string {
+    if (mode === "unknown_running") return `running threads unavailable; ${stats.reserved} reserved`;
+    if (mode === "unknown_limit") return `fewest busy: ${stats.used} busy`;
+    if (mode === "all_full") return `all full: ${stats.used} of ${stats.limit} slots`;
+    return `most free: ${stats.free} of ${stats.limit} slots`;
+  }
+
   async function route(
     factory: Factory,
     role: AgentKey,
@@ -2895,7 +3174,7 @@ export default async function plugin(bb: BbPluginApi) {
       const execution = await executionFor(role, undefined, factory);
       const log = () => logStart(factory.prefix, role, execution, "quotaPolicy=off");
       if (!options?.deferLog) log();
-      return { execution, hostId: undefined, hostName: undefined as string | undefined, hostPlatform: null as MachinePlatform | null, why: "quotaPolicy=off", quotaSource: undefined as string | undefined, log };
+      return { execution, hostId: undefined, hostName: undefined as string | undefined, hostPlatform: null as MachinePlatform | null, why: "quotaPolicy=off", quotaSource: undefined as string | undefined, reservation: null as ReservationHandle | null, log };
     }
     for (const warning of eff.warnings) bb.log.warn(warning);
     const rawChain: ChainEntry[] = effRole.effectiveChain;
@@ -2914,9 +3193,9 @@ export default async function plugin(bb: BbPluginApi) {
     const checkedPlatforms = new Map<string, MachinePlatform>();
     const machineReasons: { hostId: string; name: string; reason: string }[] = [];
     const nameOf = (hostId: string) => hostNames.get(hostId) ?? hostId;
-    if (requiredPlatform !== null) {
+    if (multiHost) {
       const [project, hosts] = await Promise.all([bb.sdk.projects.get({ projectId: factory.bbProjectId }), bb.sdk.hosts.list()]);
-      for (const entry of hosts) hostNames.set(entry.id, entry.name);
+      for (const entry of hosts) hostNames.set(entry.id, entry.name ?? entry.id);
       if (sharded) {
         for (const id of pool) {
           if (!hosts.some(h => h.id === id) && !unknownMachines.includes(id)) {
@@ -2959,7 +3238,7 @@ export default async function plugin(bb: BbPluginApi) {
           machineReasons.push({ hostId, name: nameOf(hostId), reason: "machine did not answer" });
           return null;
         }
-        if (result.platform !== requiredPlatform) {
+        if (requiredPlatform !== null && result.platform !== requiredPlatform) {
           machineReasons.push({ hostId, name: nameOf(hostId), reason: `runs ${result.platform}, needs ${requiredPlatform}` });
           return null;
         }
@@ -2971,17 +3250,6 @@ export default async function plugin(bb: BbPluginApi) {
         return hostId;
       }));
       ids = checked.filter((id): id is string => id !== null);
-    } else if (sharded) {
-      const [project, hosts] = await Promise.all([bb.sdk.projects.get({ projectId: factory.bbProjectId }), bb.sdk.hosts.list()]);
-      for (const entry of hosts) hostNames.set(entry.id, entry.name);
-      for (const id of pool) {
-        if (!hosts.some(h => h.id === id) && !unknownMachines.includes(id)) unknownMachines.push(id);
-      }
-      if (unknownMachines.length > 0) {
-        bb.log.warn(`Unknown machine(s) in machinePool for ${factory.prefix}: ${unknownMachines.join(", ")}; fresh worktrees will not use them.`);
-      }
-      ids = pool.filter(id => project.sources.some(s => s.hostId === id) &&
-        hosts.some(h => h.id === id && h.status === "connected" && h.lifecycle.phase === "active"));
     } else ids = [pinnedHost ?? (await projectHost(factory)).hostId];
     ids = [...new Set(ids)];
     const unknownProviders = new Set<string>();
@@ -2991,9 +3259,18 @@ export default async function plugin(bb: BbPluginApi) {
       if (unknownProviders.size > 0) parts.push(`unknown provider(s): ${[...unknownProviders].join(", ")}`);
       return parts.length > 0 ? ` (${parts.join("; ")})` : "";
     };
-    if (sharded && requiredPlatform === null && ids.length === 0) {
-      throw new Error(`No eligible machine/provider for ${role}${unknownNote()}; check the pool, logins, models and quota policy.`);
-    }
+
+    const throwNoMachine = (): never => {
+      const details = machineReasons.length === 0
+        ? "no machines configured"
+        : machineReasons.map((m) => `${m.name}: ${m.reason}`).join("; ");
+      const label = requiredPlatform === null ? "" : `${requiredPlatform} `;
+      throw new PluginCliError(
+        `No eligible ${label}machine for ${roleName(role)} (${details})${unknownNote()}.`,
+        { code: "no_machine" },
+      );
+    };
+    if (multiHost && ids.length === 0) throwNoMachine();
 
     // Sharded / platform-checked off branch: readiness only, zero usage calls, zero batch catalog probes.
     if (quotaPolicy === "off") {
@@ -3012,7 +3289,7 @@ export default async function plugin(bb: BbPluginApi) {
             skipProviders.has(entry.provider) ||
             !providers.some(p => p.providerId === entry.provider && p.status === "ready")
           ) {
-            if (requiredPlatform !== null) {
+            if (multiHost) {
               machineReasons.push({ hostId, name: nameOf(hostId), reason: "chosen provider is not ready or signed in" });
             }
             return null;
@@ -3020,19 +3297,64 @@ export default async function plugin(bb: BbPluginApi) {
           return hostId;
         } catch {
           bb.log.warn("Factory could not check providers on " + hostId);
-          if (requiredPlatform !== null) {
+          if (multiHost) {
             machineReasons.push({ hostId, name: nameOf(hostId), reason: "could not check providers" });
           }
           return null;
         }
       }));
-      const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-      const ordered = readyHosts.slice(start).concat(readyHosts.slice(0, start)).filter((id): id is string => id !== null);
-      const selectedHost = ordered[0];
+      const execution = await executionFor(role, chain[0]!.provider, factory);
+      const loadSnapshot = multiHost ? await machineLoad(ids) : null;
+      if (loadSnapshot !== null) {
+        for (const warning of loadSnapshot.warnings) bb.log.warn(warning);
+      }
+      let selectedHost: string | undefined;
+      let loadStats: HostLoadStats | null = null;
+      let loadMode: LoadReasonMode = "most_free";
+      let reservation: ReservationHandle | null = null;
+      if (loadSnapshot !== null) {
+        const statsByHost = computeHostLoadStats(ids, loadSnapshot);
+        const activeIds = ids.filter(id => {
+          if (statsByHost.get(id)!.limit === 0) {
+            machineReasons.push({ hostId: id, name: nameOf(id), reason: "paused: its thread limit is 0" });
+            return false;
+          }
+          return true;
+        });
+        if (activeIds.length === 0) throwNoMachine();
+        const readySet = new Set(readyHosts.filter((id): id is string => id !== null));
+        let poolHosts = activeIds.filter(id => readySet.has(id));
+        const allLimitsKnown = loadSnapshot.runningKnown && poolHosts.every(id => statsByHost.get(id)!.limit !== null);
+        if (allLimitsKnown && poolHosts.some(id => statsByHost.get(id)!.free! > 0)) {
+          poolHosts = poolHosts.filter(id => statsByHost.get(id)!.free! > 0);
+        }
+        const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
+        const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+        const rotatedSet = new Set(poolHosts);
+        const ordered = rotatedIds.filter(id => rotatedSet.has(id));
+        const hasUnknownLimit = ordered.some(id => statsByHost.get(id)!.limit === null);
+        const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
+        selectedHost = ordered.sort((a, b) => compareHostLoad(statsByHost.get(a)!, statsByHost.get(b)!, loadUnknown))[0];
+        if (selectedHost !== undefined) {
+          loadStats = statsByHost.get(selectedHost)!;
+          loadMode = !loadSnapshot.runningKnown
+            ? "unknown_running"
+            : hasUnknownLimit
+              ? "unknown_limit"
+              : loadStats.free! <= 0
+                ? "all_full"
+                : "most_free";
+          cursors.set(factory.bbProjectId, ids.indexOf(selectedHost) + 1);
+          reservation = reserveHost(selectedHost);
+        }
+      } else {
+        const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
+        const ordered = readyHosts.slice(start).concat(readyHosts.slice(0, start)).filter((id): id is string => id !== null);
+        selectedHost = ordered[0];
+      }
       if (selectedHost !== undefined) {
-        if (multiHost) cursors.set(factory.bbProjectId, ids.indexOf(selectedHost) + 1);
-        const execution = await executionFor(role, chain[0]!.provider, factory);
-        const reason = `quotaPolicy=off; ${requiredPlatform !== null ? `matched ${requiredPlatform}` : "sharded"}`;
+        const baseReason = `quotaPolicy=off; ${requiredPlatform !== null ? `matched ${requiredPlatform}` : "sharded"}`;
+        const reason = loadStats === null ? baseReason : `${baseReason}; ${formatLoadReason(loadStats, loadMode)}`;
         const log = () => logStart(factory.prefix, role, execution, reason, selectedHost);
         if (!options?.deferLog) log();
         return {
@@ -3042,18 +3364,11 @@ export default async function plugin(bb: BbPluginApi) {
           hostPlatform: checkedPlatforms.get(selectedHost) ?? null,
           why: reason,
           quotaSource: undefined as string | undefined,
+          reservation,
           log,
         };
       }
-      if (requiredPlatform !== null) {
-        const details = machineReasons.length === 0
-          ? "no machines configured"
-          : machineReasons.map((m) => `${m.name}: ${m.reason}`).join("; ");
-        throw new PluginCliError(
-          `No eligible ${requiredPlatform} machine for ${roleName(role)} (${details}).`,
-          { code: "no_machine" },
-        );
-      }
+      if (multiHost) throwNoMachine();
       throw new Error(`No eligible machine/provider for ${role}${unknownNote()}; check the pool, logins, models and quota policy.`);
     }
 
@@ -3075,7 +3390,7 @@ export default async function plugin(bb: BbPluginApi) {
         return { hostId, readyProviders };
       } catch {
         bb.log.warn("Factory could not check providers on " + hostId);
-        if (requiredPlatform !== null) {
+        if (multiHost) {
           machineReasons.push({ hostId, name: nameOf(hostId), reason: "could not check providers" });
         }
         return null;
@@ -3092,7 +3407,7 @@ export default async function plugin(bb: BbPluginApi) {
           !skipProviders.has(entry.provider) &&
           h.readyProviders.has(entry.provider);
       });
-      if (!hasReady && requiredPlatform !== null) {
+      if (!hasReady && multiHost) {
         machineReasons.push({ hostId: h.hostId, name: nameOf(h.hostId), reason: "chosen provider is not ready or signed in" });
       }
       return hasReady;
@@ -3279,23 +3594,82 @@ export default async function plugin(bb: BbPluginApi) {
       eligibleByHost.set(candidate.hostId, list);
     }
 
-    // Stable sort preserves machine rotation on ties. Advance cursor synchronously after probing.
-    const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-    const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
-    const ordered = rotatedIds.flatMap(hostId => eligibleByHost.get(hostId) ?? []);
-    const selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+    const loadSnapshot = multiHost ? await machineLoad(ids) : null;
+    if (loadSnapshot !== null) {
+      for (const warning of loadSnapshot.warnings) bb.log.warn(warning);
+    }
+
+    // Synchronous load-filtering, provider/machine selection, and reservation (no await below).
+    let selected: EligibleCandidate | undefined;
+    let selectedLoad: HostLoadStats | null = null;
+    let loadMode: LoadReasonMode = "most_free";
+    let reservation: ReservationHandle | null = null;
+    if (loadSnapshot !== null) {
+      const statsByHost = computeHostLoadStats(ids, loadSnapshot);
+      const activeIds = ids.filter(id => {
+        if (statsByHost.get(id)!.limit === 0) {
+          machineReasons.push({ hostId: id, name: nameOf(id), reason: "paused: its thread limit is 0" });
+          return false;
+        }
+        return true;
+      });
+      if (activeIds.length === 0) throwNoMachine();
+      let candidateIds = activeIds.filter(id => (eligibleByHost.get(id) ?? []).length > 0);
+      const allLimitsKnown = loadSnapshot.runningKnown && candidateIds.every(id => statsByHost.get(id)!.limit !== null);
+      if (allLimitsKnown && candidateIds.some(id => statsByHost.get(id)!.free! > 0)) {
+        candidateIds = candidateIds.filter(id => statsByHost.get(id)!.free! > 0);
+      }
+      const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
+      const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+      const allowedSet = new Set(candidateIds);
+      const ordered = rotatedIds.filter(id => allowedSet.has(id)).flatMap(hostId => eligibleByHost.get(hostId) ?? []);
+      const winner = ordered.slice().sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+      if (winner) {
+        // Apply the known/unknown split and 10-point tolerance only for most_quota; other policies tie on rank alone.
+        const tied = quotaPolicy === "most_quota"
+          ? ordered.filter(c =>
+              c.rank === winner.rank &&
+              (winner.remainingPercent === null
+                ? c.remainingPercent === null
+                // shortcut: 10-point quota tolerance stops small differences between readings of one shared account from deciding the machine, remove once shared-account pooling covers every provider without accountEmail.
+                : c.remainingPercent !== null && c.score >= winner.score - 10),
+            )
+          : ordered.filter(c => c.rank === winner.rank);
+        const hasUnknownLimit = tied.some(c => statsByHost.get(c.hostId)!.limit === null);
+        const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
+        selected = tied.sort((a, b) => compareHostLoad(statsByHost.get(a.hostId)!, statsByHost.get(b.hostId)!, loadUnknown))[0];
+        if (selected) {
+          selectedLoad = statsByHost.get(selected.hostId)!;
+          loadMode = !loadSnapshot.runningKnown
+            ? "unknown_running"
+            : hasUnknownLimit
+              ? "unknown_limit"
+              : selectedLoad.free! <= 0
+                ? "all_full"
+                : "most_free";
+          cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
+          reservation = reserveHost(selected.hostId);
+        }
+      }
+    } else {
+      // Stable sort preserves machine rotation on ties.
+      const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
+      const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+      const ordered = rotatedIds.flatMap(hostId => eligibleByHost.get(hostId) ?? []);
+      selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+    }
     if (selected) {
       if (selected.reasoningWarning !== undefined) bb.log.warn(selected.reasoningWarning);
-      if (multiHost) cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
       const sourceNote = selected.entry.quotaSource ? ` via ${selected.quotaSource}` : "";
       const unknownCodes = selected.state === "unknown" && selected.reasons.length > 0
         ? selected.reasons.join(",")
         : "";
-      const reason = quotaPolicy === "most_quota"
+      const baseReason = quotaPolicy === "most_quota"
         ? (selected.remainingPercent !== null
           ? `${quotaPolicy}: ${selected.remainingPercent}% remaining${sourceNote}`
           : `${quotaPolicy}: unknown fallback (${unknownCodes || "unknown"})${sourceNote}`)
         : `${quotaPolicy}${unknownCodes ? ` (unknown: ${unknownCodes})` : ""}${selected.quotaSource !== selected.entry.provider ? ` (quota: ${selected.quotaSource})` : ""}`;
+      const reason = selectedLoad === null ? baseReason : `${baseReason}; ${formatLoadReason(selectedLoad, loadMode)}`;
       const log = () => logStart(factory.prefix, role, selected.execution, reason, selected.hostId);
       if (!options?.deferLog) log();
       return {
@@ -3305,10 +3679,11 @@ export default async function plugin(bb: BbPluginApi) {
         hostPlatform: checkedPlatforms.get(selected.hostId) ?? null,
         why: reason,
         quotaSource: selected.entry.quotaSource,
+        reservation,
         log,
       };
     }
-    if (requiredPlatform !== null) {
+    if (multiHost) {
       for (const ready of readyHosts) {
         if ((eligibleByHost.get(ready.hostId) ?? []).length === 0) {
           machineReasons.push({
@@ -3318,13 +3693,7 @@ export default async function plugin(bb: BbPluginApi) {
           });
         }
       }
-      const details = machineReasons.length === 0
-        ? "no machines configured"
-        : machineReasons.map((m) => `${m.name}: ${m.reason}`).join("; ");
-      throw new PluginCliError(
-        `No eligible ${requiredPlatform} machine for ${roleName(role)} (${details}).`,
-        { code: "no_machine" },
-      );
+      throwNoMachine();
     }
     const excludedNote = excluded.size > 0
       ? ` (excluded ${[...excluded].join(", ")}${options?.excludeReason ? `: ${options.excludeReason}` : ""})`
@@ -3526,26 +3895,89 @@ export default async function plugin(bb: BbPluginApi) {
       return hostId;
     }
   }
-  /** Reads xcodeDirs directly from the host worker; fails closed with platform_unknown if unchecked. */
+  /** Reads xcodeDirs directly from the host worker; when machinePool is set, tries healthy allowed machines before failing closed with platform_unknown. */
   async function readXcodeDirs(factory: Factory): Promise<string[]> {
-    const { hostId, projectPath } = await projectHost(factory);
-    if (projectPath === null) return [];
-    let inspected: RepoInspection;
-    try {
-      inspected = await host.call("inspect_repo", { projectPath }, { hostId, timeoutMs: 30_000 });
-    } catch (error) {
-      throw new PluginCliError(`Could not inspect ${factory.prefix} to check for an Xcode project: ${String(error)}`, {
-        code: "platform_unknown",
-        hint: "Retry once the machine answers, or set the platform explicitly with `bb factory platform <TASK|PREFIX> mac|linux|any`.",
-      });
+    const pool = (await effectiveSettings(factory)).scalars.machinePool;
+    if (pool.length === 0) {
+      const { hostId, projectPath } = await projectHost(factory);
+      if (projectPath === null) return [];
+      let inspected: RepoInspection;
+      try {
+        inspected = await host.call("inspect_repo", { projectPath }, { hostId, timeoutMs: 30_000 });
+      } catch (error) {
+        throw new PluginCliError(`Could not inspect ${factory.prefix} to check for an Xcode project: ${String(error)}`, {
+          code: "platform_unknown",
+          hint: "Retry once the machine answers, or set the platform explicitly with `bb factory platform <TASK|PREFIX> mac|linux|any`.",
+        });
+      }
+      if (!Array.isArray(inspected.xcodeDirs)) {
+        throw new PluginCliError(`Could not check whether ${factory.prefix} has an Xcode project (repository inspection returned no xcodeDirs).`, {
+          code: "platform_unknown",
+          hint: "Retry once git can inspect the repository, or set the platform explicitly with `bb factory platform <TASK|PREFIX> mac|linux|any`.",
+        });
+      }
+      return inspected.xcodeDirs;
     }
-    if (!Array.isArray(inspected.xcodeDirs)) {
-      throw new PluginCliError(`Could not check whether ${factory.prefix} has an Xcode project (repository inspection returned no xcodeDirs).`, {
-        code: "platform_unknown",
-        hint: "Retry once git can inspect the repository, or set the platform explicitly with `bb factory platform <TASK|PREFIX> mac|linux|any`.",
-      });
+    const project = (await bb.sdk.projects.get({ projectId: factory.bbProjectId })) as {
+      gitRemoteUrl?: string | null;
+      sources?: { hostId: string; path?: string | null; isDefault?: boolean }[];
+    };
+    const sources = project.sources ?? [];
+    if (!sources.some(source => typeof source.path === "string" && source.path.trim() !== "")) return [];
+    const repo = parseGithubRepoFromRemote(project.gitRemoteUrl ?? null);
+    const hosts = await bb.sdk.hosts.list();
+    const hostNames = new Map(hosts.map(entry => [entry.id, entry.name ?? entry.id]));
+    const defaultSource = sources.find(source => source.isDefault) ?? sources[0];
+    const orderedPool = defaultSource && pool.includes(defaultSource.hostId)
+      ? [defaultSource.hostId, ...pool.filter(id => id !== defaultSource.hostId)]
+      : pool;
+    const reasons: string[] = [];
+    for (const hostId of orderedPool) {
+      const name = hostNames.get(hostId) ?? hostId;
+      const hostEntry = hosts.find(entry => entry.id === hostId);
+      if (!hostEntry) {
+        bb.log.warn(`Unknown machine in machinePool for ${factory.prefix}: ${hostId}; fresh worktrees will not use it.`);
+        reasons.push(`${name}: unknown machine`);
+        continue;
+      }
+      const source = sources.find(candidate => candidate.hostId === hostId);
+      const projectPath = typeof source?.path === "string" && source.path.trim() !== "" ? source.path.trim() : null;
+      if (projectPath === null) {
+        reasons.push(`${name}: no checkout of this project is registered`);
+        continue;
+      }
+      if (hostEntry.status !== "connected" || hostEntry.lifecycle.phase !== "active") {
+        reasons.push(`${name}: disconnected`);
+        continue;
+      }
+      let checked: { platform: MachinePlatform; problems: MachineCheckProblem[] };
+      try {
+        checked = await host.call("machine_check", { projectPath, repo, xcode: false }, { hostId, timeoutMs: 30_000 });
+      } catch {
+        reasons.push(`${name}: machine did not answer`);
+        continue;
+      }
+      // Signed-out gh does not affect local repository files.
+      const blockingProblems = checked.problems.filter(problem => problem !== "gh_signed_out");
+      if (blockingProblems.length > 0) {
+        reasons.push(`${name}: ${blockingProblems.map(describeMachineProblem).join(", ")}`);
+        continue;
+      }
+      try {
+        const inspected = await host.call("inspect_repo", { projectPath }, { hostId, timeoutMs: 30_000 });
+        if (Array.isArray(inspected.xcodeDirs)) return inspected.xcodeDirs;
+        reasons.push(`${name}: repository inspection returned no xcodeDirs`);
+      } catch (error) {
+        reasons.push(`${name}: ${String(error)}`);
+      }
     }
-    return inspected.xcodeDirs;
+    throw new PluginCliError(
+      `Could not inspect ${factory.prefix} to check for an Xcode project (${reasons.join("; ") || "no eligible machines"}).`,
+      {
+        code: "platform_unknown",
+        hint: "Retry once a machine in the list answers, or set the platform explicitly with `bb factory platform <TASK|PREFIX> mac|linux|any`.",
+      },
+    );
   }
   /** Re-checks a reused worktree's machine against the task's required platform. */
   async function assertWorktreeMachine(
@@ -3720,6 +4152,25 @@ export default async function plugin(bb: BbPluginApi) {
     const answer = await checkPrBuilderMachine(factory, taskKey, branch);
     const { next, clearQa, cleared } = nextWrongMachineState(existingWrongMachine, answer);
     return { snapshot, nextTaskPlatform, wrongMachine: next, clearQa, cleared };
+  }
+  function seedWrongMachineHold(current: Factory, taskKey: string | null, prevEffectiveByPr: Map<number, Platform>): void {
+    for (const pr of current.prs) {
+      if (pr.state !== "open") continue;
+      if (taskKey === null ? current.taskPlatforms[pr.taskKey] !== undefined : pr.taskKey !== taskKey) continue;
+      const effective = current.taskPlatforms[pr.taskKey]?.platform ?? current.platform ?? "any";
+      if (effective === "mac" && prevEffectiveByPr.get(pr.number) !== "mac" && pr.wrongMachine === null) {
+        pr.wrongMachine = { confirmed: false, notifiedAt: null };
+      }
+    }
+  }
+  function snapshotEffectivePlatforms(current: Factory, taskKey: string | null): Map<number, Platform> {
+    const out = new Map<number, Platform>();
+    for (const pr of current.prs) {
+      if (pr.state !== "open") continue;
+      if (taskKey === null ? current.taskPlatforms[pr.taskKey] !== undefined : pr.taskKey !== taskKey) continue;
+      out.set(pr.number, current.taskPlatforms[pr.taskKey]?.platform ?? current.platform ?? "any");
+    }
+    return out;
   }
   async function refreshOpenPrWrongMachine(prefix: string, taskKey: string | null): Promise<void> {
     const factory = await findFactory(prefix);
@@ -4162,14 +4613,21 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Re-supply each agent's standing rules on every turn: its role prompt is only
   // its first message, which compaction can summarize away.
+  const leadMergeBlockSince = new Map<string, { key: string; since: number }>();
+  function clearReadyAnnouncement(prefix: string, target: Pick<Pr, "number" | "approvedNotifiedSha" | "leadMergeNotice">): void {
+    target.approvedNotifiedSha = null;
+    target.leadMergeNotice = null;
+    leadMergeBlockSince.delete(`${prefix}#${target.number}`);
+  }
   bb.agents.contributeInstructions(({ threadId }) => {
     const entry = agentsByThread.get(threadId);
     if (entry === undefined || entry.factory.archivedAt !== null) return null;
     const { factory, agent } = entry;
     const eff = settingsService.effectiveForSync(factory).scalars;
-    if (agent.role === "lead") return leadCharter({ factoryName: factory.name, prefix: factory.prefix, mergePolicy: eff.mergePolicy, evidenceContract: eff.evidenceContract, tracks: eff.tracksEnabled, designReview: eff.designReviewEnabled, holdouts: eff.holdoutsEnabled });
+    const effChoice = mergeChoice({ mergePolicy: eff.mergePolicy, mergeLarge: factory.mergeLarge });
+    if (agent.role === "lead") return leadCharter({ factoryName: factory.name, prefix: factory.prefix, mergeChoice: effChoice, evidenceContract: eff.evidenceContract, tracks: eff.tracksEnabled, designReview: eff.designReviewEnabled, holdouts: eff.holdoutsEnabled });
     if (agent.taskKey === null) return null;
-    return workerReminder({ role: agent.role, factoryName: factory.name, taskKey: agent.taskKey, evidenceContract: eff.evidenceContract, tracks: eff.tracksEnabled, designReview: eff.designReviewEnabled, holdouts: eff.holdoutsEnabled, visualProof: eff.visualProofEnabled });
+    return workerReminder({ role: agent.role, factoryName: factory.name, taskKey: agent.taskKey, evidenceContract: eff.evidenceContract, mergeChoice: effChoice, tracks: eff.tracksEnabled, designReview: eff.designReviewEnabled, holdouts: eff.holdoutsEnabled, visualProof: eff.visualProofEnabled });
   });
   async function summarize(factory: Factory): Promise<FactorySummary> {
     let bbProjectName = factory.bbProjectId;
@@ -4248,6 +4706,7 @@ export default async function plugin(bb: BbPluginApi) {
       trackerProjectId: tracker.id,
       blockedLabelId: blocked.id,
       mergePolicy: defaults.mergePolicy,
+      mergeLarge: false,
       evidenceContract: defaults.evidenceContract,
       qaResults: {},
       taskKinds: {},
@@ -4453,6 +4912,7 @@ export default async function plugin(bb: BbPluginApi) {
           return v === undefined || v === "pending";
         }).map((r) => ROLES[r].label);
         const behindHead = roles.filter((r) => { const review = latestReview(pr, r); return review !== null && review.sha !== pr.headSha; }).map((r) => ROLES[r].label);
+        const qaBlock = mergeQaHold(factory, pr, pr.headSha, leadMayMerge(factory, pr));
         const summary =
           changes.length > 0
             ? `Changes requested by ${changes.join(", ")}`
@@ -4462,8 +4922,8 @@ export default async function plugin(bb: BbPluginApi) {
             ? "Waiting for a Rafter scan to finish"
             : behindHead.length > 0
             ? `Waiting on ${behindHead.join(", ")} to check the latest commit`
-            : qaHold(factory, pr) !== null
-            ? `Held: ${qaHold(factory, pr)}`
+            : qaBlock !== null
+            ? `Held: ${qaBlock.reason}`
             : pr.isDraft
             ? "All required reviews approved (marking ready)"
             : leadMayMerge(factory, pr)
@@ -4808,7 +5268,7 @@ export default async function plugin(bb: BbPluginApi) {
       permissionMode: await permissionModeFor(providerId, currentFactory),
       title: `${currentFactory.name} · Lead`,
       pinned: true,
-      prompt: leadPrompt({ holdouts: leadEff.holdoutsEnabled, designReview: leadEff.designReviewEnabled, fixChecks: leadEff.designFixChecksEnabled, tracks: leadEff.tracksEnabled, evidenceContract: leadEff.evidenceContract, factoryName: currentFactory.name, prefix: currentFactory.prefix, goal, alignment, mergePolicy: leadEff.mergePolicy }),
+      prompt: leadPrompt({ holdouts: leadEff.holdoutsEnabled, designReview: leadEff.designReviewEnabled, fixChecks: leadEff.designFixChecksEnabled, tracks: leadEff.tracksEnabled, evidenceContract: leadEff.evidenceContract, factoryName: currentFactory.name, prefix: currentFactory.prefix, goal, alignment, mergeChoice: mergeChoice({ mergePolicy: leadEff.mergePolicy, mergeLarge: currentFactory.mergeLarge }) }),
       pluginMetadata: { factory: currentFactory.prefix, role: "lead" },
     });
     await mutateFactory(currentFactory.prefix, (current) => {
@@ -5305,7 +5765,7 @@ export default async function plugin(bb: BbPluginApi) {
   // ----- Hidden factory agents and helper threads -----
 
   /** Plugin metadata roles for parentless helper threads that shouldn't appear in the sidebar or Needs you. */
-  const HIDDEN_HELPER_ROLES = new Set(["scenarios", "shadow", "risk", "trial-comparison"]);
+  const HIDDEN_HELPER_ROLES: ReadonlySet<string> = new Set(PARENTLESS_ROLES);
   /** Set once this bb rejects `visibility: "hidden"` as unsupported, so agents start visible without failing. */
   let hiddenUnsupported = false;
   const hideWarned = new Set<string>();
@@ -5355,7 +5815,9 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
   async function spawnHidden(
-    args: Parameters<typeof bb.sdk.threads.spawn>[0],
+    args: Parameters<typeof bb.sdk.threads.spawn>[0] & {
+      pluginMetadata: { role: HideableRole };
+    },
     fallbackExtra?: { pinned?: boolean },
   ) {
     if (hiddenUnsupported) return bb.sdk.threads.spawn(fallbackExtra === undefined ? args : { ...args, ...fallbackExtra });
@@ -6230,6 +6692,34 @@ export default async function plugin(bb: BbPluginApi) {
     // That's how a stuck Builder gets a fresh session: a new worktree would be on another branch.
     const openPr = args.role === "build" ? factory.prs.find((candidate) => candidate.taskKey === task.key && candidate.state === "open") : undefined;
     const continuing = openPr === undefined ? null : await continuingEnvironment(factory, task.key, openPr);
+    if (args.role === "build" || args.role === "design") {
+      const latest = factory.agents.filter((agent) => agent.role === args.role && agent.taskKey === task.key).at(-1);
+      if (latest !== undefined) {
+        let existingThread: Awaited<ReturnType<typeof bb.sdk.threads.get>> | null = null;
+        try {
+          existingThread = await bb.sdk.threads.get({ threadId: latest.threadId });
+        } catch (error) {
+          if (!isThreadNotFoundError(error)) {
+            throw new PluginCliError(
+              `Could not check whether the latest ${role.label} for ${task.key} (thread ${latest.threadId}) is still running: ${String(error)}`,
+              {
+                code: "agent_status_unknown",
+                hint: `Retry once bb answers, or inspect thread \`${latest.threadId}\`.`,
+              },
+            );
+          }
+        }
+        if (existingThread !== null && existingThread.deletedAt === null && RUNNING_THREAD_STATUSES.has(existingThread.status)) {
+          throw new PluginCliError(
+            `A ${role.label} is already running for ${task.key} (thread ${latest.threadId}).`,
+            {
+              code: "agent_running",
+              hint: `Wait for it to finish, or stop it with \`bb thread stop ${latest.threadId}\`, then assign a ${role.label} again.`,
+            },
+          );
+        }
+      }
+    }
     const affinity = builder ?? continuing;
     let requiredPlatform: Platform | null = null;
     if (role.environment !== "project") {
@@ -6276,80 +6766,87 @@ export default async function plugin(bb: BbPluginApi) {
       },
     );
     const { execution, hostId: shard, quotaSource } = routed;
+    let thread;
+    let ownWorktree = false;
+    let chosenHostId: string | null = null;
     const { providerId } = execution;
     const pr = args.pr ?? null;
     const prSha = pr === null ? null : pr.sha ?? factory.prs.find((candidate) => candidate.number === pr.number)?.headSha ?? null;
     // The shadow and the Risk reviewer report to nobody: the shadow's findings must not reach the Lead or
     // the gate, and the risk goes to the person on the card and the PR.
     const isShadow = args.role === "shadow" || args.role === "risk";
-    const base = {
-      projectId: factory.bbProjectId,
-      ...execution,
-      permissionMode: await permissionModeFor(providerId, factory),
-      // The shadow reports to nobody: its findings must not reach the Lead or the gate.
-      ...(isShadow ? { parentNotifications: "off" as const } : {
-        parentThreadId: factory.leadThreadId,
-        // QA under holdouts reports through the factory, which holds back a final message that quotes a scenario.
-        parentNotifications: (pr !== null && (PR_REVIEW_ROLES as readonly string[]).includes(args.role)) || (args.role === "qa" && assignEff.scalars.holdoutsEnabled) ? "stuck" as const : "auto" as const,
-      }),
-      title: `${task.key} · ${role.label}${pr === null ? "" : ` · PR #${pr.number}`}: ${task.title}`.slice(0, 200),
-      prompt: workerPrompt({
-        role: args.role,
-        evidenceContract: assignEff.scalars.evidenceContract,
-        factoryName: factory.name,
-        prefix: factory.prefix,
-        task,
-        tracks: assignEff.scalars.tracksEnabled,
-        designReview: assignEff.scalars.designReviewEnabled,
-        fixChecks: assignEff.scalars.designFixChecksEnabled,
-        holdouts: assignEff.scalars.holdoutsEnabled,
-        visualProof: assignEff.scalars.visualProofEnabled,
-        instructions: [
-          args.instructions,
-          args.candidate === undefined ? null : exploreAssignment(args.candidate, EXPLORE_TIMEBOX_MINUTES),
-          openPr === undefined || continuing === null ? null : `PR #${openPr.number} is already open for ${task.key}, on this worktree's branch (\`${openPr.branch}\`). You're continuing it: stay on this branch, commit and push to it, and don't open another PR.`,
-          plan?.commentId == null ? null : `Canonical plan for ${task.key}: task comment ${plan.commentId}. ${(PR_REVIEW_ROLES as readonly string[]).includes(args.role) || args.role === "risk" ? `Read it with bb factory plan ${task.key}, which leaves out other reviewers' verdicts` : `Read it directly with bb tasks show ${task.key} (including comments)`}; preserve its acceptance criteria.`,
-          args.role === "plan" || planCarried(plan).length === 0 ? null : `The plan passed design review with ${planCarried(plan).length} Major${planCarried(plan).length === 1 ? "" : "s"} open, which the plan comment doesn't show. Run bb factory plan ${task.key}: it prints them after the plan, with what your role does about them.`,
-        ].filter((part) => part != null).join("\n\n") || null,
-        builderThreadId: builder?.threadId ?? null,
-        pr: pr === null ? null : { number: pr.number, url: pr.url, ...(prSha === null ? {} : { sha: prSha }) },
-        findings: args.findings ?? null,
-        findingsSha: args.findingsSha ?? null,
-      }),
-      pluginMetadata: { factory: factory.prefix, role: args.role, taskKey: task.key, ...(pr === null ? {} : { pr: pr.number }) },
-    };
-    const spawn = spawnHidden;
-    let thread;
-    let ownWorktree = false;
-    let chosenHostId: string | null = null;
-    if (role.environment === "project") {
-      thread = await spawn({ ...base, environment: { type: "project-default" } });
-    } else if (builder !== null || continuing !== null) {
-      chosenHostId = affinityHostId ?? null;
-      thread = await spawn({
-        ...base,
-        environment: { type: "reuse", environmentId: (builder ?? continuing)!.environmentId },
-      });
-    } else {
-      const targetHostId = shard ?? (await projectHost(factory)).hostId;
-      try {
+    try {
+      const base = {
+        projectId: factory.bbProjectId,
+        ...execution,
+        permissionMode: await permissionModeFor(providerId, factory),
+        // The shadow reports to nobody: its findings must not reach the Lead or the gate.
+        ...(isShadow ? { parentNotifications: "off" as const } : {
+          parentThreadId: factory.leadThreadId,
+          // QA under holdouts reports through the factory, which holds back a final message that quotes a scenario.
+          parentNotifications: (pr !== null && (PR_REVIEW_ROLES as readonly string[]).includes(args.role)) || (args.role === "qa" && assignEff.scalars.holdoutsEnabled) ? "stuck" as const : "auto" as const,
+        }),
+        title: `${task.key} · ${role.label}${pr === null ? "" : ` · PR #${pr.number}`}: ${task.title}`.slice(0, 200),
+        prompt: workerPrompt({
+          role: args.role,
+          evidenceContract: assignEff.scalars.evidenceContract,
+          mergeChoice: mergeChoice({ mergePolicy: assignEff.scalars.mergePolicy, mergeLarge: factory.mergeLarge }),
+          factoryName: factory.name,
+          prefix: factory.prefix,
+          task,
+          tracks: assignEff.scalars.tracksEnabled,
+          designReview: assignEff.scalars.designReviewEnabled,
+          fixChecks: assignEff.scalars.designFixChecksEnabled,
+          holdouts: assignEff.scalars.holdoutsEnabled,
+          visualProof: assignEff.scalars.visualProofEnabled,
+          instructions: [
+            args.instructions,
+            args.candidate === undefined ? null : exploreAssignment(args.candidate, EXPLORE_TIMEBOX_MINUTES),
+            openPr === undefined || continuing === null ? null : `PR #${openPr.number} is already open for ${task.key}, on this worktree's branch (\`${openPr.branch}\`). You're continuing it: stay on this branch, commit and push to it, and don't open another PR.`,
+            plan?.commentId == null ? null : `Canonical plan for ${task.key}: task comment ${plan.commentId}. ${(PR_REVIEW_ROLES as readonly string[]).includes(args.role) || args.role === "risk" ? `Read it with bb factory plan ${task.key}, which leaves out other reviewers' verdicts` : `Read it directly with bb tasks show ${task.key} (including comments)`}; preserve its acceptance criteria.`,
+            args.role === "plan" || planCarried(plan).length === 0 ? null : `The plan passed design review with ${planCarried(plan).length} Major${planCarried(plan).length === 1 ? "" : "s"} open, which the plan comment doesn't show. Run bb factory plan ${task.key}: it prints them after the plan, with what your role does about them.`,
+          ].filter((part) => part != null).join("\n\n") || null,
+          builderThreadId: builder?.threadId ?? null,
+          pr: pr === null ? null : { number: pr.number, url: pr.url, ...(prSha === null ? {} : { sha: prSha }) },
+          findings: args.findings ?? null,
+          findingsSha: args.findingsSha ?? null,
+        }),
+        pluginMetadata: { factory: factory.prefix, role: args.role, taskKey: task.key, ...(pr === null ? {} : { pr: pr.number }) },
+      };
+      const spawn = spawnHidden;
+      if (role.environment === "project") {
+        thread = await spawn({ ...base, environment: { type: "project-default" } });
+      } else if (builder !== null || continuing !== null) {
+        chosenHostId = affinityHostId ?? null;
         thread = await spawn({
           ...base,
-          environment: {
-            type: "host",
-            hostId: targetHostId,
-            workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
-          },
+          environment: { type: "reuse", environmentId: (builder ?? continuing)!.environmentId },
         });
-        ownWorktree = true;
-        chosenHostId = targetHostId;
-      } catch (error) {
-        if (shard || (requiredPlatform !== null && requiredPlatform !== "any")) throw error;
-        // Not a Git project (or no commits yet): work in the project checkout.
-        bb.log.warn(`worktree spawn failed; using the project checkout: ${String(error)}`);
-        thread = await spawn({ ...base, environment: { type: "project-default" } });
-        chosenHostId = targetHostId;
+      } else {
+        const targetHostId = shard ?? (await projectHost(factory)).hostId;
+        try {
+          thread = await spawn({
+            ...base,
+            environment: {
+              type: "host",
+              hostId: targetHostId,
+              workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
+            },
+          });
+          ownWorktree = true;
+          chosenHostId = targetHostId;
+        } catch (error) {
+          if (shard || (requiredPlatform !== null && requiredPlatform !== "any")) throw error;
+          // Not a Git project (or no commits yet): work in the project checkout.
+          bb.log.warn(`worktree spawn failed; using the project checkout: ${String(error)}`);
+          thread = await spawn({ ...base, environment: { type: "project-default" } });
+          chosenHostId = targetHostId;
+        }
       }
+      routed.reservation?.bind(thread.id);
+    } catch (error) {
+      routed.reservation?.release();
+      throw error;
     }
     const recordedMachineId = role.environment === "project"
       ? (await projectHost(factory).catch(() => null))?.hostId ?? null
@@ -6390,7 +6887,7 @@ export default async function plugin(bb: BbPluginApi) {
           candidate.qaHoldNotifiedSha = null;
           candidate.qa = null;
           // Otherwise a PR marked ready by hand isn't announced again when QA passes.
-          if (current.evidenceContract) candidate.approvedNotifiedSha = null;
+          if (current.evidenceContract) clearReadyAnnouncement(current.prefix, candidate);
         }
       }
       current.agents.push({
@@ -6974,6 +7471,9 @@ ${sections.join("\n\n---\n\n")}`;
         readyAt: null,
         closedAt: null,
         approvedNotifiedSha: null,
+        autoMerge: null,
+        autoMergeFailures: null,
+        leadMergeNotice: null,
         readySha: null,
         qaHoldNotifiedSha: null,
         qa: platformUpdate.clearQa ? null : (current.qaResults[taskKey] ?? null),
@@ -7094,7 +7594,7 @@ ${sections.join("\n\n---\n\n")}`;
       const raisedShadow = shadow && !target.shadow;
       target.headSha = gp.headRefOid;
       // A new head has its own approvals to announce, even if a force-push later returns to this one.
-      target.approvedNotifiedSha = null;
+      clearReadyAnnouncement(current.prefix, target);
       target.deep ||= deep;
       target.shadow ||= shadow;
       target.wrongMachine = platformUpdate.wrongMachine;
@@ -7106,7 +7606,7 @@ ${sections.join("\n\n---\n\n")}`;
         notify: raisedDeep
           ? {
               comment: `[PR #${pr.number}](${pr.url}) now needs Reviewer 2: ${sensitive.length > 0 ? `${sensitive.length} sensitive path(s)` : `${lines} changed lines, or files the factory couldn't list`}.`,
-              lead: `[factory] A push made PR #${pr.number} (${pr.taskKey}) large or sensitive (${sensitive.length} sensitive path(s), ${lines} changed lines). Reviewer 2 is starting and its approval is now required, and only the person can merge this PR.`,
+              lead: `[factory] A push made PR #${pr.number} (${pr.taskKey}) large or sensitive (${sensitive.length} sensitive path(s), ${lines} changed lines). Reviewer 2 is starting and its approval is now required${leadMayMerge(current, target) ? ". Under `when-green-all`, you can merge it once the factory says it can merge." : ", and only the person can merge this PR."}`,
             }
           : target.pushFollowUp?.notify ?? null,
         shadow: raisedShadow || (target.pushFollowUp?.shadow ?? false),
@@ -7755,22 +8255,30 @@ ${sections.join("\n\n---\n\n")}`;
     }
   }
 
+  async function readMergeCommit(prefix: string, hostId: string, repo: string, prNumber: number): Promise<Pr | undefined> {
+    const currentPr = (await findFactory(prefix)).prs.find((candidate) => candidate.number === prNumber);
+    if (currentPr === undefined) return undefined;
+    if (currentPr.mergeSha !== null) return currentPr;
+    const view = JSON.parse(await gh(hostId, ["pr", "view", String(prNumber), "--repo", repo, "--json", "mergeCommit,mergedAt,baseRefName"])) as { mergeCommit?: { oid?: string } | null; mergedAt?: string | null; baseRefName?: string | null };
+    const oid = view.mergeCommit?.oid ?? null;
+    if (oid === null || !/^[0-9a-f]{40}$/.test(oid)) return currentPr;
+    const updated = await mutateFactory(prefix, (current) => {
+      const target = current.prs.find((candidate) => candidate.number === prNumber);
+      if (target !== undefined) {
+        target.mergeSha = oid;
+        target.mergedAt = view.mergedAt ?? target.mergedAt;
+        target.baseBranch = typeof view.baseRefName === "string" && view.baseRefName !== "" ? view.baseRefName : null;
+      }
+      return current;
+    });
+    return updated.prs.find((candidate) => candidate.number === prNumber);
+  }
+
   async function checkPostMergeCi(prefix: string, hostId: string, repo: string, prNumber: number): Promise<void> {
     let pr = (await findFactory(prefix)).prs.find((candidate) => candidate.number === prNumber);
     if (pr === undefined || pr.postMergeCi?.settledAt != null) return;
     if (pr.mergeSha === null) {
-      const view = JSON.parse(await gh(hostId, ["pr", "view", String(prNumber), "--repo", repo, "--json", "mergeCommit,mergedAt,baseRefName"])) as { mergeCommit?: { oid?: string } | null; mergedAt?: string | null; baseRefName?: string | null };
-      const oid = view.mergeCommit?.oid ?? null;
-      if (oid === null || !/^[0-9a-f]{40}$/.test(oid)) return;
-      pr = await mutateFactory(prefix, (current) => {
-        const target = current.prs.find((candidate) => candidate.number === prNumber);
-        if (target !== undefined) {
-          target.mergeSha = oid;
-          target.mergedAt = view.mergedAt ?? target.mergedAt;
-          target.baseBranch = typeof view.baseRefName === "string" && view.baseRefName !== "" ? view.baseRefName : null;
-        }
-        return current;
-      }).then((current) => current.prs.find((candidate) => candidate.number === prNumber));
+      pr = await readMergeCommit(prefix, hostId, repo, prNumber);
       if (pr === undefined || pr.mergeSha === null) return;
     }
     const sha = pr.mergeSha!;
@@ -8187,7 +8695,7 @@ ${sections.join("\n\n---\n\n")}`;
     // No checks at all is held, as bb factory merge refuses it: a repo without CI is merged on GitHub.
     if (required === null && checks.length === 0) return { held: "no CI checks are reported on its latest commit, so the factory can't merge it", lasting: true };
     const sorted = sortChecks(checks, required);
-    const stillRunning = sorted.counted.filter((check) => !checkPassed(check) && (check.conclusion ?? "") === "" && check.state !== "FAILURE" && check.state !== "ERROR").map(checkName);
+    const stillRunning = stillRunningChecks(sorted.counted);
     const failed = sorted.failing.filter((name) => !stillRunning.includes(name));
     if (failed.length > 0) return { held: `${failed.length === 1 ? "a check that counts for merging is failing" : "checks that count for merging are failing"}: ${failed.slice(0, 5).join(", ")}`, lasting: true };
     if (stillRunning.length > 0) return { held: "CI is still running", lasting: false };
@@ -8557,7 +9065,7 @@ ${sections.join("\n\n---\n\n")}`;
       target.isDraft = true;
       target.readyRequested = false;
       target.readySha = null;
-      target.approvedNotifiedSha = null;
+      clearReadyAnnouncement(current.prefix, target);
       target.draftNotice = {
         pr: `**Factory:** put back to draft at \`${pr.headSha.slice(0, 7)}\`: ${reason}. Next: ${next} It will be marked ready again once that's resolved, so don't merge it until then.`,
         task: `[PR #${pr.number}](${pr.url}) put back to draft at \`${pr.headSha.slice(0, 7)}\`: ${reason}. Next: ${next}`,
@@ -8582,7 +9090,7 @@ ${sections.join("\n\n---\n\n")}`;
       if (pr.approvedNotifiedSha !== null) {
         await mutateFactory(factory.prefix, (current) => {
           const target = current.prs.find((candidate) => candidate.number === pr.number);
-          if (target !== undefined) target.approvedNotifiedSha = null;
+          if (target !== undefined) clearReadyAnnouncement(current.prefix, target);
         });
       }
       // A shadow started late on the ready commit leaves the PR ready, and if it stops, this is the only report.
@@ -8665,7 +9173,7 @@ ${sections.join("\n\n---\n\n")}`;
       // a draft again has to be able to reach the ready gate.
       target.readyRequested = target.readyRequested && !target.isDraft;
       target.readySha = null;
-      target.approvedNotifiedSha = null;
+      clearReadyAnnouncement(current.prefix, target);
       target.qaHoldNotifiedSha = null;
       target.draftNotice = null;
     });
@@ -8675,6 +9183,330 @@ ${sections.join("\n\n---\n\n")}`;
 
   const PR_FAILURE_ALERT_PASSES = 5;
   const prFailureStreaks = new Map<string, number>();
+  const AUTO_MERGE_COMMIT_WAIT_MS = 10 * 60_000;
+  const AUTO_MERGE_OPEN_STALE_MS = 5 * 60_000;
+  const AUTO_MERGE_REPORT_WINDOW_MS = 5 * 60_000;
+  const LEAD_MERGE_BLOCK_DELAY_MS = 10 * 60_000;
+  const LEAD_MERGE_RUNNING_DELAY_MS = 30 * 60_000;
+  const autoMergeBusy = new Set<string>();
+
+  /** Tells the Lead when an approved PR can merge under `when-green-all`, or what blocks it. */
+  async function maybePromptLeadMerge(prefix: string, hostId: string, repo: string, prNumber: number): Promise<void> {
+    const busyKey = `${prefix}#${prNumber}`;
+    const eligible = (candidate: Pr) => {
+      if (candidate.state !== "open" || candidate.isDraft || candidate.merge !== null || candidate.autoMerge !== null) return false;
+      if (candidate.approvedNotifiedSha === candidate.headSha) return true;
+      return candidate.scans.some((scan) => scan.status === "running") && approvalsCover(candidate, candidate.headSha);
+    };
+    if (await held(prefix)) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
+    const factory = await findFactory(prefix);
+    if (mergeChoice(factory) !== "when-green-all" || factory.leadThreadId === null) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
+    const pr = factory.prs.find((candidate) => candidate.number === prNumber);
+    if (pr === undefined || !eligible(pr)) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
+
+    const view = prMergeViewSchema.parse(JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup"])));
+    const required = await requiredChecks(hostId, repo, pr.number);
+    const { shadowBlocks, shadowMode } = (await effectiveSettings(factory)).scalars;
+
+    if (await held(prefix)) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
+    const freshFactory = await findFactory(prefix);
+    if (mergeChoice(freshFactory) !== "when-green-all" || freshFactory.leadThreadId === null) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
+    const freshPr = freshFactory.prs.find((candidate) => candidate.number === prNumber);
+    if (freshPr === undefined || !eligible(freshPr)) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
+
+    const decision = mergeDecision({
+      factory: freshFactory,
+      pr: freshPr,
+      view,
+      required,
+      shadowBlocks,
+      shadowMode,
+      byLead: true,
+    });
+    const head = view.headRefOid;
+
+    if (decision.waiting !== null && freshPr.leadMergeNotice === `${head}|ready`) {
+      await mutateFactory(prefix, (current) => {
+        const target = current.prs.find((candidate) => candidate.number === prNumber);
+        if (target !== undefined && target.leadMergeNotice === `${head}|ready`) {
+          target.leadMergeNotice = null;
+        }
+      });
+    }
+
+    if (decision.waiting === "running") {
+      const noticeKey = `${head}|running`;
+      const now = Date.now();
+      const existing = leadMergeBlockSince.get(busyKey);
+      if (existing === undefined || existing.key !== noticeKey) {
+        leadMergeBlockSince.set(busyKey, { key: noticeKey, since: now });
+        return;
+      }
+      if (now - existing.since < LEAD_MERGE_RUNNING_DELAY_MS) return;
+      if (freshPr.leadMergeNotice === noticeKey) return;
+      const runningNames = stillRunningChecks(decision.counted).map(cleanCheckName);
+      const runningParts = [
+        ...(freshPr.scans.some((scan) => scan.status === "running") ? ["a Rafter scan"] : []),
+        ...runningNames,
+      ];
+      const runningText = runningParts.length > 0 ? runningParts.join(", ") : decision.blockers.join("; ");
+      await deliverThenMark(
+        freshFactory,
+        freshPr.number,
+        `[factory] PR #${freshPr.number} (${freshPr.taskKey}) still can't merge: after 30 minutes this is still running: ${runningText}. Check whether it's stuck. If you can't restart it, tell the person. You'll hear again when the PR can merge.`,
+        (target) => {
+          if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) {
+            target.leadMergeNotice = noticeKey;
+          }
+        },
+      );
+      return;
+    }
+
+    if (decision.waiting === "qa") {
+      leadMergeBlockSince.delete(busyKey);
+      const qa = mergeQaHold(freshFactory, freshPr, head, true);
+      if (qa === null) return;
+      const noticeKey = `${head}|${qa.reason}`;
+      if (freshPr.leadMergeNotice === noticeKey) return;
+      await deliverThenMark(
+        freshFactory,
+        freshPr.number,
+        `[factory] PR #${freshPr.number} (${freshPr.taskKey}) can't merge yet: ${qa.reason}. ${qa.next}`,
+        (target) => {
+          if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) target.leadMergeNotice = noticeKey;
+        },
+      );
+      return;
+    }
+
+    // While the approval announcement is held back for a final scan, only running and QA notices apply.
+    if (freshPr.approvedNotifiedSha !== freshPr.headSha) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
+
+    if (decision.waiting === null) {
+      leadMergeBlockSince.delete(busyKey);
+      if (freshPr.autoMergeFailures?.sha === head && freshPr.autoMergeFailures.count >= 2) {
+        if (freshPr.autoMergeFailures.notified) return;
+        await deliverThenMark(
+          freshFactory,
+          freshPr.number,
+          `[factory] PR #${freshPr.number} (${freshPr.taskKey}) couldn't merge automatically after two attempts on \`${head.slice(0, 7)}\`. Tell the person; the factory won't prompt again for this commit.`,
+          (target) => {
+            if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) {
+              if (target.autoMergeFailures?.sha === head) target.autoMergeFailures.notified = true;
+              target.leadMergeNotice = `${head}|failed-twice`;
+            }
+          },
+        );
+        return;
+      }
+      const noticeKey = `${head}|ready`;
+      if (freshPr.leadMergeNotice === noticeKey) return;
+      await deliverThenMark(
+        freshFactory,
+        freshPr.number,
+        `[factory] PR #${freshPr.number} (${freshPr.taskKey}) can merge now. Run \`bb factory merge ${freshPr.taskKey}\` (never \`gh pr merge\`); the factory reports the merge to the person.`,
+        (target) => {
+          if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) target.leadMergeNotice = noticeKey;
+        },
+      );
+      return;
+    }
+
+    const blockerText = decision.blockers.join("; ");
+    const noticeKey = `${head}|${blockerText}`;
+    const now = Date.now();
+    const existing = leadMergeBlockSince.get(busyKey);
+    if (existing === undefined || existing.key !== noticeKey) {
+      leadMergeBlockSince.set(busyKey, { key: noticeKey, since: now });
+      return;
+    }
+    if (now - existing.since < LEAD_MERGE_BLOCK_DELAY_MS) return;
+    if (freshPr.leadMergeNotice === noticeKey) return;
+    const noChecksOnly = required === null && decision.counted.length === 0 && decision.blockers.length === 1 && decision.blockers[0] === "no CI checks are reported on the head";
+    const message = noChecksOnly
+      ? `[factory] PR #${freshPr.number} (${freshPr.taskKey}) can't be merged by the factory: GitHub reports no checks on its latest commit, and the factory doesn't treat that as passing. Tell the person. Either add a GitHub check, or they merge it on GitHub, which skips the factory's last checks.`
+      : `[factory] PR #${freshPr.number} (${freshPr.taskKey}) has been blocked from merging for 10 minutes: ${blockerText}.${decision.hint ? ` ${decision.hint}` : ""}`;
+    await deliverThenMark(freshFactory, freshPr.number, message, (target) => {
+      if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) target.leadMergeNotice = noticeKey;
+    });
+  }
+
+  /**
+   * Reports a Lead merge under `when-green-all` with a task comment and a person notification.
+   * Never throws, so a completed merge never looks failed.
+   */
+  async function reportLeadMerge(prefix: string, hostId: string, repo: string, prNumber: number): Promise<string | null> {
+    try {
+      let factory = await findFactory(prefix);
+      let pr = factory.prs.find((candidate) => candidate.number === prNumber);
+      if (pr === undefined || pr.autoMerge === null || pr.autoMerge.state !== "started") return null;
+      const auto = pr.autoMerge;
+      if (pr.mergeSha === null) {
+        try {
+          const updated = await readMergeCommit(prefix, hostId, repo, prNumber);
+          if (updated !== undefined) pr = updated;
+        } catch (error) {
+          bb.log.warn(`could not read merge commit for ${prefix} PR #${prNumber}: ${String(error)}`);
+        }
+      }
+      const startedAt = Date.parse(auto.at);
+      const gaveUpCommit = pr.mergeSha === null && Number.isFinite(startedAt) && Date.now() - startedAt >= AUTO_MERGE_COMMIT_WAIT_MS;
+      if (pr.mergeSha === null && !gaveUpCommit) return null;
+
+      factory = await findFactory(prefix);
+      const fresh = factory.prs.find((candidate) => candidate.number === prNumber);
+      if (fresh === undefined || fresh.autoMerge === null || fresh.autoMerge.state !== "started" || fresh.autoMerge.at !== auto.at) return null;
+      pr = fresh;
+
+      const reviewedShort = auto.sha.slice(0, 7);
+      const mergeSha = pr.mergeSha;
+      const mergeShort = mergeSha === null ? null : mergeSha.slice(0, 7);
+      const approvers = requiredReviewRoles(pr).map((role) => {
+        const review = latestReview(pr!, role);
+        return review?.verdict === "approve" && review.sha === auto.sha ? `${ROLES[role].label} (\`${review.sha.slice(0, 7)}\`)` : ROLES[role].label;
+      });
+      const qaLine = pr.qa == null
+        ? "none recorded"
+        : `${pr.qa.verdict}${pr.qa.sha ? ` at \`${pr.qa.sha.slice(0, 7)}\`` : ""}`;
+      const checksLine = auto.checks.length > 0 ? auto.checks.join(", ") : "none recorded";
+      const riskLine = pr.risk !== null && pr.risk.sha === auto.sha && pr.risk.overall !== null
+        ? `\n- **Merge risk:** ${pr.risk.overall}`
+        : "";
+      const commitLine = mergeShort !== null
+        ? `\`${mergeShort}\`${pr.baseBranch ? ` on \`${pr.baseBranch}\`` : ""}`
+        : "couldn't be read from GitHub";
+      const undoText = mergeShort !== null
+        ? `Open the PR on GitHub, choose **Revert**, and merge the pull request it creates. Or run \`git revert ${mergeSha}\` on a new branch. This doesn't undo a data migration or anything already released.`
+        : "Open the PR on GitHub, choose **Revert**, and merge the pull request it creates. This doesn't undo a data migration or anything already released.";
+
+      const commentBody = [
+        `Merged [PR #${pr.number}](${pr.url}) automatically by the Lead under \`when-green-all\`${pr.deep ? " (large or sensitive)" : ""}.`,
+        `- **Reviewed commit:** \`${reviewedShort}\``,
+        `- **Merge commit:** ${commitLine}`,
+        `- **Approved by:** ${approvers.join(", ")}`,
+        `- **QA:** ${qaLine}`,
+        `- **Checks that counted:** ${checksLine}`,
+      ].join("\n") + riskLine + `\n- **To undo:** ${undoText}`;
+
+      const task = await getTaskByKey(pr.taskKey);
+      await comment(task.id, commentBody);
+
+      let marked = false;
+      await mutateFactory(prefix, (current) => {
+        const target = current.prs.find((candidate) => candidate.number === prNumber);
+        if (target !== undefined && target.autoMerge !== null && target.autoMerge.state === "started" && target.autoMerge.at === auto.at) {
+          target.autoMerge.state = "reported";
+          marked = true;
+        }
+      });
+      if (!marked) return null;
+
+      const notifyBody = mergeShort !== null
+        ? `PR #${pr.number} merged (${reviewedShort} -> ${mergeShort}) in ${factory.name}. To undo, choose Revert on the PR.`
+        : `PR #${pr.number} merged (reviewed ${reviewedShort}; merge commit couldn't be read) in ${factory.name}. To undo, choose Revert on the PR.`;
+      await notifyPerson(factory, `${pr.taskKey}: PR #${pr.number} merged`, notifyBody);
+
+      return mergeShort !== null
+        ? `Merge commit: ${mergeShort}${pr.baseBranch ? ` on ${pr.baseBranch}` : ""}. Reported on ${pr.taskKey}. To undo: open the PR on GitHub, choose Revert, and merge the pull request it creates. Or run \`git revert ${mergeSha}\` on a new branch.`
+        : `The merge commit couldn't be read from GitHub. Reported on ${pr.taskKey}. To undo: open the PR on GitHub, choose Revert, and merge the pull request it creates.`;
+    } catch (error) {
+      bb.log.warn(`could not report automatic merge for ${prefix} PR #${prNumber}: ${String(error)}`);
+      return null;
+    }
+  }
+
+  /** Settles any `autoMerge` left `started` by a restart or timed-out `gh pr merge` call. */
+  async function recoverAutoMerges(prefix: string, hostId: string, repo: string): Promise<void> {
+    let factory: Factory;
+    try {
+      factory = await findFactory(prefix);
+    } catch (error) {
+      bb.log.warn(`could not load ${prefix} to check pending automatic merges: ${String(error)}`);
+      return;
+    }
+    for (const pr of factory.prs.filter((candidate) => candidate.autoMerge?.state === "started")) {
+      const busyKey = `${prefix}#${pr.number}`;
+      if (autoMergeBusy.has(busyKey)) continue;
+      const startedAt = pr.autoMerge!.at;
+      const startedSha = pr.autoMerge!.sha;
+      try {
+        const live = z.object({
+          state: z.string(),
+          headRefOid: z.string(),
+          mergedAt: z.string().nullish(),
+        }).parse(JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "state,headRefOid,mergedAt"])));
+        if (live.state === "MERGED" && live.headRefOid === startedSha) {
+          const recordedLeadMerge = pr.merge?.by === "lead" && pr.merge.sha === startedSha;
+          const startedMs = Date.parse(startedAt);
+          const mergedMs = Date.parse(live.mergedAt ?? "");
+          const withinWindow = Number.isFinite(startedMs) && Number.isFinite(mergedMs)
+            ? mergedMs >= startedMs - 60_000 && mergedMs - startedMs <= AUTO_MERGE_REPORT_WINDOW_MS
+            : Number.isFinite(startedMs) && Date.now() - startedMs <= AUTO_MERGE_REPORT_WINDOW_MS;
+          if (recordedLeadMerge || withinWindow) {
+            if (!autoMergeBusy.has(busyKey)) await reportLeadMerge(prefix, hostId, repo, pr.number);
+            continue;
+          }
+        }
+        const ageMs = Date.now() - Date.parse(startedAt);
+        const shouldClear = live.state === "MERGED" || live.state === "CLOSED"
+          || (live.state === "OPEN" && pr.merge === null && Number.isFinite(ageMs) && ageMs >= AUTO_MERGE_OPEN_STALE_MS);
+        if (!shouldClear) continue;
+        let clearedFailedTwice = false;
+        let shouldReportRecorded = false;
+        await mutateFactory(prefix, (current) => {
+          if (autoMergeBusy.has(busyKey)) return;
+          const target = current.prs.find((candidate) => candidate.number === pr.number);
+          if (target === undefined || target.autoMerge === null || target.autoMerge.state !== "started" || target.autoMerge.at !== startedAt) return;
+          if (live.state === "MERGED" && live.headRefOid === startedSha && target.merge?.by === "lead" && target.merge.sha === startedSha) {
+            shouldReportRecorded = true;
+            return;
+          }
+          if (live.state === "OPEN" && target.merge !== null) return;
+          target.autoMerge = null;
+          if (live.state === "OPEN") {
+            const prior = target.autoMergeFailures?.sha === startedSha ? target.autoMergeFailures : null;
+            const count = (prior?.count ?? 0) + 1;
+            const notified = prior?.notified ?? false;
+            target.autoMergeFailures = { sha: startedSha, count, notified };
+            if (count === 1 && target.leadMergeNotice === `${startedSha}|ready`) {
+              target.leadMergeNotice = null;
+            } else if (count >= 2 && !notified) {
+              clearedFailedTwice = true;
+            }
+          }
+        });
+        if (shouldReportRecorded) {
+          if (!autoMergeBusy.has(busyKey)) await reportLeadMerge(prefix, hostId, repo, pr.number);
+          continue;
+        }
+        if (clearedFailedTwice) await maybePromptLeadMerge(prefix, hostId, repo, pr.number);
+      } catch (error) {
+        bb.log.warn(`could not check pending automatic merge for ${prefix} PR #${pr.number}: ${String(error)}`);
+      }
+    }
+  }
 
   async function watchPrs(prefix: string): Promise<void> {
     let factory = await findFactory(prefix);
@@ -8822,9 +9654,11 @@ ${sections.join("\n\n---\n\n")}`;
         await maybeAssessRisk(prefix, hostId, repo, currentPr.number);
         await maybePostProofNotice(prefix, hostId, repo, currentPr.number);
         await maybeOfferMergeCard(prefix, hostId, repo, currentPr.number);
+        await maybePromptLeadMerge(prefix, hostId, repo, currentPr.number);
       });
     }
     await withdrawStaleMergeCard(prefix);
+    await recoverAutoMerges(prefix, hostId, repo);
     await watchOutcomes(prefix, hostId, repo);
 
     const tracked = new Set([...sameRepo.map((gp) => gp.number), ...factory.prs.map((pr) => pr.number)]);
@@ -9031,7 +9865,7 @@ ${sections.join("\n\n---\n\n")}`;
     return { pr, unlisted, sha, stillOpenSameSha, newerOpenSha };
   }
 
-  async function mergePr(args: { taskKey: string; pr: number | null; threadId: string | null; expectedHead?: string; via?: "command" | "card" }): Promise<{ pr: Pr; sha: string }> {
+  async function mergePr(args: { taskKey: string; pr: number | null; threadId: string | null; expectedHead?: string; via?: "command" | "card" }): Promise<{ pr: Pr; sha: string; report: string | null }> {
     const task = await getTaskByKey(args.taskKey);
     const initial = await factoryForTaskKey(task.key);
     if (await held(initial.prefix)) throw new PluginCliError("Migration hold: merging is paused.", {code:"migration_hold"});
@@ -9063,42 +9897,68 @@ ${sections.join("\n\n---\n\n")}`;
     const required = await requiredChecks(hostId, repo, initialPr.number);
     // Re-read after the GitHub waits so a policy, review, QA, or hold change refuses the merge.
     if (await held(initial.prefix)) throw new PluginCliError("Migration hold: merging is paused.", {code:"migration_hold"});
-    const factory = await findFactory(initial.prefix);
-    const pr = factory.prs.find((candidate) => candidate.number === initialPr.number) ?? null;
-    if (pr === null || pr.taskKey !== task.key) {
-      throw new PluginCliError(`${task.key} has no pull request the factory is tracking.`, { code: "no_pr" });
-    }
-    const { shadowBlocks, shadowMode } = (await effectiveSettings(factory)).scalars;
-    const isLead = checkAuthority(factory);
-    const blockers = mergeBlockers(pr, view, shadowBlocks, shadowMode, required);
-    // The watcher hasn't caught up, so what's stored for this PR is from before it closed.
-    if (pr.state === "closed" && view.state === "OPEN") blockers.push("it was reopened and the factory hasn't caught up yet, so try again in a couple of minutes");
-    if (view.headRefOid !== pr.headSha) blockers.push("the factory hasn't processed the latest push yet, so try again in a couple of minutes");
-    const qa = qaHold(factory, { ...pr, headSha: view.headRefOid });
-    const reviewHint = blockers.length > 0 ? "For an approval on an older head, wait: once all required verdicts are approvals, the factory asks that reviewer to check the delta. A verdict recorded without that request stays on the older commit." : null;
-    if (qa !== null) blockers.push(qa);
-    if (blockers.length > 0) {
-      throw new PluginCliError(`PR #${pr.number} can't merge yet: ${blockers.join("; ")}.`, {
-        code: "merge_blocked",
-        hint: [qa === null ? null : qaNextStep(factory, pr), reviewHint].filter((part) => part !== null).join(" "),
-      });
-    }
-    // After the gates, so "it's ready" is true when the Lead is told to say so.
-    if (isLead && !leadMayMerge(factory, pr)) {
-      throw new PluginCliError(`PR #${pr.number} is large or sensitive, so only the person can merge it. Tell them it's ready.`, { code: "merge_needs_person" });
-    }
-    // Pinned, so a commit pushed after these checks makes GitHub refuse the merge.
-    await gh(hostId, ["pr", "merge", String(pr.number), "--repo", repo, "--squash", "--match-head-commit", view.headRefOid]);
-    // A card merge is a page action, which can't tell the person's tap from an agent's call.
-    const by = isLead ? "lead" : args.via === "card" ? "page" : "person";
-    await mutateFactory(factory.prefix, (current) => {
-      const target = current.prs.find((candidate) => candidate.number === pr.number);
-      if (target !== undefined) target.merge = { by, threadId: args.threadId, sha: view.headRefOid, policy: factory.mergePolicy, at: new Date().toISOString(), via: args.via ?? "command" };
+    const freshForSettings = await findFactory(initial.prefix);
+    const { shadowBlocks, shadowMode } = (await effectiveSettings(freshForSettings)).scalars;
+    const busyKey = `${initial.prefix}#${initialPr.number}`;
+    let automatic = false;
+    let isLead = false;
+    let by: "lead" | "person" | "page" = "person";
+    let policyAtMerge: MergePolicy = freshForSettings.mergePolicy;
+    let mergedPr: Pr | null = null;
+    await mutateFactory(initial.prefix, (current) => {
+      const target = current.prs.find((candidate) => candidate.number === initialPr.number) ?? null;
+      if (target === null || target.taskKey !== task.key) {
+        throw new PluginCliError(`${task.key} has no pull request the factory is tracking.`, { code: "no_pr" });
+      }
+      isLead = checkAuthority(current);
+      const decision = mergeDecision({ factory: current, pr: target, view, required, shadowBlocks, shadowMode, byLead: isLead });
+      if (decision.blockers.length > 0) {
+        throw new PluginCliError(`PR #${target.number} can't merge yet: ${decision.blockers.join("; ")}.`, {
+          code: "merge_blocked",
+          hint: decision.hint,
+        });
+      }
+      // After the gates, so "it's ready" is true when the Lead is told to say so.
+      if (isLead && !leadMayMerge(current, target)) {
+        throw new PluginCliError(`PR #${target.number} is large or sensitive, so only the person can merge it. Tell them it's ready.`, { code: "merge_needs_person" });
+      }
+      // A card merge is a page action, which can't tell the person's tap from an agent's call.
+      by = isLead ? "lead" : args.via === "card" ? "page" : "person";
+      policyAtMerge = current.mergePolicy;
+      automatic = isLead && mergeChoice(current) === "when-green-all";
+      if (automatic) {
+        target.autoMerge = {
+          sha: view.headRefOid,
+          at: new Date().toISOString(),
+          checks: summarizeCountedChecks(decision.counted),
+          state: "started",
+        };
+        autoMergeBusy.add(busyKey);
+      } else {
+        target.autoMerge = null;
+      }
+      mergedPr = { ...target };
     });
-    const runBy = args.via === "card" ? "from the merge card" : `with \`bb factory merge\`, run by ${isLead ? `the Lead under the ${factory.mergePolicy} policy` : "the person"}`;
-    await comment(task.id, `Merged [PR #${pr.number}](${pr.url}) at \`${view.headRefOid.slice(0, 7)}\` ${runBy}.`);
-    wakePrWatch();
-    return { pr, sha: view.headRefOid };
+    const pr = mergedPr!;
+    let report: string | null = null;
+    try {
+      // Pinned, so a commit pushed after these checks makes GitHub refuse the merge.
+      await gh(hostId, ["pr", "merge", String(pr.number), "--repo", repo, "--squash", "--match-head-commit", view.headRefOid]);
+      await mutateFactory(initial.prefix, (current) => {
+        const target = current.prs.find((candidate) => candidate.number === pr.number);
+        if (target !== undefined) target.merge = { by, threadId: args.threadId, sha: view.headRefOid, policy: policyAtMerge, at: new Date().toISOString(), via: args.via ?? "command" };
+      });
+      if (automatic) {
+        report = (await reportLeadMerge(initial.prefix, hostId, repo, pr.number)) ?? "The factory will report it on the task within a few minutes.";
+      } else {
+        const runBy = args.via === "card" ? "from the merge card" : `with \`bb factory merge\`, run by ${isLead ? `the Lead under the ${policyAtMerge} policy` : "the person"}`;
+        await comment(task.id, `Merged [PR #${pr.number}](${pr.url}) at \`${view.headRefOid.slice(0, 7)}\` ${runBy}.`);
+      }
+      wakePrWatch();
+      return { pr, sha: view.headRefOid, report };
+    } finally {
+      if (automatic) autoMergeBusy.delete(busyKey);
+    }
   }
 
   /**
@@ -9554,13 +10414,13 @@ ${findings}`;
     bb.realtime.publish(BOARD_CHANGED, { prefix: entry.factory.prefix });
   };
   bb.events.on("thread.active", ({ thread }) => { publishAgentBoardChanged(thread.id); });
-  bb.events.on("thread.idle", ({ thread }) => { publishAgentBoardChanged(thread.id); });
-  bb.events.on("thread.failed", ({ thread }) => { publishAgentBoardChanged(thread.id); });
-  bb.events.on("thread.archived", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
+  bb.events.on("thread.idle", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id); });
+  bb.events.on("thread.failed", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id); });
+  bb.events.on("thread.archived", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id, true); });
   bb.events.on("thread.unarchived", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
-  bb.events.on("thread.deleted", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
+  bb.events.on("thread.deleted", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id, true); });
   bb.events.on("interaction.pending", ({ thread }) => { publishAgentBoardChanged(thread.id); });
-  bb.events.on("turn.failed", (event) => { publishAgentBoardChanged(event.threadId); });
+  bb.events.on("turn.failed", (event) => { releaseReservationForThread(event.threadId); publishAgentBoardChanged(event.threadId); });
 
   bb.events.on("thread.idle", async ({ thread }) => {
     const entry = agentsByThread.get(thread.id);
@@ -9763,14 +10623,10 @@ ${findings}`;
       : [
           `Pending review request${pendingReviews.length === 1 ? "" : "s"} moved to you: ${pendingReviews.map((item) => `PR #${item.prNumber} at \`${item.sha}\` (\`bb factory verdict ${agent.taskKey} --role ${agent.role} --verdict approve|changes${coverage} --sha ${item.sha}\`)`).join("; ")}.`,
         ];
-    const spawnSuccessor = lead ? bb.sdk.threads.spawn : spawnHidden;
-    const successor = await spawnSuccessor({
+    const commonSpawn = {
       projectId: factory.bbProjectId, ...execution, permissionMode,
-      environment: { type: "reuse", environmentId: old.environmentId },
-      ...(lead ? { pinned: true } : { parentThreadId: current.leadThreadId ?? undefined, parentNotifications: old.parentNotifications }),
+      environment: { type: "reuse" as const, environmentId: old.environmentId },
       title: old.title ?? old.titleFallback ?? ROLES[agent.role].label,
-      pluginMetadata: { factory: factory.prefix, role: agent.role, ...(agent.taskKey ? {taskKey:agent.taskKey} : {}),
-        ...(agent.pr === null ? {} : {pr:agent.pr}) },
       prompt: [
         "You are the replacement " + ROLES[agent.role].label + " for " + (agent.taskKey ?? factory.prefix) + " after a subscription limit.",
         "Before acting read the original assignment and unfinished requests with bb thread log " + threadId + " --all.",
@@ -9778,7 +10634,24 @@ ${findings}`;
         "Follow the same Factory role, gates and constraints. Check git status and existing task/PR state first.",
         "Continue only unfinished work. Do not repeat external actions or assume prior steps failed. Stop if history cannot be verified.",
       ].join(" "),
-    });
+    };
+    const metaRest = {
+      factory: factory.prefix,
+      ...(agent.taskKey ? { taskKey: agent.taskKey } : {}),
+      ...(agent.pr === null ? {} : { pr: agent.pr }),
+    };
+    const successor = agent.role === "lead"
+      ? await bb.sdk.threads.spawn({
+          ...commonSpawn,
+          pinned: true,
+          pluginMetadata: { ...metaRest, role: agent.role },
+        })
+      : await spawnHidden({
+          ...commonSpawn,
+          parentThreadId: current.leadThreadId ?? undefined,
+          parentNotifications: old.parentNotifications,
+          pluginMetadata: { ...metaRest, role: agent.role },
+        });
     await mutateFactory(factory.prefix, f => {
       if (!currentAssignment(f, agent)) throw new Error("Assignment changed during handoff: " + successor.id);
       f.agents.push({
@@ -10123,9 +10996,12 @@ ${findings}`;
     if (lesson.tasks.length < 2 || lesson.notifiedAt !== null || factory.leadThreadId === null || lessonsNotifying.has(lesson.id)) return;
     lessonsNotifying.add(lesson.id);
     try {
+      const mergeStep = mergeChoice(factory) === "when-green-all"
+        ? "A Builder then makes the PR, which merges under `when-green-all` once reviews, QA and checks pass."
+        : "A Builder then makes the PR and the person merges it.";
       const told = await tellThread(
         factory.leadThreadId,
-        `[factory] Recurring review finding (lesson ${lesson.id}) on ${lesson.tasks.join(" and ")}. A reviewer proposed this rule, so treat it as a proposal to check: ${JSON.stringify(lesson.rule)}. Create one task for it and assign the Planner to verify it against those PRs and pick how to enforce it: a check (type, lint rule, test) where one can express it, otherwise the document and wording. A Builder then makes the PR and the person merges it. Don't hold the current PR for it.`,
+        `[factory] Recurring review finding (lesson ${lesson.id}) on ${lesson.tasks.join(" and ")}. A reviewer proposed this rule, so treat it as a proposal to check: ${JSON.stringify(lesson.rule)}. Create one task for it and assign the Planner to verify it against those PRs and pick how to enforce it: a check (type, lint rule, test) where one can express it, otherwise the document and wording. ${mergeStep} Don't hold the current PR for it.`,
       );
       if (told) factoryStorage.markLessonNotified(lesson.id);
     } finally {
@@ -10989,6 +11865,14 @@ ${findings}`;
             { kind: "set", key: "mergePolicy", value: change.policy },
             { kind: "page" },
           );
+          if (change.policy === "person") {
+            await mutateFactory(factory.prefix, (current) => {
+              current.mergeLarge = false;
+              for (const candidate of current.prs) {
+                if (candidate.state === "open") candidate.leadMergeNotice = null;
+              }
+            });
+          }
         } else {
           const key = FACTORY_OPTION_SETTING_KEY[change.kind] as "tracksEnabled" | "designReviewEnabled" | "evidenceContract" | "holdoutsEnabled" | "riskSummaryEnabled" | "outcomesEnabled" | "visualProofEnabled" | "taskCleanupEnabled";
           await applySettingChange(
@@ -12081,8 +12965,8 @@ ${findings}`;
           options: { pr: { type: "integer", min: 1, max: 10_000_000, description: "PR number; defaults to the task's latest PR" } },
           async run(input, ctx) {
             const taskKey = input.positionals.task;
-            const { pr, sha } = await withTaskLock(taskKey, () => mergePr({ taskKey, pr: input.options.pr ?? null, threadId: ctx.threadId ?? null }));
-            return { exitCode: 0, stdout: `Merged PR #${pr.number} at ${sha.slice(0, 7)}.` };
+            const { pr, sha, report } = await withTaskLock(taskKey, () => mergePr({ taskKey, pr: input.options.pr ?? null, threadId: ctx.threadId ?? null }));
+            return { exitCode: 0, stdout: report === null ? `Merged PR #${pr.number} at ${sha.slice(0, 7)}.` : `Merged PR #${pr.number} at ${sha.slice(0, 7)}.\n${report}` };
           },
         }),
         "merge-card": cliCommand({
@@ -12102,22 +12986,36 @@ ${findings}`;
           },
         }),
         "merge-policy": cliCommand({
-          summary: "Show or set who may merge a factory's pull requests: person, or when-green to let the Lead (setting it is for the person only)",
+          summary: "Show or set who may merge a factory's pull requests: person, when-green, or when-green-all to let the Lead merge large PRs too (setting it is for the person only)",
           positionals: [
             { name: "factory", description: "Factory prefix", required: true },
-            { name: "policy", description: "person or when-green; omit to show the current policy" },
+            { name: "policy", description: "person, when-green, or when-green-all; omit to show the current policy" },
           ],
           async run(input, ctx) {
             const factory = await findFactory(input.positionals.factory);
             const requested = input.positionals.policy;
-            if (requested === undefined) return { exitCode: 0, stdout: `${factory.prefix}: ${factory.mergePolicy}` };
-            const policy = z.enum(MERGE_POLICIES).safeParse(requested);
-            if (!policy.success) throw new PluginCliError("The policy is person or when-green.", { code: "merge_policy_input" });
+            if (requested === undefined) return { exitCode: 0, stdout: `${factory.prefix}: ${mergeChoice(factory)}` };
+            const choice = z.enum(MERGE_CHOICES).safeParse(requested);
+            if (!choice.success) throw new PluginCliError("The policy is person, when-green or when-green-all.", { code: "merge_policy_input" });
             if (ctx.threadId != null) {
               throw new PluginCliError("Only the person can change a merge policy, from outside an agent thread.", { code: "merge_policy_person_only" });
             }
-            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "mergePolicy", value: policy.data }, callerForCli(ctx));
-            return { exitCode: 0, stdout: `${factory.prefix}: ${policy.data}` };
+            const policy = choice.data === "person" ? "person" : "when-green";
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "mergePolicy", value: policy }, callerForCli(ctx));
+            await mutateFactory(factory.prefix, (current) => {
+              current.mergeLarge = choice.data === "when-green-all";
+              for (const candidate of current.prs) {
+                if (candidate.state === "open") candidate.leadMergeNotice = null;
+              }
+            });
+            bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
+            wakePrWatch();
+            return {
+              exitCode: 0,
+              stdout: choice.data === "when-green-all"
+                ? `${factory.prefix}: when-green-all. The Lead now merges every pull request without asking you, at any hour, including while you're away. That includes large and sensitive ones, and changes to agent rules or CI. Each one still needs every required reviewer's approval and every check that counts on that exact commit. Large or sensitive ones also need a QA pass on it. The factory can't tell whether your GitHub checks run your tests. You get a notification and a task comment for each merge, with how to undo it. To stop: \`bb factory merge-policy ${factory.prefix} person\`.`
+                : `${factory.prefix}: ${choice.data}`,
+            };
           },
         }),
         nightly: cliCommand({
@@ -12417,7 +13315,11 @@ ${findings}`;
                 });
               }
               const to: Platform | null = requested === "clear" ? null : (requested as Platform);
-              await mutateFactory(factory.prefix, (current) => { current.platform = to; });
+              await mutateFactory(factory.prefix, (current) => {
+                const prev = snapshotEffectivePlatforms(current, null);
+                current.platform = to;
+                seedWrongMachineHold(current, null, prev);
+              });
               await refreshOpenPrWrongMachine(factory.prefix, null);
               bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
               return { exitCode: 0, stdout: `${factory.prefix}: ${to ?? "cleared"}` };
@@ -12459,8 +13361,10 @@ ${findings}`;
                   hint: `Only the person can make this change, from outside an agent thread: \`bb factory platform ${task.key} ${requested}\`.`,
                 });
               }
+              const prev = snapshotEffectivePlatforms(current, task.key);
               if (to === null) delete current.taskPlatforms[task.key];
               else current.taskPlatforms[task.key] = { platform: to, by: who, at: new Date().toISOString() };
+              seedWrongMachineHold(current, task.key, prev);
             });
             await refreshOpenPrWrongMachine(factory.prefix, task.key);
             await comment(task.id, `Platform: **${to ?? "cleared"}**, set by ${who === "person" ? "the person" : "the Lead"}.`);
@@ -12865,7 +13769,7 @@ ${findings}`;
               environmentBranchName: string | null;
             }[];
             const branches = new Map(listed.map((thread) => [thread.id, thread.environmentBranchName]));
-            const lines = [`Factory ${factory.prefix} · ${factory.name} · Lead ${factory.leadThreadId ?? "not started"} · Merge policy ${factory.mergePolicy}${factory.platform === "mac" ? " · Mac only" : factory.platform === "linux" ? " · Linux only" : ""}`];
+            const lines = [`Factory ${factory.prefix} · ${factory.name} · Lead ${factory.leadThreadId ?? "not started"} · Merge policy ${mergeChoice(factory)}${factory.platform === "mac" ? " · Mac only" : factory.platform === "linux" ? " · Linux only" : ""}`];
             for (const column of COLUMNS) {
               const inColumn = tasks.filter((task) => task.column === column);
               lines.push("", `${COLUMN_LABELS[column]} (${inColumn.length})`);
