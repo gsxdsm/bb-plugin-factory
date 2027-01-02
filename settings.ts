@@ -872,6 +872,12 @@ export type OverlapResult = {
 };
 
 /** Compare effective Builder and Reviewer 1 providers. */
+export function overlapWorsened(before: OverlapResult, after: OverlapResult): boolean {
+  if (!after.overlaps) return false;
+  if (!before.overlaps) return true;
+  return after.sharedProviders.some((p) => !before.sharedProviders.includes(p));
+}
+
 export function builderReview1Overlap(resolved: Pick<ResolvedSettings, "scalars" | "roles">): OverlapResult {
   const mode = resolved.scalars.quotaPolicy === "off" ? "off" : "enabled";
   const build = resolved.roles.build;
@@ -923,15 +929,17 @@ export function applyChainWithRoster(
   const nextEntries = validated.entries;
   const displaced: string[] = [];
 
-  // Preserve provider-bound model/reasoning on retained bare entries when matching previous choices.
+  // Preserve provider-bound model/reasoning on retained bare entries when matching previous choices,
+  // unless the previous list already had a bare entry for that provider (keep distinct fallback entries!).
   const previousByProvider = new Map<string, ChainEntry>();
+  const hadBareProvider = new Set<string>();
   for (const prev of currentEntries ?? []) {
-    if (prev.model !== undefined && !previousByProvider.has(prev.provider)) {
-      previousByProvider.set(prev.provider, prev);
-    }
+    if (prev.model === undefined) hadBareProvider.add(prev.provider);
+    else if (!previousByProvider.has(prev.provider)) previousByProvider.set(prev.provider, prev);
   }
   const entries = dedupeChainEntries(nextEntries.map((entry) => {
     if (entry.model !== undefined) return entry;
+    if (hadBareProvider.has(entry.provider)) return entry;
     const retained = previousByProvider.get(entry.provider);
     if (retained && retained.model !== undefined) {
       return {

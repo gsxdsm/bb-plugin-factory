@@ -22,6 +22,7 @@ import {
   isNativeInheritableKey,
   isSecretKey,
   isTrialKey,
+  overlapWorsened,
   resolveEffectiveSettings,
   roleValueSchema,
   syncFactoryRecordFields,
@@ -230,12 +231,12 @@ function deriveRoleUpdate(
   role: AgentKey,
   currentRole: ResolvedRole,
   val: Record<string, unknown>,
-): { ok: true; exec: Exec; entries: ChainEntry[] | null; shadowCustomModel: string | null; displaced: string[] } | { ok: false; code: string; message: string } {
+): { ok: true; exec: Exec; entries: ChainEntry[] | null; entriesChanged: boolean; shadowCustomModel: string | null; displaced: string[] } | { ok: false; code: string; message: string } {
   const displaced: string[] = [];
   if ("entries" in val && val.entries !== null && val.entries !== undefined) {
     const applied = applyChainWithRoster(role, currentRole.exec, currentRole.shadowCustomModel, currentRole.explicitEntries, val.entries);
     if (!applied.ok) return { ok: false, code: "invalid_chain", message: applied.error };
-    return { ok: true, exec: applied.exec, entries: applied.entries, shadowCustomModel: applied.shadowCustomModel, displaced: applied.displaced };
+    return { ok: true, exec: applied.exec, entries: applied.entries, entriesChanged: true, shadowCustomModel: applied.shadowCustomModel, displaced: applied.displaced };
   }
   const parsed = roleValueSchema.safeParse({
     providerId: val.providerId ?? currentRole.exec.providerId,
@@ -253,10 +254,9 @@ function deriveRoleUpdate(
     displaced.push(`${currentRole.exec.providerId}/${currentRole.shadowCustomModel} (custom shadow model)`);
     shadowCustomModel = null;
   }
-  const entries: ChainEntry[] | null = "entries" in val
-    ? (val.entries === null ? null : null)
-    : currentRole.explicitEntries;
-  return { ok: true, exec, entries, shadowCustomModel, displaced };
+  const entriesChanged = "entries" in val && val.entries === null;
+  const entries: ChainEntry[] | null = entriesChanged ? null : currentRole.explicitEntries;
+  return { ok: true, exec, entries, entriesChanged, shadowCustomModel, displaced };
 }
 
 export function createSettingsService<TFactory extends FactorySettingsInput>(deps: SettingsServiceDeps<TFactory>) {
@@ -273,34 +273,30 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     return next;
   }
 
-  async function loadFactoryDefaults(): Promise<FactoryDefaults> {
+  // Pure read helpers: NEVER mutate shared caches.
+  async function fetchFactoryDefaults(): Promise<FactoryDefaults> {
     const stored = await deps.readKv(FACTORY_DEFAULTS_KV);
     const parsed = factoryDefaultsSchema.safeParse(stored ?? {});
-    cachedFactoryDefaults = parsed.success ? parsed.data : { ...INITIAL_FACTORY_DEFAULTS };
-    return cachedFactoryDefaults;
+    return parsed.success ? parsed.data : { ...INITIAL_FACTORY_DEFAULTS };
   }
-  async function loadNative(): Promise<NativeSettingsSnapshot> {
-    cachedNative = toNativeSnapshot(await deps.readNativeRaw());
-    return cachedNative;
+  async function fetchNative(): Promise<NativeSettingsSnapshot> {
+    return toNativeSnapshot(await deps.readNativeRaw());
   }
-  async function loadRoster(): Promise<RosterSnapshot> {
-    cachedRoster = await deps.readRoster();
-    return cachedRoster;
+  async function fetchRoster(): Promise<RosterSnapshot> {
+    return deps.readRoster();
   }
-  async function readLegacyPausedMap(factories: readonly TFactory[]): Promise<Record<string, boolean>> {
+  async function fetchLegacyPausedMap(factories: readonly TFactory[]): Promise<Record<string, boolean>> {
     const map: Record<string, boolean> = {};
     for (const f of factories) {
-      const paused = (await deps.readKv<boolean>(`${PR_WATCH_PAUSED_PREFIX}${f.prefix}`)) === true;
-      map[f.prefix] = paused;
-      cachedLegacyPaused.set(f.prefix, paused);
+      map[f.prefix] = (await deps.readKv<boolean>(`${PR_WATCH_PAUSED_PREFIX}${f.prefix}`)) === true;
     }
     return map;
   }
   async function loadState() {
     const [native, factoryDefaults, roster, factories] = await Promise.all([
-      loadNative(), loadFactoryDefaults(), loadRoster(), deps.listFactories(),
+      fetchNative(), fetchFactoryDefaults(), fetchRoster(), deps.listFactories(),
     ]);
-    return { native, factoryDefaults, roster, factories, legacyPausedByPrefix: await readLegacyPausedMap(factories) };
+    return { native, factoryDefaults, roster, factories, legacyPausedByPrefix: await fetchLegacyPausedMap(factories) };
   }
 
   function resolveFromCache(factory: TFactory, legacyPaused?: boolean): ResolvedSettings {
@@ -336,31 +332,37 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
   function effectiveForSync(factory: TFactory): ResolvedSettings {
     return cachedEffective.get(factory.prefix) ?? resolveFromCache(factory);
   }
-  /** Read-only resolution for a caller's factory copy. Never mutates the shared cache. */
+  /** Read-only resolution for a caller's factory copy. Never mutates any shared cache. */
   async function effectiveFor(factory: TFactory): Promise<ResolvedSettings> {
     const [native, factoryDefaults, roster, legacyPaused] = await Promise.all([
-      loadNative(), loadFactoryDefaults(), loadRoster(),
+      fetchNative(), fetchFactoryDefaults(), fetchRoster(),
       deps.readKv<boolean>(`${PR_WATCH_PAUSED_PREFIX}${factory.prefix}`).then((v) => v === true),
     ]);
     return resolveEffectiveSettings({ native, factoryDefaults, roster, factory, legacyPaused });
   }
   async function effectiveDefaults(): Promise<ResolvedSettings> {
-    const [native, factoryDefaults, roster] = await Promise.all([loadNative(), loadFactoryDefaults(), loadRoster()]);
+    const [native, factoryDefaults, roster] = await Promise.all([fetchNative(), fetchFactoryDefaults(), fetchRoster()]);
     return resolveEffectiveSettings({ native, factoryDefaults, roster });
   }
 
   async function initializeExistingFactories(): Promise<void> {
-    const defaults = await loadFactoryDefaults();
-    for (const factory of await deps.listFactories()) {
-      if (factory.settingsOverrides?.initialized === true) continue;
-      const legacyPaused = (await deps.readKv<boolean>(`${PR_WATCH_PAUSED_PREFIX}${factory.prefix}`)) === true;
-      await deps.mutateFactory(factory.prefix, (current) => {
-        if (current.settingsOverrides?.initialized === true) return;
-        current.settingsOverrides = adoptLegacyFactory(current, legacyPaused, defaults);
-      });
-    }
-    await Promise.all([loadNative(), loadRoster()]);
-    refreshCacheSync(await deps.listFactories());
+    await withWriteLock(async () => {
+      const defaults = await fetchFactoryDefaults();
+      for (const factory of await deps.listFactories()) {
+        if (factory.settingsOverrides?.initialized === true) continue;
+        const legacyPaused = (await deps.readKv<boolean>(`${PR_WATCH_PAUSED_PREFIX}${factory.prefix}`)) === true;
+        await deps.mutateFactory(factory.prefix, (current) => {
+          if (current.settingsOverrides?.initialized === true) return;
+          current.settingsOverrides = adoptLegacyFactory(current, legacyPaused, defaults);
+        });
+      }
+      const state = await loadState();
+      cachedNative = state.native;
+      cachedFactoryDefaults = state.factoryDefaults;
+      cachedRoster = state.roster;
+      for (const [prefix, paused] of Object.entries(state.legacyPausedByPrefix)) cachedLegacyPaused.set(prefix, paused);
+      refreshCacheSync(state.factories);
+    });
   }
 
   function handleNativeSettingsChange(nextRaw: Record<string, unknown>, prevRaw: Record<string, unknown>, factories: readonly TFactory[]): void {
@@ -642,13 +644,19 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         nextProviderChains = patched.json;
       }
       const nextNative = scope.kind === "defaults" ? { ...state.native, providerChains: nextProviderChains } : state.native;
-      const trans = checkImpactTransitions(caller, activeFactories, state, { native: nextNative, factoryDefaults: state.factoryDefaults, roster: scope.kind === "defaults" ? nextRoster : state.roster, projectPrefix: factory?.prefix, projectOverrides: nextOverrides });
+      const trans = checkImpactTransitions(caller, factory ? [factory] : activeFactories, state, { native: nextNative, factoryDefaults: state.factoryDefaults, roster: scope.kind === "defaults" ? nextRoster : state.roster, projectPrefix: factory?.prefix, projectOverrides: nextOverrides });
       if (!trans.ok) return { ok: false, errors: [trans.error] };
 
       const affectedProjects: string[] = [];
       const unchangedProjects: string[] = [];
       const overlaps: Array<{ scope: string; result: OverlapResult }> = [];
       const checkOverlap = changedKeys.has("build") || changedKeys.has("review1");
+      if (scope.kind === "defaults" && checkOverlap) {
+        const ovBefore = builderReview1Overlap(currentSnapshot.resolved);
+        const ovAfter = builderReview1Overlap(resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster }));
+        if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: "Defaults", result: ovAfter });
+        else if (ovAfter.overlaps) warnings.push(`Defaults: ${ovAfter.detail}`);
+      }
       for (const f of activeFactories) {
         if (scope.kind === "project" && f.prefix !== scope.prefix) { unchangedProjects.push(f.prefix); continue; }
         const before = resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true });
@@ -656,7 +664,12 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         const after = resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: scope.kind === "defaults" ? nextRoster : state.roster, factory: afterF, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true });
         if (selected.some((s) => stableJson(before.roles[s.key as AgentKey]) !== stableJson(after.roles[s.key as AgentKey]))) {
           affectedProjects.push(f.prefix);
-          if (checkOverlap) { const ov = builderReview1Overlap(after); if (ov.overlaps) overlaps.push({ scope: f.prefix, result: ov }); }
+          if (checkOverlap) {
+            const ovBefore = builderReview1Overlap(before);
+            const ovAfter = builderReview1Overlap(after);
+            if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: f.prefix, result: ovAfter });
+            else if (ovAfter.overlaps) warnings.push(`${f.prefix}: ${ovAfter.detail}`);
+          }
         } else unchangedProjects.push(f.prefix);
       }
       const impact: SettingsImpact = { affectedProjects, unchangedProjects, displacedChoices, warnings, overlaps, trialChange: null, presetProposals: selected };
@@ -779,6 +792,7 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       let needsPrivateTrial = false;
       let trialChange: string | null = null;
 
+      let entriesChanged = false;
       if (change.kind === "reset") {
         if (nextOverrides?.roles) { delete nextOverrides.roles[role]; if (Object.keys(nextOverrides.roles).length === 0) delete nextOverrides.roles; }
         if (isTrialKey(role) && nextOverrides && !hasTrialOverride(nextOverrides) && nextOverrides.trialId !== undefined) {
@@ -790,15 +804,19 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         if (!val || typeof val !== "object" || Array.isArray(val)) return { ok: false, errors: [{ field: role, code: "invalid_value", message: `Expected a role object for ${role}.` }] };
         const derived = deriveRoleUpdate(role, currentSnapshot.resolved.roles[role], val);
         if (!derived.ok) return { ok: false, errors: [{ field: role, code: derived.code, message: derived.message }] };
+        entriesChanged = derived.entriesChanged;
         displacedChoices.push(...derived.displaced);
-        const catalogCheck = await validateRoleAgainstCatalog(role, derived.exec, derived.entries);
+        // Only validate the saved list when the caller actually changed it.
+        const catalogCheck = await validateRoleAgainstCatalog(role, derived.exec, entriesChanged ? derived.entries : null);
         if (catalogCheck.errors.length > 0) return { ok: false, errors: catalogCheck.errors };
         warnings.push(...catalogCheck.warnings);
 
         if (isDefaults) {
-          const patched = patchProviderChainsRaw(state.native.providerChains, { [role]: derived.entries });
-          if (!patched.ok) return { ok: false, errors: [{ field: "providerChains", code: "invalid_chain", message: patched.error }] };
-          nextProviderChains = patched.json;
+          if (entriesChanged) {
+            const patched = patchProviderChainsRaw(state.native.providerChains, { [role]: derived.entries });
+            if (!patched.ok) return { ok: false, errors: [{ field: "providerChains", code: "invalid_chain", message: patched.error }] };
+            nextProviderChains = patched.json;
+          }
           nextRoster = { roles: { ...state.roster.roles, [role]: derived.exec }, shadowCustomModel: role === "shadow" ? derived.shadowCustomModel : state.roster.shadowCustomModel };
         } else if (nextOverrides) {
           nextOverrides.roles = {
@@ -818,7 +836,8 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
 
       const nextNative = isDefaults ? { ...state.native, providerChains: nextProviderChains } : state.native;
       const previewOverrides = needsPrivateTrial ? { ...nextOverrides!, trialId: 999_999 } : nextOverrides;
-      const trans = checkImpactTransitions(caller, activeFactories, state, { native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster, projectPrefix: factory?.prefix, projectOverrides: previewOverrides });
+      // Check [factory] explicitly on project scope so archived projects cannot bypass authority checks.
+      const trans = checkImpactTransitions(caller, factory ? [factory] : activeFactories, state, { native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster, projectPrefix: factory?.prefix, projectOverrides: previewOverrides });
       if (!trans.ok) return { ok: false, errors: [trans.error] };
 
       const affectedProjects: string[] = [];
@@ -826,15 +845,19 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       const overlaps: Array<{ scope: string; result: OverlapResult }> = [];
       if (isDefaults) {
         if (role === "build" || role === "review1") {
-          const ov = builderReview1Overlap(resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster }));
-          if (ov.overlaps) overlaps.push({ scope: "Defaults", result: ov });
+          const ovBefore = builderReview1Overlap(currentSnapshot.resolved);
+          const ovAfter = builderReview1Overlap(resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster }));
+          if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: "Defaults", result: ovAfter });
+          else if (ovAfter.overlaps) warnings.push(`Defaults: ${ovAfter.detail}`);
         }
         for (const f of activeFactories) {
           if (f.settingsOverrides?.roles?.[role] !== undefined) { unchangedProjects.push(f.prefix); continue; }
           affectedProjects.push(f.prefix);
           if (role === "build" || role === "review1") {
-            const ov = builderReview1Overlap(resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true }));
-            if (ov.overlaps) overlaps.push({ scope: f.prefix, result: ov });
+            const ovBefore = builderReview1Overlap(resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true }));
+            const ovAfter = builderReview1Overlap(resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true }));
+            if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: f.prefix, result: ovAfter });
+            else if (ovAfter.overlaps) warnings.push(`${f.prefix}: ${ovAfter.detail}`);
           }
         }
         if (isTrialKey(role)) trialChange = `Shared trial role ${AGENT_LABELS[role]} changes for ${affectedProjects.length} inheriting project(s).`;
@@ -842,8 +865,10 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         affectedProjects.push(factory!.prefix);
         unchangedProjects.push(...activeFactories.filter((f) => f.prefix !== factory!.prefix).map((f) => f.prefix));
         if (role === "build" || role === "review1") {
-          const ov = builderReview1Overlap(resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: { ...factory!, settingsOverrides: previewOverrides }, legacyPaused }));
-          if (ov.overlaps) overlaps.push({ scope: factory!.prefix, result: ov });
+          const ovBefore = builderReview1Overlap(currentSnapshot.resolved);
+          const ovAfter = builderReview1Overlap(resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: { ...factory!, settingsOverrides: previewOverrides }, legacyPaused }));
+          if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: factory!.prefix, result: ovAfter });
+          else if (ovAfter.overlaps) warnings.push(`${factory!.prefix}: ${ovAfter.detail}`);
         }
       }
       const plan: WritePlan = isDefaults
@@ -973,7 +998,7 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         indexFactorySync(await deps.findFactory(prefix));
         return { claimed: true, trialId: eff.trial.trialId, scope: "private", remaining: nextCount };
       }
-      const nextCount = Math.max(0, (await loadNative()).shadowPrs - 1);
+      const nextCount = Math.max(0, (await fetchNative()).shadowPrs - 1);
       cachedNative = toNativeSnapshot(await deps.writeNative({ shadowPrs: nextCount }));
       refreshCacheSync(await deps.listFactories());
       return { claimed: true, trialId: 0, scope: "shared", remaining: nextCount };
@@ -992,7 +1017,7 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         indexFactorySync(await deps.findFactory(prefix));
         return;
       }
-      const cur = (await loadNative()).shadowPrs;
+      const cur = (await fetchNative()).shadowPrs;
       cachedNative = toNativeSnapshot(await deps.writeNative({ shadowPrs: Math.min(50, cur + 1) }));
       refreshCacheSync(await deps.listFactories());
     });

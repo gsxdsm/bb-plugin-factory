@@ -1749,6 +1749,11 @@ const agentsViewSchema = z.object({
     }),
   ),
   shadowCustomModel: z.string().nullable(),
+  confirmRequired: z.object({
+    token: z.string(),
+    reasons: z.array(z.string()),
+    suggestions: z.array(z.string()),
+  }).optional(),
 });
 export type AgentsView = z.infer<typeof agentsViewSchema>;
 const presetPreviewSchema = z.object({
@@ -2744,33 +2749,6 @@ export default async function plugin(bb: BbPluginApi) {
     }
     logStart(factory.prefix, role, execution, fellBack ? "fallback from unavailable seat" : `default seat (${eff.scalars.quotaPolicy === "off" ? "quotaPolicy=off" : "no list"})`);
     return { execution, fellBack };
-  }
-  /** Check a CLI or page change against the provider list and its models. */
-  async function validateExec(key: AgentKey, exec: AgentExec): Promise<void> {
-    const providers = await bb.sdk.providers.list();
-    if (!providers.some((provider) => provider.id === exec.providerId)) {
-      throw new PluginCliError(`Unknown provider "${exec.providerId}".`, {
-        code: "unknown_provider",
-        hint: `Available: ${providers.map((provider) => provider.id).join(", ")}.`,
-      });
-    }
-    if (exec.model === null && exec.reasoningLevel === null) return;
-    const { models } = await bb.sdk.providers.models({ providerId: exec.providerId });
-    const entry = exec.model === null ? models.find((m) => m.isDefault) : models.find((m) => m.id === exec.model || m.model === exec.model);
-    if (entry === undefined && exec.model !== null) {
-      throw new PluginCliError(`${exec.providerId} has no model "${exec.model}".`, {
-        code: "unknown_model",
-        hint:
-          `See \`bb provider models ${exec.providerId}\`.` +
-          (key === "shadow" ? " For a model the list doesn't show, use --custom-model." : ""),
-      });
-    }
-    if (entry !== undefined && exec.reasoningLevel !== null && !entry.supportedReasoningEfforts.some((e) => e.reasoningEffort === exec.reasoningLevel)) {
-      throw new PluginCliError(`${exec.providerId}/${entry.id} doesn't offer reasoning level ${exec.reasoningLevel}.`, {
-        code: "unsupported_reasoning",
-        hint: `It offers: ${entry.supportedReasoningEfforts.map((e) => e.reasoningEffort).join(", ")}.`,
-      });
-    }
   }
   async function rosterCheck(agents?: AgentsConfig): Promise<RosterWarning[]> {
     const providers = await listProviders();
@@ -3814,7 +3792,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
     let currentFactory = factory;
-    if (options?.projectMode !== undefined) {
+    if (options?.projectMode !== undefined && options.projectMode !== factory.projectMode) {
       await applySettingChange(
         { kind: "project", prefix: factory.prefix },
         { kind: "set", key: "projectMode", value: options.projectMode },
@@ -7704,7 +7682,13 @@ ${findings}`;
         let anyPrReviews = false;
         for (const listed of await listFactories()) {
           if (listed.archivedAt !== null) continue;
-          const factory = await findFactory(listed.prefix);
+          let factory: Factory;
+          try {
+            factory = await findFactory(listed.prefix);
+          } catch (error) {
+            if (error instanceof PluginCliError && error.code === "factory_not_found") continue;
+            throw error;
+          }
           if (factory.archivedAt !== null) continue;
           const eff = await effectiveSettings(factory);
           if (!eff.scalars.prReviews) continue;
@@ -8815,30 +8799,53 @@ ${findings}`;
     agents_get: async () => agentsView(),
     agents_preset_preview: async ({ preset }) => presetPreview(preset),
     agents_preset_apply: async ({ preset, seats, confirm }, ctx) => {
-      await pageAction(ctx, "Only the plugin settings page can apply a preset.", () => applyPreset(preset, seats, undefined, { kind: "page" }, confirm), (applied) => applied.length === 0 ? null : {
+      const result = await pageAction(ctx, "Only the plugin settings page can apply a preset.", async () => {
+        const snap = await settingsService.read({ kind: "defaults" });
+        const outcome = await settingsService.apply(
+          snap,
+          { kind: "preset", preset, seats: seats.map(({ key, proposed }) => ({ key: key as AgentKey, proposed })) },
+          { kind: "page" },
+          confirm,
+        );
+        if (outcome.kind === "preview" && outcome.challenge) return { applied: [] as string[], challenge: outcome.challenge };
+        if (outcome.kind === "invalid") {
+          const first = outcome.errors[0];
+          throw new PluginCliError(first?.message ?? "Invalid preset change.", { code: first?.code ?? "invalid_setting" });
+        }
+        if (outcome.kind === "conflict") throw new PluginCliError("Settings changed while saving; reload and try again.", { code: "settings_conflict" });
+        return { applied: (outcome.impact.presetProposals ?? []).filter((seat) => seat.changed).map((seat) => seat.key), challenge: undefined };
+      }, ({ applied }) => applied.length === 0 ? null : {
         title: "Factory agents changed",
         body: `The ${ROSTER_PRESET_LABELS[preset]} preset was applied on the settings page to ${applied.map((key) => roleName(key)).join(", ")}.`,
         threadId: null,
       });
-      return agentsView();
+      const view = await agentsView();
+      return result.challenge ? { ...view, confirmRequired: result.challenge } : view;
     },
     agent_set: async (input, ctx) => {
       // Only the settings page may change which model an agent runs on; other plugins may not.
-      await pageAction(ctx, "Only the plugin settings page can change agents.", async () => {
-        if (input.kind === "exec") {
-          await applySettingChange({ kind: "defaults" }, { kind: "set", key: input.key, value: input.exec }, { kind: "page" }, input.confirm);
-        } else {
-          const current = (await readAgents()).roles.shadow;
-          await applySettingChange({ kind: "defaults" }, { kind: "set", key: "shadow", value: { ...current, shadowCustomModel: input.model } }, { kind: "page" }, input.confirm);
+      const challenge = await pageAction(ctx, "Only the plugin settings page can change agents.", async () => {
+        const change: SettingsChange = input.kind === "exec"
+          ? { kind: "set", key: input.key, value: input.exec }
+          : { kind: "set", key: "shadow", value: { ...(await readAgents()).roles.shadow, shadowCustomModel: input.model } };
+        const snap = await settingsService.read({ kind: "defaults" });
+        const outcome = await settingsService.apply(snap, change, { kind: "page" }, input.confirm);
+        if (outcome.kind === "preview" && outcome.challenge) return outcome.challenge;
+        if (outcome.kind === "invalid") {
+          const first = outcome.errors[0];
+          throw new PluginCliError(first?.message ?? "Invalid agent setting.", { code: first?.code ?? "invalid_setting" });
         }
-      }, () => ({
+        if (outcome.kind === "conflict") throw new PluginCliError("Settings changed while saving; reload and try again.", { code: "settings_conflict" });
+        return undefined;
+      }, (pending) => pending !== undefined ? null : {
         title: "Factory agents changed",
         body: input.kind === "exec"
           ? `${roleName(input.key)} now runs on ${showExec(input.exec)}, set on the settings page.`
           : `The shadow reviewer's custom model is now ${input.model ?? "none"}, set on the settings page.`,
         threadId: null,
-      }));
-      return agentsView();
+      });
+      const view = await agentsView();
+      return challenge ? { ...view, confirmRequired: challenge } : view;
     },
   });
 

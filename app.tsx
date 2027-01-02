@@ -2887,6 +2887,7 @@ function AgentsSettings() {
   const rpc = useRpc<typeof rpcContract>();
   const [view, setView] = useState<AgentsView | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{ input: Parameters<typeof rpc.call<"agent_set">>[1]; challenge: NonNullable<AgentsView["confirmRequired"]> } | null>(null);
   const refetch = useCallback(() => {
     rpc.call("agents_get", null).then(setView, (cause) => setError(errorText(cause)));
   }, [rpc]);
@@ -2897,7 +2898,9 @@ function AgentsSettings() {
     async (input: Parameters<typeof rpc.call<"agent_set">>[1]) => {
       setError(null);
       try {
-        setView(await rpc.call("agent_set", input));
+        const next = await rpc.call("agent_set", input);
+        setView(next);
+        setPendingConfirm(next.confirmRequired ? { input, challenge: next.confirmRequired } : null);
       } catch (cause) {
         setError(errorText(cause));
         refetch();
@@ -2911,6 +2914,18 @@ function AgentsSettings() {
   }
   return (
     <div className="space-y-3">
+      {pendingConfirm === null ? null : (
+        <div className="space-y-2 rounded border border-amber-500/50 p-2.5 text-xs">
+          <div className="font-medium">{pendingConfirm.challenge.reasons.join(" ")}</div>
+          {pendingConfirm.challenge.suggestions.length === 0 ? null : (
+            <div className="text-muted-foreground">{pendingConfirm.challenge.suggestions.join(" ")}</div>
+          )}
+          <div className="flex gap-2">
+            <Button size="sm" onClick={() => void save({ ...pendingConfirm.input, confirm: pendingConfirm.challenge.token })}>Save anyway</Button>
+            <Button size="sm" variant="outline" onClick={() => setPendingConfirm(null)}>Cancel</Button>
+          </div>
+        </div>
+      )}
       {view.warnings.map((warning) => (
         <div key={warning.id} className="rounded border border-border p-2.5 text-xs">
           <div className="font-medium">{warning.title}</div>
@@ -2942,6 +2957,7 @@ function PresetPicker({ onApplied }: { onApplied: (view: AgentsView) => void }) 
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshed, setRefreshed] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<NonNullable<AgentsView["confirmRequired"]> | null>(null);
   const applying = useRef(false);
   const load = useCallback(async (preset: RosterPreset, keepTicks?: ReadonlySet<string>) => {
     setPending(preset);
@@ -2966,14 +2982,20 @@ function PresetPicker({ onApplied }: { onApplied: (view: AgentsView) => void }) 
     setRefreshed(true);
     void load(open.preset, chosen);
   });
-  const apply = async () => {
+  const apply = async (confirm?: string) => {
     if (preview === null) return;
     applying.current = true;
     setPending("apply");
     setError(null);
     try {
       const seats = preview.seats.filter((seat) => ticked.has(seat.key)).map((seat) => ({ key: seat.key, proposed: seat.proposed }));
-      onApplied(await rpc.call("agents_preset_apply", { preset: preview.preset, seats }));
+      const next = await rpc.call("agents_preset_apply", { preset: preview.preset, seats, ...(confirm ? { confirm } : {}) });
+      if (next.confirmRequired) {
+        setPendingConfirm(next.confirmRequired);
+        return;
+      }
+      onApplied(next);
+      setPendingConfirm(null);
       setPreview(null);
       setRefreshed(false);
     } catch (cause) {
@@ -3029,6 +3051,16 @@ function PresetPicker({ onApplied }: { onApplied: (view: AgentsView) => void }) 
               <div className="text-muted-foreground">{warning.detail}</div>
             </div>
           ))}
+          {pendingConfirm === null ? null : (
+            <div className="space-y-2 rounded border border-amber-500/50 p-2 text-xs">
+              <div className="font-medium">{pendingConfirm.reasons.join(" ")}</div>
+              {pendingConfirm.suggestions.length === 0 ? null : <div className="text-muted-foreground">{pendingConfirm.suggestions.join(" ")}</div>}
+              <div className="flex gap-2">
+                <Button size="sm" disabled={pending !== null} onClick={() => void apply(pendingConfirm.token)}>Save anyway</Button>
+                <Button size="sm" variant="outline" onClick={() => setPendingConfirm(null)}>Cancel</Button>
+              </div>
+            </div>
+          )}
           <div className="flex gap-1">
             <Button size="sm" disabled={pending !== null || ticked.size === 0} onClick={() => void apply()}>
               {pending === "apply" ? "Applying…" : `Apply to ${ticked.size} seat${ticked.size === 1 ? "" : "s"}`}

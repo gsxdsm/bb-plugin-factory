@@ -423,7 +423,7 @@ test('authority rejects agent threads, loosening permissions on page (including 
 
 test('builder/review1 overlap checks first choice when off and intersects lists when quota enabled', async () => {
   const { service } = makeMemoryService({
-    native: { quotaPolicy: 'balanced' },
+    native: { quotaPolicy: 'balanced', providerChains: JSON.stringify({ build: ['claude-code'], review1: ['codex'] }) },
     factories: [makeFactory('APP')],
   });
   await service.initializeExistingFactories();
@@ -693,4 +693,200 @@ test('R2-10: legacy pr-watch-paused flag pauses even an initialized factory reco
   });
   assert.equal(resolved.scalars.prReviews, false);
   assert.equal(resolved.sources.prReviews, 'project');
+});
+
+// ----- PR #7 round 3 regression tests -----
+
+test('R3-1: in-flight reads never overwrite cached defaults, roster, or native settings', async () => {
+  for (const kind of ['default', 'roster', 'native']) {
+    let releaseRead;
+    let readStarted;
+    const started = new Promise((r) => { readStarted = r; });
+    const hold = new Promise((r) => { releaseRead = r; });
+    let holdNext = false;
+
+    const nativeRaw = {
+      quotaPolicy: 'off', providerChains: '{}', machinePool: '', agentPermissions: 'auto',
+      prReviews: true, deepReviewLines: 300, rafterScans: true, mergeCards: true,
+      superviseAgents: false, nightlyChecks: true, leadCompactAtTokens: 300_000,
+      shadowMode: 'off', shadowBlocks: false, shadowPrs: 0,
+      migrationHold: '', migrationReview: '', allowFactoryStage: false,
+    };
+    let roster = baseRoster();
+    const kv = new Map();
+    const factories = new Map([['APP', makeFactory('APP', { settingsOverrides: { initialized: true } })]]);
+
+    const service = createSettingsService({
+      pluginId: 'desvio-factory',
+      readNativeRaw: async () => {
+        const snap = { ...nativeRaw };
+        if (kind === 'native' && holdNext) { holdNext = false; readStarted(); await hold; }
+        return snap;
+      },
+      writeNative: async (p) => { Object.assign(nativeRaw, p); return { ...nativeRaw }; },
+      readRoster: async () => {
+        const snap = structuredClone(roster);
+        if (kind === 'roster' && holdNext) { holdNext = false; readStarted(); await hold; }
+        return snap;
+      },
+      writeRoster: async (n) => { roster = structuredClone(n); return structuredClone(roster); },
+      readKv: async (k) => {
+        const v = kv.has(k) ? structuredClone(kv.get(k)) : undefined;
+        if (kind === 'default' && k === FACTORY_DEFAULTS_KV && holdNext) { holdNext = false; readStarted(); await hold; }
+        return v;
+      },
+      writeKv: async (k, v) => { kv.set(k, structuredClone(v)); },
+      deleteKv: async (k) => { kv.delete(k); },
+      listFactories: async () => [...factories.values()].map((f) => structuredClone(f)),
+      findFactory: async (p) => structuredClone(factories.get(p)),
+      mutateFactory: async (p, fn) => structuredClone(fn(factories.get(p))),
+      onFactoriesChanged: () => {},
+      listProviders: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: true }],
+      providerModels: async () => [],
+    });
+
+    await service.initializeExistingFactories();
+    const snap = await service.read({ kind: 'defaults' });
+    holdNext = true;
+    const inflight = service.effectiveFor(factories.get('APP'));
+    await started;
+
+    const change = kind === 'default'
+      ? { kind: 'set', key: 'evidenceContract', value: false }
+      : kind === 'native'
+        ? { kind: 'set', key: 'mergeCards', value: false }
+        : { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null } };
+    const applied = await service.apply(snap, change, { kind: 'cli-person' });
+    assert.equal(applied.kind, 'ok', `${kind} apply failed`);
+    releaseRead();
+    await inflight;
+
+    const synced = service.resolveRecordSync(factories.get('APP'));
+    if (kind === 'default') assert.equal(synced.scalars.evidenceContract, false, 'stale default read poisoned cache');
+    if (kind === 'native') assert.equal(synced.scalars.mergeCards, false, 'stale native read poisoned cache');
+    if (kind === 'roster') assert.equal(synced.roles.qa.exec.providerId, 'claude-code', 'stale roster read poisoned cache');
+  }
+});
+
+test('R3-2: existing overlap does not challenge model/reasoning edits; new or widened overlap does', async () => {
+  const { service } = makeMemoryService({
+    native: { quotaPolicy: 'balanced' },
+    factories: [makeFactory('APP')],
+  });
+  await service.initializeExistingFactories();
+  // Built-in chains for build and review1 already overlap on claude-code, codex, acp-cursor.
+  // Changing only build's model must succeed without a challenge!
+  const s1 = await service.read({ kind: 'defaults' });
+  const r1 = await service.apply(s1, {
+    kind: 'set', key: 'build', value: { providerId: 'claude-code', model: 'claude-opus-4', reasoningLevel: null },
+  }, { kind: 'page' });
+  assert.equal(r1.kind, 'ok');
+
+  // With quota off and both already on codex, changing only build's reasoning must succeed!
+  const { service: sOff } = makeMemoryService({
+    native: { quotaPolicy: 'off' },
+    roster: baseRoster({
+      roles: {
+        build: { providerId: 'codex', model: null, reasoningLevel: 'low' },
+        review1: { providerId: 'codex', model: null, reasoningLevel: 'low' },
+      },
+    }),
+    factories: [makeFactory('APP')],
+  });
+  await sOff.initializeExistingFactories();
+  const s2 = await sOff.read({ kind: 'defaults' });
+  const r2 = await sOff.apply(s2, {
+    kind: 'set', key: 'build', value: { providerId: 'codex', model: null, reasoningLevel: 'high' },
+  }, { kind: 'page' });
+  assert.equal(r2.kind, 'ok');
+
+  // Widening overlap (adding claude-code to a disjoint review1 list) MUST still challenge!
+  const { service: sDisjoint } = makeMemoryService({
+    native: { quotaPolicy: 'balanced', providerChains: JSON.stringify({ build: ['claude-code'], review1: ['codex'] }) },
+    factories: [makeFactory('APP')],
+  });
+  await sDisjoint.initializeExistingFactories();
+  const s3 = await sDisjoint.read({ kind: 'defaults' });
+  const r3 = await sDisjoint.apply(s3, {
+    kind: 'set', key: 'review1', value: { providerId: 'codex', model: null, reasoningLevel: null, entries: ['codex', 'claude-code'] },
+  }, { kind: 'page' });
+  assert.equal(r3.kind, 'preview');
+  assert.ok(r3.challenge?.token);
+});
+
+test('R3-3: changing only model or reasoning leaves providerChains untouched even when malformed or retired', async () => {
+  // 1. Malformed qa list is not deleted when editing only qa's reasoning level.
+  const { service: s1, nativeRaw: n1 } = makeMemoryService({
+    native: { quotaPolicy: 'off', providerChains: JSON.stringify({ qa: [] }) },
+    factories: [makeFactory('APP')],
+  });
+  await s1.initializeExistingFactories();
+  const r1 = await s1.apply(await s1.read({ kind: 'defaults' }), {
+    kind: 'set', key: 'qa', value: { providerId: 'codex', model: null, reasoningLevel: 'high' },
+  }, { kind: 'cli-person' });
+  assert.equal(r1.kind, 'ok');
+  assert.deepEqual(JSON.parse(n1.providerChains), { qa: [] });
+
+  // 2. Retired provider in design list does not block changing design's model.
+  const { service: s2, nativeRaw: n2 } = makeMemoryService({
+    native: { quotaPolicy: 'off', providerChains: JSON.stringify({ design: ['retired-provider'] }) },
+    factories: [makeFactory('APP')],
+  });
+  await s2.initializeExistingFactories();
+  const r2 = await s2.apply(await s2.read({ kind: 'defaults' }), {
+    kind: 'set', key: 'design', value: { providerId: 'claude-code', model: 'claude-sonnet-4', reasoningLevel: null },
+  }, { kind: 'cli-person' });
+  assert.equal(r2.kind, 'ok');
+  assert.deepEqual(JSON.parse(n2.providerChains), { design: ['retired-provider'] });
+
+  // 3. Unparseable JSON with quota off does not block changing qa's reasoning level.
+  const { service: s3, nativeRaw: n3 } = makeMemoryService({
+    native: { quotaPolicy: 'off', providerChains: '{not-json' },
+    factories: [makeFactory('APP')],
+  });
+  await s3.initializeExistingFactories();
+  const r3 = await s3.apply(await s3.read({ kind: 'defaults' }), {
+    kind: 'set', key: 'qa', value: { providerId: 'codex', model: null, reasoningLevel: 'high' },
+  }, { kind: 'cli-person' });
+  assert.equal(r3.kind, 'ok');
+  assert.equal(n3.providerChains, '{not-json');
+});
+
+test('R3-4: saving a list with both a model entry and a plain entry for the same provider drops neither', () => {
+  const saved = [
+    { provider: 'claude-code', model: 'claude-opus-4' },
+    { provider: 'claude-code' },
+    { provider: 'codex' },
+  ];
+  const res = applyChainWithRoster(
+    'plan',
+    { providerId: 'claude-code', model: null, reasoningLevel: null },
+    null,
+    saved,
+    [{ provider: 'claude-code', model: 'claude-opus-4' }, 'claude-code', 'codex'],
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.entries.length, 3);
+  assert.deepEqual(res.entries, saved);
+  assert.deepEqual(res.displaced, []);
+});
+
+test('R3-sec: archived project role edit still enforces authority when it drops shadowPrs to 0', async () => {
+  const { service } = makeMemoryService({
+    native: { shadowMode: 'next', shadowPrs: 9 },
+    factories: [makeFactory('ARCH', { archivedAt: '2026-01-01T00:00:00Z' })],
+  });
+  await service.initializeExistingFactories();
+  const snap = await service.read({ kind: 'project', prefix: 'ARCH' });
+  const byShadow = await service.apply(snap, {
+    kind: 'set', key: 'shadow', value: { providerId: 'codex', model: null, reasoningLevel: null },
+  }, { kind: 'page' });
+  assert.equal(byShadow.kind, 'invalid');
+  assert.equal(byShadow.errors[0].code, 'terminal_only');
+
+  const byComparison = await service.apply(snap, {
+    kind: 'set', key: 'comparison', value: { providerId: 'codex', model: null, reasoningLevel: null },
+  }, { kind: 'page' });
+  assert.equal(byComparison.kind, 'invalid');
+  assert.equal(byComparison.errors[0].code, 'terminal_only');
 });

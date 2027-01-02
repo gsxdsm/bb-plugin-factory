@@ -9962,11 +9962,19 @@ test('R2-6: agent_set and agents set route through settingsService and challenge
       models: async () => ({ models: [] }),
     },
   });
-  // Default build is claude-code, review1 is codex; setting review1 to claude-code must challenge!
-  await assert.rejects(
-    harness.behavior.callRpc('agent_set', { kind: 'exec', key: 'review1', exec: { providerId: 'claude-code', model: null, reasoningLevel: null } }),
-    /overlap|both run on claude-code/i,
-  );
+  // Default build is claude-code, review1 is codex; setting review1 to claude-code returns a challenge without saving!
+  const challenged = await harness.behavior.callRpc('agent_set', { kind: 'exec', key: 'review1', exec: { providerId: 'claude-code', model: null, reasoningLevel: null } });
+  assert.ok(challenged.confirmRequired?.token);
+  assert.match(challenged.confirmRequired.reasons.join(' '), /overlap|both run on claude-code/i);
+  assert.equal(challenged.agents.find((a) => a.key === 'review1').exec.providerId, 'codex');
+
+  // Re-sending with confirm token saves explicitly.
+  const saved = await harness.behavior.callRpc('agent_set', { kind: 'exec', key: 'review1', exec: { providerId: 'claude-code', model: null, reasoningLevel: null }, confirm: challenged.confirmRequired.token });
+  assert.equal(saved.confirmRequired, undefined);
+  assert.equal(saved.agents.find((a) => a.key === 'review1').exec.providerId, 'claude-code');
+
+  // Reset review1 back to codex, then verify CLI challenges with --confirm hint.
+  await harness.behavior.callRpc('agent_set', { kind: 'exec', key: 'review1', exec: { providerId: 'codex', model: null, reasoningLevel: null } });
   const cliBlocked = await harness.behavior.runCli(['agents', 'set', 'review1', '--provider', 'claude-code']);
   assert.notEqual(cliBlocked.exitCode, 0);
   assert.match(cliBlocked.stderr, /both run on claude-code/i);
@@ -9987,4 +9995,46 @@ test('R2-10: legacy pr-watch-paused flag on an initialized factory still stops p
   service.controller.abort();
   await service.done;
   assert.equal(calls, 0);
+});
+
+// ----- PR #7 round 3 regression tests -----
+
+test('R3-watch: deleting a factory during the pr-watch loop does not stop the service', async t => {
+  let calls = 0;
+  let releaseFirst;
+  let firstStarted;
+  const firstWait = new Promise(resolve => { firstStarted = resolve; });
+  const firstHold = new Promise(resolve => { releaseFirst = resolve; });
+  const { bb, harness } = await fixture(t, false, { name: 'First', bbProjectId: 'proj_first', trackerProjectId: 'tr_first', repo: 'owner/first' }, {
+    settings: { prReviews: true },
+    projects: { get: async ({ projectId }) => ({ name: projectId, gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: projectId === 'proj_first' ? 'host_first' : 'host_second', isDefault: true, path: null }] }) },
+    hostRpc: async ({ hostId }) => {
+      calls++;
+      if (hostId === 'host_first' && calls === 1) { firstStarted(); await firstHold; }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+  });
+  const store = createFactoryStorage(bb.storage, value => value);
+  await store.write({
+    prefix: 'GONE', name: 'Gone', bbProjectId: 'proj_gone', trackerProjectId: 'tr_gone', blockedLabelId: 'blocked',
+    leadThreadId: null, agents: [], createdAt: '2027-01-02T00:00:00Z', repo: 'owner/gone', prs: [], plans: [], archivedAt: null,
+  });
+  const service = harness.behavior.runService('pr-watch');
+  await firstWait;
+  await store.remove('GONE');
+  releaseFirst();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  service.controller.abort();
+  await service.done;
+  assert.ok(calls >= 1);
+});
+
+test('R3-start: startLead does not pin projectMode when it already matches the effective mode', async t => {
+  const { bb, harness } = await fixture(t, false, { leadThreadId: null, agents: [] }, {
+    providers: { list: async () => [{ id: 'claude-code', available: true }], models: async () => ({ models: [] }) },
+  });
+  const res = await harness.behavior.runCli(['start', 'TEST', '--mode', 'auto']);
+  assert.equal(res.exitCode, 0, res.stderr);
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(stored.settingsOverrides?.values?.projectMode, undefined);
 });
