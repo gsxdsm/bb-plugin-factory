@@ -477,8 +477,11 @@ function stillRunningChecks(counted: CheckRun[]): string[] {
     .filter((check) => !checkPassed(check) && (check.conclusion ?? "") === "" && check.state !== "FAILURE" && check.state !== "ERROR")
     .map(checkName);
 }
+function cleanCheckName(name: string): string {
+  return name.replace(/[`\r\n]+/g, " ").trim();
+}
 function summarizeCountedChecks(counted: CheckRun[]): string[] {
-  const shown = counted.slice(0, 5).map((check) => `${checkName(check).slice(0, 100)}: ${(check.conclusion || check.state || "unknown").toLowerCase()}`);
+  const shown = counted.slice(0, 5).map((check) => `${cleanCheckName(checkName(check)).slice(0, 100)}: ${(check.conclusion || check.state || "unknown").toLowerCase()}`);
   if (counted.length > 5) shown.push(`and ${counted.length - 5} more`);
   return shown;
 }
@@ -1106,7 +1109,7 @@ export function mergeQaHold(
       : "QA passed with no recorded commit";
     return {
       reason,
-      next: "Ask the task's latest QA thread to check the changes since then and record its verdict at the head. If that thread has stopped, assign QA again. With the evidence contract on, that returns the PR to draft until QA passes.",
+      next: `Ask the task's latest QA thread to check the changes since then and record its verdict at the head with \`bb factory qa ${pr.taskKey} --verdict pass|fail --sha ${head.slice(0, 7)}\`. If that thread has stopped, assign QA again. With the evidence contract on, that returns the PR to draft until QA passes.`,
     };
   }
   if (result?.verdict === "fail") {
@@ -1121,7 +1124,7 @@ export function mergeQaHold(
   if (qaStarted(factory, pr.taskKey)) {
     return {
       reason: "QA hasn't recorded a verdict for this PR",
-      next: qaNextStep(factory, { ...pr, headSha: head }),
+      next: `${qaNextStep(factory, { ...pr, headSha: head })} Command: \`bb factory qa ${pr.taskKey} --verdict pass|fail --sha ${head.slice(0, 7)}\`.`,
     };
   }
   return {
@@ -1169,12 +1172,6 @@ export function mergeDecision(args: {
     else waiting = "other";
   }
   return { blockers, hint, counted: sorted.counted, waiting };
-}
-
-/** Clears both the approval announcement and any Lead merge prompt so the PR is announced again when ready. */
-function clearReadyAnnouncement(target: Pick<Pr, "approvedNotifiedSha" | "leadMergeNotice">): void {
-  target.approvedNotifiedSha = null;
-  target.leadMergeNotice = null;
 }
 
 /** What to do with a PR whose approvals cover its head, for a message to the Lead. */
@@ -3980,13 +3977,19 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Re-supply each agent's standing rules on every turn: its role prompt is only
   // its first message, which compaction can summarize away.
+  const leadMergeBlockSince = new Map<string, { key: string; since: number }>();
+  function clearReadyAnnouncement(prefix: string, target: Pick<Pr, "number" | "approvedNotifiedSha" | "leadMergeNotice">): void {
+    target.approvedNotifiedSha = null;
+    target.leadMergeNotice = null;
+    leadMergeBlockSince.delete(`${prefix}#${target.number}`);
+  }
   bb.agents.contributeInstructions(({ threadId }) => {
     const entry = agentsByThread.get(threadId);
     if (entry === undefined || entry.factory.archivedAt !== null) return null;
     const { factory, agent } = entry;
     if (agent.role === "lead") return leadCharter({ factoryName: factory.name, prefix: factory.prefix, mergeChoice: mergeChoice(factory), evidenceContract: factory.evidenceContract, tracks: factory.tracksEnabled, designReview: factory.designReviewEnabled, holdouts: factory.holdoutsEnabled });
     if (agent.taskKey === null) return null;
-    return workerReminder({ role: agent.role, factoryName: factory.name, taskKey: agent.taskKey, evidenceContract: factory.evidenceContract, tracks: factory.tracksEnabled, designReview: factory.designReviewEnabled, holdouts: factory.holdoutsEnabled, visualProof: factory.visualProofEnabled });
+    return workerReminder({ role: agent.role, factoryName: factory.name, taskKey: agent.taskKey, evidenceContract: factory.evidenceContract, mergeChoice: mergeChoice(factory), tracks: factory.tracksEnabled, designReview: factory.designReviewEnabled, holdouts: factory.holdoutsEnabled, visualProof: factory.visualProofEnabled });
   });
   /** Serializes read-modify-write of one factory record; keep `change` free of slow I/O. */
   const factoryLocks = new Map<string, Promise<unknown>>();
@@ -6035,6 +6038,7 @@ export default async function plugin(bb: BbPluginApi) {
       prompt: workerPrompt({
         role: args.role,
         evidenceContract: factory.evidenceContract,
+        mergeChoice: mergeChoice(factory),
         factoryName: factory.name,
         prefix: factory.prefix,
         task,
@@ -6129,7 +6133,7 @@ export default async function plugin(bb: BbPluginApi) {
           candidate.qaHoldNotifiedSha = null;
           candidate.qa = null;
           // Otherwise a PR marked ready by hand isn't announced again when QA passes.
-          if (current.evidenceContract) clearReadyAnnouncement(candidate);
+          if (current.evidenceContract) clearReadyAnnouncement(current.prefix, candidate);
         }
       }
       current.agents.push({
@@ -6810,7 +6814,7 @@ ${sections.join("\n\n---\n\n")}`;
       const raisedShadow = shadow && !target.shadow;
       target.headSha = gp.headRefOid;
       // A new head has its own approvals to announce, even if a force-push later returns to this one.
-      clearReadyAnnouncement(target);
+      clearReadyAnnouncement(current.prefix, target);
       target.deep ||= deep;
       target.shadow ||= shadow;
       target.wrongMachine = platformUpdate.wrongMachine;
@@ -8281,7 +8285,7 @@ ${sections.join("\n\n---\n\n")}`;
       target.isDraft = true;
       target.readyRequested = false;
       target.readySha = null;
-      clearReadyAnnouncement(target);
+      clearReadyAnnouncement(current.prefix, target);
       target.draftNotice = {
         pr: `**Factory:** put back to draft at \`${pr.headSha.slice(0, 7)}\`: ${reason}. Next: ${next} It will be marked ready again once that's resolved, so don't merge it until then.`,
         task: `[PR #${pr.number}](${pr.url}) put back to draft at \`${pr.headSha.slice(0, 7)}\`: ${reason}. Next: ${next}`,
@@ -8306,7 +8310,7 @@ ${sections.join("\n\n---\n\n")}`;
       if (pr.approvedNotifiedSha !== null) {
         await mutateFactory(factory.prefix, (current) => {
           const target = current.prs.find((candidate) => candidate.number === pr.number);
-          if (target !== undefined) clearReadyAnnouncement(target);
+          if (target !== undefined) clearReadyAnnouncement(current.prefix, target);
         });
       }
       // A shadow started late on the ready commit leaves the PR ready, and if it stops, this is the only report.
@@ -8389,7 +8393,7 @@ ${sections.join("\n\n---\n\n")}`;
       // a draft again has to be able to reach the ready gate.
       target.readyRequested = target.readyRequested && !target.isDraft;
       target.readySha = null;
-      clearReadyAnnouncement(target);
+      clearReadyAnnouncement(current.prefix, target);
       target.qaHoldNotifiedSha = null;
       target.draftNotice = null;
     });
@@ -8401,42 +8405,52 @@ ${sections.join("\n\n---\n\n")}`;
   const prFailureStreaks = new Map<string, number>();
   const AUTO_MERGE_COMMIT_WAIT_MS = 10 * 60_000;
   const AUTO_MERGE_OPEN_STALE_MS = 5 * 60_000;
+  const AUTO_MERGE_REPORT_WINDOW_MS = 5 * 60_000;
   const LEAD_MERGE_BLOCK_DELAY_MS = 10 * 60_000;
+  const LEAD_MERGE_RUNNING_DELAY_MS = 30 * 60_000;
   const autoMergeBusy = new Set<string>();
-  const leadMergeBlockSince = new Map<string, { key: string; since: number }>();
 
   /** Tells the Lead when an approved PR can merge under `when-green-all`, or what blocks it. */
   async function maybePromptLeadMerge(prefix: string, hostId: string, repo: string, prNumber: number): Promise<void> {
-    if (await held(prefix)) return;
+    const busyKey = `${prefix}#${prNumber}`;
+    const eligible = (candidate: Pr) => {
+      if (candidate.state !== "open" || candidate.isDraft || candidate.merge !== null || candidate.autoMerge !== null) return false;
+      if (candidate.approvedNotifiedSha === candidate.headSha) return true;
+      return candidate.scans.some((scan) => scan.status === "running") && approvalsCover(candidate, candidate.headSha);
+    };
+    if (await held(prefix)) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
     const factory = await findFactory(prefix);
-    if (mergeChoice(factory) !== "when-green-all" || factory.leadThreadId === null) return;
+    if (mergeChoice(factory) !== "when-green-all" || factory.leadThreadId === null) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
     const pr = factory.prs.find((candidate) => candidate.number === prNumber);
-    if (
-      pr === undefined
-      || pr.state !== "open"
-      || pr.isDraft
-      || pr.merge !== null
-      || pr.autoMerge !== null
-      || pr.approvedNotifiedSha !== pr.headSha
-    ) return;
+    if (pr === undefined || !eligible(pr)) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
 
-    const busyKey = `${prefix}#${pr.number}`;
     const view = prMergeViewSchema.parse(JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup"])));
     const required = await requiredChecks(hostId, repo, pr.number);
     const { shadowBlocks, shadowMode } = await settings.get();
 
-    if (await held(prefix)) return;
+    if (await held(prefix)) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
     const freshFactory = await findFactory(prefix);
-    if (mergeChoice(freshFactory) !== "when-green-all" || freshFactory.leadThreadId === null) return;
+    if (mergeChoice(freshFactory) !== "when-green-all" || freshFactory.leadThreadId === null) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
     const freshPr = freshFactory.prs.find((candidate) => candidate.number === prNumber);
-    if (
-      freshPr === undefined
-      || freshPr.state !== "open"
-      || freshPr.isDraft
-      || freshPr.merge !== null
-      || freshPr.autoMerge !== null
-      || freshPr.approvedNotifiedSha !== freshPr.headSha
-    ) return;
+    if (freshPr === undefined || !eligible(freshPr)) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
 
     const decision = mergeDecision({
       factory: freshFactory,
@@ -8458,6 +8472,35 @@ ${sections.join("\n\n---\n\n")}`;
       });
     }
 
+    if (decision.waiting === "running") {
+      const noticeKey = `${head}|running`;
+      const now = Date.now();
+      const existing = leadMergeBlockSince.get(busyKey);
+      if (existing === undefined || existing.key !== noticeKey) {
+        leadMergeBlockSince.set(busyKey, { key: noticeKey, since: now });
+        return;
+      }
+      if (now - existing.since < LEAD_MERGE_RUNNING_DELAY_MS) return;
+      if (freshPr.leadMergeNotice === noticeKey) return;
+      await deliverThenMark(
+        freshFactory,
+        freshPr.number,
+        `[factory] PR #${freshPr.number} (${freshPr.taskKey}) still can't merge: after 30 minutes this is still running: ${decision.blockers.join("; ")}. Check whether it's stuck. If you can't restart it, tell the person. You'll hear again when the PR can merge.`,
+        (target) => {
+          if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) {
+            target.leadMergeNotice = noticeKey;
+          }
+        },
+      );
+      return;
+    }
+
+    // While the approval announcement is held back for a final scan, only the 30-minute running notice applies.
+    if (freshPr.approvedNotifiedSha !== freshPr.headSha) {
+      leadMergeBlockSince.delete(busyKey);
+      return;
+    }
+
     if (decision.waiting === null) {
       leadMergeBlockSince.delete(busyKey);
       const noticeKey = `${head}|ready`;
@@ -8467,14 +8510,9 @@ ${sections.join("\n\n---\n\n")}`;
         freshPr.number,
         `[factory] PR #${freshPr.number} (${freshPr.taskKey}) can merge now. Run \`bb factory merge ${freshPr.taskKey}\` (never \`gh pr merge\`); the factory reports the merge to the person.`,
         (target) => {
-          if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.headSha) target.leadMergeNotice = noticeKey;
+          if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) target.leadMergeNotice = noticeKey;
         },
       );
-      return;
-    }
-
-    if (decision.waiting === "running") {
-      leadMergeBlockSince.delete(busyKey);
       return;
     }
 
@@ -8489,7 +8527,7 @@ ${sections.join("\n\n---\n\n")}`;
         freshPr.number,
         `[factory] PR #${freshPr.number} (${freshPr.taskKey}) can't merge yet: ${qa.reason}. ${qa.next}`,
         (target) => {
-          if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.headSha) target.leadMergeNotice = noticeKey;
+          if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) target.leadMergeNotice = noticeKey;
         },
       );
       return;
@@ -8510,7 +8548,7 @@ ${sections.join("\n\n---\n\n")}`;
       ? `[factory] PR #${freshPr.number} (${freshPr.taskKey}) can't be merged by the factory: GitHub reports no checks on its latest commit, and the factory doesn't treat that as passing. Tell the person. Either add a GitHub check, or they merge it on GitHub, which skips the factory's last checks.`
       : `[factory] PR #${freshPr.number} (${freshPr.taskKey}) has been blocked from merging for 10 minutes: ${blockerText}.${decision.hint ? ` ${decision.hint}` : ""}`;
     await deliverThenMark(freshFactory, freshPr.number, message, (target) => {
-      if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.headSha) target.leadMergeNotice = noticeKey;
+      if (target.headSha === freshPr.headSha && target.approvedNotifiedSha === freshPr.approvedNotifiedSha) target.leadMergeNotice = noticeKey;
     });
   }
 
@@ -8616,10 +8654,18 @@ ${sections.join("\n\n---\n\n")}`;
         const live = z.object({
           state: z.string(),
           headRefOid: z.string(),
-        }).parse(JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "state,headRefOid"])));
+          mergedAt: z.string().nullish(),
+        }).parse(JSON.parse(await gh(hostId, ["pr", "view", String(pr.number), "--repo", repo, "--json", "state,headRefOid,mergedAt"])));
         if (live.state === "MERGED" && live.headRefOid === startedSha) {
-          if (!autoMergeBusy.has(busyKey)) await reportLeadMerge(prefix, hostId, repo, pr.number);
-          continue;
+          const startedMs = Date.parse(startedAt);
+          const mergedMs = Date.parse(live.mergedAt ?? "");
+          const withinWindow = Number.isFinite(startedMs) && Number.isFinite(mergedMs)
+            ? mergedMs >= startedMs - 60_000 && mergedMs - startedMs <= AUTO_MERGE_REPORT_WINDOW_MS
+            : Number.isFinite(startedMs) && Date.now() - startedMs <= AUTO_MERGE_REPORT_WINDOW_MS;
+          if (withinWindow) {
+            if (!autoMergeBusy.has(busyKey)) await reportLeadMerge(prefix, hostId, repo, pr.number);
+            continue;
+          }
         }
         const ageMs = Date.now() - Date.parse(startedAt);
         const shouldClear = live.state === "MERGED" || live.state === "CLOSED"
@@ -8631,6 +8677,9 @@ ${sections.join("\n\n---\n\n")}`;
           if (target === undefined || target.autoMerge === null || target.autoMerge.state !== "started" || target.autoMerge.at !== startedAt) return;
           if (live.state === "OPEN" && target.merge !== null) return;
           target.autoMerge = null;
+          if (target.leadMergeNotice === `${startedSha}|ready`) {
+            target.leadMergeNotice = null;
+          }
         });
       } catch (error) {
         bb.log.warn(`could not check pending automatic merge for ${prefix} PR #${pr.number}: ${String(error)}`);
@@ -10086,9 +10135,12 @@ ${findings}`;
     if (lesson.tasks.length < 2 || lesson.notifiedAt !== null || factory.leadThreadId === null || lessonsNotifying.has(lesson.id)) return;
     lessonsNotifying.add(lesson.id);
     try {
+      const mergeStep = mergeChoice(factory) === "when-green-all"
+        ? "A Builder then makes the PR, which merges under `when-green-all` once reviews, QA and checks pass."
+        : "A Builder then makes the PR and the person merges it.";
       const told = await tellThread(
         factory.leadThreadId,
-        `[factory] Recurring review finding (lesson ${lesson.id}) on ${lesson.tasks.join(" and ")}. A reviewer proposed this rule, so treat it as a proposal to check: ${JSON.stringify(lesson.rule)}. Create one task for it and assign the Planner to verify it against those PRs and pick how to enforce it: a check (type, lint rule, test) where one can express it, otherwise the document and wording. A Builder then makes the PR and the person merges it. Don't hold the current PR for it.`,
+        `[factory] Recurring review finding (lesson ${lesson.id}) on ${lesson.tasks.join(" and ")}. A reviewer proposed this rule, so treat it as a proposal to check: ${JSON.stringify(lesson.rule)}. Create one task for it and assign the Planner to verify it against those PRs and pick how to enforce it: a check (type, lint rule, test) where one can express it, otherwise the document and wording. ${mergeStep} Don't hold the current PR for it.`,
       );
       if (told) factoryStorage.markLessonNotified(lesson.id);
     } finally {

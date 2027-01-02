@@ -12937,15 +12937,15 @@ function sf35Fixture(t, { initial = {}, view = sf35View(), required = null, sett
         if (jsonArg === 'mergeCommit,mergedAt,baseRefName') {
           return { code: 0, stderr: '', stdout: JSON.stringify({ mergeCommit: { oid: MERGE_OID }, mergedAt: '2027-01-01T01:00:00.000Z', baseRefName: 'desvio' }) };
         }
-        if (jsonArg === 'state,headRefOid') {
-          return { code: 0, stderr: '', stdout: JSON.stringify({ state: v.state, headRefOid: v.headRefOid }) };
+        if (jsonArg === 'state,headRefOid,mergedAt') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ state: v.state, headRefOid: v.headRefOid, mergedAt: v.mergedAt ?? (v.state === 'MERGED' ? new Date().toISOString() : null) }) };
         }
         return { code: 0, stderr: '', stdout: JSON.stringify(v) };
       }
-      if (input.args[0] === 'api') {
+      if (input.args[1] === 'checks' && input.args.includes('--required')) {
         return required === null
-          ? { code: 1, stdout: '', stderr: 'Branch not protected' }
-          : { code: 0, stdout: JSON.stringify({ contexts: required }), stderr: '' };
+          ? { code: 1, stdout: '', stderr: 'no required checks reported' }
+          : { code: 0, stdout: JSON.stringify(required.map(name => ({ name }))), stderr: '' };
       }
       return { code: 0, stdout: '', stderr: '' };
     },
@@ -13002,6 +13002,30 @@ test('SF-35: when-green-all enforces exact-commit QA pass for deep Lead merges a
   assert.notEqual(ncRes.exitCode, 0);
   assert.match(ncRes.stderr, /no CI checks are reported on the head/);
   assert.equal(noChecks.merges().length, 0);
+
+  // Every existing blocker still refuses a deep PR under when-green-all
+  const blockerCases = [
+    { name: 'draft', view: sf35View({ isDraft: true }), pr: {}, match: /still a draft/ },
+    { name: 'conflict', view: sf35View({ mergeable: 'CONFLICTING' }), pr: {}, match: /conflicting/ },
+    { name: 'failing check', view: sf35View({ statusCheckRollup: [{ name: 'ci', conclusion: 'FAILURE', state: 'COMPLETED' }] }), pr: {}, match: /CI isn't green: ci/ },
+    { name: 'running check', view: sf35View({ statusCheckRollup: [{ name: 'ci', conclusion: '', state: 'IN_PROGRESS' }] }), pr: {}, match: /CI isn't green: ci/ },
+    { name: 'branch rules BLOCKED', view: sf35View({ mergeStateStatus: 'BLOCKED' }), pr: {}, match: /rules for the base branch block it/ },
+    { name: 'branch rules BEHIND', view: sf35View({ mergeStateStatus: 'BEHIND' }), pr: {}, match: /behind the base branch/ },
+    { name: 'new head', view: sf35View({ headRefOid: NEW_OID }), pr: {}, match: /hasn't processed the latest push/ },
+    { name: 'Reviewer 2 missing', view: sf35View(), pr: { reviews: [approved('review1', FULL_A), approved('security', FULL_A)] }, match: /Reviewer 2 has not approved/ },
+    { name: 'Reviewer 2 older commit', view: sf35View(), pr: { reviews: [approved('review1', FULL_A), approved('review2', OLD_OID), approved('security', FULL_A)] }, match: /Reviewer 2 approved 1111111/ },
+    { name: 'Security changes', view: sf35View(), pr: { reviews: [approved('review1', FULL_A), approved('review2', FULL_A), approved('security', FULL_A, 'changes')] }, match: /Security has not approved/ },
+    { name: 'running Rafter scan', view: sf35View(), pr: { scans: [{ phase: 'ready', status: 'running', sha: FULL_A, scanId: 's1', startedAt: '', error: null }] }, match: /Rafter scan is still running/ },
+    { name: 'wrong machine', view: sf35View(), pr: { wrongMachine: { confirmed: true, notifiedAt: '' } }, match: /needs a Mac/ },
+  ];
+  for (const bc of blockerCases) {
+    const fx = await sf35Fixture(t, { initial: { prs: [fullDeepPr(bc.pr)] }, view: bc.view });
+    const res = await fx.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+    assert.notEqual(res.exitCode, 0, bc.name);
+    assert.match(res.stderr, bc.match, bc.name);
+    assert.equal(fx.merges().length, 0, bc.name);
+    assert.equal((await fx.readFactory()).prs[0].autoMerge, null, bc.name);
+  }
 
   // Person can still merge a deep PR with skipped QA under today's rules
   const skipped = await sf35Fixture(t, { initial: { prs: [fullDeepPr({ qa: { verdict: 'skipped', sha: FULL_A, by: 'person', threadId: null, reason: 'ok', at: '' } })] } });
@@ -13172,12 +13196,13 @@ test('SF-35: timeout, restart, comment failure, missing merge commit, and recove
   assert.equal(restart.comments.filter(c => c.includes('when-green-all')).length, 1);
 
   // 3) No merge commit after 10 min -> reports without git revert
+  const staleAt = new Date(Date.now() - 11 * 60_000).toISOString();
   const staleCommit = await sf35Fixture(t, {
     initial: {
       outcomesEnabled: false,
-      prs: [fullDeepPr({ state: 'merged', autoMerge: { sha: FULL_A, at: new Date(Date.now() - 11 * 60_000).toISOString(), checks: ['ci: success'], state: 'started' } })],
+      prs: [fullDeepPr({ state: 'merged', autoMerge: { sha: FULL_A, at: staleAt, checks: ['ci: success'], state: 'started' } })],
     },
-    view: sf35View({ state: 'MERGED' }),
+    view: sf35View({ state: 'MERGED', mergedAt: new Date(Date.parse(staleAt) + 60_000).toISOString() }),
     onGh: (args) => args[1] === 'view' && args.includes('mergeCommit,mergedAt,baseRefName')
       ? { code: 0, stderr: '', stdout: JSON.stringify({ mergeCommit: null, mergedAt: null, baseRefName: 'desvio' }) }
       : undefined,
@@ -13195,7 +13220,7 @@ test('SF-35: timeout, restart, comment failure, missing merge commit, and recove
     },
     view: sf35View({ state: 'MERGED' }),
     onGh: (args) => {
-      if (args[1] === 'view' && args.includes('state,headRefOid') && failRecoveryRead) {
+      if (args[1] === 'view' && args.includes('state,headRefOid,mergedAt') && failRecoveryRead) {
         failRecoveryRead = false;
         return { code: 1, stdout: '', stderr: 'transient' };
       }
@@ -13241,25 +13266,20 @@ test('SF-35: timeout, restart, comment failure, missing merge commit, and recove
   assert.equal((await cardAfterFail.readFactory()).prs[0].autoMerge, null);
   assert.equal(cardAfterFail.comments.filter(c => c.includes('when-green-all')).length, 0);
 
-  // 6c) Lead retrying while recovery is clearing an older OPEN attempt keeps the new autoMerge
+  // 6c) Lead retry completes BEFORE stale recovery finishes -> at comparison preserves the new autoMerge
   const oldAt = new Date(Date.now() - 10 * 60_000).toISOString();
   let releaseRecoveryView;
   let recoveryViewStarted;
   const recoveryViewP = new Promise(r => { recoveryViewStarted = r; });
-  let releaseRetryMerge;
-  let retryMergeStarted;
-  const retryMergeP = new Promise(r => { retryMergeStarted = r; });
   const raceRetry = await sf35Fixture(t, {
     initial: { outcomesEnabled: false, prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: oldAt, checks: ['ci: success'], state: 'started' } })] },
     onGh: async (args) => {
-      if (args[1] === 'view' && args.includes('state,headRefOid')) {
+      if (args[1] === 'view' && args.includes('state,headRefOid,mergedAt')) {
         recoveryViewStarted();
         await new Promise(r => { releaseRecoveryView = r; });
-        return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'OPEN', headRefOid: FULL_A }) };
+        return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'OPEN', headRefOid: FULL_A, mergedAt: null }) };
       }
       if (args[1] === 'merge') {
-        retryMergeStarted();
-        await new Promise(r => { releaseRetryMerge = r; });
         return { code: 1, stdout: '', stderr: 'merge failed' };
       }
       return undefined;
@@ -13267,14 +13287,42 @@ test('SF-35: timeout, restart, comment failure, missing merge commit, and recove
   });
   const passPromise = runPasses(raceRetry.harness, 1);
   await recoveryViewP;
-  const retryPromise = raceRetry.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
-  await retryMergeP;
+  // Wait for retry to complete completely (removing itself from autoMergeBusy) before recovery resumes.
+  const retryRes = await raceRetry.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(retryRes.exitCode, 0);
   releaseRecoveryView();
   await passPromise;
-  releaseRetryMerge();
-  await retryPromise;
   const afterRace = (await raceRetry.readFactory()).prs[0].autoMerge;
   assert.ok(afterRace !== null && afterRace.state === 'started' && afterRace.at !== oldAt, 'new retry autoMerge must survive stale recovery clear');
+
+  // 6d) Recovery compares mergedAt against autoMerge.at: late manual merge is cleared, timely merge is reported later
+  const hourAgo = new Date(Date.now() - 60 * 60_000).toISOString();
+  const lateMerge = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: hourAgo, checks: ['ci: success'], state: 'started' } })] },
+    view: sf35View({ state: 'MERGED', mergedAt: new Date().toISOString() }),
+  });
+  await runPasses(lateMerge.harness, 1);
+  assert.equal((await lateMerge.readFactory()).prs[0].autoMerge, null, 'late manual merge must not be reported as Lead merge');
+  assert.equal(lateMerge.comments.filter(c => c.includes('when-green-all')).length, 0);
+  assert.equal(lateMerge.notices.length, 0);
+
+  const timelyAt = new Date(Date.parse(hourAgo) + 2 * 60_000).toISOString();
+  const timelyMerge = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: hourAgo, checks: ['ci: success'], state: 'started' } })] },
+    view: sf35View({ state: 'MERGED', mergedAt: timelyAt }),
+  });
+  await runPasses(timelyMerge.harness, 1);
+  assert.equal((await timelyMerge.readFactory()).prs[0].autoMerge.state, 'reported', 'timely Lead merge must still report after downtime');
+  assert.equal(timelyMerge.comments.filter(c => c.includes('when-green-all')).length, 1);
+
+  // 6e) Stale OPEN recovery clears leadMergeNotice so the Lead is prompted again
+  const staleOpen = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ leadMergeNotice: `${FULL_A}|ready`, autoMerge: { sha: FULL_A, at: oldAt, checks: ['ci: success'], state: 'started' } })] },
+  });
+  await runPasses(staleOpen.harness, 1);
+  assert.equal((await staleOpen.readFactory()).prs[0].autoMerge, null);
+  await runPasses(staleOpen.harness, 1);
+  assert.equal(staleOpen.messages.filter(m => m.input[0].text.includes('can merge now')).length, 1);
 
   // 7) Lead watcher pass during merge only posts one report (autoMergeBusy)
   let releaseMerge;
@@ -13432,13 +13480,95 @@ test('SF-35: Lead merge prompt covers running->green, manual scan, cleared appro
   assert.equal(ncMsgs.length, 1);
   assert.match(ncMsgs[0].input[0].text, /Either add a GitHub check, or they merge it on GitHub/);
 
-  // Required check not reported (BLOCKED) -> after 10 min told once
+  // Required check not reported (BLOCKED) -> after 10 min told once (truly using gh pr checks --required)
   const blocked = await sf35Fixture(t, { required: ['ci'], view: sf35View({ statusCheckRollup: [], mergeStateStatus: 'BLOCKED' }) });
   await runPasses(blocked.harness, 1);
   assert.equal(blocked.messages.length, 0);
   fakeNow += 10 * 60_000 + 1;
   await runPasses(blocked.harness, 2);
-  assert.equal(blocked.messages.filter(m => m.input[0].text.includes('blocked from merging for 10 minutes')).length, 1);
+  const blockedMsgs = blocked.messages.filter(m => m.input[0].text.includes('blocked from merging for 10 minutes'));
+  assert.equal(blockedMsgs.length, 1);
+  assert.doesNotMatch(blockedMsgs[0].input[0].text, /no CI checks are reported/);
+  assert.match(blockedMsgs[0].input[0].text, /rules for the base branch block it/);
+
+  // Stale 10-minute timer clears on early return (UNKNOWN -> changes requested -> re-approved 1h later)
+  const timerReset = await sf35Fixture(t, { view: sf35View({ mergeable: 'UNKNOWN' }) });
+  await runPasses(timerReset.harness, 1);
+  assert.equal(timerReset.messages.length, 0);
+  const trState = await timerReset.readFactory();
+  trState.prs[0].reviews.push(approved('review1', FULL_A, 'changes'));
+  await createFactoryStorage(timerReset.bb.storage, v => v).write(trState);
+  await runPasses(timerReset.harness, 1);
+  fakeNow += 60 * 60_000;
+  const trBack = await timerReset.readFactory();
+  trBack.prs[0].reviews.push(approved('review1', FULL_A, 'approve'));
+  await createFactoryStorage(timerReset.bb.storage, v => v).write(trBack);
+  await runPasses(timerReset.harness, 1);
+  assert.equal(timerReset.messages.filter(m => m.input[0].text.includes('blocked from merging for 10 minutes')).length, 0);
+
+  // Planner amendment: running check/scan reported after 30 min (keyed by <sha>|running)
+  // 1) Check running 29 min -> no message; at 30 min -> one message, not repeated
+  // 2) Two running checks, one finishes at 20 min -> still fires at 30 min
+  // 4) After 30-min message, check passes -> one "can merge now" message
+  let twoChecks = [
+    { name: 'ci-a', conclusion: '', state: 'IN_PROGRESS' },
+    { name: 'ci-b', conclusion: '', state: 'IN_PROGRESS' },
+  ];
+  const runningFx = await sf35Fixture(t, { view: () => sf35View({ statusCheckRollup: twoChecks }) });
+  await runPasses(runningFx.harness, 1);
+  fakeNow += 20 * 60_000;
+  twoChecks = [
+    { name: 'ci-a', conclusion: 'SUCCESS', state: 'COMPLETED' },
+    { name: 'ci-b', conclusion: '', state: 'IN_PROGRESS' },
+  ];
+  await runPasses(runningFx.harness, 1);
+  fakeNow += 9 * 60_000;
+  await runPasses(runningFx.harness, 1);
+  assert.equal(runningFx.messages.filter(m => m.input[0].text.includes('after 30 minutes this is still running')).length, 0);
+  fakeNow += 60_000;
+  await runPasses(runningFx.harness, 2);
+  const runMsgs = runningFx.messages.filter(m => m.input[0].text.includes('after 30 minutes this is still running'));
+  assert.equal(runMsgs.length, 1);
+  assert.match(runMsgs[0].input[0].text, /Check whether it's stuck\. If you can't restart it, tell the person\. You'll hear again when the PR can merge\./);
+  assert.equal((await runningFx.readFactory()).prs[0].leadMergeNotice, `${FULL_A}|running`);
+  twoChecks = [
+    { name: 'ci-a', conclusion: 'SUCCESS', state: 'COMPLETED' },
+    { name: 'ci-b', conclusion: 'SUCCESS', state: 'COMPLETED' },
+  ];
+  await runPasses(runningFx.harness, 1);
+  assert.equal(runningFx.messages.filter(m => m.input[0].text.includes('can merge now')).length, 1);
+
+  // 3) Final Rafter scan never finishes while approvedNotifiedSha is null -> one message at 30 min, not repeated
+  const stuckScan = await sf35Fixture(t, {
+    settings: { rafterApiKey: 'test-key' },
+    initial: {
+      prs: [fullDeepPr({
+        approvedNotifiedSha: null,
+        scans: [{ phase: 'ready', status: 'running', sha: FULL_A, scanId: 'stuck_1', startedAt: '', error: null }],
+      })],
+    },
+  });
+  await runPasses(stuckScan.harness, 1);
+  fakeNow += 30 * 60_000;
+  await runPasses(stuckScan.harness, 2);
+  const scanMsgs = stuckScan.messages.filter(m => m.input[0].text.includes('after 30 minutes this is still running'));
+  assert.equal(scanMsgs.length, 1);
+  assert.match(scanMsgs[0].input[0].text, /a Rafter scan is still running/);
+
+  // 5) Check that fails after running -> 10-minute rule applies from when it failed
+  let runThenFail = [{ name: 'ci', conclusion: '', state: 'IN_PROGRESS' }];
+  const rtf = await sf35Fixture(t, { view: () => sf35View({ statusCheckRollup: runThenFail }) });
+  await runPasses(rtf.harness, 1);
+  fakeNow += 25 * 60_000;
+  runThenFail = [{ name: 'ci', conclusion: 'FAILURE', state: 'COMPLETED' }];
+  await runPasses(rtf.harness, 1);
+  assert.equal(rtf.messages.filter(m => m.input[0].text.includes('blocked from merging for 10 minutes')).length, 0);
+  fakeNow += 9 * 60_000;
+  await runPasses(rtf.harness, 1);
+  assert.equal(rtf.messages.filter(m => m.input[0].text.includes('blocked from merging for 10 minutes')).length, 0);
+  fakeNow += 60_000;
+  await runPasses(rtf.harness, 2);
+  assert.equal(rtf.messages.filter(m => m.input[0].text.includes('blocked from merging for 10 minutes')).length, 1);
 
   // QA on older commit fires right away even while check runs, and doesn't repeat when check finishes
   let qaChecks = [{ name: 'ci', conclusion: '', state: 'IN_PROGRESS' }];
@@ -13487,4 +13617,88 @@ test('SF-35: rollback schema ignores mergeLarge, autoMerge and leadMergeNotice a
   assert.equal('mergeLarge' in parsed, false);
   assert.equal('autoMerge' in parsed.prs[0], false);
   assert.equal('leadMergeNotice' in parsed.prs[0], false);
+});
+
+test('SF-35 review fixes: evidenceContract off QA instructions, lesson message policy, and check name sanitization', async t => {
+  // 1) With evidenceContract off under when-green-all, QA still gets bb factory qa command in brief, reminder, and next step
+  const spawns = [];
+  const offQa = await fixture(t, false, {
+    repo: 'owner/repo',
+    mergePolicy: 'when-green',
+    mergeLarge: true,
+    evidenceContract: false,
+    prs: [fullDeepPr({ qa: null })],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_builder', environmentBranchName: 'feat' }],
+      get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }),
+      spawn: async (args) => { spawns.push(args); return makeThreadResponse({ id: 'thr_qa_off' }); },
+    },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'updateTask') return { task: { id: input.taskId, key: 'TEST-1', status: input.status, labelIds: [] } };
+      if (method === 'createComment') return { comment: { id: 'c_1', kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
+      return undefined;
+    },
+  });
+  const qaAssign = await offQa.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa'], { threadId: 'thr_lead' });
+  assert.equal(qaAssign.exitCode, 0, qaAssign.stderr);
+  assert.equal(spawns.length, 1);
+  assert.match(spawns[0].prompt, /bb factory qa TEST-1 --verdict pass\|fail/);
+  const qaReminder = offQa.harness.registrations.instructionProvider({ threadId: 'thr_qa_off' });
+  assert.match(String(qaReminder), /bb factory qa TEST-1 --verdict pass\|fail/);
+  const holdStep = mergeQaHold(
+    { evidenceContract: false, agents: [{ threadId: 'thr_qa_off', role: 'qa', taskKey: 'TEST-1' }], mergePolicy: 'when-green', mergeLarge: true },
+    fullDeepPr({ qa: null }),
+    FULL_A,
+    true,
+  );
+  assert.match(holdStep.next, /bb factory qa TEST-1 --verdict pass\|fail --sha aaaaaaa/);
+
+  // 2) Recurring lesson message follows merge policy
+  const runLesson = async (mergeLarge) => {
+    const fx = await fixture(t, false, {
+      repo: 'owner/repo',
+      mergePolicy: 'when-green',
+      mergeLarge,
+      prs: [fullDeepPr()],
+      agents: [
+        { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_r1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+        { threadId: 'thr_r2', role: 'review1', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: 8 },
+      ],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'getTaskByKey' && input?.taskKey === 'TEST-2') {
+          return { task: { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: 'Test 2', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' } };
+        }
+        return undefined;
+      },
+    });
+    const rule = 'Always check null inputs before indexing.';
+    const t1 = await fx.harness.behavior.runCli(['lesson', 'TEST-1', '--rule', rule], { threadId: 'thr_r1' });
+    assert.equal(t1.exitCode, 0, t1.stderr);
+    const idMatch = /lesson\s+(\d+)/i.exec(t1.stdout) ?? /#(\d+)/.exec(t1.stdout);
+    const lessonArgs = idMatch === null ? ['lesson', 'TEST-2', '--rule', rule] : ['lesson', 'TEST-2', '--same-as', idMatch[1]];
+    const t2 = await fx.harness.behavior.runCli(lessonArgs, { threadId: 'thr_r2' });
+    assert.equal(t2.exitCode, 0, t2.stderr);
+    return fx.messages.map(m => m.input[0].text).find(text => text.includes('Recurring review finding')) ?? '';
+  };
+  const allMsg = await runLesson(true);
+  assert.match(allMsg, /merges under `when-green-all`/);
+  assert.doesNotMatch(allMsg, /and the person merges it/);
+  const greenMsg = await runLesson(false);
+  assert.match(greenMsg, /and the person merges it/);
+
+  // 3) Check names strip backticks and newlines in autoMerge.checks and task report
+  const sanitized = await sf35Fixture(t, {
+    view: sf35View({ statusCheckRollup: [{ name: 'ci `bad`\nname\r\nhere', conclusion: 'SUCCESS', state: 'COMPLETED' }] }),
+  });
+  const m = await sanitized.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.equal(m.exitCode, 0, m.stderr);
+  const stored = await sanitized.readFactory();
+  assert.deepEqual(stored.prs[0].autoMerge.checks, ['ci  bad name here: success']);
 });

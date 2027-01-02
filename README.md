@@ -493,8 +493,8 @@ from outside an agent thread: `bb factory merge-policy APP [person|when-green|wh
   including while you're away — large and sensitive PRs, and changes to agent rules or CI.
   Every required approval and check that counts must still pass on that exact commit, and
   large or sensitive PRs also need a QA pass on that exact commit (never a skip or an older
-  pass). The factory tells the Lead when a PR can merge, or if something blocks it for 10
-  minutes, and reports each merge itself with a notification, a task comment (including the
+  pass). The factory tells the Lead when a PR can merge, if something blocks it for 10
+  minutes, or if a check or scan is still running after 30 minutes, and reports each merge itself with a notification, a task comment (including the
   checks that counted) and how to undo it. To stop it: `bb factory merge-policy APP person`,
   or click **Person** in Settings.
 
@@ -774,8 +774,8 @@ When the same lesson appears on a second task, the factory tells the Lead once. 
 Lead creates a task and assigns the Planner, who checks the rule against the cited
 PRs and picks the strongest way to enforce it: a type, lint rule, test or CI check where
 one can express it, and wording in `AGENTS.md` or the Constitution only when none can. A
-Builder makes the PR, which goes through normal review, and you decide whether to merge
-it. The rule never reaches the repository without that PR.
+Builder makes the PR, which goes through normal review and merges under the factory's merge policy.
+The rule never reaches the repository without that PR.
 
 ## Nightly check
 

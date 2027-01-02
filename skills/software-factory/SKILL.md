@@ -82,7 +82,8 @@ needed. Do not paste full plans or logs into the Lead thread, or poll active wor
    merges: the person, under `when-green` the Lead with `bb factory merge` (except
    large or sensitive PRs, which only the person can merge), or under `when-green-all`
    the Lead for every PR once the factory says it can merge (large or sensitive PRs
-   require a QA pass on the exact commit, and the factory reports each merge itself). The factory then moves
+   require a QA pass on the exact commit, other blockers are reported after 10 minutes,
+   checks or scans still running after 30 minutes, and the factory reports each merge itself). The factory then moves
    the task to Done. A ready PR that gets new commits or a blocking verdict and is
    approved again is announced again. If handling one PR keeps failing, the others
    carry on and the Lead is told after five passes.
@@ -167,7 +168,7 @@ Constitution already states the rule, cite it in the finding instead.
 On a second task, the factory sends the Lead one `[factory]` message. The Lead creates
 one task and assigns the Planner, who checks the rule against the cited PRs and picks
 how to enforce it: a check where one can express it, otherwise the document and wording.
-A Builder makes the PR and the person decides whether to merge. Never add the rule directly or hold the current PR for it.
+A Builder makes the PR, which merges under the factory's merge policy. Never add the rule directly or hold the current PR for it.
 
 ## Run ledger and nightly check
 

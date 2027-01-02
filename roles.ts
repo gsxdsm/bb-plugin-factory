@@ -465,14 +465,17 @@ const TRACK_REMINDERS: Partial<Record<WorkerRoleId, string>> = {
   design: "When more than one interaction model is reasonable, propose two or more with their trade-offs.",
 };
 
-export function workerReminder(args: { role: WorkerRoleId; factoryName: string; taskKey: string; evidenceContract?: boolean; tracks?: boolean; designReview?: boolean; holdouts?: boolean; visualProof?: boolean }): string {
+export function workerReminder(args: { role: WorkerRoleId; factoryName: string; taskKey: string; evidenceContract?: boolean; mergeChoice?: MergeChoice; tracks?: boolean; designReview?: boolean; holdouts?: boolean; visualProof?: boolean }): string {
   const track = [args.tracks ? TRACK_REMINDERS[args.role] : undefined, args.designReview ? DESIGN_REMINDERS[args.role] : undefined, args.holdouts ? HOLDOUT_REMINDERS[args.role] : undefined, args.visualProof && args.role === "qa" ? VISUAL_PROOF_REMINDER : undefined].filter((part) => part !== undefined).join(" ") || undefined;
+  const qaRecordReminder = !args.evidenceContract && args.role === "qa" && args.mergeChoice === "when-green-all"
+    ? ` Record your verdict with \`bb factory qa ${args.taskKey} --verdict pass|fail --sha <commit>\`.`
+    : "";
   const offTask = args.role === "designreview" || args.role === "scenarios" || args.role === "risk";
   const defaultCheckoutMac = ROLES[args.role].environment === "project" ? " On a `mac` task, don't run Xcode from the default checkout; list what needs it under \"Not checked\"." : "";
   return `# Standing role: ${ROLES[args.role].label} in the "${args.factoryName}" software factory, on task ${args.taskKey}
 
 Your first message has your full brief. ${args.role === "scenarios" ? "If it is no longer in your context, stop and say so in your final message: don't re-read the task, whose comments hold the plan."
-    : args.role === "risk" ? "If it is no longer in your context, read the PR again with `gh pr diff` and `gh pr view`; don't read the task's comments, which hold the other reviews." : `If it is no longer in your context, re-read the task with \`bb tasks show ${args.taskKey}\`.`} ${offTask ? "If you can't finish, say why in your final message; never block the task, which others are working on." : `If you cannot continue, run \`bb factory block ${args.taskKey} --reason "<what you need>"\` instead of stalling.`} Don't move the task to Done. ${NO_PAGE_CALLS} ${FINAL_MESSAGE_ROLES.includes(args.role) ? `${FINAL_MESSAGE} ` : ""}${WORKER_RULES[args.role]}${defaultCheckoutMac}${track === undefined ? "" : ` ${track}`}${args.evidenceContract ? ` ${EVIDENCE_REMINDERS[args.role]}` : ""}`;
+    : args.role === "risk" ? "If it is no longer in your context, read the PR again with `gh pr diff` and `gh pr view`; don't read the task's comments, which hold the other reviews." : `If it is no longer in your context, re-read the task with \`bb tasks show ${args.taskKey}\`.`} ${offTask ? "If you can't finish, say why in your final message; never block the task, which others are working on." : `If you cannot continue, run \`bb factory block ${args.taskKey} --reason "<what you need>"\` instead of stalling.`} Don't move the task to Done. ${NO_PAGE_CALLS} ${FINAL_MESSAGE_ROLES.includes(args.role) ? `${FINAL_MESSAGE} ` : ""}${WORKER_RULES[args.role]}${defaultCheckoutMac}${track === undefined ? "" : ` ${track}`}${args.evidenceContract ? ` ${EVIDENCE_REMINDERS[args.role]}` : qaRecordReminder}`;
 }
 
 const WORKER_CONTRACTS: Record<WorkerRoleId, string> = {
@@ -740,6 +743,7 @@ export function workerPrompt(args: {
   fixChecks?: boolean;
   tracks?: boolean;
   evidenceContract?: boolean;
+  mergeChoice?: MergeChoice;
   role: WorkerRoleId;
   factoryName: string;
   prefix: string;
@@ -776,7 +780,7 @@ export function workerPrompt(args: {
 You are part of the "${args.factoryName}" software factory. ${isShadow ? "The factory started you for a reviewer trial; your work is collected for comparison and does not go to the Lead." : isRisk ? "The factory started you to rate a PR's merge risk. Your rating goes on the merge card and the PR, for the person; it doesn't go to the Lead, and it doesn't change who may merge." : `${isPrReview ? "The factory started you for a PR review. The Lead is your parent, but routine final replies are suppressed; record your verdict so the factory can report the complete round. If stuck, block the task and explicitly tell the Lead." : "The Lead assigned you this task and is your parent thread: your final message is reported to it automatically."}`}
 
 ${CULTURE}
-${args.evidenceContract ? `\n${evidenceBrief(args.role, args.task.key)}\n` : ""}${args.holdouts && args.role === "qa" ? `\n${qaHoldoutBrief(args.task.key)}\n` : ""}${args.visualProof && args.role === "qa" ? `\n${qaVisualProofBrief(args.task.key)}\n` : ""}${args.holdouts && args.role === "build" ? `\n${BUILD_HOLDOUT_BRIEF}\n` : ""}
+${args.evidenceContract ? `\n${evidenceBrief(args.role, args.task.key)}\n` : args.role === "qa" && args.mergeChoice === "when-green-all" ? `\n## Your verdict\n\nUnder \`when-green-all\`, a large or sensitive PR can't be merged by the Lead until QA records a pass on that exact commit: \`bb factory qa ${args.task.key} --verdict pass|fail --sha $(git rev-parse HEAD)\`. Do this as well as commenting on the task.\n` : ""}${args.holdouts && args.role === "qa" ? `\n${qaHoldoutBrief(args.task.key)}\n` : ""}${args.visualProof && args.role === "qa" ? `\n${qaVisualProofBrief(args.task.key)}\n` : ""}${args.holdouts && args.role === "build" ? `\n${BUILD_HOLDOUT_BRIEF}\n` : ""}
 ${ROLES[args.role].environment === "builder-worktree" ? `\n${SHARED_WORKTREE_DISK}\n` : ""}
 ${trackerCommands(args.prefix)}
 
