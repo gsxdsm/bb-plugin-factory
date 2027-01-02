@@ -245,6 +245,7 @@ const draftRowInputSchema = z.object({
   quotaSource: z.string().trim().min(1).max(100).nullable(),
   custom: z.string().trim().min(1).max(200, "Custom model ID must be 200 characters or fewer.").nullable(),
   preferObject: z.boolean().optional(),
+  originIndex: z.number().int().min(0).max(64).optional(),
 });
 
 /** Derive next role exec, entries, shadowCustomModel, and displaced choices from a raw role edit value. */
@@ -270,7 +271,8 @@ function deriveRoleUpdate(
     checkedShadowCustom = { present: true, value: checkedCustom.data ?? null };
   }
 
-  // Independent-row page draft path: run the shared open -> pack round-trip check against the revision-checked snapshot.
+  // Shared draft projection path: run the exact open -> project -> pack check against the revision-checked snapshot.
+  // Never apply a second shadowCustomModel override after packing.
   if ("draftRows" in val && Array.isArray(val.draftRows)) {
     const parsedRows = z.array(draftRowInputSchema).safeParse(val.draftRows);
     if (!parsedRows.success) {
@@ -278,13 +280,25 @@ function deriveRoleUpdate(
     }
     let parsedActive: RoleRowValue | null = null;
     if (val.draftActive !== null && val.draftActive !== undefined) {
-      const activeRes = draftRowInputSchema.omit({ preferObject: true }).safeParse(val.draftActive);
+      const activeRes = draftRowInputSchema.omit({ preferObject: true, originIndex: true }).safeParse(val.draftActive);
       if (!activeRes.success) {
         return { ok: false, code: "invalid_value", message: activeRes.error.issues[0]?.message ?? "Invalid active role choice." };
       }
       parsedActive = activeRes.data;
     }
-    if (role !== "shadow" && (parsedActive?.custom != null || parsedRows.data.some((r) => r.custom !== null))) {
+    let parsedDraftCustom: { present: boolean; value: string | null } = { present: false, value: null };
+    if ("draftCustom" in val && typeof val.draftCustom !== "undefined") {
+      if (val.draftCustom !== null && typeof val.draftCustom !== "string") {
+        return { ok: false, code: "invalid_value", message: "Custom model ID must be text or null." };
+      }
+      const trimmed = val.draftCustom === null ? null : val.draftCustom.trim() || null;
+      const checkedCustom = roleValueSchema.shape.shadowCustomModel.safeParse(trimmed);
+      if (!checkedCustom.success) {
+        return { ok: false, code: "invalid_value", message: checkedCustom.error.issues[0]?.message ?? "Custom model ID is invalid (max 200 characters)." };
+      }
+      parsedDraftCustom = { present: true, value: checkedCustom.data ?? null };
+    }
+    if (role !== "shadow" && (parsedActive?.custom != null || parsedDraftCustom.value !== null || parsedRows.data.some((r) => r.custom !== null))) {
       return { ok: false, code: "invalid_value", message: "Only Shadow security supports a custom model ID." };
     }
     const baseRole = roleRowFromExec(role, currentRole.exec, currentRole.shadowCustomModel);
@@ -292,20 +306,29 @@ function deriveRoleUpdate(
     const builtin = toWireChainEntries(context?.builtin ?? defaultChain(role, currentRole.exec.providerId));
     const off = (context?.quotaPolicy ?? "off") === "off";
     const base = openRoleDraft({ role: baseRole, entries: baseEntries, builtin, off, agentRole: role }).base;
-    const packed = packRoleDraft({ base, rows: parsedRows.data as DraftRow[], active: parsedActive });
+    const draftCustom = role === "shadow"
+      ? (parsedDraftCustom.present ? parsedDraftCustom.value : (checkedShadowCustom.present ? checkedShadowCustom.value : baseRole.custom))
+      : null;
+    const packed = packRoleDraft({ base, rows: parsedRows.data as DraftRow[], active: parsedActive, custom: draftCustom });
     if (!packed.ok) {
       return { ok: false, code: "invalid_chain", message: `Row ${packed.index + 1}: ${packed.error}` };
     }
+    // Check explicit shadowCustomModel agrees with the packed projection instead of overriding it post-pack.
+    if (role === "shadow" && checkedShadowCustom.present && checkedShadowCustom.value !== packed.stored.role.custom) {
+      return {
+        ok: false,
+        code: "invalid_value",
+        message: "Custom model ID does not match the role draft. Clear or update it in the Custom model ID field.",
+      };
+    }
     const nextExec = execFromRoleRow(packed.stored.role);
-    const nextCustom = role === "shadow"
-      ? (checkedShadowCustom.present ? checkedShadowCustom.value : packed.stored.role.custom)
-      : null;
+    const nextCustom = role === "shadow" ? packed.stored.role.custom : null;
     const nextEntries = wireToChainEntries(packed.stored.entries);
     const entriesChanged = stableJson(baseEntries) !== stableJson(packed.stored.entries);
 
     const savedRows: RoleRowValue[] = [
-      ...parsedRows.data,
-      ...(parsedActive ? [parsedActive] : []),
+      ...packed.projection.rows,
+      ...(packed.projection.active ? [packed.projection.active] : []),
     ];
     const hasExecModel = currentRole.exec.model !== null
       && savedRows.some((r) => r.provider === currentRole.exec.providerId && r.model === currentRole.exec.model);
@@ -315,14 +338,14 @@ function deriveRoleUpdate(
     if (nextExec.providerId !== currentRole.exec.providerId) {
       if (currentRole.exec.model !== null && !hasExecModel) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.model}`);
       if (currentRole.exec.reasoningLevel !== null && !hasExecLevel) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.reasoningLevel} (reasoning level)`);
-      if (role === "shadow" && currentRole.shadowCustomModel !== null && nextCustom === null) {
-        displaced.push(`${currentRole.exec.providerId}/${currentRole.shadowCustomModel} (custom shadow model)`);
+      if (role === "shadow" && packed.projection.displacedCustom !== null) {
+        displaced.push(packed.projection.displacedCustom);
       }
     } else {
       if (currentRole.exec.model !== null && nextExec.model === null && !hasExecModel) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.model}`);
       if (currentRole.exec.reasoningLevel !== null && nextExec.reasoningLevel === null && !hasExecLevel) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.reasoningLevel} (reasoning level)`);
-      if (role === "shadow" && currentRole.shadowCustomModel !== null && nextCustom === null) {
-        displaced.push(`${currentRole.exec.providerId}/${currentRole.shadowCustomModel} (custom shadow model)`);
+      if (role === "shadow" && packed.projection.displacedCustom !== null) {
+        displaced.push(packed.projection.displacedCustom);
       }
     }
     const nextKeys = new Set(savedRows.map((r) => JSON.stringify([r.provider, r.model ?? null, r.reasoningLevel ?? null, r.quotaSource ?? null])));

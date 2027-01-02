@@ -1,5 +1,5 @@
-// Pure shared role editor model (SF-13 PR #14 round 4 replacement).
-// Zero Node-only imports so both the server and the Factory settings page run the exact same open -> edit -> pack rule.
+// Pure shared role editor model (SF-13 PR #14 round 8 single-projection rule).
+// Zero Node-only imports so both the server and the Factory settings page run the exact same open -> edit -> project -> pack rule.
 // Field mapping: role.provider <-> exec.providerId, role.custom <-> shadowCustomModel.
 // null means dynamic provider/model default, never a catalog snapshot.
 import type { AgentKey, Exec } from "./roster";
@@ -24,6 +24,8 @@ export type RoleRowValue = {
 
 export type DraftRow = RoleRowValue & {
   preferObject?: boolean;
+  /** Index into `base.rows` / `base.originBare` when opened; undefined for rows added during editing. */
+  originIndex?: number;
 };
 
 export type DraftBase = {
@@ -32,6 +34,8 @@ export type DraftBase = {
   builtin: RawWireEntry[];
   off: boolean;
   rows: DraftRow[];
+  /** True for each opening row that came from a bare provider string. */
+  originBare: boolean[];
   /** Optional role key so `packRoleDraft` computes the built-in list from the new role's provider. */
   agentRole?: AgentKey;
 };
@@ -41,6 +45,25 @@ export type RoleDraft = {
   rows: DraftRow[];
   /** Separate active "Runs now" row when `off` and `rows[0]` differs from the role. Never enters `rows` or counts toward 8. */
   active: RoleRowValue | null;
+  /** Single owner of the Shadow custom model ID for this draft. Never duplicated onto sibling rows. */
+  custom: string | null;
+};
+
+export type ProjectedRow = RoleRowValue & {
+  /** True when this row reflects the saved role (inherited bare reference or active role row). */
+  followsRole: boolean;
+};
+
+export type ProjectedRoleDraft = {
+  role: RoleRowValue;
+  rows: ProjectedRow[];
+  active: RoleRowValue | null;
+  custom: string | null;
+  customCleared: boolean;
+  customClearedReason: "moved_first" | "replaced_provider" | null;
+  customInactive: boolean;
+  customDisabled: boolean;
+  displacedCustom: string | null;
 };
 
 export type RoleDraftEdit =
@@ -62,7 +85,7 @@ export type StoredRoleState = {
 };
 
 export type PackRoleResult =
-  | { ok: true; stored: StoredRoleState }
+  | { ok: true; stored: StoredRoleState; projection: ProjectedRoleDraft }
   | { ok: false; index: number; error: string };
 
 export const row = (
@@ -76,11 +99,16 @@ export const row = (
 const execution = (r: RoleRowValue): RoleRowValue =>
   row(r.provider, r.model, r.reasoningLevel, null, r.custom);
 
-export const equalExec = (a: RoleRowValue, b: RoleRowValue): boolean =>
+const sameOrdinaryExec = (a: RoleRowValue, b: RoleRowValue): boolean =>
   a.provider === b.provider
   && a.model === b.model
-  && a.reasoningLevel === b.reasoningLevel
-  && a.custom === b.custom;
+  && a.reasoningLevel === b.reasoningLevel;
+
+const sameOrdinary = (a: RoleRowValue, b: RoleRowValue): boolean =>
+  sameOrdinaryExec(a, b) && a.quotaSource === b.quotaSource;
+
+export const equalExec = (a: RoleRowValue, b: RoleRowValue): boolean =>
+  sameOrdinaryExec(a, b) && a.custom === b.custom;
 
 export const sameRow = (a: RoleRowValue, b: RoleRowValue): boolean =>
   equalExec(a, b) && a.quotaSource === b.quotaSource;
@@ -95,7 +123,15 @@ export function readWireRow(wire: RawWireEntry, role: RoleRowValue): RoleRowValu
   return row(wire.provider, wire.model, wire.reasoningLevel ?? null, wire.quotaSource ?? null, null);
 }
 
-/** Expand bare entries once against the saved role; keep every row independent thereafter. */
+function isOriginBareRef(r: DraftRow, base: DraftBase): boolean {
+  if (r.originIndex === undefined) return false;
+  if (base.originBare[r.originIndex] !== true) return false;
+  const orig = base.rows[r.originIndex];
+  if (!orig) return false;
+  return r.provider === base.role.provider && sameOrdinary(r, orig);
+}
+
+/** Expand bare entries once against the saved role; retain opening row identity and keep `custom` once on the draft. */
 export function openRoleDraft(input: {
   role: RoleRowValue;
   entries: readonly RawWireEntry[] | null;
@@ -106,9 +142,15 @@ export function openRoleDraft(input: {
   const entries = input.entries === null ? null : input.entries.map((w) => (typeof w === "string" ? w : { ...w }));
   const builtin = input.builtin.map((w) => (typeof w === "string" ? w : { ...w }));
   const raw = entries ?? (!input.off && builtin.length > 0 ? builtin : [input.role.provider]);
-  const rows: DraftRow[] = raw.map((w) => ({ ...readWireRow(w, input.role), preferObject: typeof w !== "string" }));
+  const originBare = raw.map((w) => typeof w === "string");
+  const rows: DraftRow[] = raw.map((w, idx) => ({
+    ...readWireRow(w, input.role),
+    preferObject: typeof w !== "string",
+    originIndex: idx,
+  }));
   const baseRows: DraftRow[] = rows.map((r) => ({ ...r }));
   const roleCopy = execution(input.role);
+  const separateActive = input.off && rows.length > 0 && !equalExec(roleCopy, rows[0]!);
   return {
     base: {
       role: roleCopy,
@@ -116,16 +158,21 @@ export function openRoleDraft(input: {
       builtin,
       off: input.off,
       rows: baseRows,
+      originBare,
       ...(input.agentRole !== undefined ? { agentRole: input.agentRole } : {}),
     },
     rows,
-    active: input.off && rows.length > 0 && !equalExec(roleCopy, rows[0]!) ? execution(roleCopy) : null,
+    active: separateActive ? execution(roleCopy) : null,
+    custom: roleCopy.custom,
   };
 }
 
-/** Edit one value row, move a whole row, add, or remove. Index -1 edits the separate `active` row. */
+/** Edit one value row, move a whole row, add, remove, or set the single role-level custom model ID. */
 export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
   const [kind, i, value] = op;
+  if (kind === "custom") {
+    return { ...d, custom: value };
+  }
   const rows = d.rows.slice();
   if (kind === "move") {
     if (i < 0 || i >= rows.length || value < 0 || value >= rows.length) return d;
@@ -144,18 +191,106 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
   const before = i === -1 ? d.active : rows[i];
   if (!before) return d;
   const after: DraftRow = kind === "provider"
-    ? { ...row(value), preferObject: (before as DraftRow).preferObject }
+    ? {
+      ...row(value),
+      preferObject: (before as DraftRow).preferObject,
+      originIndex: (before as DraftRow).originIndex,
+    }
     : kind === "default"
-      ? { ...row(before.provider, null, null, before.quotaSource, before.custom), preferObject: (before as DraftRow).preferObject }
+      ? {
+        ...row(before.provider, null, null, before.quotaSource, before.custom),
+        preferObject: (before as DraftRow).preferObject,
+        originIndex: (before as DraftRow).originIndex,
+      }
       : { ...before, [kind]: value };
   if (i === -1) return { ...d, active: execution(after) };
   rows[i] = after;
   return { ...d, rows };
 }
 
+/**
+ * Single pure projection used for display, displacement disclosure, payload construction, and server packing.
+ * Never mutates siblings and never searches rows to recover a custom ID.
+ */
+export function projectRoleDraft(d: RoleDraft): ProjectedRoleDraft {
+  const { base, rows } = d;
+  const baseFirstHeldCustom = d.active === null && base.originBare[0] === true && base.rows[0]?.custom != null;
+  const firstReplaced = rows.length > 0 && baseFirstHeldCustom && !(rows[0]!.originIndex === 0 && base.originBare[0] === true);
+  const keepDormantRole = !base.off && d.active === null && base.rows.length > 0 && rows.length > 0 && sameOrdinaryExec(rows[0]!, base.rows[0]!);
+  const pickedOrdinary = (d.active ?? rows[0]) ?? execution(base.role);
+  const nextRoleOrdinary = keepDormantRole ? execution(base.role) : execution(pickedOrdinary);
+  const providerChanged = nextRoleOrdinary.provider !== base.role.provider;
+  const clearedByMoveOrReplace = (firstReplaced || providerChanged) && base.role.custom != null;
+  const customClearedReason: "moved_first" | "replaced_provider" | null = clearedByMoveOrReplace
+    ? (providerChanged ? "replaced_provider" : "moved_first")
+    : null;
+  const effectiveCustom = (firstReplaced || providerChanged) ? null : d.custom;
+  const role: RoleRowValue = {
+    provider: nextRoleOrdinary.provider,
+    model: nextRoleOrdinary.model,
+    reasoningLevel: nextRoleOrdinary.reasoningLevel,
+    quotaSource: null,
+    custom: effectiveCustom,
+  };
+  const active: RoleRowValue | null = d.active
+    ? {
+      provider: d.active.provider,
+      model: d.active.model,
+      reasoningLevel: d.active.reasoningLevel,
+      quotaSource: null,
+      custom: effectiveCustom,
+    }
+    : null;
+  const projectedRows: ProjectedRow[] = rows.map((r, i) => {
+    const followsRole = r.quotaSource === null && (
+      d.active !== null
+        ? (isOriginBareRef(r, base) && !providerChanged)
+        : (!firstReplaced && !providerChanged && (
+          keepDormantRole
+            ? isOriginBareRef(r, base)
+            : (i === 0 && (r.originIndex === undefined || base.originBare[r.originIndex] === true) && r.provider === role.provider)
+        ))
+    );
+    if (followsRole) {
+      return {
+        provider: role.provider,
+        model: role.model,
+        reasoningLevel: role.reasoningLevel,
+        quotaSource: null,
+        custom: role.custom,
+        followsRole: true,
+      };
+    }
+    return {
+      provider: r.provider,
+      model: r.model,
+      reasoningLevel: r.reasoningLevel,
+      quotaSource: r.quotaSource,
+      custom: null,
+      followsRole: false,
+    };
+  });
+  const customInactive = effectiveCustom !== null && !projectedRows.some((r) => r.followsRole && r.custom === effectiveCustom);
+  const displacedCustom = clearedByMoveOrReplace
+    ? `${base.role.provider}/${base.role.custom} (custom shadow model)`
+    : null;
+  return {
+    role,
+    rows: projectedRows,
+    active,
+    custom: effectiveCustom,
+    customCleared: clearedByMoveOrReplace,
+    customClearedReason,
+    customInactive,
+    customDisabled: firstReplaced || (providerChanged && base.role.custom != null),
+    displacedCustom,
+  };
+}
+
 /** The execution that will run after saving (`active` if separate, otherwise `rows[0]`). */
 export function draftChoice(d: RoleDraft): RoleRowValue | undefined {
-  return d.active ?? d.rows[0];
+  const projected = projectRoleDraft(d);
+  return projected.active ?? projected.rows[0];
 }
 
 function objectFor(r: RoleRowValue): RawWireEntry {
@@ -168,7 +303,7 @@ function objectFor(r: RoleRowValue): RawWireEntry {
 }
 
 /**
- * Encode the independent draft values into wire format, keeping existing forms when exact,
+ * Encode the projected draft values into wire format, keeping existing forms when exact,
  * then reopen and compare every row in order and the running choice before returning success.
  */
 export function packRoleDraft(d: RoleDraft): PackRoleResult {
@@ -179,24 +314,19 @@ export function packRoleDraft(d: RoleDraft): PackRoleResult {
   if (rows.length > 8) {
     return { ok: false, index: 8, error: "Keep at most 8 providers. Remove one before saving." };
   }
-  // Clear custom model at pack time only when the row that held it in first place at open is no longer first.
-  const clearMovedFirstCustom = d.active === null && base.rows[0]?.custom != null;
-  const effectiveRows: DraftRow[] = clearMovedFirstCustom
-    ? rows.map((r, i) => (i > 0 && r.custom !== null ? { ...r, custom: null } : r))
-    : rows;
-  const picked = (d.active ?? effectiveRows[0])!;
-  // Enabled list order and a dormant role can already disagree; a tail edit must not rewrite the dormant role.
-  const keep = !base.off && base.rows.length > 0 && equalExec(effectiveRows[0]!, base.rows[0]!);
-  const role = keep ? execution(base.role) : execution(picked);
+  const projection = projectRoleDraft(d);
+  const { role, rows: effectiveRows } = projection;
+  const picked = base.off ? role : effectiveRows[0]!;
   const seen = new Set<string>();
   const entries: RawWireEntry[] = [];
   for (const [i, r] of effectiveRows.entries()) {
+    const preferObject = rows[i]?.preferObject;
     const bare = sameRow(readWireRow(r.provider, role), r);
     const object = r.model !== null && r.custom === null;
     const candidates: RawWireEntry[] = [];
     if (bare) candidates.push(r.provider);
     if (object) candidates.push(objectFor(r));
-    if (r.preferObject) candidates.reverse();
+    if (preferObject) candidates.reverse();
     const chosen = candidates.find((x) => !seen.has(JSON.stringify(x)));
     if (chosen === undefined) {
       const error = candidates.length
@@ -205,7 +335,9 @@ export function packRoleDraft(d: RoleDraft): PackRoleResult {
           ? "Pick a model, or set Quota source to \"Same as ...\" for this provider."
           : r.custom !== null
             ? "Keep custom model on row 1, or clear the Custom model ID field."
-            : "Pick a specific model for this row, or remove this row.";
+            : d.active !== null && r.model === null && r.reasoningLevel !== null
+              ? "Pick a specific model for this row, or restore the previous Runs now provider."
+              : "Pick a specific model for this row, or remove this row.";
       return { ok: false, index: i, error };
     }
     entries.push(chosen);
@@ -253,10 +385,10 @@ export function packRoleDraft(d: RoleDraft): PackRoleResult {
       error: "Saved values would not match what is shown. Pick a specific model for each row, or click Cancel to discard your edits.",
     };
   }
-  return { ok: true, stored };
+  return { ok: true, stored, projection };
 }
 
-/** Build the server-bound payload carrying the independent draft values so both sides run the same encoder. */
+/** Build the server-bound payload carrying the draft rows, active choice, and single custom ID so both sides run the same encoder. */
 export function buildDraftApplyPayload(
   d: RoleDraft,
   options?: { role?: AgentKey },
@@ -271,6 +403,7 @@ export function buildDraftApplyPayload(
       explicitList: true;
       draftRows: DraftRow[];
       draftActive: RoleRowValue | null;
+      draftCustom?: string | null;
       shadowCustomModel?: string | null;
     };
   }
@@ -288,7 +421,7 @@ export function buildDraftApplyPayload(
       explicitList: true,
       draftRows: d.rows.map((r) => ({ ...r })),
       draftActive: d.active ? { ...d.active } : null,
-      ...(options?.role === "shadow" ? { shadowCustomModel: role.custom } : {}),
+      ...(options?.role === "shadow" ? { draftCustom: d.custom, shadowCustomModel: role.custom } : {}),
     },
   };
 }

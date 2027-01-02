@@ -48,6 +48,7 @@ import {
   getRow,
   isSingleProviderChain,
   normalizeRoleEntries,
+  projectRoleDraft,
   providerDisplayName,
   providerInitial,
   quotaSparePercent,
@@ -1318,7 +1319,8 @@ function RoleEditDialog({
     [],
   );
   const [draft, setDraft] = useState<RoleDraft>(initialDraft);
-  const entries = draft.rows;
+  const projection = useMemo(() => projectRoleDraft(draft), [draft]);
+  const entries = projection.rows;
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1327,23 +1329,7 @@ function RoleEditDialog({
   const errorRef = useRef<HTMLDivElement | null>(null);
   const upRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const downRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const customOwnerIdx = draft.active
-    ? (draft.active.custom !== null ? -1 : (draft.rows.findIndex((r) => r.custom !== null) >= 0 ? draft.rows.findIndex((r) => r.custom !== null) : -1))
-    : (draft.rows.findIndex((r) => r.custom !== null) >= 0 ? draft.rows.findIndex((r) => r.custom !== null) : 0);
-  const customModel = (customOwnerIdx === -1 ? draft.active?.custom : draft.rows[customOwnerIdx]?.custom) ?? "";
-  const firstCustomMovedOrReplaced = role === "shadow" && (
-    (draft.active !== null
-      && draft.base.role.custom != null
-      && draft.active.provider !== draft.base.role.provider)
-    || (draft.active === null
-      && draft.base.rows[0]?.custom != null
-      && draft.rows.length > 0
-      && draft.rows[0]?.custom == null
-      && (draft.rows[0]?.provider !== draft.base.rows[0].provider
-        || draft.rows.slice(1).some((r) => r.custom !== null)))
-  );
-  const movedCustomRow = draft.active === null && draft.base.rows[0]?.custom != null;
-  const customInputValue = firstCustomMovedOrReplaced ? "" : customModel;
+  const customInputValue = projection.customDisabled ? "" : (projection.custom ?? "");
 
   const focusErr = () => setTimeout(() => errorRef.current?.focus(), 0);
 
@@ -1549,9 +1535,9 @@ function RoleEditDialog({
         </DialogHeader>
 
         <div className="space-y-3">
-          {draft.active ? (
+          {projection.active ? (
             (() => {
-              const active = draft.active;
+              const active = projection.active;
               const prov = snapshot.catalog.providers.find((p) => p.id === active.provider);
               const isUnknown = !prov;
               const pName = providerDisplayName(active.provider, snapshot.catalog.providers);
@@ -1628,7 +1614,18 @@ function RoleEditDialog({
                           ) : null}
                           {entry.custom !== null ? (
                             <p className="text-[11px] text-muted-foreground">
-                              Custom model: {entry.custom} ({movedCustomRow && idx > 0 ? "will be cleared on Save" : "separate from catalog model"})
+                              Custom model: {entry.custom} (separate from catalog model)
+                            </p>
+                          ) : projection.customCleared
+                            && draft.rows[idx]?.originIndex !== undefined
+                            && draft.base.rows[draft.rows[idx]!.originIndex!]?.custom != null ? (
+                              <p className="text-[11px] text-muted-foreground">
+                                Custom model: {draft.base.role.custom} (will be cleared on Save)
+                              </p>
+                            ) : null}
+                          {entry.followsRole && draft.active !== null ? (
+                            <p className="text-[11px] text-muted-foreground">
+                              Follows Runs now while untouched
                             </p>
                           ) : null}
 
@@ -1719,18 +1716,22 @@ function RoleEditDialog({
                   maxLength={200}
                   onChange={(e) => {
                     const nextVal = e.target.value.trim() === "" ? null : e.target.value;
-                    applyDraftEdit((prev) => editRoleDraft(prev, ["custom", customOwnerIdx, nextVal]));
+                    applyDraftEdit((prev) => editRoleDraft(prev, ["custom", -1, nextVal]));
                   }}
                   placeholder="Overrides the ordinary model for the trial reviewer only"
-                  disabled={saving || firstCustomMovedOrReplaced}
+                  disabled={saving || projection.customDisabled}
                   className="min-h-10 text-xs"
                 />
               </label>
-              {firstCustomMovedOrReplaced ? (
+              {projection.customCleared ? (
                 <p className="text-xs text-amber-700 dark:text-amber-400">
-                  {draft.active === null && draft.rows[0]?.provider === draft.base.rows[0]?.provider
-                    ? `Moving ${providerDisplayName(draft.base.rows[0]!.provider, snapshot.catalog.providers)} out of first place will clear its custom model (${draft.base.rows[0]!.custom}).`
+                  {projection.customClearedReason === "moved_first"
+                    ? `Moving ${providerDisplayName(draft.base.role.provider, snapshot.catalog.providers)} out of first place will clear its custom model (${draft.base.role.custom}).`
                     : `Replacing ${providerDisplayName(draft.base.role.provider, snapshot.catalog.providers)} will clear its custom model (${draft.base.role.custom}).`}
+                </p>
+              ) : projection.customInactive ? (
+                <p className="text-xs text-muted-foreground">
+                  Inactive until {providerDisplayName(projection.role.provider, snapshot.catalog.providers)} runs from a plain entry in the list.
                 </p>
               ) : null}
             </div>

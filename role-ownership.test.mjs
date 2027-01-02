@@ -16,6 +16,7 @@ const {
   editRoleDraft,
   openRoleDraft,
   packRoleDraft,
+  projectRoleDraft,
   row,
 } = await import('./role-ownership.ts');
 
@@ -60,23 +61,15 @@ function* edits(d) {
   }
 }
 
-function expectedRowsForPack(d) {
-  const clearMovedFirstCustom = d.active === null && d.base.rows[0]?.custom != null;
-  return clearMovedFirstCustom
-    ? d.rows.map((r, i) => (i > 0 && r.custom !== null ? { ...r, custom: null } : r))
-    : d.rows;
-}
-
 function checkDraft(d, depth) {
-  const expectedRows = expectedRowsForPack(d);
+  const proj = projectRoleDraft(d);
+  const expectedRows = proj.rows;
   const res = packRoleDraft(d);
   if (!res.ok) {
     assert.ok(Number.isInteger(res.index));
     assert.ok(typeof res.error === 'string' && res.error.length > 0);
     if (expectedRows.length && expectedRows.length <= 8) {
-      const role = !d.base.off && eq(tuple(expectedRows[0]), tuple(d.base.rows[0]).map((v, i) => (i === 3 ? expectedRows[0].quotaSource : v)))
-        ? d.base.role
-        : (d.active ?? expectedRows[0]);
+      const role = proj.role;
       const possible = expectedRows.every((r) => {
         const bare = r.provider === role.provider
           ? [role.provider, role.model, role.reasoningLevel, null, role.custom]
@@ -93,7 +86,8 @@ function checkDraft(d, depth) {
   assert.equal(got.length, expectedRows.length);
   for (let i = 0; i < got.length; i++) assert.ok(eq(got[i], tuple(expectedRows[i])));
   const run = s.off ? tuple(s.role) : got[0];
-  assert.ok(eq(run, tuple(d.active ?? expectedRows[0]).map((v, i) => (s.off && i === 3 ? null : v))));
+  const expectedRun = s.off ? proj.role : expectedRows[0];
+  assert.ok(eq(run, tuple(expectedRun).map((v, i) => (s.off && i === 3 ? null : v))));
   if (depth === 0) assert.deepEqual(s.entries, d.base.entries);
   if (d.base.entries === null) {
     const nextBuiltin = d.base.agentRole
@@ -103,7 +97,7 @@ function checkDraft(d, depth) {
     const nullRun = s.off ? tuple(s.role) : nullGot[0];
     const nullFits = nullGot.length === expectedRows.length
       && nullGot.every((g, i) => eq(g, tuple(expectedRows[i])))
-      && eq(nullRun, tuple(d.active ?? expectedRows[0]).map((v, i) => (s.off && i === 3 ? null : v)));
+      && eq(nullRun, tuple(expectedRun).map((v, i) => (s.off && i === 3 ? null : v)));
     if (nullFits) {
       assert.equal(s.entries, null, `expected entries to remain null at depth ${depth} (role=${d.base.agentRole ?? 'generic'})`);
     }
@@ -173,7 +167,7 @@ test('role-ownership generator: open -> edit -> pack matches independent decoder
           if (depth === 2) continue;
           for (const op of edits(draft)) {
             const t = editRoleDraft(draft, op);
-            const k = JSON.stringify([t.active, t.rows]);
+            const k = JSON.stringify([t.active, t.rows, t.custom]);
             if (!next.has(k)) next.set(k, t);
           }
         }
@@ -591,14 +585,29 @@ test('round 8 QA matrix: Shadow custom ID across on/off x position x bare/explic
         const rep = packRoleDraft(editRoleDraft(start, ['provider', -1, c]));
         checked += 1;
         const origRef = start.rows.find((r) => r.provider === role.provider);
-        // Only refuse if the retained old bare row had model: null and reasoningLevel !== null (unrepresentable as object).
-        if (!(role.model === null && role.reasoningLevel !== null && entries !== null && entries.includes(role.provider))) {
+        const losesModelOnlyLevel = role.model === null && role.reasoningLevel !== null && entries !== null && entries.includes(role.provider);
+        const becomesDuplicateObj = (() => {
+          if (entries === null) return false;
+          const seenObj = new Set();
+          for (const r of start.rows) {
+            if (r.provider === role.provider && r.model !== null) {
+              const k = JSON.stringify([r.provider, r.model, r.reasoningLevel, r.quotaSource]);
+              if (seenObj.has(k)) return true;
+              seenObj.add(k);
+            }
+          }
+          return false;
+        })();
+        if (losesModelOnlyLevel) {
+          assert.equal(rep.ok, false);
+          assert.ok(origRef);
+        } else if (becomesDuplicateObj) {
+          assert.equal(rep.ok, false);
+          assert.match(rep.error, /duplicate row/i);
+        } else {
           assert.equal(rep.ok, true, `off active provider replace failed (entries=${JSON.stringify(entries)}, role=${JSON.stringify(role)}): ${rep.ok ? '' : rep.error}`);
           assert.equal(rep.stored.role.provider, c);
           assert.equal(rep.stored.role.custom, null);
-        } else {
-          assert.equal(rep.ok, false);
-          assert.ok(origRef);
         }
       }
     }

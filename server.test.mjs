@@ -21122,6 +21122,138 @@ test('SF-13 PR 2 round 5: model-only edit keeps entries null & preserves direct 
   }
 });
 
+test('SF-13 PR 2 round 8: single-owner Shadow custom ID end-to-end (off clear/active edits, on clear lower ID, no post-pack override)', async t => {
+  const { buildRoleDraftFromRow } = await import('./settings-page-helpers.ts');
+  const { editRoleDraft, buildDraftApplyPayload } = await import('./role-ownership.ts');
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  const mkShadowFx = async (quotaPolicy, entries = ['codex', 'claude-code']) => {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy, providerChains: JSON.stringify({ shadow: entries }), machinePool: '' },
+      providers: {
+        list: async () => ['codex', 'claude-code'].map(id => ({ id, available: true })),
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: providerId === 'codex'
+            ? [{ id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+            : [
+              { id: 'opus', model: 'opus', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+              { id: 'sonnet', model: 'sonnet', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+            ],
+          selectedOnlyModels: [],
+        }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: ['codex', 'claude-code'].map(pid => ({
+              providerId: pid, displayName: pid, status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null,
+            })),
+          }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+            'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+          }),
+        },
+      },
+    });
+    const baseRoles = {
+      lead: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      plan: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      explore: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      build: { providerId: 'codex', model: null, reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review1: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review2: { providerId: 'codex', model: null, reasoningLevel: null },
+      security: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      designreview: { providerId: 'codex', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      comparison: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      risk: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      shadow: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    };
+    await fx.bb.storage.kv.set('agents', { roles: baseRoles, shadowCustomModel: 'custom-sec-v1' });
+    return fx;
+  };
+
+  // Off: clear ID
+  {
+    const fx = await mkShadowFx('off');
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const edited = editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'off'), ['custom', -1, null]);
+    const built = buildDraftApplyPayload(edited, { role: 'shadow' });
+    assert.equal(built.ok, true);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', { scope: { kind: 'defaults' }, revision: snap.revision, change: { kind: 'set', key: 'shadow', value: built.payload } }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const after = applied.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(after.shadowCustomModel, null);
+    assert.deepEqual(after.entries, ['codex', 'claude-code']);
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(now.roles.find(r => r.role === 'shadow').model, 'opus');
+  }
+
+  // Off: replace Runs now provider -> discloses custom ID and retains old row as object
+  {
+    const fx = await mkShadowFx('off');
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const edited = editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'off'), ['provider', -1, 'codex']);
+    const built = buildDraftApplyPayload(edited, { role: 'shadow' });
+    assert.equal(built.ok, true);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', { scope: { kind: 'defaults' }, revision: snap.revision, change: { kind: 'set', key: 'shadow', value: built.payload } }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    assert.deepEqual(applied.impact.displacedChoices, ['claude-code/custom-sec-v1 (custom shadow model)']);
+    const after = applied.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(after.providerId, 'codex');
+    assert.equal(after.shadowCustomModel, null);
+    assert.deepEqual(after.entries, ['codex', { provider: 'claude-code', model: 'opus', reasoningLevel: 'high' }]);
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(now.roles.find(r => r.role === 'shadow').providerId, 'codex');
+  }
+
+  // Off: change Runs now model & level -> keeps custom ID and bare ref follows
+  for (const [op, expModel, expLevel] of [[['model', -1, 'sonnet'], 'sonnet', 'high'], [['reasoningLevel', -1, 'low'], 'opus', 'low']]) {
+    const fx = await mkShadowFx('off');
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const edited = editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'off'), op);
+    const built = buildDraftApplyPayload(edited, { role: 'shadow' });
+    assert.equal(built.ok, true);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', { scope: { kind: 'defaults' }, revision: snap.revision, change: { kind: 'set', key: 'shadow', value: built.payload } }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const after = applied.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(after.model, expModel);
+    assert.equal(after.reasoningLevel, expLevel);
+    assert.equal(after.shadowCustomModel, 'custom-sec-v1');
+    assert.deepEqual(after.entries, ['codex', 'claude-code']);
+  }
+
+  // On: clear lower ID saves null; mismatched shadowCustomModel is rejected instead of overriding post-pack
+  {
+    const fx = await mkShadowFx('balanced');
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const edited = editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'balanced'), ['custom', -1, null]);
+    const built = buildDraftApplyPayload(edited, { role: 'shadow' });
+    assert.equal(built.ok, true);
+    const mismatch = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'shadow', value: { ...built.payload, shadowCustomModel: 'custom-sec-v1' } },
+    }, caller);
+    assert.equal(mismatch.kind, 'invalid', JSON.stringify(mismatch));
+    const applied = await fx.harness.behavior.callRpc('settings_apply', { scope: { kind: 'defaults' }, revision: snap.revision, change: { kind: 'set', key: 'shadow', value: built.payload } }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const after = applied.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(after.shadowCustomModel, null);
+    assert.deepEqual(after.entries, ['codex', 'claude-code']);
+  }
+});
+
 test('SF-13 QA F1 & F2: shared provider readiness and machine_check eligibility match real starts', async t => {
   // F1: providers.list reports available:true while providerStates says not_installed / unsupported_version.
   {
