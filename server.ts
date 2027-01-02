@@ -26,6 +26,7 @@ import {
   factorySettingsOverridesSchema,
   formatChainTuple,
   promotePresetList,
+  providerChainsSettingSchema,
   type ResolvedSettings,
   type SettingsCaller,
   type SettingsScope,
@@ -2303,6 +2304,7 @@ export default async function plugin(bb: BbPluginApi) {
     providerChains: {
       type: "string", label: "Provider chains by role (JSON)", default: "{}",
       description: 'Override ordered provider IDs or {provider, model, reasoningLevel?, quotaSource?} objects by role. See README for an example.',
+      experimental_schema: providerChainsSettingSchema,
     },
     machinePool: {
       type: "string", label: "Fresh worktree machine IDs", default: "",

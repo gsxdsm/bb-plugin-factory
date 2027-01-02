@@ -18,9 +18,18 @@ const {
   builderReview1Overlap,
   checkTransitionAuthority,
   computeSettingsRevision,
+  providerChainsSettingSchema,
   resolveChainEntryDefaults,
   resolveEffectiveSettings,
 } = await import('./settings.ts');
+const {
+  createPickerGuard,
+  armPickerFromPointerDown,
+  armPickerFromKeyDown,
+  armPickerFromNativeChange,
+  resetPickerGuard,
+  acceptPickerChange,
+} = await import('./picker-guard.ts');
 const { createSettingsService, FACTORY_DEFAULTS_KV, PR_WATCH_PAUSED_PREFIX } = await import('./settings-service.ts');
 const { AGENT_KEYS } = await import('./roster.ts');
 
@@ -1335,4 +1344,90 @@ test('R5-5: mixed list round-trips, unchanged off preserves roster, and clear/re
   const reset = await service.apply(resetSnap, { kind: 'reset', key: 'security' }, { kind: 'page' });
   assert.equal(reset.kind, 'ok', JSON.stringify(reset));
   assert.equal(factories.get('APP').settingsOverrides.roles?.security, undefined);
+});
+
+// ----- QA findings: picker guard & native providerChains schema -----
+
+test('QA-2a: picker guard drops catalog-load auto-emits and only allows deliberate user changes', () => {
+  const shadow = { providerId: 'acp-cursor', model: null, reasoningLevel: null };
+  const autoEmit = { providerId: 'codex', model: 'gpt-6.3-astra', reasoningLevel: 'medium' };
+
+  // Mount / catalog load with zero interaction: dropped.
+  const guard = createPickerGuard();
+  assert.equal(acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }), null);
+
+  // Clicking only the trigger button to open the popover: still dropped.
+  armPickerFromPointerDown(guard, true);
+  assert.equal(acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }), null);
+
+  // Pressing Enter on trigger wrapper: still dropped.
+  armPickerFromKeyDown(guard, true, 'Enter');
+  assert.equal(acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }), null);
+
+  // Deliberate click inside popover portal: accepted and disarms afterwards.
+  armPickerFromPointerDown(guard, false);
+  assert.deepEqual(
+    acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }),
+    { providerId: 'codex', model: 'gpt-6.3-astra', reasoningLevel: 'medium' },
+  );
+  assert.equal(acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }), null);
+
+  // Escape disarms even after portal interaction.
+  armPickerFromPointerDown(guard, false);
+  armPickerFromKeyDown(guard, false, 'Escape');
+  assert.equal(acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }), null);
+
+  // Portal Enter/Space arms and keeps null for unchanged default fields on the same provider.
+  armPickerFromKeyDown(guard, false, 'Enter');
+  assert.deepEqual(
+    acceptPickerChange(guard, {
+      exec: { providerId: 'codex', model: null, reasoningLevel: null },
+      defaultModel: 'gpt-6.3-astra',
+      defaultReasoning: 'medium',
+      next: { providerId: 'codex', model: 'gpt-6.3-astra', reasoningLevel: 'high' },
+    }),
+    { providerId: 'codex', model: null, reasoningLevel: 'high' },
+  );
+
+  // Inline native select/input change arms too.
+  armPickerFromNativeChange(guard);
+  assert.deepEqual(
+    acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }),
+    { providerId: 'codex', model: 'gpt-6.3-astra', reasoningLevel: 'medium' },
+  );
+
+  // External exec update resets any armed flag.
+  armPickerFromPointerDown(guard, false);
+  resetPickerGuard(guard);
+  assert.equal(acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }), null);
+});
+
+test('QA-2b: providerChainsSettingSchema rejects broken JSON, unknown roles, empty lists, and bad entries synchronously without transforming', () => {
+  const valid = [
+    '',
+    '  ',
+    '{}',
+    JSON.stringify({ build: ['codex', { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'acp-opencode' }] }),
+  ];
+  for (const input of valid) {
+    const res = providerChainsSettingSchema['~standard'].validate(input);
+    assert.equal(res instanceof Promise, false, `must be synchronous for ${input}`);
+    assert.equal(res.issues, undefined, `expected valid for ${input}, got ${JSON.stringify(res.issues)}`);
+    assert.equal(res.value, input, `must not transform ${input}`);
+  }
+  const invalid = [
+    '{not json',
+    '[]',
+    '"codex"',
+    '{"unknownRole":["codex"]}',
+    '{"build":[]}',
+    '{"build":["a","b","c","d","e","f","g","h","i"]}',
+    '{"build":[123]}',
+    '{"build":[{"provider":"pi"}]}',
+  ];
+  for (const input of invalid) {
+    const res = providerChainsSettingSchema['~standard'].validate(input);
+    assert.equal(res instanceof Promise, false);
+    assert.ok(Array.isArray(res.issues) && res.issues.length > 0, `expected rejection for ${input}`);
+  }
 });

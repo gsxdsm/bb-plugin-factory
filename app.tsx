@@ -43,6 +43,15 @@ import { DESIGN_LENS_LABELS, MERGE_POLICIES, ROLES, TRACKS, WORKER_ROLE_IDS, typ
 import { ROSTER_PRESETS, ROSTER_PRESET_LABELS, ROSTER_PRESET_NOTES, rosterWarnings, showExec, type RosterPreset } from "./roster";
 import { TOKEN_OUTCOME_LABELS, shareBarWidth, sharePercent } from "./token-profile";
 import { holdoutCounts, holdoutPassRate } from "./holdout-text";
+import {
+  acceptPickerChange,
+  armPickerFromKeyDown,
+  armPickerFromNativeChange,
+  armPickerFromPointerDown,
+  createPickerGuard,
+  resetPickerGuard,
+  type PickerGuard,
+} from "./picker-guard";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -3098,17 +3107,14 @@ function AgentSettingRow({
     model: exec.model ?? defaultModel ?? "",
     reasoningLevel: exec.reasoningLevel ?? defaultReasoning ?? "medium",
   };
+  const guardRef = useRef<PickerGuard | null>(null);
+  if (guardRef.current === null) guardRef.current = createPickerGuard();
+  useEffect(() => {
+    resetPickerGuard(guardRef.current!);
+  }, [exec.providerId, exec.model, exec.reasoningLevel]);
   const onChange = (next: ExperimentalProviderModelPickerValue) => {
-    const sameProvider = next.providerId === exec.providerId;
-    // Keep "provider default" for a part the person didn't change.
-    const changed: AgentExec = {
-      providerId: next.providerId,
-      model: sameProvider && exec.model === null && next.model === value.model ? null : next.model,
-      reasoningLevel: sameProvider && exec.reasoningLevel === null && next.reasoningLevel === value.reasoningLevel ? null : next.reasoningLevel,
-    };
-    // The picker can re-emit the value it was given; only a real change is saved.
-    if (changed.providerId === exec.providerId && changed.model === exec.model && changed.reasoningLevel === exec.reasoningLevel) return;
-    onExec(changed);
+    const changed = acceptPickerChange(guardRef.current!, { exec, defaultModel, defaultReasoning, next });
+    if (changed !== null) onExec(changed as AgentExec);
   };
   return (
     <div className="py-2.5">
@@ -3120,7 +3126,17 @@ function AgentSettingRow({
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
-          <ProviderModelPicker value={value} onChange={onChange} align="end" />
+          <div
+            onPointerDownCapture={(event) => armPickerFromPointerDown(guardRef.current!, event.currentTarget.contains(event.target as Node))}
+            onKeyDownCapture={(event) => armPickerFromKeyDown(guardRef.current!, event.currentTarget.contains(event.target as Node), event.key)}
+            onChangeCapture={(event) => {
+              if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) {
+                armPickerFromNativeChange(guardRef.current!);
+              }
+            }}
+          >
+            <ProviderModelPicker value={value} onChange={onChange} align="end" />
+          </div>
           {usesDefaults ? null : (
             <Button
               variant="ghost"

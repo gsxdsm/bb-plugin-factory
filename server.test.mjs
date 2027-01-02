@@ -10929,6 +10929,53 @@ test('R6-spawn: preset with null model moves later matching provider entry to fr
   assert.equal(spawns[0].reasoningLevel, 'medium');
 });
 
+test('QA-2c: opening Agents with a loaded catalog performs zero writes and keeps shadow provider and custom model', async t => {
+  const { bb, harness } = await fixture(t, false, {}, {
+    providers: {
+      list: async () => [{ id: 'codex', available: true }, { id: 'acp-cursor', available: false }],
+      models: async ({ providerId }) => ({
+        models: providerId === 'codex'
+          ? [{ id: 'gpt-6.3-astra', model: 'gpt-6.3-astra', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+          : [],
+      }),
+    },
+  });
+  const initialAgents = {
+    roles: {
+      shadow: { providerId: 'acp-cursor', model: null, reasoningLevel: null },
+    },
+    shadowCustomModel: 'gemini-4-argon-high',
+  };
+  await bb.storage.kv.set('agents', initialAgents);
+  let kvSets = 0;
+  const origSet = bb.storage.kv.set.bind(bb.storage.kv);
+  bb.storage.kv.set = async (...args) => { kvSets++; return origSet(...args); };
+
+  const view = await harness.behavior.callRpc('agents_get', null);
+  const shadowRow = view.agents.find(a => a.key === 'shadow');
+  assert.deepEqual(shadowRow.exec, { providerId: 'acp-cursor', model: null, reasoningLevel: null });
+  assert.equal(view.shadowCustomModel, 'gemini-4-argon-high');
+  assert.equal(kvSets, 0);
+  const persisted = await bb.storage.kv.get('agents');
+  assert.deepEqual(persisted, initialAgents);
+});
+
+test('QA-3: native providerChains setting refuses broken JSON and empty list before saving', async t => {
+  const { harness } = await fixture(t);
+  await assert.rejects(
+    harness.behavior.setSettings({ providerChains: '{not json' }),
+    /valid JSON/i,
+  );
+  await assert.rejects(
+    harness.behavior.setSettings({ providerChains: '{"build":[]}' }),
+    /1 to 8/i,
+  );
+  await assert.rejects(
+    harness.behavior.setSettings({ providerChains: '{"bogus":["codex"]}' }),
+    /Unknown provider chain role/i,
+  );
+});
+
 // ----- Verdict commit binding (SF-18) -----
 
 async function verdictFixture(t, {

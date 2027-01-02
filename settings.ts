@@ -104,6 +104,38 @@ export type SettingsCaller =
 
 export const machinePoolSchema = z.array(z.string().trim().min(1).max(200)).transform((ids) => [...new Set(ids)]);
 
+/**
+ * Synchronous schema for the native `providerChains` string setting so `bb plugin config`
+ * refuses broken JSON, unknown roles, empty lists, and malformed entries before saving.
+ * Does not transform the value (required by StandardSchemaV1 in bb's settings API).
+ */
+export const providerChainsSettingSchema: z.ZodType<string, string> = z.string().superRefine((raw, ctx) => {
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (error) {
+    ctx.addIssue({ code: "custom", message: `providerChains must be valid JSON (${String(error)}).` });
+    return;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    ctx.addIssue({ code: "custom", message: "providerChains must be a JSON object mapping role names to lists of 1 to 8 entries." });
+    return;
+  }
+  for (const [role, value] of Object.entries(parsed)) {
+    if (!AGENT_KEYS.some((key) => key === role)) {
+      ctx.addIssue({ code: "custom", message: `Unknown provider chain role "${role}".` });
+      return;
+    }
+    const validated = validateChainEntries(value);
+    if (!validated.ok) {
+      ctx.addIssue({ code: "custom", message: `Invalid provider chain for "${role}" ${validated.error}.` });
+      return;
+    }
+  }
+});
+
 export const roleExecValueSchema = z.object({
   providerId: z.string().trim().min(1).max(100),
   model: z.string().trim().min(1).max(200).nullable(),
