@@ -24918,6 +24918,13 @@ test('SF-52: task_create forwards description and priority and always creates in
     status: 'backlog',
   });
 
+  const exact500 = await harness.behavior.callRpc('task_create', {
+    prefix: 'TEST',
+    title: 't'.repeat(500),
+  });
+  assert.equal(exact500.column, 'backlog');
+  assert.equal(created[2].title.length, 500);
+
   await assert.rejects(() => harness.behavior.callRpc('task_create', {
     prefix: 'TEST',
     title: 'Bypass attempt',
@@ -24930,7 +24937,7 @@ test('SF-52: task_create forwards description and priority and always creates in
   }));
   await assert.rejects(() => harness.behavior.callRpc('task_create', {
     prefix: 'TEST',
-    title: 'x'.repeat(201),
+    title: 'x'.repeat(501),
   }));
-  assert.equal(created.length, 2, 'rejected calls must not reach createTask');
+  assert.equal(created.length, 3, 'rejected calls must not reach createTask');
 });

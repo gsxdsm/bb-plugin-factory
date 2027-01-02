@@ -14,11 +14,21 @@ import {
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
-export const TASK_TITLE_MAX = 200;
-export const TASK_DESCRIPTION_MAX = 30_000;
+import {
+  TASK_DESCRIPTION_MAX,
+  TASK_PRIORITIES,
+  TASK_SHORT_TITLE_MAX,
+  TASK_TITLE_MAX,
+  type TaskPriority,
+} from "./task-limits";
 
-export const TASK_PRIORITIES = ["none", "low", "medium", "high", "urgent"] as const;
-export type TaskPriority = (typeof TASK_PRIORITIES)[number];
+export {
+  TASK_DESCRIPTION_MAX,
+  TASK_PRIORITIES,
+  TASK_SHORT_TITLE_MAX,
+  TASK_TITLE_MAX,
+  type TaskPriority,
+};
 
 export const PRIORITY_OPTIONS: { value: TaskPriority; label: string }[] = [
   { value: "none", label: "None" },
@@ -58,7 +68,7 @@ function safeSliceCodeUnits(text: string, max: number): string {
  * and cutting at a sentence or word boundary without splitting grapheme clusters
  * or UTF-16 surrogate pairs.
  */
-export function shortenTitle(raw: string, max: number = TASK_TITLE_MAX): string {
+export function shortenTitle(raw: string, max: number = TASK_SHORT_TITLE_MAX): string {
   const firstLine =
     raw
       .trim()
@@ -115,7 +125,7 @@ export function planQuickAdd(raw: string): QuickAddPlan {
   }
   return {
     ok: true,
-    title: shortenTitle(raw, TASK_TITLE_MAX),
+    title: shortenTitle(raw, TASK_SHORT_TITLE_MAX),
     description: raw,
     split: true,
   };
@@ -407,7 +417,7 @@ export function NewTaskDialog({
       setError(`Description must be ${TASK_DESCRIPTION_MAX.toLocaleString()} characters or fewer.`);
       return;
     }
-    setTitle(shortenTitle(title, TASK_TITLE_MAX));
+    setTitle(shortenTitle(title, TASK_SHORT_TITLE_MAX));
     setDescription(nextDescription);
     setError(null);
     titleInputRef.current?.focus();
@@ -506,6 +516,25 @@ export function NewTaskDialog({
             />
           </div>
 
+          <div className="flex min-w-0 items-center gap-3">
+            <label htmlFor={priorityId} className="shrink-0 text-sm font-medium">
+              Priority
+            </label>
+            <select
+              id={priorityId}
+              value={priority}
+              onChange={(event) => setPriority(event.target.value as TaskPriority)}
+              disabled={pending}
+              className="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 max-md:pointer-coarse:h-10 max-md:pointer-coarse:text-base"
+            >
+              {PRIORITY_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
           <div className="min-w-0 space-y-1.5">
             <label htmlFor={descriptionId} className="text-sm font-medium">
               Description
@@ -519,28 +548,9 @@ export function NewTaskDialog({
               }}
               placeholder="What needs to happen, acceptance criteria, or context"
               disabled={pending}
-              rows={4}
-              className="min-h-24 w-full min-w-0 resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm max-md:pointer-coarse:text-base placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              rows={3}
+              className="min-h-[4.5rem] w-full min-w-0 resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm max-md:pointer-coarse:text-base placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
             />
-          </div>
-
-          <div className="min-w-0 space-y-1.5">
-            <label htmlFor={priorityId} className="text-sm font-medium">
-              Priority
-            </label>
-            <select
-              id={priorityId}
-              value={priority}
-              onChange={(event) => setPriority(event.target.value as TaskPriority)}
-              disabled={pending}
-              className="h-9 max-md:pointer-coarse:h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm max-md:pointer-coarse:text-base focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {PRIORITY_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
           </div>
 
           {error === null ? null : (

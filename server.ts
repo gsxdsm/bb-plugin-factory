@@ -169,12 +169,12 @@ import {
   type RoleId,
   type WorkerRoleId,
 } from "./roles";
+import { TASK_DESCRIPTION_MAX, TASK_PRIORITIES, TASK_TITLE_MAX } from "./task-limits";
 
 // ---------- Tasks plugin wire shapes (the subset this plugin reads) ----------
 
 const TASK_STATUSES = ["backlog", "todo", "in_progress", "in_review", "done", "canceled"] as const;
 type TaskStatus = (typeof TASK_STATUSES)[number];
-const TASK_PRIORITIES = ["urgent", "high", "medium", "low", "none"] as const;
 
 const taskSchema = z.object({
   id: z.string(),
@@ -2338,8 +2338,8 @@ export const rpcContract = defineRpcContract({
   task_create: {
     input: z.object({
       prefix: z.string(),
-      title: z.string().trim().min(1).max(200),
-      description: z.string().max(30_000).optional(),
+      title: z.string().trim().min(1).max(TASK_TITLE_MAX),
+      description: z.string().max(TASK_DESCRIPTION_MAX).optional(),
       priority: z.enum(TASK_PRIORITIES).optional(),
     }).strict(),
     output: boardTaskSchema,

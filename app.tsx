@@ -1166,7 +1166,7 @@ function NightlyNotice({ prefix }: { prefix: string }) {
     <div className="flex items-start justify-between gap-3 rounded-md border border-border bg-muted/20 p-3 text-xs">
       <div className="min-w-0 space-y-1">
         <div className="font-medium">Nightly check · {new Date(report.at).toLocaleString()}</div>
-        {lines.map((line) => <div key={line} className="text-muted-foreground">{line}</div>)}
+        {lines.map((line) => <div key={line} className="break-words text-muted-foreground">{line}</div>)}
       </div>
       <Button
         size="sm"
@@ -2022,7 +2022,7 @@ function AlignmentDialog({
               {doctor.boardHealth.readyPlansAwaitingBuilder.length === 0 ? (
                 <span className="text-muted-foreground">None</span>
               ) : (
-                <span>
+                <span className="break-words">
                   {doctor.boardHealth.readyPlansAwaitingBuilder
                     .map((t) => `${t.taskKey} (${t.title})`)
                     .join(", ")}
@@ -2220,7 +2220,7 @@ const TaskCard = memo(function TaskCard({
           <span className={cn("ml-auto capitalize", PRIORITY_STYLE[task.priority])}>{task.priority}</span>
         )}
       </div>
-      <div className="line-clamp-3 text-sm leading-snug">{task.title}</div>
+      <div className="line-clamp-3 break-words text-sm leading-snug">{task.title}</div>
       <TrackChips task={task} />
       {task.pr === null ? null : <PrChips pr={task.pr} />}
       {agents.length === 0 ? null : (
@@ -2318,9 +2318,9 @@ function TaskDialog({
         {task === null ? null : (
           <>
             <DialogHeader>
-              <DialogTitle className="flex items-baseline gap-2">
-                <span className="font-mono text-sm text-muted-foreground">{task.key}</span>
-                {task.title}
+              <DialogTitle className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="shrink-0 font-mono text-sm text-muted-foreground">{task.key}</span>
+                <span className="min-w-0 break-words">{task.title}</span>
               </DialogTitle>
               <DialogDescription>
                 {COLUMNS.find((column) => column.id === task.column)?.label}
