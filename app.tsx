@@ -115,7 +115,7 @@ const TONE_TEXT: Record<AgentState["tone"], string> = {
 };
 
 /** Factory agents that are still unarchived (sidebar threads plus hidden agents from factory_board), with their live thread state. */
-function useLiveAgents(agents: Agent[], fallbackThreads: LiveThread[]) {
+export function useLiveAgents(agents: Agent[], fallbackThreads: LiveThread[]) {
   const { threads } = experimental_useSidebarThreads();
   return useMemo(() => {
     const byId = new Map<string, LiveThreadView>(fallbackThreads.map((thread) => [thread.id, thread]));
@@ -971,7 +971,7 @@ function DeleteFactoryDialog({
   );
 }
 
-function FactoryView({ prefix, showFactory }: { prefix: string; showFactory: boolean }) {
+export function FactoryView({ prefix, showFactory }: { prefix: string; showFactory: boolean }) {
   const rpc = useRpc<typeof rpcContract>();
   const { board, setBoard, error, setError, readError, refetch } = useBoard(prefix);
   const { doctor, setDoctor, refetchDoctor } = useDoctor(prefix);
@@ -1018,7 +1018,6 @@ function FactoryView({ prefix, showFactory }: { prefix: string; showFactory: boo
         .join(","),
     [live],
   );
-  const prevWaitingKeyRef = useRef(waitingRefreshKey);
   const lastWorkingRefetchRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -1032,12 +1031,9 @@ function FactoryView({ prefix, showFactory }: { prefix: string; showFactory: boo
   }, [openMetricKey, workingIdsKey, refetch]);
 
   useEffect(() => {
-    const waitingChanged = prevWaitingKeyRef.current !== waitingRefreshKey;
-    prevWaitingKeyRef.current = waitingRefreshKey;
-    if (waitingChanged || openMetricKey === "attention") {
-      refetch();
-      refetchDoctor();
-    }
+    if (openMetricKey !== "attention") return;
+    refetch();
+    refetchDoctor();
   }, [openMetricKey, waitingRefreshKey, refetch, refetchDoctor]);
 
   const move = useCallback(

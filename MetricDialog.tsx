@@ -194,6 +194,9 @@ function waitingReason(
   pendingText: string | null,
   quiet: { last: string; since: string } | undefined,
 ): string {
+  if (entry.agent.relayFinal === true) {
+    return "QA needs you. Open the thread to answer or approve.";
+  }
   if (pendingText !== null) return pendingText;
   if (quiet !== undefined) {
     const trimmed = quiet.last.trim();
@@ -264,11 +267,12 @@ export function buildMetricViews({
       }
     } else {
       const latestAttentionMs = parseTimeMs(entry.thread.latestAttentionAt);
-      const pending = entry.thread.pendingPrompt;
+      const isRelayFinal = entry.agent.relayFinal === true;
+      const pending = isRelayFinal ? null : entry.thread.pendingPrompt;
       if (pending !== undefined && pending !== null && pending.text.trim() !== "") {
         pendingText = pending.text.trim();
       }
-      const candidate = quietWaitingByThread.get(entry.agent.threadId);
+      const candidate = isRelayFinal ? undefined : quietWaitingByThread.get(entry.agent.threadId);
       const candidateMs = parseTimeMs(candidate?.since);
       // Never show a question recorded before the current wait began.
       if (

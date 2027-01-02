@@ -1,6 +1,6 @@
 import React, { useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import "@testing-library/jest-dom/vitest";
 import type { Agent, BoardTask, FactoryDoctorReport } from "./server";
@@ -8,6 +8,9 @@ import { CompactViewportOverrideProvider } from "@/components/ui/hooks/use-compa
 
 const toThreadMock = vi.fn();
 const openUrlMock = vi.fn();
+const rpcCallMock = vi.fn();
+const rpcClient = { call: rpcCallMock };
+const sidebarThreadsState: { threads: Array<Record<string, unknown>> } = { threads: [] };
 const providersState = {
   providers: [
     { id: "claude-code", displayName: "Claude Code" },
@@ -18,7 +21,7 @@ const providersState = {
 vi.mock("@get-bb/plugin-sdk/app", () => ({
   definePluginApp: (fn: unknown) => fn,
   Markdown: ({ content }: { content: string }) => <div>{content}</div>,
-  useRpc: () => ({ call: vi.fn() }),
+  useRpc: () => rpcClient,
   useRealtime: () => undefined,
   useBbNavigate: () => ({
     toThread: toThreadMock,
@@ -26,7 +29,7 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
     toPluginPanel: vi.fn(),
   }),
   experimental_useProviders: () => providersState,
-  experimental_useSidebarThreads: () => ({ status: "ready", threads: [], projects: [], sections: [], experimental_archived: null }),
+  experimental_useSidebarThreads: () => ({ status: "ready", threads: sidebarThreadsState.threads, projects: [], sections: [], experimental_archived: null }),
   experimental_ProviderIcon: () => null,
   experimental_ThreadStatusGlyph: ({ indicator }: { indicator: string }) => (
     <span data-testid={`glyph-${indicator}`} aria-hidden="true" />
@@ -37,7 +40,7 @@ vi.mock("@/components/ui/icon", () => ({
   Icon: ({ name }: { name: string }) => <span data-testid={`icon-${name}`} aria-hidden="true" />,
 }));
 
-import { Metrics, agentState } from "./app";
+import { FactoryView, Metrics, agentState, useLiveAgents } from "./app";
 import {
   MetricDialog,
   buildMetricViews,
@@ -46,7 +49,7 @@ import {
   type MetricLiveAgent,
   type MetricLiveThread,
 } from "./MetricDialog";
-import { describePendingInteraction } from "./pending-interaction";
+import { describePendingInteraction, maskCommandSecrets } from "./pending-interaction";
 
 function makeTask(overrides: Partial<BoardTask> = {}): BoardTask {
   return {
@@ -74,6 +77,7 @@ function makeAgent(overrides: Partial<Agent> & { threadId: string }): Agent {
     providerId: overrides.providerId ?? "claude-code",
     createdAt: overrides.createdAt ?? "2027-01-02T10:00:00.000Z",
     pr: overrides.pr ?? null,
+    relayFinal: overrides.relayFinal,
     model: overrides.model,
     machine: overrides.machine,
     threadId: overrides.threadId,
@@ -229,8 +233,8 @@ describe("describePendingInteraction", () => {
       }),
     ).toBe("Needs your approval to run a command: npm run deploy -- --env staging");
 
-    // Long command approval is shortened
-    const longCmd = `curl -H "Authorization: token-secret" https://example.invalid/${"a".repeat(140)}`;
+    // Long command approval is shortened AFTER masking credentials
+    const longCmd = `curl -H "Authorization: Bearer super-secret-token-value" https://example.invalid/${"a".repeat(140)}`;
     const shortenedCmd = describePendingInteraction({
       kind: "approval",
       subject: { kind: "command", itemId: "i", command: longCmd, cwd: null, actions: [], sessionGrant: null },
@@ -238,6 +242,8 @@ describe("describePendingInteraction", () => {
       availableDecisions: ["allow_once", "deny"],
     })!;
     expect(shortenedCmd.startsWith("Needs your approval to run a command: ")).toBe(true);
+    expect(shortenedCmd).toContain("[redacted]");
+    expect(shortenedCmd).not.toContain("super-secret-token-value");
     expect(shortenedCmd.endsWith("…")).toBe(true);
 
     // Other real approval subject kinds
@@ -282,6 +288,260 @@ describe("describePendingInteraction", () => {
     // Unknown interaction kind returns null (dialog shows plain fallback)
     expect(describePendingInteraction({ kind: "unknown_future_interaction", extra: 123 })).toBeNull();
     expect(describePendingInteraction(null)).toBeNull();
+  });
+
+  it("masks authorization headers, CLI secret flags, KEY=value secrets, URL passwords, query secrets, and token prefixes", () => {
+    expect(maskCommandSecrets('curl -H "Authorization: Bearer abc123" https://api.example.invalid')).toBe(
+      'curl -H "Authorization: [redacted]" https://api.example.invalid',
+    );
+    expect(maskCommandSecrets("curl --header 'X-Api-Key: secret-val' https://api.example.invalid")).toBe(
+      "curl --header 'X-Api-Key: [redacted]' https://api.example.invalid",
+    );
+    expect(maskCommandSecrets("cli --token tok_live_99 --password 'my secret' --api-key=key_123")).toBe(
+      "cli --token [redacted] --password [redacted] --api-key=[redacted]",
+    );
+    expect(maskCommandSecrets("API_KEY=abc DB_PASSWORD='p w' AUTH_TOKEN=xyz node run.js")).toBe(
+      "API_KEY=[redacted] DB_PASSWORD=[redacted] AUTH_TOKEN=[redacted] node run.js",
+    );
+    expect(maskCommandSecrets("psql postgres://admin:s3cr3t@db.example.invalid/app")).toBe(
+      "psql postgres://admin:[redacted]@db.example.invalid/app",
+    );
+    expect(maskCommandSecrets("curl https://api.example.invalid/items?token=secret99&ok=1")).toBe(
+      "curl https://api.example.invalid/items?token=[redacted]&ok=1",
+    );
+    expect(maskCommandSecrets("echo ghp_1234567890abcdefghij")).toBe("echo [redacted]");
+  });
+});
+
+describe("relayFinal protection in buildMetricViews", () => {
+  it("never shows pendingPrompt or quietAgents text for relayFinal QA agents", () => {
+    const live: MetricLiveAgent[] = [
+      {
+        agent: makeAgent({ threadId: "th_qa_rf", role: "qa", taskKey: "APP-1", relayFinal: true }),
+        thread: makeThread({
+          id: "th_qa_rf",
+          status: "idle",
+          hasPendingInteraction: true,
+          pendingPrompt: { text: "Expected: hidden scenario S1 quote", createdAt: Date.parse("2027-01-02T10:10:00.000Z") },
+          latestAttentionAt: Date.parse("2027-01-02T10:10:00.000Z"),
+          displayTitle: "QA",
+        }),
+      },
+    ];
+    const doctor = makeDoctor([
+      {
+        threadId: "th_qa_rf",
+        taskKey: "APP-1",
+        role: "QA",
+        state: "waiting",
+        since: "2027-01-02T10:10:00.000Z",
+        last: "Hidden S1 detail",
+      },
+    ]);
+    const views = buildMetricViews({
+      factory: { name: "Demo App", prefix: "APP" },
+      tasks: [],
+      live,
+      doctor,
+      getAgentState: agentState,
+    });
+    const attention = views.find((v) => v.key === "attention")!;
+    const row = attention.rows[0];
+    expect(row?.kind === "agent" && row.attentionReason).toBe("QA needs you. Open the thread to answer or approve.");
+  });
+});
+
+describe("useLiveAgents merging and FactoryView refetch effects", () => {
+  beforeEach(() => {
+    sidebarThreadsState.threads = [];
+    rpcCallMock.mockReset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    sidebarThreadsState.threads = [];
+  });
+
+  it("preserves statusChangedAt only when status matches and pendingPrompt only when wait matches", () => {
+    const agents = [makeAgent({ threadId: "th_1", role: "lead", taskKey: null })];
+    const fallback = [
+      {
+        id: "th_1",
+        status: "idle",
+        runtimeStatus: null,
+        statusChangedAt: 1000,
+        hasPendingInteraction: true,
+        latestAttentionAt: 2000,
+        pendingPrompt: { text: "First question", createdAt: 2000 },
+        displayTitle: "Lead",
+        indicator: "waiting-for-input" as const,
+      },
+    ];
+    sidebarThreadsState.threads = [
+      {
+        id: "th_1",
+        status: "idle",
+        runtimeStatus: null,
+        hasPendingInteraction: true,
+        latestAttentionAt: 2000,
+        displayTitle: "Lead",
+        indicator: "waiting-for-input",
+      },
+    ];
+    const { result, rerender } = renderHook(() => useLiveAgents(agents, fallback));
+    expect(result.current[0].thread.statusChangedAt).toBe(1000);
+    expect(result.current[0].thread.pendingPrompt).toEqual({ text: "First question", createdAt: 2000 });
+
+    // Status changes idle -> active and a new wait begins: stale statusChangedAt and pendingPrompt must be cleared
+    sidebarThreadsState.threads = [
+      {
+        id: "th_1",
+        status: "active",
+        runtimeStatus: null,
+        hasPendingInteraction: true,
+        latestAttentionAt: 3000,
+        displayTitle: "Lead",
+        indicator: "waiting-for-input",
+      },
+    ];
+    rerender();
+    expect(result.current[0].thread.statusChangedAt).toBeNull();
+    expect(result.current[0].thread.pendingPrompt).toBeNull();
+  });
+
+  it("refetches doctor only while Need you is open and refetches board once per working-set change", async () => {
+    const user = userEvent.setup();
+    const factory = {
+      prefix: "APP",
+      name: "Demo App",
+      bbProjectId: "proj_1",
+      trackerProjectId: "trk_1",
+      blockedLabelId: "blk_1",
+      leadThreadId: "th_lead",
+      tracksEnabled: true,
+      holdoutsEnabled: true,
+      archivedAt: null,
+      bbProjectName: "Demo",
+      reviewsPaused: false,
+    };
+    const agents = [
+      makeAgent({ threadId: "th_lead", role: "lead", taskKey: null }),
+      makeAgent({ threadId: "th_build", role: "build", taskKey: null }),
+    ];
+    const boardReply = (latestAttentionAt: number, statusChangedAt: number | null) => ({
+      factory,
+      agents,
+      tasks: [],
+      liveThreads: [
+        makeThread({
+          id: "th_lead",
+          status: "idle",
+          statusChangedAt: null,
+          hasPendingInteraction: true,
+          latestAttentionAt,
+          pendingPrompt: { text: "Current question", createdAt: latestAttentionAt },
+          displayTitle: "Lead",
+        }),
+        makeThread({
+          id: "th_build",
+          status: "active",
+          statusChangedAt,
+          hasPendingInteraction: false,
+          latestAttentionAt: 0,
+          pendingPrompt: null,
+          displayTitle: "Builder",
+        }),
+      ],
+      liveThreadsError: false,
+    });
+    const doctorReply = {
+      boardHealth: {
+        mergedPrsStillOpenTasks: [],
+        inProgressWithoutLiveWorker: [],
+        readyPlansAwaitingBuilder: [],
+        markedNotStalled: [],
+        openPrsAwaitingAction: [],
+        blockedTasks: [],
+        clearedBlockers: [],
+        quietAgents: [],
+      },
+      recommendedActions: [],
+      files: { agentsMd: null, constitution: null, specs: null, roadmap: null },
+      detectedMode: "greenfield",
+      effectiveMode: "greenfield",
+    };
+
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "factory_board") return boardReply(1000, 500);
+      if (name === "factory_doctor") return doctorReply;
+      if (name === "factory_quiet_agents") return [];
+      if (name === "factory_nightly") return null;
+      return null;
+    });
+
+    sidebarThreadsState.threads = [
+      {
+        id: "th_lead",
+        status: "idle",
+        runtimeStatus: null,
+        hasPendingInteraction: true,
+        latestAttentionAt: 1000,
+        displayTitle: "Lead",
+        indicator: "waiting-for-input",
+      },
+      {
+        id: "th_build",
+        status: "active",
+        runtimeStatus: null,
+        hasPendingInteraction: false,
+        latestAttentionAt: 0,
+        displayTitle: "Builder",
+        indicator: "none",
+      },
+    ];
+
+    const { rerender } = render(<FactoryView prefix="APP" showFactory={false} />);
+    await screen.findByRole("button", { name: "1 agents working. Show details" });
+
+    const countCalls = (name: string) => rpcCallMock.mock.calls.filter(([n]) => n === name).length;
+    const doctorBefore = countCalls("factory_doctor");
+    const boardBefore = countCalls("factory_board");
+
+    // Waiting changes while dialog is CLOSED: doctor must NOT refetch
+    sidebarThreadsState.threads = [
+      {
+        ...sidebarThreadsState.threads[0],
+        latestAttentionAt: 2000,
+      },
+    ];
+    rerender(<FactoryView prefix="APP" showFactory={false} />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(countCalls("factory_doctor")).toBe(doctorBefore);
+
+    // Opening Agents working triggers one board refetch (no loop)
+    await user.click(screen.getByRole("button", { name: "1 agents working. Show details" }));
+    await waitFor(() => expect(countCalls("factory_board")).toBe(boardBefore + 1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(countCalls("factory_board")).toBe(boardBefore + 1);
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    // Opening Need you refetches both board and doctor
+    const boardBeforeNeed = countCalls("factory_board");
+    const doctorBeforeNeed = countCalls("factory_doctor");
+    await user.click(screen.getByRole("button", { name: "1 need you. Show details" }));
+    await waitFor(() => expect(countCalls("factory_doctor")).toBe(doctorBeforeNeed + 1));
+    expect(countCalls("factory_board")).toBe(boardBeforeNeed + 1);
+
+    // Waiting changes while Need you is OPEN: both refetch again
+    sidebarThreadsState.threads = [
+      {
+        ...sidebarThreadsState.threads[0],
+        latestAttentionAt: 3000,
+      },
+    ];
+    rerender(<FactoryView prefix="APP" showFactory={false} />);
+    await waitFor(() => expect(countCalls("factory_doctor")).toBe(doctorBeforeNeed + 2));
+    expect(countCalls("factory_board")).toBe(boardBeforeNeed + 2);
   });
 });
 
