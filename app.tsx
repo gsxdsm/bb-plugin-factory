@@ -39,7 +39,7 @@ import type {
 import { describeClearedBlocker } from "./blockers";
 import { describeQuietAgent, quietKey, type QuietAgent } from "./silence";
 import type { RepoInspection } from "./host-contract";
-import { DESIGN_LENS_LABELS, MERGE_POLICIES, ROLES, TRACKS, WORKER_ROLE_IDS, type AssignableRoleId, type ProjectMode, type Track } from "./roles";
+import { DESIGN_LENS_LABELS, MERGE_CHOICES, ROLES, TRACKS, WORKER_ROLE_IDS, mergeChoice, type AssignableRoleId, type ProjectMode, type Track } from "./roles";
 import { ROSTER_PRESETS, ROSTER_PRESET_LABELS, ROSTER_PRESET_NOTES, rosterWarnings, showExec, type RosterPreset } from "./roster";
 import { TOKEN_OUTCOME_LABELS, shareBarWidth, sharePercent } from "./token-profile";
 import { holdoutCounts, holdoutPassRate } from "./holdout-text";
@@ -1547,29 +1547,43 @@ function SettingsDialog({
             <div className="space-y-1.5">
               <span className="block text-sm font-medium">Who merges pull requests</span>
               <span className="block text-xs text-muted-foreground">
-                Person: the factory never merges; it tells you when a PR is ready. When green: the Lead merges once approvals, QA, CI and scans pass on the exact head.
+                Person: the factory never merges; it tells you when a PR is ready. When green: the Lead merges once approvals, QA, CI and scans pass on the exact head, except large or sensitive PRs. When green (all): the Lead also merges large, sensitive, rule and CI PRs without asking, at any hour, including while you&apos;re away. Large or sensitive ones need a QA pass on that exact commit. The factory can&apos;t tell whether your GitHub checks run your tests. Each merge sends a notification and task comment with how to undo it.
               </span>
-              <div className="flex gap-1.5 pt-0.5">
-                {MERGE_POLICIES.map((policy) => (
-                  <Button
-                    key={policy}
-                    size="sm"
-                    variant="outline"
-                    aria-pressed={factory.mergePolicy === policy}
-                    disabled={factory.mergePolicy === policy ? false : pending !== null || policy !== "person"}
-                    onClick={() => { if (factory.mergePolicy !== policy) void apply("mergePolicy", { kind: "mergePolicy", policy }); }}
-                    className={cn(factory.mergePolicy === policy && "cursor-default border-foreground bg-foreground text-background hover:bg-foreground hover:text-background")}
-                  >
-                    {policy === "person" ? "Person" : "When green"}
-                  </Button>
-                ))}
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {MERGE_CHOICES.map((choice) => {
+                  const current = mergeChoice(factory);
+                  return (
+                    <Button
+                      key={choice}
+                      size="sm"
+                      variant="outline"
+                      aria-pressed={current === choice}
+                      disabled={current === choice ? false : pending !== null || choice !== "person"}
+                      onClick={() => { if (current !== choice) void apply("mergePolicy", { kind: "mergePolicy", policy: "person" }); }}
+                      className={cn(current === choice && "cursor-default border-foreground bg-foreground text-background hover:bg-foreground hover:text-background")}
+                    >
+                      {choice === "person" ? "Person" : choice === "when-green" ? "When green" : "When green (all)"}
+                    </Button>
+                  );
+                })}
               </div>
-              {factory.mergePolicy === "person" ? (
+              {mergeChoice(factory) === "person" ? (
                 <span className="block pt-1 text-xs text-muted-foreground">
-                  Now: the person merges. To let the Lead merge, run this in your own terminal:
+                  Now: the person merges. To let the Lead merge, run one of these in your own terminal:
                   <CopyCommand command={`bb factory merge-policy ${factory.prefix} when-green`} />
+                  <CopyCommand command={`bb factory merge-policy ${factory.prefix} when-green-all`} />
                 </span>
-              ) : null}
+              ) : mergeChoice(factory) === "when-green" ? (
+                <span className="block pt-1 text-xs text-muted-foreground">
+                  Now: the Lead merges small PRs. To also let it merge large and sensitive PRs while you&apos;re away, run this in your own terminal:
+                  <CopyCommand command={`bb factory merge-policy ${factory.prefix} when-green-all`} />
+                </span>
+              ) : (
+                <span className="block pt-1 text-xs text-muted-foreground">
+                  Now: the Lead merges every PR without asking, including while you&apos;re away. Click Person above or run this in your own terminal to stop:
+                  <CopyCommand command={`bb factory merge-policy ${factory.prefix} person`} />
+                </span>
+              )}
             </div>
           </div>
         </div>

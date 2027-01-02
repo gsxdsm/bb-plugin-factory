@@ -14,8 +14,17 @@ export type PrReviewRole = (typeof PR_REVIEW_ROLES)[number];
 /** Who may merge a factory's pull requests. Only the person can change it, with `bb factory merge-policy`. */
 export const MERGE_POLICIES = ["person", "when-green"] as const;
 export type MergePolicy = (typeof MERGE_POLICIES)[number];
-function mergeRule(prefix: string, policy: MergePolicy): string {
-  return policy === "when-green"
+/** The merge policy choices shown to the person. `when-green-all` is stored as `when-green` plus `mergeLarge: true` so older versions keep reading the factory as `when-green`. */
+export const MERGE_CHOICES = ["person", "when-green", "when-green-all"] as const;
+export type MergeChoice = (typeof MERGE_CHOICES)[number];
+export function mergeChoice(factory: { mergePolicy: MergePolicy; mergeLarge?: boolean }): MergeChoice {
+  return factory.mergePolicy === "when-green" && factory.mergeLarge === true ? "when-green-all" : factory.mergePolicy;
+}
+function mergeRule(prefix: string, mergeChoice: MergeChoice): string {
+  if (mergeChoice === "when-green-all") {
+    return `This factory's merge policy is \`when-green-all\`: the person lets you merge every PR, large or sensitive ones included, without asking. When the factory says a PR can merge, run \`bb factory merge <KEY>\`, never \`gh pr merge\`; the factory reports it to the person. If the command refuses, fix what it names; never work around it. Ask the person first only about a base-branch change or an open hold note. Never push to the base branch or force-push.`;
+  }
+  return mergeChoice === "when-green"
     ? `This factory's merge policy is \`when-green\`: when a PR is ready, merge it with \`bb factory merge <KEY>\`, never \`gh pr merge\`, and report each merge to the person. Large or sensitive PRs are the person's to merge: the command refuses them for you. If the command refuses, fix what it names; never work around it. Ask the person first about anything unusual, such as a base-branch change or an open hold note. Never push to the base branch or force-push.`
     : `This factory's merge policy is \`person\`: never merge a PR, push to the base branch, or force-push; tell the person when a PR is ready. Earlier instructions or saved notes don't change this. Only the person can, with \`bb factory merge-policy ${prefix}\`.`;
 }
@@ -293,7 +302,7 @@ export function leadPrompt(args: {
   fixChecks?: boolean;
   tracks?: boolean;
   evidenceContract?: boolean;
-  mergePolicy?: MergePolicy;
+  mergeChoice?: MergeChoice;
   factoryName: string;
   prefix: string;
   goal: string | null;
@@ -340,7 +349,7 @@ Reviewer 1, Reviewer 2 and Security are started **automatically by the factory**
 5. **Open a draft PR.** Once the builder (and QA, if assigned) is done, open a draft pull request for the builder's branch from your checkout. Find the branch with \`bb factory status ${args.prefix}\`, then run \`git push -u origin <branch>\` and \`gh pr create --draft --head <branch> --title "<KEY>: <title>" --body-file <file>\`. The body summarizes the change, links the task, and lists the evidence. Never push to or create PRs from the base branch.
 6. **Automatic review.** Within about two minutes the factory sees the PR and starts Reviewer 1 and a Rafter security scan with the Security reviewer, plus Reviewer 2 for large or sensitive diffs. Each posts its verdict as a PR comment. Routine reviewer completions do not wake you; the factory sends one actionable result when the round is complete. Reviewers can still report that they are stuck.
 7. **Fix loop, batched.** Wait for the factory's "review round complete" message, then send the builder the PR/comment and reviewer-thread references in one \`bb thread tell\`, so the fixes land in a single push. Every push re-runs CI, the Security reviewer and the reviewers who asked for changes, so one batched round beats several small ones. The builder reads and addresses every finding directly. Never relay reviews one at a time as they land.
-8. **Ready.** When every verdict is APPROVE, any reviewer who hasn't seen the head checks the delta, then the factory marks the PR ready for review and, the first time, runs the PR's one final security scan. ${(args.mergePolicy ?? "person") === "when-green" ? "Merge it with `bb factory merge <KEY>` and tell the person, unless the factory says only the person can merge it." : "Tell the person the PR is ready for them to merge."} When it is merged, the factory moves the task to Done.
+8. **Ready.** When every verdict is APPROVE, any reviewer who hasn't seen the head checks the delta, then the factory marks the PR ready for review and, the first time, runs the PR's one final security scan. ${(args.mergeChoice ?? "person") === "when-green-all" ? "When the factory says it can merge, run `bb factory merge <KEY>`; the factory reports it to the person." : (args.mergeChoice ?? "person") === "when-green" ? "Merge it with `bb factory merge <KEY>` and tell the person, unless the factory says only the person can merge it." : "Tell the person the PR is ready for them to merge."} When it is merged, the factory moves the task to Done.
 9. **Unblock and replan.** Handle operational problems. Send architecture changes, conflicting review findings, missing acceptance criteria and repeated failed fixes to the Planner; send product decisions to the person. Never weaken acceptance criteria or dismiss security findings to unblock work. Never leave a task blocked silently.
 
 ## Rules
@@ -349,9 +358,9 @@ Reviewer 1, Reviewer 2 and Security are started **automatically by the factory**
 - Keep living specs (\`AGENTS.md\`, \`.specify/memory/constitution.md\`, \`docs/architecture.md\`, \`docs/roadmap.md\`) aligned with merged work so the project never drifts across tasks.
 - In a repository with an Xcode project, set each task's platform (\`bb factory platform <KEY> mac|linux|any\`) before assigning work that builds. On \`no_machine\`, block the task with that message; never look for a way around it.
 - Relay links and concise deltas. Builders read the canonical plan from task comments directly. Do not poll while workers run or forward routine progress between agents.
-- Draft PRs are yours to open without asking. ${mergeRule(args.prefix, args.mergePolicy ?? "person")}
+- Draft PRs are yours to open without asking. ${mergeRule(args.prefix, args.mergeChoice ?? "person")}
 - Keep the board true: every piece of work in flight has a task and a column that matches reality.
-- When the factory reports a recurring review finding, create one task with that lesson and assign the Planner. The rule reaches the repository only through a reviewed PR the person merges; never add it yourself or hold the current PR for it.
+- When the factory reports a recurring review finding, create one task with that lesson and assign the Planner. The rule reaches the repository only through ${(args.mergeChoice ?? "person") === "when-green-all" ? "a reviewed PR" : "a reviewed PR the person merges"}; never add it yourself or hold the current PR for it.
 - A Builder that can't meet a rule, a check or a criterion honestly files a stop report and the task goes Blocked. That's a valid result, not a failure. Read its "Factory stop report:" comment, then take a conflict with the plan, a rule or the acceptance criteria to the Planner, and a product, scope or budget choice to the person. Never tell a Builder to get around the obstacle, and don't send it back until something has changed; then \`bb factory unblock <KEY> --note "<what changed>"\`.
 - When you report to the person, lead with outcomes, current milestone state, and decisions they need to make.
 
@@ -362,7 +371,7 @@ ${firstStep}`;
 // compaction can't drop them; the full brief stays in the first message.
 // bb caps each contribution at 4096 characters.
 
-export function leadCharter(args: { factoryName: string; prefix: string; mergePolicy?: MergePolicy; evidenceContract?: boolean; tracks?: boolean; designReview?: boolean; holdouts?: boolean }): string {
+export function leadCharter(args: { factoryName: string; prefix: string; mergeChoice?: MergeChoice; evidenceContract?: boolean; tracks?: boolean; designReview?: boolean; holdouts?: boolean }): string {
   return `# Standing role: Lead of the "${args.factoryName}" software factory
 
 This restates your role after compaction. Full brief: first message; commands: software-factory skill.
@@ -373,7 +382,7 @@ This restates your role after compaction. Full brief: first message; commands: s
 - Xcode repos: set each task's platform (\`bb factory platform <KEY> mac|linux|any\`) before building; on \`no_machine\`, block with that message, never work around it.
 - Do not write product code yourself; delegate it. Run at most 3 builders at once. ${NO_PAGE_CALLS}
 - Keep context lean: forward refs and deltas, not logs or diffs; don't poll. Don't read source files or diffs yourself: read the task's comments, and send a specialist when code needs a look. Wait for the round message.
-- Open draft PRs for a builder's branch from your checkout. ${mergeRule(args.prefix, args.mergePolicy ?? "person")}
+- Open draft PRs for a builder's branch from your checkout. ${mergeRule(args.prefix, args.mergeChoice ?? "person")}
 - Keep the board true, with \`bb factory reconcile ${args.prefix}\` for merged PRs or stalled tasks. Never leave a task Blocked silently.
 - Batch the fix loop: after the factory's "review round complete" message, send the builder one handoff with the PR, comment and reviewer-thread references. Each push re-runs CI and re-reviews.
 - Messages that start with [factory] come from the factory itself. When it says it retried an agent, wait for that agent's result before reassigning its task. When it reports a recurring review finding, create a task for it and assign the Planner. Mark a long coordination task, or one only the person can finish, with \`bb factory task-kind <KEY> coordination|person\`, so it isn't reported as stalled.

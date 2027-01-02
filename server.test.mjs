@@ -10,13 +10,13 @@ registerHooks({ resolve(specifier, context, next) {
   }
   return next(specifier, context);
 } });
-const { default: plugin, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, holdsPlan, carriedFindings, planCarried, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
+const { default: plugin, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, holdsPlan, carriedFindings, planCarried, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, mergeQaHold, mergeDecision, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
 const { revertedPrNumbers, ciVerdict, computeOutcomeHealth, outcomeHealthLine, cleanOutcomeNote, OUTCOME_WINDOW_MS } = await import('./outcomes.ts');
 const { lastAction, describeQuietAgent } = await import('./silence.ts');
 const { isUiPath } = await import('./risk.ts');
 const { riskFacts, riskFlags, riskSummary, overallRisk, verificationRating, cleanRiskReason, riskComment, isSecurityPath, RISK_REASON_MAX } = await import('./risk.ts');
 const { shareBarWidth, sharePercent } = await import('./token-profile.ts');
-const { leadCharter, leadPrompt, reReviewMessage, workerPrompt, workerReminder, designReviewPrompt, parseHoldoutScenarios, formatHoldoutScenarios, scenarioWriterPrompt, WORKER_ROLE_IDS } = await import('./roles.ts');
+const { leadCharter, leadPrompt, reReviewMessage, workerPrompt, workerReminder, designReviewPrompt, parseHoldoutScenarios, formatHoldoutScenarios, scenarioWriterPrompt, WORKER_ROLE_IDS, MERGE_CHOICES, mergeChoice } = await import('./roles.ts');
 const { holdoutCounts, holdoutPassRate } = await import('./holdout-text.ts');
 const { createFactoryStorage } = await import('./factory-storage.ts');
 
@@ -1175,7 +1175,7 @@ test('the Lead hears one merge rule, matching the factory policy', () => {
   assert.match(person, /merge policy is `person`/);
   assert.match(person, /saved notes don't change this/);
   assert.doesNotMatch(person, /bb factory merge </);
-  const green = leadCharter({ factoryName: 'F', prefix: 'T', mergePolicy: 'when-green' });
+  const green = leadCharter({ factoryName: 'F', prefix: 'T', mergeChoice: 'when-green' });
   assert.match(green, /bb factory merge <KEY>/);
   assert.match(green, /never `gh pr merge`/);
   assert.doesNotMatch(green, /merge policy is `person`/);
@@ -1350,7 +1350,7 @@ test('under when-green the Lead cannot merge a sensitive PR, and the person stil
 });
 
 test('the Lead hears that large or sensitive PRs stay with the person under when-green', () => {
-  const green = leadCharter({ factoryName: 'F', prefix: 'T', mergePolicy: 'when-green' });
+  const green = leadCharter({ factoryName: 'F', prefix: 'T', mergeChoice: 'when-green' });
   assert.match(green, /Large or sensitive PRs are the person's to merge/);
   assert.ok(green.length < 4096);
 });
@@ -2607,7 +2607,7 @@ test('role prompts carry the contract only when it is on, and standing rules sta
   const lead = (evidenceContract) => leadPrompt({ evidenceContract, factoryName: 'F', prefix: 'T', goal: null });
   assert.match(lead(true), /qa-skip/);
   assert.match(lead(false), /Small, low-risk changes can skip QA/);
-  assert.ok(leadCharter({ factoryName: 'F', prefix: 'T', mergePolicy: 'when-green', evidenceContract: true }).length < 4096);
+  assert.ok(leadCharter({ factoryName: 'F', prefix: 'T', mergeChoice: 'when-green', evidenceContract: true }).length < 4096);
 });
 
 test('a factory created now has the contract on', async t => {
@@ -4776,7 +4776,7 @@ test('the Factory page can tighten a factory\'s guards, and only the CLI can loo
 });
 
 test('tracks reach the prompts and standing rules, within bb\'s limit', () => {
-  const on = leadCharter({ factoryName: 'BusinessOS', prefix: 'BOS', mergePolicy: 'person', evidenceContract: true, tracks: true });
+  const on = leadCharter({ factoryName: 'BusinessOS', prefix: 'BOS', mergeChoice: 'person', evidenceContract: true, tracks: true });
   assert.ok(on.length < 4096, `${on.length}`);
   assert.match(on, /bb factory track <KEY> direct\|plan\|explore/);
   assert.doesNotMatch(leadCharter({ factoryName: 'B', prefix: 'B', tracks: false }), /factory track/);
@@ -5215,7 +5215,7 @@ test('design review off: no reviewers, no success checks required, and only the 
 });
 
 test('design review reaches the prompts and standing rules, within bb\'s limit', () => {
-  const charter = leadCharter({ factoryName: 'BusinessOS', prefix: 'BOS', mergePolicy: 'person', evidenceContract: true, tracks: true, designReview: true });
+  const charter = leadCharter({ factoryName: 'BusinessOS', prefix: 'BOS', mergeChoice: 'person', evidenceContract: true, tracks: true, designReview: true });
   assert.ok(charter.length < 4096, `${charter.length}`);
   assert.match(charter, /`bb factory design-decide` or `bb factory plan-answer`/);
   assert.match(leadPrompt({ factoryName: 'F', prefix: 'F', goal: null, designReview: true }), /## Design review[\s\S]*design-accept/);
@@ -6088,7 +6088,7 @@ test('bb factory lead-context shows the Lead\'s context, the threshold and the l
 
 test('the Lead reads evidence, not code, and workers keep their final message short', async t => {
   const { leadCharter, workerReminder, WORKER_ROLE_IDS, FINAL_MESSAGE } = await import('./roles.ts');
-  const charter = leadCharter({ factoryName: 'F', prefix: 'F', mergePolicy: 'when-green', evidenceContract: true, tracks: true, designReview: true });
+  const charter = leadCharter({ factoryName: 'F', prefix: 'F', mergeChoice: 'when-green', evidenceContract: true, tracks: true, designReview: true });
   assert.match(charter, /Don't read source files or diffs yourself: read the task's comments, and send a specialist when code needs a look\./);
   assert.match(charter, /Check an agent's claim against its evidence \(QA's verdict, CI, a task comment, `git diff --stat`\), not its report; ask QA or a reviewer to look deeper\./);
   assert.doesNotMatch(charter, /against the diff/);
@@ -6232,8 +6232,8 @@ test('roster changes and a factory deleted from the page tell the person', async
 
 test('every agent is told never to use bb plugin rpc on the factory', async () => {
   const { leadCharter, workerReminder, WORKER_ROLE_IDS, NO_PAGE_CALLS } = await import('./roles.ts');
-  for (const mergePolicy of ['person', 'when-green']) {
-    const charter = leadCharter({ factoryName: 'F', prefix: 'F', mergePolicy, evidenceContract: true, tracks: true, designReview: true });
+  for (const mergeChoice of ['person', 'when-green']) {
+    const charter = leadCharter({ factoryName: 'F', prefix: 'F', mergeChoice, evidenceContract: true, tracks: true, designReview: true });
     assert.ok(charter.includes(NO_PAGE_CALLS), 'the same rule, word for word, as every worker');
     assert.ok(charter.length <= 4096, `${charter.length}`);
   }
@@ -7127,7 +7127,7 @@ test('the merge card shows holdouts only while they are on, and without the cont
 });
 
 test('the Lead\'s standing rules carry holdouts and stay under bb\'s limit for long factory names', () => {
-  const charter = (name, holdouts) => leadCharter({ factoryName: name, prefix: 'ALW', mergePolicy: 'when-green', evidenceContract: true, tracks: true, designReview: true, holdouts });
+  const charter = (name, holdouts) => leadCharter({ factoryName: name, prefix: 'ALW', mergeChoice: 'when-green', evidenceContract: true, tracks: true, designReview: true, holdouts });
   assert.match(charter('F', true), /holdout scenarios only QA and the person read\. Never ask for or relay them/);
   assert.ok(!charter('F', false).includes('holdout'));
   for (const name of ['BusinessOS', 'Live Caption Studio', 'Alpha Learning website', 'A factory name of forty characters long']) {
@@ -12870,4 +12870,621 @@ test('SF-4 PR 1 review: reopened Linux PR stays held and refuses merge even afte
   const mergeRes = await harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
   assert.notEqual(mergeRes.exitCode, 0, 'Lead merge must be refused');
   assert.match(mergeRes.stderr, /needs a Mac and isn't confirmed to be built on one/);
+});
+
+// ----- SF-35: when-green-all (automatic merging of large PRs) -----
+
+const MERGE_OID = '9999999999999999999999999999999999999999';
+const OLD_OID = '1111111111111111111111111111111111111111';
+const NEW_OID = '2222222222222222222222222222222222222222';
+const fullDeepPr = (over = {}) => ({
+  number: 7, taskKey: 'TEST-1', url: 'https://example.org/7', headSha: FULL_A, branch: 'feat',
+  state: 'open', isDraft: false, deep: true, readyRequested: true, readySha: FULL_A, openedAt: '',
+  approvedNotifiedSha: FULL_A, scans: [],
+  reviews: [approved('review1', FULL_A), approved('review2', FULL_A), approved('security', FULL_A)],
+  qa: { verdict: 'pass', sha: FULL_A, by: 'qa', threadId: 'thr_qa', reason: null, at: '2027-01-01T00:00:00.000Z' },
+  ...over,
+});
+const sf35View = (over = {}) => ({
+  state: 'OPEN', isDraft: false, headRefOid: FULL_A, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+  statusCheckRollup: [{ name: 'ci', conclusion: 'SUCCESS', state: 'COMPLETED' }],
+  ...over,
+});
+const qaCount = (text) => (text.match(/\bQA\b/g) ?? []).length;
+
+function sf35Fixture(t, { initial = {}, view = sf35View(), required = null, settings = {}, onGh, onNotify, onComment } = {}) {
+  const ghCalls = [];
+  const comments = [];
+  const notices = [];
+  const agents = [
+    { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+    { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ...(initial.agents ?? []),
+  ];
+  const prs = initial.prs ?? [fullDeepPr()];
+  return fixture(t, false, { repo: 'owner/repo', mergePolicy: 'when-green', mergeLarge: true, evidenceContract: true, ...initial, agents, prs }, {
+    settings,
+    threads: { list: async () => [{ id: 'thr_builder', environmentBranchName: 'feat' }] },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'createComment') {
+        if (onComment) await onComment(input.body);
+        comments.push(input.body);
+        return { comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
+      }
+      if (method === 'notifications.send') {
+        if (onNotify) await onNotify(input);
+        notices.push(input);
+        return { ok: true };
+      }
+      if (method === 'listTasks') return { tasks: [{ id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' }] };
+      if (method === 'updateTask') return { task: { id: input.taskId, key: 'TEST-1', status: input.status, labelIds: [] } };
+      return undefined;
+    },
+    hostRpc: async ({ method, input }) => {
+      if (method !== 'gh') throw new Error(`Unexpected host call: ${method}`);
+      ghCalls.push(input.args);
+      if (onGh) {
+        const custom = await onGh(input.args, ghCalls);
+        if (custom !== undefined) return custom;
+      }
+      if (input.args[1] === 'list') {
+        const v = typeof view === 'function' ? view() : view;
+        return { code: 0, stderr: '', stdout: v.state === 'OPEN' ? ghList([{ number: 7, headRefOid: v.headRefOid, isDraft: v.isDraft, headRefName: 'feat' }]) : '[]' };
+      }
+      if (input.args[1] === 'view') {
+        const jsonArg = input.args[input.args.indexOf('--json') + 1] ?? '';
+        const v = typeof view === 'function' ? view() : view;
+        if (jsonArg === 'mergeCommit,mergedAt,baseRefName') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ mergeCommit: { oid: MERGE_OID }, mergedAt: '2027-01-01T01:00:00.000Z', baseRefName: 'desvio' }) };
+        }
+        if (jsonArg === 'state,headRefOid') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ state: v.state, headRefOid: v.headRefOid }) };
+        }
+        return { code: 0, stderr: '', stdout: JSON.stringify(v) };
+      }
+      if (input.args[0] === 'api') {
+        return required === null
+          ? { code: 1, stdout: '', stderr: 'Branch not protected' }
+          : { code: 0, stdout: JSON.stringify({ contexts: required }), stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  }).then(res => ({
+    ...res,
+    ghCalls,
+    comments,
+    notices,
+    merges: () => ghCalls.filter(args => args[1] === 'merge'),
+    readFactory: () => createFactoryStorage(res.bb.storage, v => v).read('TEST'),
+  }));
+}
+
+test('SF-35: mergeChoice and leadMayMerge cover every combination', () => {
+  assert.deepEqual(MERGE_CHOICES, ['person', 'when-green', 'when-green-all']);
+  assert.equal(mergeChoice({ mergePolicy: 'person', mergeLarge: false }), 'person');
+  assert.equal(mergeChoice({ mergePolicy: 'person', mergeLarge: true }), 'person');
+  assert.equal(mergeChoice({ mergePolicy: 'when-green', mergeLarge: false }), 'when-green');
+  assert.equal(mergeChoice({ mergePolicy: 'when-green' }), 'when-green');
+  assert.equal(mergeChoice({ mergePolicy: 'when-green', mergeLarge: true }), 'when-green-all');
+
+  assert.equal(leadMayMerge({ mergePolicy: 'person', mergeLarge: false }, { deep: false }), false);
+  assert.equal(leadMayMerge({ mergePolicy: 'person', mergeLarge: true }, { deep: true }), false);
+  assert.equal(leadMayMerge({ mergePolicy: 'when-green', mergeLarge: false }, { deep: false }), true);
+  assert.equal(leadMayMerge({ mergePolicy: 'when-green', mergeLarge: false }, { deep: true }), false);
+  assert.equal(leadMayMerge({ mergePolicy: 'when-green', mergeLarge: true }, { deep: false }), true);
+  assert.equal(leadMayMerge({ mergePolicy: 'when-green', mergeLarge: true }, { deep: true }), true);
+});
+
+test('SF-35: when-green-all enforces exact-commit QA pass for deep Lead merges across every QA state', async t => {
+  const cases = [
+    { name: 'pass on older commit', qa: { verdict: 'pass', sha: OLD_OID, by: 'qa', threadId: 'thr_qa', reason: null, at: '' }, agents: [], match: /QA passed on 1111111, not this commit/ },
+    { name: 'pass with no usable commit', qa: { verdict: 'pass', sha: 'abc', by: 'qa', threadId: 'thr_qa', reason: null, at: '' }, agents: [], match: /QA passed with no recorded commit/ },
+    { name: 'fail', qa: { verdict: 'fail', sha: FULL_A, by: 'qa', threadId: 'thr_qa', reason: null, at: '' }, agents: [], match: /QA failed/ },
+    { name: 'none, QA assigned', qa: null, agents: [{ threadId: 'thr_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }], match: /QA hasn't recorded a verdict for this PR/ },
+    { name: 'none, QA not assigned', qa: null, agents: [], match: /QA wasn't assigned/ },
+    { name: 'skipped by lead', qa: { verdict: 'skipped', sha: FULL_A, by: 'lead', threadId: 'thr_lead', reason: 'small', at: '' }, agents: [], match: /QA was skipped, and the Lead can't merge a large PR on a skip/ },
+    { name: 'skipped by person', qa: { verdict: 'skipped', sha: FULL_A, by: 'person', threadId: null, reason: 'ok', at: '' }, agents: [], match: /QA was skipped, and the Lead can't merge a large PR on a skip/ },
+  ];
+  for (const evidenceContract of [true, false]) {
+    for (const c of cases) {
+      const f = await sf35Fixture(t, { initial: { evidenceContract, agents: c.agents, prs: [fullDeepPr({ qa: c.qa })] } });
+      const lead = await f.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+      assert.notEqual(lead.exitCode, 0, `${c.name} (evidenceContract=${evidenceContract})`);
+      assert.match(lead.stderr, c.match);
+      const reasonLine = lead.stderr.split('\n')[0].split('. (')[0];
+      assert.equal(qaCount(reasonLine), 1, `refusal should name QA once: ${reasonLine}`);
+      assert.equal(f.merges().length, 0);
+    }
+  }
+  // No checks still blocks Lead merge under when-green-all
+  const noChecks = await sf35Fixture(t, { view: sf35View({ statusCheckRollup: [] }) });
+  const ncRes = await noChecks.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(ncRes.exitCode, 0);
+  assert.match(ncRes.stderr, /no CI checks are reported on the head/);
+  assert.equal(noChecks.merges().length, 0);
+
+  // Person can still merge a deep PR with skipped QA under today's rules
+  const skipped = await sf35Fixture(t, { initial: { prs: [fullDeepPr({ qa: { verdict: 'skipped', sha: FULL_A, by: 'person', threadId: null, reason: 'ok', at: '' } })] } });
+  const person = await skipped.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.equal(person.exitCode, 0, person.stderr);
+  assert.equal(skipped.merges().length, 1);
+  assert.equal(skipped.comments.length, 1);
+  assert.match(skipped.comments[0], /Merged \[PR #7\]/);
+});
+
+test('SF-35: when-green keeps existing behavior for deep PRs', async t => {
+  // evidenceContract off, no QA -> merge_needs_person
+  const offNoQa = await sf35Fixture(t, { initial: { mergeLarge: false, evidenceContract: false, prs: [fullDeepPr({ qa: null })] } });
+  const r1 = await offNoQa.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(r1.exitCode, 0);
+  assert.match(r1.stderr, /only the person can merge it/);
+  assert.equal(offNoQa.merges().length, 0);
+
+  // evidenceContract on, QA passed on older commit -> merge_needs_person
+  const onOldQa = await sf35Fixture(t, { initial: { mergeLarge: false, evidenceContract: true, prs: [fullDeepPr({ qa: { verdict: 'pass', sha: OLD_OID, by: 'qa', threadId: 'thr_qa', reason: null, at: '' } })] } });
+  const r2 = await onOldQa.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(r2.exitCode, 0);
+  assert.match(r2.stderr, /only the person can merge it/);
+  assert.equal(onOldQa.merges().length, 0);
+
+  // evidenceContract on, QA missing or failed -> merge_blocked, naming QA once
+  for (const qa of [null, { verdict: 'fail', sha: FULL_A, by: 'qa', threadId: 'thr_qa', reason: null, at: '' }]) {
+    const f = await sf35Fixture(t, { initial: { mergeLarge: false, evidenceContract: true, prs: [fullDeepPr({ qa })] } });
+    const res = await f.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+    assert.notEqual(res.exitCode, 0);
+    assert.equal(qaCount(res.stderr.split('\n')[0].split('. (')[0]), 1);
+    assert.match(res.stderr, /can't merge yet/);
+    assert.equal(f.merges().length, 0);
+  }
+});
+
+test('SF-35: only the person CLI enables when-green-all, prints warning, and both ways turn it off', async t => {
+  const f = await sf35Fixture(t, { initial: { mergePolicy: 'person', mergeLarge: false } });
+  // Agent refused
+  const byAgent = await f.harness.behavior.runCli(['merge-policy', 'TEST', 'when-green-all'], { threadId: 'thr_lead' });
+  assert.notEqual(byAgent.exitCode, 0);
+  assert.match(byAgent.stderr, /Only the person can change a merge policy/);
+
+  // Page RPC cannot send when-green-all
+  await assert.rejects(
+    f.harness.behavior.callRpc('factory_set_option', { prefix: 'TEST', change: { kind: 'mergePolicy', policy: 'when-green-all' } }, { experimental_caller: { kind: 'client' } }),
+  );
+
+  // Person CLI turns it on and prints full notice
+  const enabled = await f.harness.behavior.runCli(['merge-policy', 'TEST', 'when-green-all']);
+  assert.equal(enabled.exitCode, 0, enabled.stderr);
+  assert.match(enabled.stdout, /while you're away/);
+  assert.match(enabled.stdout, /agent rules or CI/);
+  assert.match(enabled.stdout, /bb factory merge-policy TEST person/);
+  assert.equal((await f.harness.behavior.runCli(['merge-policy', 'TEST'])).stdout, 'TEST: when-green-all');
+  assert.match((await f.harness.behavior.runCli(['status', 'TEST'])).stdout, /Merge policy when-green-all/);
+
+  // Turn off via page
+  await f.harness.behavior.callRpc('factory_set_option', { prefix: 'TEST', change: { kind: 'mergePolicy', policy: 'person' } }, { experimental_caller: { kind: 'client' } });
+  let stored = await f.readFactory();
+  assert.deepEqual([stored.mergePolicy, stored.mergeLarge], ['person', false]);
+
+  // Turn on again, then off via CLI when-green
+  assert.equal((await f.harness.behavior.runCli(['merge-policy', 'TEST', 'when-green-all'])).exitCode, 0);
+  assert.equal((await f.harness.behavior.runCli(['merge-policy', 'TEST', 'when-green'])).exitCode, 0);
+  stored = await f.readFactory();
+  assert.deepEqual([stored.mergePolicy, stored.mergeLarge], ['when-green', false]);
+});
+
+test('SF-35: prompts, contributeInstructions, startLead and charter length under when-green-all', async t => {
+  const name40 = 'A'.repeat(40);
+  const full = leadCharter({ factoryName: name40, prefix: 'ALW', mergeChoice: 'when-green-all', evidenceContract: true, tracks: true, designReview: true, holdouts: true });
+  assert.ok(full.length < 4096, `charter length ${full.length}`);
+  assert.match(full, /merge policy is `when-green-all`/);
+  assert.match(full, /large or sensitive ones included/);
+  const prompt = leadPrompt({ factoryName: 'F', prefix: 'T', goal: null, mergeChoice: 'when-green-all' });
+  assert.match(prompt, /When the factory says it can merge, run `bb factory merge <KEY>`; the factory reports it to the person/);
+  assert.match(prompt, /only through a reviewed PR; never add it yourself/);
+
+  const spawns = [];
+  const f = await sf35Fixture(t, { initial: { leadThreadId: null, agents: [] } });
+  // contributeInstructions with existing lead thread
+  const f2 = await sf35Fixture(t);
+  const contributed = f2.harness.registrations.instructionProvider({ threadId: 'thr_lead' });
+  assert.match(String(contributed), /merge policy is `when-green-all`/);
+  // startLead prompt check via spawn capture
+  const f3 = await fixture(t, false, { mergePolicy: 'when-green', mergeLarge: true, leadThreadId: null, agents: [] }, {
+    threads: { spawn: async (args) => { spawns.push(args); return makeThreadResponse({ id: 'thr_new_lead' }); } },
+  });
+  await f3.harness.behavior.callRpc('lead_start', { prefix: 'TEST', goal: null });
+  assert.match(spawns[0].prompt, /merge policy is `when-green-all`/);
+  void f;
+});
+
+test('SF-35: Lead merge reports once with checks and undo steps, and skips old one-line comment', async t => {
+  const f = await sf35Fixture(t, {
+    initial: {
+      prs: [fullDeepPr({
+        risk: {
+          sha: FULL_A, facts: { files: 3, lines: 120, sensitive: 1, migrations: 0, dependencies: 0, config: 0, tests: 1, code: 2, deep: true, qa: 'pass', qaGate: true, ui: 0, proof: true },
+          threadId: null, startedAt: '', review: null, reviewedAt: null, overall: 'medium', source: 'facts', settledAt: '', commentedAt: null, qaRefreshedAt: null, postedAt: null, updateReason: null,
+        },
+      })],
+    },
+    view: sf35View({ statusCheckRollup: [{ name: 'CodeRabbit', conclusion: 'NEUTRAL', state: 'COMPLETED' }] }),
+  });
+  const res = await f.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.equal(res.exitCode, 0, res.stderr);
+  assert.match(res.stdout, /Merged PR #7 at/);
+  assert.match(res.stdout, /git revert/);
+  assert.equal(f.merges().length, 1);
+  assert.equal(f.comments.length, 1);
+  assert.match(f.comments[0], /automatically by the Lead under `when-green-all` \(large or sensitive\)/);
+  assert.match(f.comments[0], /CodeRabbit: neutral/);
+  assert.match(f.comments[0], /Merge risk:\*\* medium/);
+  assert.match(f.comments[0], /git revert 9999999999999999999999999999999999999999/);
+  assert.doesNotMatch(f.comments[0], /^Merged \[PR #7\]\([^)]+\) at `[0-9a-f]+` with /);
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0].body, /Revert on the PR/);
+  const stored = await f.readFactory();
+  assert.equal(stored.prs[0].merge.policy, 'when-green');
+  assert.equal(stored.prs[0].autoMerge.state, 'reported');
+});
+
+test('SF-35: timeout, restart, comment failure, missing merge commit, and recovery races', async t => {
+  // 1) gh pr merge times out after GitHub merged, with outcomesEnabled: false
+  let viewState = 'OPEN';
+  const timeout = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false },
+    view: () => sf35View({ state: viewState }),
+    onGh: (args) => {
+      if (args[1] === 'merge') { viewState = 'MERGED'; return { code: 1, stdout: '', stderr: 'timeout' }; }
+      return undefined;
+    },
+  });
+  const failed = await timeout.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  assert.notEqual(failed.exitCode, 0);
+  assert.equal((await timeout.readFactory()).prs[0].autoMerge.state, 'started');
+  await runPasses(timeout.harness, 1);
+  assert.equal((await timeout.readFactory()).prs[0].autoMerge.state, 'reported');
+  assert.equal(timeout.comments.filter(c => c.includes('when-green-all')).length, 1);
+  assert.equal(timeout.notices.length, 1);
+
+  // 2) Restart before report + task comment fails once + no merge commit at first
+  let failComment = true;
+  let hasCommit = false;
+  const restart = await sf35Fixture(t, {
+    initial: {
+      outcomesEnabled: false,
+      prs: [fullDeepPr({ state: 'merged', autoMerge: { sha: FULL_A, at: new Date().toISOString(), checks: ['ci: success'], state: 'started' } })],
+    },
+    view: sf35View({ state: 'MERGED' }),
+    onGh: (args) => {
+      if (args[1] === 'view' && args.includes('mergeCommit,mergedAt,baseRefName')) {
+        return { code: 0, stderr: '', stdout: JSON.stringify({ mergeCommit: hasCommit ? { oid: MERGE_OID } : null, mergedAt: null, baseRefName: 'desvio' }) };
+      }
+      return undefined;
+    },
+    onComment: () => { if (failComment) { failComment = false; throw new Error('tasks down'); } },
+  });
+  await runPasses(restart.harness, 1);
+  assert.equal((await restart.readFactory()).prs[0].autoMerge.state, 'started', 'waits when mergeCommit missing');
+  hasCommit = true;
+  await runPasses(restart.harness, 1);
+  assert.equal((await restart.readFactory()).prs[0].autoMerge.state, 'started', 'keeps started when comment fails');
+  await runPasses(restart.harness, 1);
+  assert.equal((await restart.readFactory()).prs[0].autoMerge.state, 'reported');
+  assert.equal(restart.comments.filter(c => c.includes('when-green-all')).length, 1);
+
+  // 3) No merge commit after 10 min -> reports without git revert
+  const staleCommit = await sf35Fixture(t, {
+    initial: {
+      outcomesEnabled: false,
+      prs: [fullDeepPr({ state: 'merged', autoMerge: { sha: FULL_A, at: new Date(Date.now() - 11 * 60_000).toISOString(), checks: ['ci: success'], state: 'started' } })],
+    },
+    view: sf35View({ state: 'MERGED' }),
+    onGh: (args) => args[1] === 'view' && args.includes('mergeCommit,mergedAt,baseRefName')
+      ? { code: 0, stderr: '', stdout: JSON.stringify({ mergeCommit: null, mergedAt: null, baseRefName: 'desvio' }) }
+      : undefined,
+  });
+  await runPasses(staleCommit.harness, 1);
+  assert.equal(staleCommit.comments.filter(c => c.includes('when-green-all')).length, 1);
+  assert.doesNotMatch(staleCommit.comments[0], /git revert/);
+
+  // 4) Recovery read fails once, then succeeds on next pass
+  let failRecoveryRead = true;
+  const retryRead = await sf35Fixture(t, {
+    initial: {
+      outcomesEnabled: false,
+      prs: [fullDeepPr({ state: 'merged', autoMerge: { sha: FULL_A, at: new Date().toISOString(), checks: ['ci: success'], state: 'started' } })],
+    },
+    view: sf35View({ state: 'MERGED' }),
+    onGh: (args) => {
+      if (args[1] === 'view' && args.includes('state,headRefOid') && failRecoveryRead) {
+        failRecoveryRead = false;
+        return { code: 1, stdout: '', stderr: 'transient' };
+      }
+      return undefined;
+    },
+  });
+  await runPasses(retryRead.harness, 1);
+  assert.equal((await retryRead.readFactory()).prs[0].autoMerge.state, 'started');
+  await runPasses(retryRead.harness, 1);
+  assert.equal((await retryRead.readFactory()).prs[0].autoMerge.state, 'reported');
+
+  // 5) Not reported as Lead's: merged at newer commit, or closed
+  for (const [state, head] of [['MERGED', NEW_OID], ['CLOSED', FULL_A]]) {
+    const other = await sf35Fixture(t, {
+      initial: {
+        outcomesEnabled: false,
+        prs: [fullDeepPr({ state: 'merged', autoMerge: { sha: FULL_A, at: new Date().toISOString(), checks: ['ci: success'], state: 'started' } })],
+      },
+      view: sf35View({ state, headRefOid: head }),
+    });
+    await runPasses(other.harness, 1);
+    assert.equal((await other.readFactory()).prs[0].autoMerge, null);
+    assert.equal(other.comments.filter(c => c.includes('when-green-all')).length, 0);
+  }
+
+  // 6) Not reported as Lead's: failed Lead merge followed by person merge
+  const personAfterFail = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: new Date().toISOString(), checks: ['ci: success'], state: 'started' } })] },
+  });
+  const pm = await personAfterFail.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.equal(pm.exitCode, 0, pm.stderr);
+  assert.equal((await personAfterFail.readFactory()).prs[0].autoMerge, null);
+  assert.equal(personAfterFail.comments.filter(c => c.includes('when-green-all')).length, 0);
+
+  // 6b) Not reported as Lead's: failed Lead merge followed by merge by card
+  const cardAfterFail = await sf35Fixture(t, {
+    initial: { mergeLarge: false, outcomesEnabled: false, prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: new Date().toISOString(), checks: ['ci: success'], state: 'started' } })] },
+    settings: { mergeCards: true },
+  });
+  await runPasses(cardAfterFail.harness, 1);
+  const cm = await cardAfterFail.harness.behavior.callRpc('merge_from_card', { prefix: 'TEST', pr: 7, headSha: FULL_A }, { experimental_caller: { kind: 'client' } });
+  assert.equal(cm.ok, true, cm.message);
+  assert.equal((await cardAfterFail.readFactory()).prs[0].autoMerge, null);
+  assert.equal(cardAfterFail.comments.filter(c => c.includes('when-green-all')).length, 0);
+
+  // 6c) Lead retrying while recovery is clearing an older OPEN attempt keeps the new autoMerge
+  const oldAt = new Date(Date.now() - 10 * 60_000).toISOString();
+  let releaseRecoveryView;
+  let recoveryViewStarted;
+  const recoveryViewP = new Promise(r => { recoveryViewStarted = r; });
+  let releaseRetryMerge;
+  let retryMergeStarted;
+  const retryMergeP = new Promise(r => { retryMergeStarted = r; });
+  const raceRetry = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ autoMerge: { sha: FULL_A, at: oldAt, checks: ['ci: success'], state: 'started' } })] },
+    onGh: async (args) => {
+      if (args[1] === 'view' && args.includes('state,headRefOid')) {
+        recoveryViewStarted();
+        await new Promise(r => { releaseRecoveryView = r; });
+        return { code: 0, stderr: '', stdout: JSON.stringify({ state: 'OPEN', headRefOid: FULL_A }) };
+      }
+      if (args[1] === 'merge') {
+        retryMergeStarted();
+        await new Promise(r => { releaseRetryMerge = r; });
+        return { code: 1, stdout: '', stderr: 'merge failed' };
+      }
+      return undefined;
+    },
+  });
+  const passPromise = runPasses(raceRetry.harness, 1);
+  await recoveryViewP;
+  const retryPromise = raceRetry.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  await retryMergeP;
+  releaseRecoveryView();
+  await passPromise;
+  releaseRetryMerge();
+  await retryPromise;
+  const afterRace = (await raceRetry.readFactory()).prs[0].autoMerge;
+  assert.ok(afterRace !== null && afterRace.state === 'started' && afterRace.at !== oldAt, 'new retry autoMerge must survive stale recovery clear');
+
+  // 7) Lead watcher pass during merge only posts one report (autoMergeBusy)
+  let releaseMerge;
+  let mergeStarted;
+  const mergeStartedP = new Promise(r => { mergeStarted = r; });
+  const duringMerge = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false },
+    onGh: async (args) => {
+      if (args[1] === 'merge') {
+        mergeStarted();
+        await new Promise(r => { releaseMerge = r; });
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return undefined;
+    },
+  });
+  const mergeCall = duringMerge.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  await mergeStartedP;
+  await runPasses(duringMerge.harness, 1);
+  releaseMerge();
+  const mergeDone = await mergeCall;
+  assert.equal(mergeDone.exitCode, 0, mergeDone.stderr);
+  assert.equal(duringMerge.comments.filter(c => c.includes('when-green-all')).length, 1);
+  assert.equal(duringMerge.notices.length, 1);
+
+  // 8) Watcher listed PR as open before merge finished -> recovery still reports
+  const staleList = await sf35Fixture(t, {
+    initial: { outcomesEnabled: false, prs: [fullDeepPr({ state: 'open', autoMerge: { sha: FULL_A, at: new Date().toISOString(), checks: ['ci: success'], state: 'started' } })] },
+    view: sf35View({ state: 'MERGED' }),
+    onGh: (args) => args[1] === 'list' ? { code: 0, stderr: '', stdout: ghList([{ number: 7, headRefOid: FULL_A, isDraft: false, headRefName: 'feat' }]) } : undefined,
+  });
+  await runPasses(staleList.harness, 1);
+  assert.equal((await staleList.readFactory()).prs[0].autoMerge.state, 'reported');
+  assert.equal(staleList.comments.filter(c => c.includes('when-green-all')).length, 1);
+});
+
+test('SF-35: Lead merge prompt covers running->green, manual scan, cleared approvals, hold, QA, and 10-min no-checks', async t => {
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  t.mock.method(Date, 'now', () => fakeNow);
+
+  // Running check -> nothing sent; turns green -> ready sent once; no repeat
+  let checks = [{ name: 'ci', conclusion: '', state: 'IN_PROGRESS' }];
+  const green = await sf35Fixture(t, { view: () => sf35View({ statusCheckRollup: checks }) });
+  await runPasses(green.harness, 1);
+  assert.equal(green.messages.filter(m => m.input[0].text.includes('can merge now')).length, 0);
+  checks = [{ name: 'ci', conclusion: 'SUCCESS', state: 'COMPLETED' }];
+  await runPasses(green.harness, 2);
+  assert.equal(green.messages.filter(m => m.input[0].text.includes('can merge now')).length, 1);
+
+  // Manual Rafter scan started after ready sent, then finishes -> told again
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ status: 'running' }), { status: 200 }));
+  const scanFx = await sf35Fixture(t, { settings: { rafterApiKey: 'test-key' } });
+  await runPasses(scanFx.harness, 1);
+  assert.equal(scanFx.messages.filter(m => m.input[0].text.includes('can merge now')).length, 1);
+  await createFactoryStorage(scanFx.bb.storage, v => v).write({
+    ...(await scanFx.readFactory()),
+    prs: [{ ...(await scanFx.readFactory()).prs[0], scans: [{ phase: 'ready', status: 'running', sha: FULL_A, scanId: 's1', startedAt: '', error: null }] }],
+  });
+  await runPasses(scanFx.harness, 1);
+  assert.equal((await scanFx.readFactory()).prs[0].leadMergeNotice, null);
+  await createFactoryStorage(scanFx.bb.storage, v => v).write({
+    ...(await scanFx.readFactory()),
+    prs: [{ ...(await scanFx.readFactory()).prs[0], scans: [{ phase: 'ready', status: 'completed', sha: FULL_A, scanId: 's1', startedAt: '', error: null }] }],
+  });
+  await runPasses(scanFx.harness, 1);
+  assert.equal(scanFx.messages.filter(m => m.input[0].text.includes('can merge now')).length, 2);
+
+  // Shadow block, requested changes, and close+reopen cleared on the same commit -> told again
+  const reannounce = async (label, initialOver, mutateBlock, mutateClear) => {
+    const fx = await sf35Fixture(t, { initial: initialOver, settings: { shadowBlocks: true, shadowMode: 'all' } });
+    await runPasses(fx.harness, 1);
+    assert.equal(fx.messages.filter(m => m.input[0].text.includes('can merge now')).length, 1, `${label}: initial`);
+    const blockedState = await fx.readFactory();
+    mutateBlock(blockedState);
+    await createFactoryStorage(fx.bb.storage, v => v).write(blockedState);
+    await runPasses(fx.harness, 1);
+    assert.equal((await fx.readFactory()).prs[0].leadMergeNotice, null, `${label}: notice cleared`);
+    const clearedState = await fx.readFactory();
+    mutateClear(clearedState);
+    await createFactoryStorage(fx.bb.storage, v => v).write(clearedState);
+    await runPasses(fx.harness, 1);
+    assert.equal(fx.messages.filter(m => m.input[0].text.includes('can merge now')).length, 2, `${label}: prompted again`);
+  };
+  await reannounce(
+    'shadow block',
+    { prs: [fullDeepPr({ reviews: [approved('review1', FULL_A), approved('review2', FULL_A), approved('security', FULL_A), approved('shadow', FULL_A)] })] },
+    (f) => { f.prs[0].reviews.push(approved('shadow', FULL_A, 'changes')); },
+    (f) => { f.prs[0].reviews.push(approved('shadow', FULL_A, 'approve')); },
+  );
+  await reannounce(
+    'requested changes',
+    { prs: [fullDeepPr({ reviews: [approved('review1', FULL_A), approved('review2', FULL_A), approved('security', FULL_A), approved('shadow', FULL_A)] })] },
+    (f) => { f.prs[0].reviews.push(approved('review1', FULL_A, 'changes')); },
+    (f) => { f.prs[0].reviews.push(approved('review1', FULL_A, 'approve')); },
+  );
+  await reannounce(
+    'close and reopen',
+    { prs: [fullDeepPr({ reviews: [approved('review1', FULL_A), approved('review2', FULL_A), approved('security', FULL_A), approved('shadow', FULL_A)] })] },
+    (f) => { f.prs[0].state = 'closed'; },
+    (f) => { f.prs[0].qa = { verdict: 'pass', sha: FULL_A, by: 'qa', threadId: 'thr_qa', reason: null, at: '' }; },
+  );
+
+  // New QA assignment clears approvedNotifiedSha and leadMergeNotice; once QA passes again, told again
+  const qaRe = await fixture(t, false, {
+    repo: 'owner/repo',
+    mergePolicy: 'when-green',
+    mergeLarge: true,
+    evidenceContract: true,
+    prs: [fullDeepPr({ leadMergeNotice: `${FULL_A}|ready` })],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_builder', environmentBranchName: 'feat' }],
+      get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }),
+      spawn: async () => makeThreadResponse({ id: 'thr_qa_new' }),
+    },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'updateTask') return { task: { id: input.taskId, key: 'TEST-1', status: input.status, labelIds: [] } };
+      if (method === 'createComment') return { comment: { id: 'c_qa', kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
+      return undefined;
+    },
+    hostRpc: async ({ input }) => {
+      if (input.args[1] === 'list') return { code: 0, stderr: '', stdout: ghList([{ number: 7, headRefOid: FULL_A, isDraft: false, headRefName: 'feat' }]) };
+      if (input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify(sf35View()) };
+      if (input.args[0] === 'api') return { code: 1, stdout: '', stderr: 'Branch not protected' };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  const assignQa = await qaRe.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa'], { threadId: 'thr_lead' });
+  assert.equal(assignQa.exitCode, 0, assignQa.stderr);
+  const qaCleared = await createFactoryStorage(qaRe.bb.storage, v => v).read('TEST');
+  assert.equal(qaCleared.prs[0].approvedNotifiedSha, null);
+  assert.equal(qaCleared.prs[0].leadMergeNotice, null);
+  qaCleared.prs[0].qa = { verdict: 'pass', sha: FULL_A, by: 'qa', threadId: 'thr_qa_new', reason: null, at: '' };
+  await createFactoryStorage(qaRe.bb.storage, v => v).write(qaCleared);
+  await runPasses(qaRe.harness, 1);
+  assert.equal(qaRe.messages.filter(m => m.input[0].text.includes('can merge now')).length, 1);
+
+  // Migration hold -> nothing sent
+  const heldFix = await sf35Fixture(t, { settings: { migrationHold: 'TEST' } });
+  await runPasses(heldFix.harness, 1);
+  assert.equal(heldFix.messages.length, 0);
+
+  // No checks -> nothing before 10 min, exact message once at 10 min
+  const noChecks = await sf35Fixture(t, { view: sf35View({ statusCheckRollup: [] }) });
+  await runPasses(noChecks.harness, 1);
+  assert.equal(noChecks.messages.length, 0);
+  fakeNow += 10 * 60_000 + 1;
+  await runPasses(noChecks.harness, 2);
+  const ncMsgs = noChecks.messages.filter(m => m.input[0].text.includes('GitHub reports no checks on its latest commit'));
+  assert.equal(ncMsgs.length, 1);
+  assert.match(ncMsgs[0].input[0].text, /Either add a GitHub check, or they merge it on GitHub/);
+
+  // Required check not reported (BLOCKED) -> after 10 min told once
+  const blocked = await sf35Fixture(t, { required: ['ci'], view: sf35View({ statusCheckRollup: [], mergeStateStatus: 'BLOCKED' }) });
+  await runPasses(blocked.harness, 1);
+  assert.equal(blocked.messages.length, 0);
+  fakeNow += 10 * 60_000 + 1;
+  await runPasses(blocked.harness, 2);
+  assert.equal(blocked.messages.filter(m => m.input[0].text.includes('blocked from merging for 10 minutes')).length, 1);
+
+  // QA on older commit fires right away even while check runs, and doesn't repeat when check finishes
+  let qaChecks = [{ name: 'ci', conclusion: '', state: 'IN_PROGRESS' }];
+  const qaWait = await sf35Fixture(t, {
+    initial: { prs: [fullDeepPr({ qa: { verdict: 'pass', sha: OLD_OID, by: 'qa', threadId: 'thr_qa', reason: null, at: '' } })] },
+    view: () => sf35View({ statusCheckRollup: qaChecks }),
+  });
+  await runPasses(qaWait.harness, 1);
+  assert.equal(qaWait.messages.filter(m => m.input[0].text.includes('QA passed on 1111111')).length, 1);
+  qaChecks = [{ name: 'ci', conclusion: 'SUCCESS', state: 'COMPLETED' }];
+  await runPasses(qaWait.harness, 1);
+  assert.equal(qaWait.messages.filter(m => m.input[0].text.includes('QA passed on 1111111')).length, 1);
+
+  // mergeDecision unit check: same commit/QA/running classification
+  const d = mergeDecision({
+    factory: { evidenceContract: true, agents: [], mergePolicy: 'when-green', mergeLarge: true },
+    pr: fullDeepPr({ qa: { verdict: 'pass', sha: FULL_A, by: 'qa', threadId: 'thr_qa', reason: null, at: '' } }),
+    view: sf35View(),
+    required: null, shadowBlocks: false, shadowMode: 'off', byLead: true,
+  });
+  assert.equal(d.waiting, null);
+  assert.equal(d.blockers.length, 0);
+  const dQa = mergeQaHold({ evidenceContract: false, agents: [], mergePolicy: 'when-green', mergeLarge: true }, fullDeepPr({ qa: null }), FULL_A, true);
+  assert.match(dQa.reason, /QA wasn't assigned/);
+});
+
+test('SF-35: rollback schema ignores mergeLarge, autoMerge and leadMergeNotice and reads when-green', async () => {
+  const { z } = await import('zod');
+  const oldFactorySchema = z.object({
+    prefix: z.string(),
+    mergePolicy: z.enum(['person', 'when-green']),
+    prs: z.array(z.object({
+      number: z.number(),
+      headSha: z.string(),
+      merge: z.object({ by: z.enum(['lead', 'person', 'page']), policy: z.enum(['person', 'when-green']) }).nullable(),
+    })),
+  });
+  const parsed = oldFactorySchema.parse({
+    prefix: 'TEST',
+    mergePolicy: 'when-green',
+    mergeLarge: true,
+    prs: [{ number: 7, headSha: FULL_A, autoMerge: { sha: FULL_A, at: '', checks: [], state: 'reported' }, leadMergeNotice: `${FULL_A}|ready`, merge: { by: 'lead', policy: 'when-green' } }],
+  });
+  assert.equal(parsed.mergePolicy, 'when-green');
+  assert.equal(parsed.prs[0].merge.policy, 'when-green');
+  assert.equal('mergeLarge' in parsed, false);
+  assert.equal('autoMerge' in parsed.prs[0], false);
+  assert.equal('leadMergeNotice' in parsed.prs[0], false);
 });
