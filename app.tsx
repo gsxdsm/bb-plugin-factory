@@ -2539,12 +2539,17 @@ function CreateFactory({
   const [prefix, setPrefix] = useState("");
   const [name, setName] = useState("");
   const [projectMode, setProjectMode] = useState<ProjectMode>("auto");
+  const [defaultProjectMode, setDefaultProjectMode] = useState<ProjectMode>("auto");
   const [modeTouched, setModeTouched] = useState(false);
   const [defaultsRev, setDefaultsRev] = useState<string | undefined>(undefined);
   const refreshDefaultsRev = useCallback(async (): Promise<string | undefined> => {
     try {
       const snap = await rpc.call("settings_read", { scope: { kind: "defaults" }, includeCatalog: false });
       setDefaultsRev(snap.revision);
+      const modeVal = snap.rows.find((row) => row.key === "projectMode")?.effective;
+      if (modeVal === "auto" || modeVal === "greenfield" || modeVal === "brownfield") {
+        setDefaultProjectMode(modeVal);
+      }
       return snap.revision;
     } catch {
       return undefined;
@@ -2581,8 +2586,9 @@ function CreateFactory({
   }, [rpc, projectId]);
 
   const project = projects?.find((candidate) => candidate.id === projectId) ?? null;
+  const displayedProjectMode = modeTouched ? projectMode : defaultProjectMode;
   const effectiveMode =
-    projectMode === "auto" ? (inspected?.detectedMode ?? "greenfield") : projectMode;
+    displayedProjectMode === "auto" ? (inspected?.detectedMode ?? "greenfield") : displayedProjectMode;
   const create = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (project === null) return;
@@ -2692,7 +2698,7 @@ function CreateFactory({
           <label className="block space-y-1 text-xs">
             <span className="font-medium text-muted-foreground">How should the Factory treat this project?</span>
             <select
-              value={projectMode}
+              value={displayedProjectMode}
               onChange={(event) => { setProjectMode(event.target.value as ProjectMode); setModeTouched(true); }}
               className="h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs"
             >

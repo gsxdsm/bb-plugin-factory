@@ -661,3 +661,44 @@ test('round 8 QA matrix: Shadow custom ID across on/off x position x bare/explic
   }
   assert.ok(checked > 400, `expected broad round 8 matrix coverage, got ${checked}`);
 });
+
+test('SF-50 #2: Shadow with no initial custom ID retains custom ID entered after provider change and clears previous custom ID on provider switch', () => {
+  // Open Shadow with no custom ID, switch provider a -> g, then enter a custom ID for g.
+  const start = openRoleDraft({
+    role: row(a, null, null, null, null),
+    entries: [a],
+    builtin: [a],
+    off: false,
+    agentRole: 'shadow',
+  });
+  const switched = editRoleDraft(start, ['provider', 0, g]);
+  const entered = editRoleDraft(switched, ['custom', -1, 'custom-g-v1']);
+  const proj = projectRoleDraft(entered);
+  assert.equal(proj.customDisabled, false);
+  assert.equal(proj.custom, 'custom-g-v1');
+  const packed = packRoleDraft(entered);
+  assert.equal(packed.ok, true, packed.ok ? '' : packed.error);
+  assert.equal(packed.stored.role.provider, g);
+  assert.equal(packed.stored.role.custom, 'custom-g-v1');
+
+  // Switching provider again clears the custom ID typed for the previous provider.
+  const switchedAgain = editRoleDraft(entered, ['provider', 0, c]);
+  const projAgain = projectRoleDraft(switchedAgain);
+  assert.equal(projAgain.custom, null);
+  const packedAgain = packRoleDraft(switchedAgain);
+  assert.equal(packedAgain.ok, true, packedAgain.ok ? '' : packedAgain.error);
+  assert.equal(packedAgain.stored.role.provider, c);
+  assert.equal(packedAgain.stored.role.custom, null);
+
+  // Changing a lower fallback row's provider does not clear the custom ID typed for row 1.
+  const withFallback = openRoleDraft({
+    role: row(a, null, null, null, null),
+    entries: [a, g],
+    builtin: [a, g],
+    off: false,
+    agentRole: 'shadow',
+  });
+  const typedForA = editRoleDraft(withFallback, ['custom', -1, 'custom-a-v1']);
+  const changedRow2 = editRoleDraft(typedForA, ['provider', 1, c]);
+  assert.equal(projectRoleDraft(changedRow2).custom, 'custom-a-v1');
+});

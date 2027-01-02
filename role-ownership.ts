@@ -238,9 +238,20 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
         originIndex: (before as DraftRow).originIndex,
       })
       : { ...before, [kind]: value };
-  if (i === -1) return { ...d, active: execution(after) };
+  const prevRole = kind === "provider" ? projectRoleDraft(d).role : null;
+  if (i === -1) {
+    const nextDraft = { ...d, active: execution(after) };
+    if (kind === "provider" && d.base.role.custom == null && prevRole !== null && projectRoleDraft(nextDraft).role.provider !== prevRole.provider) {
+      return { ...nextDraft, custom: null };
+    }
+    return nextDraft;
+  }
   rows[i] = after;
-  return { ...d, rows };
+  const nextDraft = { ...d, rows };
+  if (kind === "provider" && d.base.role.custom == null && prevRole !== null && projectRoleDraft(nextDraft).role.provider !== prevRole.provider) {
+    return { ...nextDraft, custom: null };
+  }
+  return nextDraft;
 }
 
 /**
@@ -259,7 +270,8 @@ export function projectRoleDraft(d: RoleDraft): ProjectedRoleDraft {
   const customClearedReason: "moved_first" | "replaced_provider" | null = clearedByMoveOrReplace
     ? (providerChanged ? "replaced_provider" : "moved_first")
     : null;
-  const effectiveCustom = (firstReplaced || providerChanged) ? null : d.custom;
+  const customDisabled = firstReplaced || (providerChanged && base.role.custom != null);
+  const effectiveCustom = customDisabled ? null : d.custom;
   const role: RoleRowValue = {
     provider: nextRoleOrdinary.provider,
     model: nextRoleOrdinary.model,
@@ -280,7 +292,7 @@ export function projectRoleDraft(d: RoleDraft): ProjectedRoleDraft {
     const followsRole = r.quotaSource === null && (
       d.active !== null
         ? (isOriginBareRef(r, base) && !providerChanged)
-        : (!firstReplaced && !providerChanged && (
+        : (!firstReplaced && !(providerChanged && base.role.custom != null) && (
           keepDormantRole
             ? isOriginBareRef(r, base)
             : (i === 0 && (r.originIndex === undefined || base.originBare[r.originIndex] === true) && r.provider === role.provider)
@@ -317,7 +329,7 @@ export function projectRoleDraft(d: RoleDraft): ProjectedRoleDraft {
     customCleared: clearedByMoveOrReplace,
     customClearedReason,
     customInactive,
-    customDisabled: firstReplaced || (providerChanged && base.role.custom != null),
+    customDisabled,
     displacedCustom,
   };
 }

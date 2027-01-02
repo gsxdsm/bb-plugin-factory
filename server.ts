@@ -5982,7 +5982,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function startLead(
     initialFactory: Factory,
     goal: string | null,
-    options?: { projectMode?: ProjectMode; initSpecs?: boolean; caller?: SettingsCaller },
+    options?: { projectMode?: ProjectMode; initSpecs?: boolean; caller?: SettingsCaller; revision?: string },
   ): Promise<string> {
     return withTaskLock(`lead:${initialFactory.prefix}`, async () => {
       const factory = await findFactory(initialFactory.prefix);
@@ -6003,6 +6003,8 @@ export default async function plugin(bb: BbPluginApi) {
           { kind: "project", prefix: factory.prefix },
           { kind: "set", key: "projectMode", value: options.projectMode },
           options.caller ?? { kind: "cli-person" },
+          undefined,
+          options.revision !== undefined ? { revision: options.revision } : undefined,
         );
         currentFactory = await findFactory(factory.prefix);
       }
@@ -13521,9 +13523,11 @@ ${findings}`;
         windows,
         reasons: [...reading.reasons],
         sharedWithHosts,
-        note: reading.state === "unknown"
-          ? (quotaPolicy === "most_quota" ? "Comes last." : "Treated as having enough.")
-          : (reading.remainingPercent === 0 ? "Confirmed 0% remaining." : null),
+        note: isErr
+          ? `Couldn't check ${name}'s quota.`
+          : reading.state === "unknown"
+            ? (quotaPolicy === "most_quota" ? "Comes last." : "Treated as having enough.")
+            : (reading.remainingPercent === 0 ? "Confirmed 0% remaining." : null),
       };
     });
 
@@ -13625,6 +13629,48 @@ ${findings}`;
 
       if (quotaPolicy === "off") {
         const entry = chain[0] ?? { provider: effRole.exec.providerId };
+        const offModel = role === "shadow" && effRole.shadowCustomModel !== null
+          ? effRole.shadowCustomModel
+          : effRole.exec.model;
+        if (!roleScope.multiHost) {
+          const chosenHost = roleIds[0]!;
+          const st = stateByHost.get(chosenHost)?.get(entry.provider);
+          const pName = safeProviderLabel(entry.provider, st?.displayName);
+          const offCompat = checkProviderPermissionMode(entry.provider, activePermissionMode, permissionModesByHost.get(chosenHost)?.get(entry.provider), pName);
+          if (offCompat.state === "incompatible") {
+            return {
+              role,
+              label,
+              outcome: "cannot_start",
+              providerId: entry.provider,
+              providerName: pName,
+              model: offModel,
+              reasoningLevel: effRole.exec.reasoningLevel,
+              hostId: chosenHost,
+              hostName: hostNames.get(chosenHost) ?? chosenHost,
+              quotaSource: null,
+              reason: offCompat.message,
+              remedy: offCompat.remedy,
+              ageMs: null,
+            };
+          }
+          const offUnknownNote = offCompat.state === "unknown" ? ` ${offCompat.message}` : "";
+          return {
+            role,
+            label,
+            outcome: "start",
+            providerId: entry.provider,
+            providerName: pName,
+            model: offModel,
+            reasoningLevel: effRole.exec.reasoningLevel,
+            hostId: chosenHost,
+            hostName: hostNames.get(chosenHost) ?? chosenHost,
+            quotaSource: null,
+            reason: appendNotes(`First choice (fallback is off).${offUnknownNote}`),
+            remedy: null,
+            ageMs: null,
+          };
+        }
         const readyHostIds = roleIds.map((hid) => {
           if (!readyByHost.get(hid)?.readyProviders.has(entry.provider)) return null;
           const compat = checkProviderPermissionMode(entry.provider, activePermissionMode, permissionModesByHost.get(hid)?.get(entry.provider));
@@ -13657,9 +13703,6 @@ ${findings}`;
         const chosenHost = offPick.selectedHost ?? roleIds[0]!;
         const st = stateByHost.get(chosenHost)?.get(entry.provider);
         const pName = safeProviderLabel(entry.provider, st?.displayName);
-        const offModel = role === "shadow" && effRole.shadowCustomModel !== null
-          ? effRole.shadowCustomModel
-          : effRole.exec.model;
         if (offPick.selectedHost === undefined) {
           const pausedText = offPick.pausedReasons.length > 0
             ? `; ${offPick.pausedReasons.map((m) => `${m.name}: ${m.reason}`).join("; ")}`
@@ -13720,6 +13763,13 @@ ${findings}`;
         };
       }
 
+      const roleReadyHostIds = new Set(
+        roleIds.filter((hid) => {
+          const host = readyByHost.get(hid);
+          return host !== undefined && chain.some((entry) => host.readyProviders.has(entry.provider));
+        }),
+      );
+      const roleObservations = observations.filter((o) => roleReadyHostIds.has(o.hostId));
       const evaluated = evaluateRouteCandidates({
         role,
         effRole,
@@ -13728,7 +13778,7 @@ ${findings}`;
         ids: roleIds,
         readyByHost,
         observationByHost: obsByHost,
-        observations,
+        observations: roleObservations,
         catalogs,
         primaryModelsByKey,
         nowMs,
@@ -14010,6 +14060,7 @@ ${findings}`;
         threadId: await startLead(factory, goal, {
           projectMode,
           initSpecs,
+          revision,
           caller: ctx.experimental_caller?.kind === "client" ? { kind: "page" } : { kind: "cli-person" },
         }),
       };
@@ -14043,7 +14094,79 @@ ${findings}`;
           : { kind: "defaults" };
         const current = await settingsService.read(normalizedScope);
         const snap = { ...current, revision };
-        const outcome = await settingsService.apply(snap, change as SettingsChange, { kind: "page" }, confirm);
+        const sendChangeNotice = async (committedSnapshot: SettingsSnapshot) => {
+          const scopeLabel = normalizedScope.kind === "defaults" ? "Defaults" : normalizedScope.prefix;
+          let notice: PageNotice | null = null;
+          if (change.kind === "preset") {
+            const affected = change.seats.map((seat) => roleName(seat.key)).join(", ");
+            notice = {
+              title: "Factory agents changed",
+              body: `The ${ROSTER_PRESET_LABELS[change.preset]} preset was applied to ${affected} on ${scopeLabel}, from the Factory settings page.`,
+              threadId: null,
+            };
+          } else if (isAgentKey(change.key)) {
+            const role = change.key;
+            if (change.kind === "reset") {
+              notice = {
+                title: "Factory agents changed",
+                body: `${roleName(role)} on ${scopeLabel} was reset to the default on the Factory settings page.`,
+                threadId: null,
+              };
+            } else {
+              const updatedRow = committedSnapshot.rows.find((row) => row.key === role);
+              const updatedRole = updatedRow?.effective as
+                | { providerId: string; model: string | null; reasoningLevel: string | null; shadowCustomModel?: string | null }
+                | undefined;
+              const quotaPolicy = String(committedSnapshot.rows.find((row) => row.key === "quotaPolicy")?.effective ?? "off");
+              const effectiveChain: ChainEntry[] | undefined = updatedRow?.effectiveChain
+                ? updatedRow.effectiveChain.map((e) => (
+                  typeof e === "string"
+                    ? { provider: e }
+                    : {
+                      provider: e.provider,
+                      ...(e.model !== undefined ? { model: e.model } : {}),
+                      ...(e.reasoningLevel !== undefined ? { reasoningLevel: e.reasoningLevel as ReasoningLevel } : {}),
+                      ...(e.quotaSource !== undefined ? { quotaSource: e.quotaSource } : {}),
+                    }
+                ))
+                : undefined;
+              const desc = updatedRole
+                ? describeFirstEntryExecution(
+                  role,
+                  {
+                    exec: {
+                      providerId: updatedRole.providerId,
+                      model: updatedRole.model,
+                      reasoningLevel: updatedRole.reasoningLevel as ReasoningLevel | null,
+                    },
+                    shadowCustomModel: role === "shadow" ? (updatedRole.shadowCustomModel ?? null) : null,
+                    ...(effectiveChain !== undefined ? { effectiveChain } : {}),
+                  },
+                  quotaPolicy,
+                )
+                : "updated";
+              notice = {
+                title: "Factory agents changed",
+                body: `${roleName(role)} on ${scopeLabel} now runs on ${desc}, set on the Factory settings page.`,
+                threadId: null,
+              };
+            }
+          } else if (change.key === "agentPermissions") {
+            const updatedPerm = committedSnapshot.rows.find((row) => row.key === "agentPermissions")?.effective;
+            notice = {
+              title: "Agent permissions changed",
+              body: change.kind === "reset"
+                ? `Reset to default (${String(updatedPerm)}) on ${scopeLabel} from the Factory settings page.`
+                : `Set to ${String(updatedPerm)} on ${scopeLabel} from the Factory settings page.`,
+              threadId: null,
+            };
+          }
+          // Send immediately after commit so any later read/cleanup failure cannot drop the notice.
+          if (notice !== null) await notifyPageAction(notice);
+        };
+        const outcome = await settingsService.apply(snap, change as SettingsChange, { kind: "page" }, confirm, {
+          onCommitted: sendChangeNotice,
+        });
         if (outcome.kind === "ok") {
           const prefixes = normalizedScope.kind === "project" ? [normalizedScope.prefix] : outcome.impact.affectedProjects;
           if (change.kind !== "preset" && (change.key === "visualProofEnabled" || change.key === "outcomesEnabled")) {
@@ -14064,76 +14187,7 @@ ${findings}`;
           }
         }
         return toSettingsOutcomeDto(outcome);
-      }, (result) => {
-        if (result.kind !== "ok") return null;
-        const scopeLabel = scope.kind === "defaults" ? "Defaults" : scope.prefix;
-        if (change.kind === "preset") {
-          const affected = change.seats.map((seat) => roleName(seat.key)).join(", ");
-          return {
-            title: "Factory agents changed",
-            body: `The ${ROSTER_PRESET_LABELS[change.preset]} preset was applied to ${affected} on ${scopeLabel}, from the Factory settings page.`,
-            threadId: null,
-          };
-        }
-        if (isAgentKey(change.key)) {
-          const role = change.key;
-          if (change.kind === "reset") {
-            return {
-              title: "Factory agents changed",
-              body: `${roleName(role)} on ${scopeLabel} was reset to the default on the Factory settings page.`,
-              threadId: null,
-            };
-          }
-          const updatedRow = result.snapshot.rows.find((row) => row.key === role);
-          const updatedRole = updatedRow?.effective as
-            | { providerId: string; model: string | null; reasoningLevel: string | null; shadowCustomModel?: string | null }
-            | undefined;
-          const quotaPolicy = String(result.snapshot.rows.find((row) => row.key === "quotaPolicy")?.effective ?? "off");
-          const effectiveChain: ChainEntry[] | undefined = updatedRow?.effectiveChain
-            ? updatedRow.effectiveChain.map((e) => (
-              typeof e === "string"
-                ? { provider: e }
-                : {
-                  provider: e.provider,
-                  ...(e.model !== undefined ? { model: e.model } : {}),
-                  ...(e.reasoningLevel !== undefined ? { reasoningLevel: e.reasoningLevel as ReasoningLevel } : {}),
-                  ...(e.quotaSource !== undefined ? { quotaSource: e.quotaSource } : {}),
-                }
-            ))
-            : undefined;
-          const desc = updatedRole
-            ? describeFirstEntryExecution(
-              role,
-              {
-                exec: {
-                  providerId: updatedRole.providerId,
-                  model: updatedRole.model,
-                  reasoningLevel: updatedRole.reasoningLevel as ReasoningLevel | null,
-                },
-                shadowCustomModel: role === "shadow" ? (updatedRole.shadowCustomModel ?? null) : null,
-                ...(effectiveChain !== undefined ? { effectiveChain } : {}),
-              },
-              quotaPolicy,
-            )
-            : "updated";
-          return {
-            title: "Factory agents changed",
-            body: `${roleName(role)} on ${scopeLabel} now runs on ${desc}, set on the Factory settings page.`,
-            threadId: null,
-          };
-        }
-        if (change.key === "agentPermissions") {
-          const updatedPerm = result.snapshot.rows.find((row) => row.key === "agentPermissions")?.effective;
-          return {
-            title: "Agent permissions changed",
-            body: change.kind === "reset"
-              ? `Reset to default (${String(updatedPerm)}) on ${scopeLabel} from the Factory settings page.`
-              : `Set to ${String(updatedPerm)} on ${scopeLabel} from the Factory settings page.`,
-            threadId: null,
-          };
-        }
-        return null;
-      });
+      }, () => null);
     },
     settings_now: async ({ prefix, hostId }) => buildSettingsNowDto(prefix, hostId),
     task_create: async ({ prefix, title }) => {
@@ -14298,9 +14352,10 @@ ${findings}`;
     change: SettingsChange,
     caller: SettingsCaller,
     confirm?: string,
-    options?: { catalog?: RosterCatalog },
+    options?: { catalog?: RosterCatalog; revision?: string },
   ) {
-    const snap = await settingsService.read(scope);
+    const current = await settingsService.read(scope);
+    const snap = options?.revision !== undefined ? { ...current, revision: options.revision } : current;
     const outcome = await settingsService.apply(snap, change, caller, confirm, options);
     if (outcome.kind === "invalid") {
       const first = outcome.errors[0];
@@ -14321,7 +14376,7 @@ ${findings}`;
     change: SettingsChange,
     caller: SettingsCaller,
     confirm?: string,
-    options?: { catalog?: RosterCatalog },
+    options?: { catalog?: RosterCatalog; revision?: string },
   ) {
     const result = await runSettingChange(scope, change, caller, confirm, options);
     if (result.challenge) {

@@ -305,6 +305,13 @@ function deriveRoleUpdate(
     const baseEntries = currentRole.explicitEntries === null ? null : toWireChainEntries(currentRole.explicitEntries);
     const builtin = toWireChainEntries(context?.builtin ?? defaultChain(role, currentRole.exec.providerId));
     const off = (context?.quotaPolicy ?? "off") === "off";
+    if (!off && parsedActive !== null) {
+      return {
+        ok: false,
+        code: "invalid_value",
+        message: "Quota routing is now on, so the separate \"Runs now\" choice no longer applies. Reload this role before saving.",
+      };
+    }
     const base = openRoleDraft({ role: baseRole, entries: baseEntries, builtin, off, agentRole: role }).base;
     const draftCustom = role === "shadow"
       ? (parsedDraftCustom.present ? parsedDraftCustom.value : (checkedShadowCustom.present ? checkedShadowCustom.value : baseRole.custom))
@@ -595,6 +602,7 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     entries: ChainEntry[] | null,
     currentRole?: ResolvedRole,
     agentPermissions: "auto" | "accept-edits" | "full" = "auto",
+    options?: { isDormantExec?: boolean },
   ): Promise<{ errors: SettingsError[]; warnings: string[] }> {
     const errors: SettingsError[] = [];
     const warnings: string[] = [];
@@ -616,13 +624,22 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       || (firstEntry.model ?? null) !== exec.model
       || (firstEntry.reasoningLevel ?? null) !== exec.reasoningLevel
     );
-    const toCheck = [
-      ...(entries ?? []).map((e, i) => ({ provider: e.provider, model: e.model ?? null, reasoningLevel: e.reasoningLevel ?? null, label: `${role} list entry ${e.provider}${e.model ? `/${e.model}` : ""}`, prefix: `Row ${i + 1}: ` })),
-      { provider: exec.providerId, model: exec.model, reasoningLevel: exec.reasoningLevel, label: role, prefix: isSeparateActive ? "Runs now: " : (firstEntry !== null ? "Row 1: " : "") },
+    const toCheck: Array<{ provider: string; model: string | null; reasoningLevel: string | null; label: string; prefix: string; isDormant?: boolean }> = [
+      ...(entries ?? []).map((e, i) => ({ provider: e.provider, model: e.model ?? null, reasoningLevel: e.reasoningLevel ?? null, label: `${role} list entry ${e.provider}${e.model ? `/${e.model}` : ""}`, prefix: `Row ${i + 1}: `, isDormant: false })),
+      { provider: exec.providerId, model: exec.model, reasoningLevel: exec.reasoningLevel, label: role, prefix: isSeparateActive ? "Runs now: " : (firstEntry !== null ? "Row 1: " : ""), isDormant: options?.isDormantExec === true },
     ];
     const modelCache = new Map<string, Awaited<ReturnType<NonNullable<SettingsServiceDeps["providerModels"]>>>>();
     for (const item of toCheck) {
       if (!providers.some((p) => p.id === item.provider)) {
+        const isUnchangedDormantExec = item.isDormant === true
+          && currentRole !== undefined
+          && currentRole.exec.providerId === item.provider
+          && currentRole.exec.model === item.model
+          && currentRole.exec.reasoningLevel === item.reasoningLevel;
+        if (isUnchangedDormantExec) {
+          warnings.push(`Inactive choice "${item.provider}" for ${item.label} is not installed; kept because the list runs instead.`);
+          continue;
+        }
         errors.push({ field: role, code: "unknown_provider", message: `${item.prefix}Unknown provider "${item.provider}" for ${item.label}.` });
         continue;
       }
@@ -1128,12 +1145,17 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         entriesChanged = derived.entriesChanged;
         displacedChoices.push(...derived.displaced);
         // Only validate the saved list when the caller actually changed it.
+        const derivedFirst = derived.entries && derived.entries.length > 0 ? derived.entries[0]! : null;
+        const isDormantExec = currentSnapshot.resolved.scalars.quotaPolicy !== "off"
+          && derivedFirst !== null
+          && derivedFirst.provider !== derived.exec.providerId;
         const catalogCheck = await validateRoleAgainstCatalog(
           role,
           derived.exec,
           entriesChanged ? derived.entries : null,
           currentSnapshot.resolved.roles[role],
           currentSnapshot.resolved.scalars.agentPermissions,
+          { isDormantExec },
         );
         if (catalogCheck.errors.length > 0) return { ok: false, errors: catalogCheck.errors };
         warnings.push(...catalogCheck.warnings);
@@ -1267,7 +1289,13 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     return { kind: "preview", impact: evaluated.impact, ...(evaluated.challenge ? { challenge: evaluated.challenge } : {}) };
   }
 
-  async function apply(snapshot: SettingsSnapshot, change: SettingsChange, caller: SettingsCaller, confirm?: string, options?: { catalog?: RosterCatalog }): Promise<SettingsOutcome> {
+  async function apply(
+    snapshot: SettingsSnapshot,
+    change: SettingsChange,
+    caller: SettingsCaller,
+    confirm?: string,
+    options?: { catalog?: RosterCatalog; onCommitted?: (committed: SettingsSnapshot) => void | Promise<void> },
+  ): Promise<SettingsOutcome> {
     return withWriteLock(async () => {
       const state = await loadState();
       const fresh = buildSnapshotFromState(snapshot.scope, state);
@@ -1392,6 +1420,22 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
           throw error;
         }
         indexFactorySync(await deps.findFactory(patch.prefix));
+      }
+
+      if (options?.onCommitted !== undefined) {
+        const committedFactories = plan.projectPatch !== undefined
+          ? state.factories.map((f) => (f.prefix === plan.projectPatch!.prefix
+            ? { ...f, settingsOverrides: plan.projectPatch!.nextOverrides }
+            : f))
+          : state.factories;
+        const committedSnapshot = buildSnapshotFromState(snapshot.scope, {
+          ...state,
+          native: plan.nativePatch !== undefined && cachedNative !== null ? cachedNative : state.native,
+          roster: plan.rosterPatch !== undefined && cachedRoster !== null ? cachedRoster : state.roster,
+          factoryDefaults: plan.factoryDefaultsPatch !== undefined && cachedFactoryDefaults !== null ? cachedFactoryDefaults : state.factoryDefaults,
+          factories: committedFactories,
+        });
+        await options.onCommitted(committedSnapshot);
       }
 
       const latestFactories = await deps.listFactories();

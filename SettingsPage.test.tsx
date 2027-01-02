@@ -438,7 +438,7 @@ describe("SettingsPage UI", () => {
     expect(await screen.findByText("Always use the first choice")).toBeInTheDocument();
     expect(screen.getByText("Go in order")).toBeInTheDocument();
     expect(screen.getByText("Use the most quota left")).toBeInTheDocument();
-    expect(await screen.findByText("Unknown")).toBeInTheDocument();
+    expect(await screen.findAllByText("Unknown")).toHaveLength(2);
     expect(screen.getByText(/Couldn't check Codex's quota/)).toBeInTheDocument();
     expect(screen.getByText(/Checked 2 min ago/)).toBeInTheDocument();
     expect(screen.getByText("Can't start")).toBeInTheDocument();
@@ -1812,5 +1812,294 @@ describe("SettingsPage UI", () => {
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toHaveTextContent(/The change wasn’t saved because of a problem sending it to the server/i);
     expect(alerts[0]).not.toHaveTextContent(/originIndex|\$input|rpc input/i);
+  });
+
+  it("SF-50: Risk reviewer is editable under Main agents", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "defaults" } });
+    snap.rows.push({
+      key: "risk",
+      section: "providers",
+      label: "Risk reviewer",
+      explanation: "Rates merge risk.",
+      effective: { providerId: "codex", model: null, reasoningLevel: null, entries: ["codex"] },
+      default: { providerId: "codex", model: null, reasoningLevel: null, entries: ["codex"] },
+      source: "default",
+      allowedActions: ["edit"],
+      warning: null,
+      affectedProjects: ["SHOP"],
+    });
+    rpcCallMock.mockResolvedValue(snap);
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="providers" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const riskCard = (await screen.findByText("Risk reviewer")).closest(".border-b") as HTMLElement;
+    await user.click(within(riskCard).getByRole("button", { name: "Edit" }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Risk reviewer default");
+  });
+
+  it("SF-50: Default reasoning stays selected and recognized model alias displays its catalog id", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "defaults" } });
+    snap.catalog.providers = [
+      {
+        id: "claude-code",
+        name: "Claude Code",
+        available: true,
+        signedOut: false,
+        status: "ready",
+        modelsStatus: "ok",
+        models: [{ id: "catalog-opus", model: "opus", isDefault: true, defaultReasoningEffort: "high", efforts: ["low", "high"] }],
+        error: null,
+      },
+    ];
+    const lead = snap.rows.find((r) => r.key === "lead")!;
+    lead.effective = { providerId: "claude-code", model: "opus", reasoningLevel: "high", entries: [{ provider: "claude-code", model: "opus", reasoningLevel: "high" }] };
+    lead.effectiveChain = [{ provider: "claude-code", model: "opus", reasoningLevel: "high" }];
+    const applies: Array<{ change: { value: { model: string | null; reasoningLevel: string | null } } }> = [];
+    rpcCallMock.mockImplementation(async (name: string, payload: { change: { value: { model: string | null; reasoningLevel: string | null } } }) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_apply") {
+        applies.push(payload);
+        return { kind: "ok", snapshot: snap, impact: { affectedProjects: [], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+      }
+      return snap;
+    });
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="providers" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const leadCard = (await screen.findByText("Lead")).closest(".border-b") as HTMLElement;
+    await user.click(within(leadCard).getByRole("button", { name: "Edit" }));
+    const modelSelect = await screen.findByLabelText("Model for Claude Code") as HTMLSelectElement;
+    expect(modelSelect.value).toBe("catalog-opus");
+    const levelSelect = screen.getByLabelText("Reasoning level for Claude Code") as HTMLSelectElement;
+    expect(within(levelSelect).getByRole("option", { name: "Default reasoning (high)" })).toBeInTheDocument();
+    await user.selectOptions(levelSelect, "");
+    expect(levelSelect.value).toBe("");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(applies).toHaveLength(1));
+    expect(applies[0]!.change.value.model).toBe("opus");
+    expect(applies[0]!.change.value.reasoningLevel).toBeNull();
+  });
+
+  it("SF-50: failed quota check reports Unknown and failure once, and advances age while open", async () => {
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    const nowData = makeNowData();
+    nowData.providers = [
+      {
+        providerId: "claude-code",
+        providerName: "Claude Code",
+        status: "error",
+        freshness: "fresh",
+        observedAtMs: Date.now() - 1000,
+        ageMs: 1000,
+        remainingPercent: null,
+        windows: [],
+        reasons: ["usage_error"],
+        sharedWithHosts: [],
+        note: "Treated as having enough.",
+      },
+    ];
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_now") return nowData;
+      return snap;
+    });
+    render(
+      <SettingsPage scope={{ kind: "project", prefix: "SHOP" }} section="quota" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const errText = await screen.findByText(/Couldn’t check Claude Code’s quota\./);
+    expect(errText).toHaveTextContent("Unknown");
+    expect(errText.textContent?.match(/Treated as having enough/g)).toHaveLength(1);
+    expect(screen.getByText("Checked just now")).toBeInTheDocument();
+  });
+
+  it("SF-50: quota reading age ticks forward while the page stays open", async () => {
+    vi.useFakeTimers();
+    try {
+      const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+      const nowData = makeNowData();
+      nowData.providers = [
+        {
+          providerId: "codex",
+          providerName: "Codex",
+          status: "ok",
+          freshness: "fresh",
+          observedAtMs: Date.now() - 1000,
+          ageMs: 1000,
+          remainingPercent: 80,
+          windows: [{ label: "5-hour limit", usedPercent: 20, remainingPercent: 80, resetsAtMs: null, durationHours: 5, scope: "global", modelScope: null }],
+          reasons: [],
+          sharedWithHosts: [],
+          note: null,
+        },
+      ];
+      rpcCallMock.mockImplementation(async (name: string) => {
+        if (name === "settings_read") return snap;
+        if (name === "settings_now") return nowData;
+        return snap;
+      });
+      render(
+        <SettingsPage scope={{ kind: "project", prefix: "SHOP" }} section="quota" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+      );
+      await vi.waitFor(() => {
+        expect(screen.getByText("Checked just now")).toBeInTheDocument();
+      });
+      vi.advanceTimersByTime(65_000);
+      await vi.waitFor(() => {
+        expect(screen.getByText("Checked 1 min ago")).toBeInTheDocument();
+        expect(screen.getByText("May have changed")).toBeInTheDocument();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("SF-50: NumberSettingRow keeps draft on error and updates revision on conflict", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "defaults" }, revision: "rev-1" });
+    const latestSnap = makeSnapshot({ scope: { kind: "defaults" }, revision: "rev-2" });
+    latestSnap.rows.find((r) => r.key === "leadCompactAtTokens")!.effective = 400000;
+    const sentRevisions: string[] = [];
+    let mode: "error" | "conflict" | "ok" = "error";
+    rpcCallMock.mockImplementation(async (name: string, payload: { revision: string }) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_apply") {
+        sentRevisions.push(payload.revision);
+        if (mode === "error") throw new Error("boom");
+        if (mode === "conflict") return { kind: "conflict", latest: latestSnap };
+        return { kind: "ok", snapshot: latestSnap, impact: { affectedProjects: [], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+      }
+      return snap;
+    });
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="upkeep" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const input = await screen.findByLabelText("Shorten the Lead's memory above N tokens") as HTMLInputElement;
+    await user.clear(input);
+    await user.type(input, "250000");
+    await user.tab();
+    await waitFor(() => expect(sentRevisions).toEqual(["rev-1"]));
+    expect(input.value).toBe("250000");
+
+    mode = "conflict";
+    await user.click(input);
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(sentRevisions).toEqual(["rev-1", "rev-1"]));
+    expect(input.value).toBe("250000");
+
+    mode = "ok";
+    await user.click(input);
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(sentRevisions).toEqual(["rev-1", "rev-1", "rev-2"]));
+  });
+
+  it("SF-50: role editor disables draft fields while save is pending and allows replacing unknown active provider", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "defaults" } });
+    snap.rows.find((r) => r.key === "quotaPolicy")!.effective = "off";
+    const qa = snap.rows.find((r) => r.key === "qa")!;
+    qa.effective = { providerId: "ghost-ai", model: null, reasoningLevel: null, entries: ["codex"] };
+    qa.effectiveChain = ["codex"];
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => { releaseSave = resolve; });
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_apply") {
+        await saveGate;
+        return { kind: "ok", snapshot: snap, impact: { affectedProjects: [], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+      }
+      return snap;
+    });
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="providers" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const qaCard = (await screen.findByText("QA")).closest(".border-b") as HTMLElement;
+    await user.click(within(qaCard).getByRole("button", { name: "Edit" }));
+    const activeSelect = await screen.findByLabelText("Active provider for QA") as HTMLSelectElement;
+    expect(activeSelect.value).toBe("ghost-ai");
+    expect(screen.getByText("bb has no provider with this name")).toBeInTheDocument();
+    await user.selectOptions(activeSelect, "codex");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(activeSelect).toBeDisabled());
+    expect(screen.getByLabelText("Provider 1 for QA")).toBeDisabled();
+    releaseSave();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("SF-50: section reset uses revision from its own save and never reads an external revision", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" }, revision: "rev-1" });
+    snap.rows.find((r) => r.key === "build")!.source = "project";
+    snap.rows.find((r) => r.key === "qa")!.source = "project";
+    const afterFirst = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" }, revision: "rev-after-1" });
+    const external = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" }, revision: "rev-external" });
+    const applyRevs: string[] = [];
+    let readCount = 0;
+    rpcCallMock.mockImplementation(async (name: string, payload: { revision: string }) => {
+      if (name === "settings_read") {
+        readCount += 1;
+        return readCount === 1 ? snap : external;
+      }
+      if (name === "settings_apply") {
+        applyRevs.push(payload.revision);
+        if (applyRevs.length === 1) {
+          return { kind: "ok", snapshot: afterFirst, impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+        }
+        return { kind: "conflict", latest: external };
+      }
+      return snap;
+    });
+    render(
+      <SettingsPage scope={{ kind: "project", prefix: "SHOP" }} section="providers" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    await user.click(await screen.findByRole("button", { name: "Use the defaults for this section" }));
+    await user.click(await screen.findByRole("button", { name: "Reset 2 settings" }));
+    await waitFor(() => expect(applyRevs).toEqual(["rev-1", "rev-after-1"]));
+    expect(readCount).toBe(1);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Reset 1 setting\. Stopped at/i);
+  });
+
+  it("SF-50: scope tablist supports roving tabIndex and arrow/Home/End navigation", async () => {
+    const user = userEvent.setup();
+    const onSelectScope = vi.fn();
+    const snap = makeSnapshot({ scope: { kind: "defaults" } });
+    rpcCallMock.mockResolvedValue(snap);
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="providers" onSelectScope={onSelectScope} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    await screen.findByRole("tab", { name: /Storefront/i });
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs[0]).toHaveAttribute("tabindex", "0");
+    expect(tabs[1]).toHaveAttribute("tabindex", "-1");
+    tabs[0]!.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(onSelectScope).toHaveBeenLastCalledWith({ kind: "project", prefix: "SHOP" });
+    await user.keyboard("{End}");
+    expect(onSelectScope).toHaveBeenLastCalledWith({ kind: "project", prefix: "DOCS" });
+    await user.keyboard("{Home}");
+    expect(onSelectScope).toHaveBeenLastCalledWith({ kind: "defaults" });
+  });
+
+  it("SF-50: conflict where quota mode changed hides Save mine in RoleEditDialog", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "defaults" }, revision: "rev-1" });
+    snap.rows.find((r) => r.key === "quotaPolicy")!.effective = "off";
+    const latest = makeSnapshot({ scope: { kind: "defaults" }, revision: "rev-2" });
+    latest.rows.find((r) => r.key === "quotaPolicy")!.effective = "balanced";
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_apply") return { kind: "conflict", latest };
+      return snap;
+    });
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="providers" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const leadCard = (await screen.findByText("Lead")).closest(".border-b") as HTMLElement;
+    await user.click(within(leadCard).getByRole("button", { name: "Edit" }));
+    await user.click(await screen.findByRole("button", { name: "+ Add provider" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(/Quota fallback changed while you were editing/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Save mine/i })).not.toBeInTheDocument();
   });
 });
