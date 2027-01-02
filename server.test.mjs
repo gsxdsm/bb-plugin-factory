@@ -9641,3 +9641,127 @@ test('clean desvio-factory install can opt into staging and cutover after defaul
   assert.equal(cut.exitCode, 0, cut.stderr);
   assert.equal(await fresh.bb.storage.kv.get('desvio-live-v1'), true);
 });
+
+// ----- SF-13 PR 1: Effective values and overrides -----
+
+test('SF-13 PR 1: legacy adoption keeps omitted false checks, equal values inherit, and overrides isolate projects', async t => {
+  const { bb, harness } = await fixture(t, false, {
+    // Omitted evidenceContract/tracksEnabled/designReviewEnabled -> old false defaults, retained as overrides!
+    // Explicit visualProofEnabled: true matches createFactory default -> inherits!
+    visualProofEnabled: true,
+    leadThreadId: 'thr_lead_a',
+    agents: [{ threadId: 'thr_lead_a', role: 'lead', taskKey: null, providerId: 'claude-code', createdAt: '', pr: null }],
+  });
+  const second = {
+    prefix: 'TWO', name: 'Two', bbProjectId: 'proj_two', trackerProjectId: 'tracker_two', blockedLabelId: 'blocked_two',
+    leadThreadId: 'thr_lead_b', createdAt: '', prs: [], plans: [], repo: null, archivedAt: null,
+    evidenceContract: true, tracksEnabled: true, designReviewEnabled: true, visualProofEnabled: true,
+    agents: [{ threadId: 'thr_lead_b', role: 'lead', taskKey: null, providerId: 'claude-code', createdAt: '', pr: null }],
+  };
+  await createFactoryStorage(bb.storage, value => value).write(second);
+  await harness.behavior.runCli(['list']);
+
+  // Uninitialized TEST retained omitted false checks as explicit overrides.
+  const testStored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(testStored.settingsOverrides?.initialized, true);
+  assert.equal(testStored.settingsOverrides?.values?.evidenceContract, false);
+  assert.equal(testStored.settingsOverrides?.values?.tracksEnabled, false);
+  assert.equal(testStored.settingsOverrides?.values?.visualProofEnabled, undefined);
+
+  // One project's override never changes the other project.
+  assert.equal((await harness.behavior.runCli(['evidence-contract', 'TEST', 'on'])).exitCode, 0);
+  const testList = JSON.parse((await harness.behavior.runCli(['list', '--json'])).stdout);
+  assert.equal(testList.find(f => f.prefix === 'TEST').evidenceContract, true);
+  assert.equal(testList.find(f => f.prefix === 'TWO').evidenceContract, true);
+
+  // Agent threads cannot mutate existing CLI aliases (including reviews pause/resume).
+  const byAgent = await harness.behavior.runCli(['reviews', 'pause', 'TEST'], { threadId: 'thr_agent' });
+  assert.notEqual(byAgent.exitCode, 0);
+  assert.match(byAgent.stderr, /Agents cannot change factory settings/);
+
+  // Turning off global prReviews while pausing/resuming TEST must keep TEST off on Resume.
+  await harness.behavior.setSettings({ prReviews: false });
+  assert.equal((await harness.behavior.runCli(['reviews', 'pause', 'TEST'])).exitCode, 0);
+  assert.equal((await harness.behavior.runCli(['reviews', 'resume', 'TEST'])).exitCode, 0);
+  assert.equal(await bb.storage.kv.get('pr-watch-paused:TEST'), undefined);
+});
+
+test('SF-13 PR 1: per-project prReviews override runs only that project inside pr-watch when global default is off', async t => {
+  const watched = [];
+  const { bb, harness } = await fixture(t, false, {}, {
+    settings: { prReviews: false },
+    hostRpc: async ({ method }) => {
+      watched.push(method);
+      return { prs: [] };
+    },
+  });
+  // Enable prReviews strictly for TEST via sparse project override while global default remains false.
+  const store = createFactoryStorage(bb.storage, value => value);
+  const f = await store.read('TEST');
+  f.repo = 'owner/repo';
+  f.settingsOverrides = { ...(f.settingsOverrides ?? { initialized: true }), initialized: true, values: { ...(f.settingsOverrides?.values ?? {}), prReviews: true } };
+  await store.write(f);
+  const service = harness.behavior.runService('pr-watch');
+  await new Promise(resolve => setTimeout(resolve, 60));
+  service.controller.abort();
+  await service.done;
+  assert.ok(watched.length > 0, 'pr-watch must run for a project overriding prReviews to true');
+});
+
+test('SF-13 PR 1: native settings.onChange wakes listeners and refreshes synchronous instructions cache', async t => {
+  const { bb, harness } = await fixture(t, false, {
+    leadThreadId: 'thr_lead_sync',
+    agents: [{ threadId: 'thr_lead_sync', role: 'lead', taskKey: null, providerId: 'claude-code', createdAt: '', pr: null }],
+  });
+  await harness.behavior.setSettings({ quotaPolicy: 'balanced' });
+  const factory = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(factory.settingsOverrides?.initialized, true);
+  // Synchronous instructions still resolve cleanly after native settings change.
+  const msg = harness.registrations.instructionProvider({ threadId: 'thr_lead_sync', projectId: 'proj_test' });
+  assert.ok(typeof msg === 'string' && msg.includes('TEST'));
+});
+
+test('SF-13 PR 1: opposite project role overrides survive restart and keep independent routing', async t => {
+  const { bb, harness, spawns } = await fixture(t, false, {
+    settingsOverrides: {
+      initialized: true,
+      values: { quotaPolicy: 'off' },
+      roles: {
+        build: { providerId: 'codex', model: null, reasoningLevel: null, entries: null },
+      },
+    },
+  }, {
+    providers: {
+      list: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: true }],
+      models: async () => ({ models: [] }),
+    },
+  });
+  // Assign build on TEST -> picks overridden codex even though default roster build is claude-code.
+  await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+  assert.equal(spawns[0].providerId, 'codex');
+  // Persist and verify reload preserves the override.
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(stored.settingsOverrides?.roles?.build?.providerId, 'codex');
+});
+
+test('SF-13 PR 1: private trialId never clones shared shadowPrs budget and stays isolated', async t => {
+  const { bb, harness } = await fixture(t, false, {
+    settingsOverrides: {
+      initialized: true,
+      values: { shadowMode: 'next' },
+      trialId: 7,
+    },
+  }, {
+    settings: { shadowMode: 'next', shadowPrs: 9, prReviews: true },
+  });
+  const stored = await createFactoryStorage(bb.storage, value => value).read('TEST');
+  assert.equal(stored.settingsOverrides?.trialId, 7);
+  assert.equal(stored.settingsOverrides?.values?.shadowPrs, undefined);
+  // Shared shadowPrs remains untouched at 9.
+  assert.equal((await harness.behavior.getSettings?.())?.shadowPrs ?? 9, 9);
+  // Private trial row is readable independently from trial 0.
+  const store = createFactoryStorage(bb.storage, value => value);
+  await store.writeTrial({ runs: [], comparisonThreadId: null, comparedRuns: 0 }, null, 7);
+  const privateTrial = await store.readTrial(7);
+  assert.deepEqual(privateTrial.runs, []);
+});

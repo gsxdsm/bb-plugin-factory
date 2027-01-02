@@ -22,11 +22,13 @@ const chainEntryObjectSchema = z.object({
   quotaSource: z.string().trim().min(1).max(100).optional(),
 }).strict();
 
+export const chainEntrySchema = z.union([chainEntryStringSchema, chainEntryObjectSchema]);
+
 export function chainEntryId(provider: string, model?: string): string {
   return model ? `${provider}\0${model}` : provider;
 }
 
-function normalizeEntry(raw: string | z.infer<typeof chainEntryObjectSchema>): ChainEntry {
+export function normalizeChainEntry(raw: string | z.infer<typeof chainEntryObjectSchema>): ChainEntry {
   if (typeof raw === "string") return { provider: raw };
   return {
     provider: raw.provider,
@@ -40,7 +42,7 @@ function entryKey(entry: ChainEntry): string {
   return JSON.stringify([entry.provider, entry.model ?? null, entry.reasoningLevel ?? null, entry.quotaSource ?? null]);
 }
 
-function dedupeEntries(entries: ChainEntry[]): ChainEntry[] {
+export function dedupeChainEntries(entries: ChainEntry[]): ChainEntry[] {
   const seen = new Set<string>();
   const out: ChainEntry[] = [];
   for (const entry of entries) {
@@ -52,11 +54,33 @@ function dedupeEntries(entries: ChainEntry[]): ChainEntry[] {
   return out;
 }
 
+export function validateChainEntries(raw: unknown): { ok: true; entries: ChainEntry[] } | { ok: false; error: string } {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 8) {
+    return { ok: false, error: "expected an array of 1 to 8 entries" };
+  }
+  const entries: ChainEntry[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (typeof item === "string") {
+      const parsed = chainEntryStringSchema.safeParse(item);
+      if (!parsed.success) return { ok: false, error: formatIssue(String(i), parsed.error) };
+      entries.push(normalizeChainEntry(parsed.data));
+    } else if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+      const parsed = chainEntryObjectSchema.safeParse(item);
+      if (!parsed.success) return { ok: false, error: formatIssue(String(i), parsed.error) };
+      entries.push(normalizeChainEntry(parsed.data));
+    } else {
+      return { ok: false, error: `at [${i}]: expected a provider ID string or {provider, model, reasoningLevel?, quotaSource?} object` };
+    }
+  }
+  return { ok: true, entries: dedupeChainEntries(entries) };
+}
+
 export function defaultChain(role: AgentKey, roster: string): ChainEntry[] {
   const defaults = ["build", "qa"].includes(role) ? ["codex", "claude-code", "acp-cursor"]
     : ["lead", "plan", "review1", "review2"].includes(role) ? ["claude-code", "codex", "acp-cursor"]
     : [roster];
-  return dedupeEntries(defaults.map(provider => ({ provider })));
+  return dedupeChainEntries(defaults.map(provider => ({ provider })));
 }
 
 function formatIssue(prefix: string, error: z.ZodError): string {
@@ -84,38 +108,12 @@ export function parseProviderChains(json: string): ParsedChains {
       warnings.push(`Unknown provider chain role "${key}"; ignoring it.`);
       continue;
     }
-    if (!Array.isArray(value) || value.length < 1 || value.length > 8) {
-      warnings.push(`Invalid provider chain for "${key}": expected an array of 1 to 8 entries; using defaults for "${key}".`);
+    const validated = validateChainEntries(value);
+    if (!validated.ok) {
+      warnings.push(`Invalid provider chain for "${key}" ${validated.error}; using defaults for "${key}".`);
       continue;
     }
-    const entries: ChainEntry[] = [];
-    let problem: string | null = null;
-    for (let i = 0; i < value.length; i++) {
-      const item = value[i];
-      if (typeof item === "string") {
-        const parsed = chainEntryStringSchema.safeParse(item);
-        if (!parsed.success) {
-          problem = formatIssue(String(i), parsed.error);
-          break;
-        }
-        entries.push(normalizeEntry(parsed.data));
-      } else if (typeof item === "object" && item !== null && !Array.isArray(item)) {
-        const parsed = chainEntryObjectSchema.safeParse(item);
-        if (!parsed.success) {
-          problem = formatIssue(String(i), parsed.error);
-          break;
-        }
-        entries.push(normalizeEntry(parsed.data));
-      } else {
-        problem = `at [${i}]: expected a provider ID string or {provider, model, reasoningLevel?, quotaSource?} object`;
-        break;
-      }
-    }
-    if (problem !== null) {
-      warnings.push(`Invalid provider chain for "${key}" ${problem}; using defaults for "${key}".`);
-      continue;
-    }
-    chains[key as AgentKey] = dedupeEntries(entries);
+    chains[key as AgentKey] = validated.entries;
   }
   return { chains, warnings };
 }

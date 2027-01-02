@@ -10,6 +10,18 @@ import { activate, clearStagedFactory, hasActiveFactories, hasStagingState, stag
 // them through its RPC. Factory history lives in the plugin database; KV holds locators.
 import { chainEntryId, defaultChain, headroom, parseProviderChains, quotaOK, type ChainEntry } from "./routing";
 import {
+  DEFAULT_PROVIDERS,
+  factorySettingsOverridesSchema,
+  type ResolvedSettings,
+  type SettingsCaller,
+  type SettingsScope,
+} from "./settings";
+import {
+  PR_WATCH_PAUSED_PREFIX,
+  createSettingsService,
+  type SettingsChange,
+} from "./settings-service";
+import {
   PluginCliError,
   cliCommand,
   defineCli,
@@ -1526,6 +1538,8 @@ const factorySchema = z.object({
   closeAdvice: z.record(z.string(), z.object({ role: z.enum(["plan", "explore"]), threadId: z.string(), commentId: z.string(), at: z.string() })).default({}),
   /** Each time a Builder stopped and reported instead of working around a rule, a check or a criterion. */
   stopReports: z.array(stopReportSchema).default([]),
+  /** Sparse per-project settings overrides and adoption marker. Omitted when no overrides exist. */
+  settingsOverrides: factorySettingsOverridesSchema.optional(),
 });
 export type Factory = z.infer<typeof factorySchema>;
 
@@ -1719,26 +1733,6 @@ const agentsConfigSchema = z.object({
   shadowCustomModel: z.string().trim().min(1).max(200).nullable().default(null),
 });
 export type AgentsConfig = { roles: Record<AgentKey, AgentExec>; shadowCustomModel: string | null };
-const DEFAULT_PROVIDERS: Record<AgentKey, string> = {
-  lead: "claude-code",
-  plan: "claude-code",
-  explore: "claude-code",
-  build: "claude-code",
-  qa: "codex",
-  design: "claude-code",
-  // A provider other than the Builder's, so every PR gets an independent check.
-  review1: "codex",
-  review2: "codex",
-  security: "claude-code",
-  shadow: "acp-cursor",
-  // A provider other than the Planner's, so the plan gets a reader without its author's habits.
-  designreview: "codex",
-  // QA's default: it writes the checks QA runs, from the same product view.
-  scenarios: "codex",
-  // A provider other than the Builder's: it judges what the Builder's change could break.
-  risk: "codex",
-  comparison: "claude-code",
-};
 /** Published when an agent's provider, model or reasoning level changes. */
 const AGENTS_CHANGED = "agents-changed";
 const agentsViewSchema = z.object({
@@ -2433,12 +2427,17 @@ export default async function plugin(bb: BbPluginApi) {
     }));
     return;
   }
-  async function permissionMode(): Promise<"auto" | "accept-edits" | "full"> {
-    const { agentPermissions } = await settings.get();
-    return agentPermissions === "full" || agentPermissions === "accept-edits" ? agentPermissions : "auto";
+  let settingsService!: ReturnType<typeof createSettingsService<Factory>>;
+  const indexedFactories = new Map<string, Factory>();
+  async function effectiveSettings(factory?: Factory): Promise<ResolvedSettings> {
+    return factory === undefined ? settingsService.effectiveDefaults() : settingsService.effectiveFor(factory);
   }
-  async function permissionModeFor(providerId: string): Promise<"auto" | "accept-edits" | "full"> {
-    const mode = await permissionMode();
+  async function permissionMode(factory?: Factory): Promise<"auto" | "accept-edits" | "full"> {
+    const mode = (await effectiveSettings(factory)).scalars.agentPermissions;
+    return mode === "full" || mode === "accept-edits" ? mode : "auto";
+  }
+  async function permissionModeFor(providerId: string, factory?: Factory): Promise<"auto" | "accept-edits" | "full"> {
+    const mode = await permissionMode(factory);
     // Cursor offers only accept-edits and full.
     return providerId === "acp-cursor" && mode === "auto" ? "accept-edits" : mode;
   }
@@ -2516,9 +2515,10 @@ export default async function plugin(bb: BbPluginApi) {
     return key === "shadow" && agents.shadowCustomModel !== null ? agents.shadowCustomModel : agents.roles[key].model;
   }
   /** "provider/model" for prompts and trial records. */
-  async function agentLabel(key: AgentKey): Promise<string> {
-    const agents = await readAgents();
-    return `${agents.roles[key].providerId}/${modelOf(agents, key) ?? "default"}`;
+  async function agentLabel(key: AgentKey, factory?: Factory): Promise<string> {
+    const effRole = (await effectiveSettings(factory)).roles[key];
+    const model = key === "shadow" && effRole.shadowCustomModel !== null ? effRole.shadowCustomModel : effRole.exec.model;
+    return `${effRole.exec.providerId}/${model ?? "default"}`;
   }
   /**
    * Spawn options for an agent, always naming the model and level the Agents section shows: an
@@ -2528,11 +2528,12 @@ export default async function plugin(bb: BbPluginApi) {
    * behind what a provider accepts (Synthetic lists its reasoning levels only after a probe
    * refresh, for example). Silently running at the default would undo a deliberate choice.
    */
-  async function executionFor(key: AgentKey, target?: string): Promise<{ providerId: string; model?: string; reasoningLevel?: ReasoningLevel }> {
-    const agents = await readAgents();
-    const original = agents.roles[key];
+  async function executionFor(key: AgentKey, target?: string, factory?: Factory): Promise<{ providerId: string; model?: string; reasoningLevel?: ReasoningLevel }> {
+    const effRole = (await effectiveSettings(factory)).roles[key];
+    const original = effRole.exec;
     const providerId = target ?? original.providerId;
-    let model = providerId === original.providerId ? modelOf(agents, key) : null;
+    const customModel = key === "shadow" && effRole.shadowCustomModel !== null ? effRole.shadowCustomModel : original.model;
+    let model = providerId === original.providerId ? customModel : null;
     let level = providerId === original.providerId ? original.reasoningLevel : null;
     try {
       const { models } = await bb.sdk.providers.models({ providerId });
@@ -2594,25 +2595,20 @@ export default async function plugin(bb: BbPluginApi) {
     pinnedHost?: string,
     options?: RouteOptions,
   ) {
-    const config = await settings.get();
-    const pool = fresh ? [...new Set(config.machinePool.split(",").map(id => id.trim()).filter(Boolean))] : [];
+    const eff = await effectiveSettings(factory);
+    const quotaPolicy = eff.scalars.quotaPolicy;
+    const effRole = eff.roles[role];
+    const pool = fresh ? eff.scalars.machinePool : [];
     const sharded = pool.length > 0;
-    if (!sharded && config.quotaPolicy === "off") {
-      const execution = await executionFor(role);
+    if (!sharded && quotaPolicy === "off") {
+      const execution = await executionFor(role, undefined, factory);
       const log = () => logStart(factory.prefix, role, execution, "quotaPolicy=off");
       if (!options?.deferLog) log();
       return { execution, hostId: undefined, quotaSource: undefined as string | undefined, log };
     }
-    const roster = (await readAgents()).roles[role].providerId;
-    let rawChain: ChainEntry[];
-    if (config.quotaPolicy === "off") {
-      rawChain = [{ provider: roster }];
-    } else {
-      const parsed = parseProviderChains(config.providerChains);
-      for (const warning of parsed.warnings) bb.log.warn(warning);
-      rawChain = parsed.chains[role] ?? defaultChain(role, roster);
-    }
-    const excluded = config.quotaPolicy === "off" ? new Set<string>() : new Set(options?.excludeProviders ?? []);
+    for (const warning of eff.warnings) bb.log.warn(warning);
+    const rawChain: ChainEntry[] = effRole.effectiveChain;
+    const excluded = quotaPolicy === "off" ? new Set<string>() : new Set(options?.excludeProviders ?? []);
     const chain = excluded.size === 0 ? rawChain : rawChain.filter(entry => !excluded.has(entry.provider));
     if (excluded.size > 0 && chain.length === 0) {
       const why = options?.excludeReason ? ` (${options.excludeReason})` : "";
@@ -2638,7 +2634,7 @@ export default async function plugin(bb: BbPluginApi) {
     const candidates = await Promise.all(ids.map(async hostId => {
       try {
         const { providers } = await bb.sdk.system.providerStates({ hostId });
-        const usage = config.quotaPolicy === "off" ? undefined : await bb.sdk.system.usageLimits({ hostId }).catch(() => undefined);
+        const usage = quotaPolicy === "off" ? undefined : await bb.sdk.system.usageLimits({ hostId }).catch(() => undefined);
         const modelCache = new Map<string, Awaited<ReturnType<typeof bb.sdk.providers.models>>["models"] | null>();
         const modelsOnHost = async (providerId: string) => {
           if (!modelCache.has(providerId)) {
@@ -2670,7 +2666,7 @@ export default async function plugin(bb: BbPluginApi) {
             bb.log.warn(`quota source "${quotaSource}" for ${entry.provider}${entry.model ? `/${entry.model}` : ""} (${role} on ${hostId}) is ${status}; treating as no reading`);
           }
           const windows = info?.status === "ok" ? info.windows : [];
-          if (!quotaOK(config.quotaPolicy, windows)) continue;
+          if (!quotaOK(quotaPolicy, windows)) continue;
           let resolvedModel: Candidate["resolvedModel"];
           if (entry.model !== undefined) {
             const models = await modelsOnHost(entry.provider);
@@ -2690,7 +2686,7 @@ export default async function plugin(bb: BbPluginApi) {
             }
             resolvedModel = { providerId: entry.provider, model: modelEntry.id, ...(level === null ? {} : { reasoningLevel: level }) };
           }
-          eligible.push({ hostId, entry, quotaSource, rank, score: config.quotaPolicy === "most_quota" ? headroom(windows) : -1, resolvedModel });
+          eligible.push({ hostId, entry, quotaSource, rank, score: quotaPolicy === "most_quota" ? headroom(windows) : -1, resolvedModel });
         }
         return eligible;
       } catch {
@@ -2704,13 +2700,13 @@ export default async function plugin(bb: BbPluginApi) {
     const selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
     if (selected) {
       if (sharded) cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
-      const execution = selected.resolvedModel ?? await executionFor(role, selected.entry.provider);
-      const sourceNote = selected.entry.quotaSource ? ` via ${selected.quotaSource}` : "";
-      const reason = config.quotaPolicy === "off"
+      const execution = selected.resolvedModel ?? await executionFor(role, selected.entry.provider, factory);
+      const sourceNote = selected.entry.quotaSource ? ` via ${selected.entry.quotaSource}` : "";
+      const reason = quotaPolicy === "off"
         ? "quotaPolicy=off; sharded"
         : selected.score < 0
-          ? `${config.quotaPolicy}${selected.quotaSource !== selected.entry.provider ? ` (quota: ${selected.quotaSource})` : ""}`
-          : `${config.quotaPolicy}: ${selected.score}% remaining${sourceNote}`;
+          ? `${quotaPolicy}${selected.quotaSource !== selected.entry.provider ? ` (quota: ${selected.quotaSource})` : ""}`
+          : `${quotaPolicy}: ${selected.score}% remaining${sourceNote}`;
       const log = () => logStart(factory.prefix, role, execution, reason, selected.hostId);
       if (!options?.deferLog) log();
       return { execution, hostId: sharded ? selected.hostId : undefined, quotaSource: selected.entry.quotaSource, log };
@@ -2726,23 +2722,23 @@ export default async function plugin(bb: BbPluginApi) {
     role: "designreview" | "scenarios" | "comparison",
     fallbackRole?: AgentKey,
   ): Promise<{ execution: { providerId: string; model?: string; reasoningLevel?: ReasoningLevel }; fellBack: boolean; quotaSource?: string }> {
-    const config = await settings.get();
-    const parsed = config.quotaPolicy === "off" ? null : parseProviderChains(config.providerChains);
-    if (parsed?.chains[role] !== undefined) {
+    const eff = await effectiveSettings(factory);
+    const effRole = eff.roles[role];
+    if (effRole.routesViaChain) {
       const routed = await route(factory, role);
       return { execution: routed.execution, fellBack: false, quotaSource: routed.quotaSource };
     }
-    if (parsed) for (const warning of parsed.warnings) bb.log.warn(warning);
-    let execution = await executionFor(role);
+    for (const warning of eff.warnings) bb.log.warn(warning);
+    let execution = await executionFor(role, undefined, factory);
     let fellBack = false;
     if (fallbackRole !== undefined) {
       const providers = await listProviders();
       if (providers !== null && !providers.some((provider) => provider.id === execution.providerId && provider.available)) {
-        execution = await executionFor(fallbackRole);
+        execution = await executionFor(fallbackRole, undefined, factory);
         fellBack = true;
       }
     }
-    logStart(factory.prefix, role, execution, fellBack ? "fallback from unavailable seat" : `default seat (${config.quotaPolicy === "off" ? "quotaPolicy=off" : "no list"})`);
+    logStart(factory.prefix, role, execution, fellBack ? "fallback from unavailable seat" : `default seat (${eff.scalars.quotaPolicy === "off" ? "quotaPolicy=off" : "no list"})`);
     return { execution, fellBack };
   }
   /** Check a CLI or page change against the provider list and its models. */
@@ -3075,7 +3071,25 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ----- Factory storage -----
 
+  /** Read-only hydration of legacy factory-owned fields when reading initialized records. */
   const factoryStorage = createFactoryStorage(bb.storage, (value) => migrateQaResults(factorySchema.parse(value)));
+  let settingsServiceReady = false;
+  function hydrateFactory(factory: Factory): Factory {
+    if (!settingsServiceReady || factory.settingsOverrides?.initialized !== true) return factory;
+    const eff = settingsService.effectiveForSync(factory).scalars;
+    factory.mergePolicy = eff.mergePolicy;
+    factory.evidenceContract = eff.evidenceContract;
+    factory.tracksEnabled = eff.tracksEnabled;
+    factory.designReviewEnabled = eff.designReviewEnabled;
+    factory.designFixChecksEnabled = eff.designFixChecksEnabled;
+    factory.holdoutsEnabled = eff.holdoutsEnabled;
+    factory.riskSummaryEnabled = eff.riskSummaryEnabled;
+    factory.outcomesEnabled = eff.outcomesEnabled;
+    factory.visualProofEnabled = eff.visualProofEnabled;
+    factory.taskCleanupEnabled = eff.taskCleanupEnabled;
+    factory.projectMode = eff.projectMode;
+    return factory;
+  }
   async function factoryThreads(factory:Factory) {
     const live=await bb.sdk.threads.list({projectId:factory.bbProjectId,originPluginId:bb.pluginId,includeHidden:true,limit:500});
     if(!imported) return live;
@@ -3088,7 +3102,7 @@ export default async function plugin(bb: BbPluginApi) {
     const prefixes = new Set([...(await bb.storage.kv.list(KEY_PREFIX)).map(key => key.slice(KEY_PREFIX.length)), ...factoryStorage.prefixes()]);
     for (const prefix of prefixes) {
       const factory = await factoryStorage.read(prefix);
-      if (factory !== undefined) factories.push(factory);
+      if (factory !== undefined) factories.push(hydrateFactory(factory));
     }
     return factories.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
@@ -3101,7 +3115,7 @@ export default async function plugin(bb: BbPluginApi) {
         hint: "Run `bb factory list` to see factories.",
       });
     }
-    return factory;
+    return hydrateFactory(factory);
   }
   function factoryForTaskKey(taskKey: string): Promise<Factory> {
     return findFactory(taskKey.split("-")[0] ?? "");
@@ -3117,20 +3131,15 @@ export default async function plugin(bb: BbPluginApi) {
     for (const [threadId, entry] of agentsByThread) {
       if (entry.factory.prefix === prefix) agentsByThread.delete(threadId);
     }
-    for (const agent of factory?.agents ?? []) agentsByThread.set(agent.threadId, { factory: factory!, agent });
+    if (factory === null) {
+      indexedFactories.delete(prefix);
+      settingsService?.removeFactorySync(prefix);
+      return;
+    }
+    indexedFactories.set(prefix, factory);
+    settingsService?.indexFactorySync(factory);
+    for (const agent of factory.agents) agentsByThread.set(agent.threadId, { factory, agent });
   }
-  for (const factory of await listFactories()) indexFactory(factory.prefix, factory);
-
-  // Re-supply each agent's standing rules on every turn: its role prompt is only
-  // its first message, which compaction can summarize away.
-  bb.agents.contributeInstructions(({ threadId }) => {
-    const entry = agentsByThread.get(threadId);
-    if (entry === undefined || entry.factory.archivedAt !== null) return null;
-    const { factory, agent } = entry;
-    if (agent.role === "lead") return leadCharter({ factoryName: factory.name, prefix: factory.prefix, mergePolicy: factory.mergePolicy, evidenceContract: factory.evidenceContract, tracks: factory.tracksEnabled, designReview: factory.designReviewEnabled, holdouts: factory.holdoutsEnabled });
-    if (agent.taskKey === null) return null;
-    return workerReminder({ role: agent.role, factoryName: factory.name, taskKey: agent.taskKey, evidenceContract: factory.evidenceContract, tracks: factory.tracksEnabled, designReview: factory.designReviewEnabled, holdouts: factory.holdoutsEnabled, visualProof: factory.visualProofEnabled });
-  });
   /** Serializes read-modify-write of one factory record; keep `change` free of slow I/O. */
   const factoryLocks = new Map<string, Promise<unknown>>();
   function mutateFactory<T>(prefix: string, change: (factory: Factory) => T): Promise<T> {
@@ -3144,6 +3153,85 @@ export default async function plugin(bb: BbPluginApi) {
     factoryLocks.set(prefix, next.catch(() => undefined));
     return next;
   }
+  settingsService = createSettingsService<Factory>({
+    pluginId: bb.pluginId,
+    readNativeRaw: async () => (await settings.get()) as unknown as Record<string, unknown>,
+    writeNative: async (patch) => (await settings.experimental_set(patch as never)) as unknown as Record<string, unknown>,
+    readRoster: async () => readAgents(),
+    writeRoster: async (next) => {
+      const checked = await writeAgents((current) => {
+        for (const key of AGENT_KEYS) current.roles[key] = next.roles[key];
+        current.shadowCustomModel = next.shadowCustomModel;
+      });
+      return checked;
+    },
+    readKv: <T = unknown>(key: string) => bb.storage.kv.get<T>(key),
+    writeKv: (key, value) => bb.storage.kv.set(key, value),
+    deleteKv: (key) => bb.storage.kv.delete(key),
+    listFactories,
+    findFactory,
+    mutateFactory,
+    onFactoriesChanged: (prefixes, reason) => {
+      for (const prefix of prefixes) {
+        const cached = indexedFactories.get(prefix);
+        if (cached !== undefined) indexFactory(prefix, cached);
+        bb.realtime.publish(BOARD_CHANGED, { prefix });
+      }
+      if (reason === "prReviews" || reason === "riskSummaryEnabled" || reason === "outcomesEnabled" || reason === "quotaPolicy") wakePrWatch();
+      if (reason === "taskCleanupEnabled") wakeCleanupWatch();
+    },
+    onNativeChanged: (changedKeys) => {
+      if (changedKeys.some((k) => k === "prReviews" || k === "mergeCards" || k === "quotaPolicy" || k === "shadowMode" || k === "shadowBlocks" || k === "rafterScans")) wakePrWatch();
+    },
+    listProviders,
+    providerModels: async (providerId) => {
+      try {
+        const { models } = await bb.sdk.providers.models({ providerId });
+        return models;
+      } catch {
+        return null;
+      }
+    },
+    listProjectHosts: async (factory) => {
+      const project = await bb.sdk.projects.get({ projectId: factory.bbProjectId });
+      return project.sources.map((s) => s.hostId);
+    },
+    listHosts: async () => {
+      try {
+        return await bb.sdk.hosts.list();
+      } catch {
+        return [];
+      }
+    },
+    createTrial: () => factoryStorage.createTrial(),
+    logWarn: (message) => bb.log.warn(message),
+  });
+  await settingsService.initializeExistingFactories();
+  settingsServiceReady = true;
+  for (const factory of await listFactories()) indexFactory(factory.prefix, factory);
+  settings.onChange((next, prev) => {
+    settingsService.handleNativeSettingsChange(
+      next as unknown as Record<string, unknown>,
+      prev as unknown as Record<string, unknown>,
+      [...indexedFactories.values()],
+    );
+    for (const [prefix, factory] of indexedFactories) {
+      indexFactory(prefix, factory);
+      bb.realtime.publish(BOARD_CHANGED, { prefix });
+    }
+  });
+
+  // Re-supply each agent's standing rules on every turn: its role prompt is only
+  // its first message, which compaction can summarize away.
+  bb.agents.contributeInstructions(({ threadId }) => {
+    const entry = agentsByThread.get(threadId);
+    if (entry === undefined || entry.factory.archivedAt !== null) return null;
+    const { factory, agent } = entry;
+    const eff = settingsService.effectiveForSync(factory).scalars;
+    if (agent.role === "lead") return leadCharter({ factoryName: factory.name, prefix: factory.prefix, mergePolicy: eff.mergePolicy, evidenceContract: eff.evidenceContract, tracks: eff.tracksEnabled, designReview: eff.designReviewEnabled, holdouts: eff.holdoutsEnabled });
+    if (agent.taskKey === null) return null;
+    return workerReminder({ role: agent.role, factoryName: factory.name, taskKey: agent.taskKey, evidenceContract: eff.evidenceContract, tracks: eff.tracksEnabled, designReview: eff.designReviewEnabled, holdouts: eff.holdoutsEnabled, visualProof: eff.visualProofEnabled });
+  });
   async function summarize(factory: Factory): Promise<FactorySummary> {
     let bbProjectName = factory.bbProjectId;
     try {
@@ -3152,8 +3240,25 @@ export default async function plugin(bb: BbPluginApi) {
       // A deleted project keeps its id as the name.
     }
     const { agents: _agents, prs: _prs, holdouts: _holdouts, visualProofs: _visualProofs, ...rest } = factory;
-    const reviewsPaused = (await bb.storage.kv.get(`pr-watch-paused:${factory.prefix}`)) === true;
-    return { ...rest, bbProjectName, reviewsPaused };
+    const eff = await effectiveSettings(factory);
+    const legacyPaused = (await bb.storage.kv.get(`${PR_WATCH_PAUSED_PREFIX}${factory.prefix}`)) === true;
+    const reviewsPaused = legacyPaused || factory.settingsOverrides?.values?.prReviews === false;
+    return {
+      ...rest,
+      mergePolicy: eff.scalars.mergePolicy,
+      evidenceContract: eff.scalars.evidenceContract,
+      tracksEnabled: eff.scalars.tracksEnabled,
+      designReviewEnabled: eff.scalars.designReviewEnabled,
+      designFixChecksEnabled: eff.scalars.designFixChecksEnabled,
+      holdoutsEnabled: eff.scalars.holdoutsEnabled,
+      riskSummaryEnabled: eff.scalars.riskSummaryEnabled,
+      outcomesEnabled: eff.scalars.outcomesEnabled,
+      visualProofEnabled: eff.scalars.visualProofEnabled,
+      taskCleanupEnabled: eff.scalars.taskCleanupEnabled,
+      projectMode: eff.scalars.projectMode,
+      bbProjectName,
+      reviewsPaused,
+    };
   }
 
   async function createFactory(args: {
@@ -3196,33 +3301,34 @@ export default async function plugin(bb: BbPluginApi) {
       );
       blocked = created.label;
     }
+    const defaults = (await settingsService.effectiveDefaults()).defaults;
     const factory: Factory = {
       prefix: args.prefix,
       name: args.name,
       bbProjectId: args.bbProjectId,
       trackerProjectId: tracker.id,
       blockedLabelId: blocked.id,
-      mergePolicy: "person",
-      evidenceContract: true,
+      mergePolicy: defaults.mergePolicy,
+      evidenceContract: defaults.evidenceContract,
       qaResults: {},
       taskKinds: {},
-      tracksEnabled: true,
+      tracksEnabled: defaults.tracksEnabled,
       tracks: {},
       explorations: [],
       closeAdvice: {},
       stopReports: [],
-      designReviewEnabled: true,
-      designFixChecksEnabled: false,
+      designReviewEnabled: defaults.designReviewEnabled,
+      designFixChecksEnabled: defaults.designFixChecksEnabled,
       designRounds: [],
       designReviews: {},
       designDepth: {},
-      holdoutsEnabled: true,
+      holdoutsEnabled: defaults.holdoutsEnabled,
       holdouts: [],
-      riskSummaryEnabled: true,
-      outcomesEnabled: true,
-      visualProofEnabled: true,
+      riskSummaryEnabled: defaults.riskSummaryEnabled,
+      outcomesEnabled: defaults.outcomesEnabled,
+      visualProofEnabled: defaults.visualProofEnabled,
       visualProofs: {},
-      taskCleanupEnabled: true,
+      taskCleanupEnabled: defaults.taskCleanupEnabled,
       taskCleanups: {},
       leadThreadId: null,
       agents: [],
@@ -3231,7 +3337,11 @@ export default async function plugin(bb: BbPluginApi) {
       prs: [],
       plans: [],
       archivedAt: null,
-      projectMode: args.projectMode ?? "auto",
+      projectMode: args.projectMode ?? defaults.projectMode,
+      settingsOverrides: {
+        initialized: true,
+        ...(args.projectMode !== undefined ? { values: { projectMode: args.projectMode } } : {}),
+      },
     };
     await saveFactory(factory);
     if (args.initSpecs) {
@@ -3239,7 +3349,7 @@ export default async function plugin(bb: BbPluginApi) {
         bb.log.warn(`could not scaffold initial specs for ${factory.prefix}: ${String(error)}`),
       );
     }
-    return factory;
+    return hydrateFactory(factory);
   }
 
   function assertActive(factory: Factory): void {
@@ -3254,7 +3364,7 @@ export default async function plugin(bb: BbPluginApi) {
   function setArchived(prefix: string, archived: boolean): Promise<Factory> {
     return mutateFactory(prefix.trim().toUpperCase(), (factory) => {
       factory.archivedAt = archived ? (factory.archivedAt ?? new Date().toISOString()) : null;
-      return factory;
+      return hydrateFactory(factory);
     });
   }
 
@@ -3294,6 +3404,7 @@ export default async function plugin(bb: BbPluginApi) {
     clearStagedFactory(bb.storage.database(), factory.prefix);
     await bb.storage.kv.delete(`lead-compaction:${factory.prefix}`).catch(() => undefined);
     indexFactory(factory.prefix, null);
+    settingsService.removeFactorySync(factory.prefix);
     factoryLocks.delete(factory.prefix);
     signatures.delete(factory.prefix);
     bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
@@ -3558,7 +3669,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     // The latest scan decides, so this clears itself once scans work again.
     const latestScan = factory.prs.flatMap((pr) => pr.scans).sort((a, b) => a.startedAt.localeCompare(b.startedAt)).at(-1);
-    if ((await rafterEnabled()) && latestScan?.status === "failed" && /quota/i.test(latestScan.error ?? "")) {
+    if ((await rafterEnabled(factory)) && latestScan?.status === "failed" && /quota/i.test(latestScan.error ?? "")) {
       recommendedActions.push({
         id: "rafter-quota",
         title: "Rafter scans are failing because the quota is used up",
@@ -3744,16 +3855,17 @@ export default async function plugin(bb: BbPluginApi) {
         }
       : null;
 
+    const leadEff = (await effectiveSettings(currentFactory)).scalars;
     const { execution, quotaSource } = await route(currentFactory, "lead");
     const { providerId } = execution;
     const thread = await bb.sdk.threads.spawn({
       projectId: currentFactory.bbProjectId,
       environment: { type: "project-default" },
       ...execution,
-      permissionMode: await permissionModeFor(providerId),
+      permissionMode: await permissionModeFor(providerId, currentFactory),
       title: `${currentFactory.name} · Lead`,
       pinned: true,
-      prompt: leadPrompt({ holdouts: currentFactory.holdoutsEnabled, designReview: currentFactory.designReviewEnabled, fixChecks: currentFactory.designFixChecksEnabled, tracks: currentFactory.tracksEnabled, evidenceContract: currentFactory.evidenceContract, factoryName: currentFactory.name, prefix: currentFactory.prefix, goal, alignment, mergePolicy: currentFactory.mergePolicy }),
+      prompt: leadPrompt({ holdouts: leadEff.holdoutsEnabled, designReview: leadEff.designReviewEnabled, fixChecks: leadEff.designFixChecksEnabled, tracks: leadEff.tracksEnabled, evidenceContract: leadEff.evidenceContract, factoryName: currentFactory.name, prefix: currentFactory.prefix, goal, alignment, mergePolicy: leadEff.mergePolicy }),
       pluginMetadata: { factory: currentFactory.prefix, role: "lead" },
     });
     await mutateFactory(currentFactory.prefix, (current) => {
@@ -4022,7 +4134,7 @@ export default async function plugin(bb: BbPluginApi) {
         const thread = await bb.sdk.threads.spawn({
           projectId: factory.bbProjectId,
           ...execution,
-          permissionMode: await permissionModeFor(execution.providerId),
+          permissionMode: await permissionModeFor(execution.providerId, factory),
           parentThreadId: factory.leadThreadId ?? undefined,
           parentNotifications: "stuck",
           title: `${taskKey} · Design review: ${DESIGN_LENS_LABELS[lens]} · round ${number}: ${task.title}`.slice(0, 200),
@@ -4119,14 +4231,14 @@ export default async function plugin(bb: BbPluginApi) {
           question: question.text,
           answer: question.answer.choice === "keep" ? `As assumed: ${question.assumed ?? "the plan's assumption"}` : question.answer.text ?? "A different answer, with no text recorded",
         }]);
-        const config = await settings.get();
-        hasScenariosList = config.quotaPolicy !== "off" && parseProviderChains(config.providerChains).chains.scenarios !== undefined;
+        const eff = await effectiveSettings(factory);
+        hasScenariosList = eff.roles.scenarios.routesViaChain;
         // A seat on a provider this machine doesn't have falls back to QA's, as design review falls back to the Planner's.
         const { execution, fellBack, quotaSource } = await auxiliaryExecution(factory, "scenarios", "qa");
         const thread = await bb.sdk.threads.spawn({
           projectId: factory.bbProjectId,
           ...execution,
-          permissionMode: await permissionModeFor(execution.providerId),
+          permissionMode: await permissionModeFor(execution.providerId, factory),
           // No parent: its final message is only a count, and as a child of the Lead its thread would be listed
           // where any agent could find and read it. A failure still reaches the Lead through the supervisor.
           parentNotifications: "off",
@@ -4863,7 +4975,8 @@ export default async function plugin(bb: BbPluginApi) {
     const openPr = args.role === "build" ? factory.prs.find((candidate) => candidate.taskKey === task.key && candidate.state === "open") : undefined;
     const continuing = openPr === undefined ? null : await continuingEnvironment(factory, task.key, openPr);
     const affinity = builder ?? continuing;
-    const pinnedHost = affinity && (await settings.get()).quotaPolicy !== "off"
+    const assignEff = await effectiveSettings(factory);
+    const pinnedHost = affinity && assignEff.scalars.quotaPolicy !== "off"
       ? (await bb.sdk.environments.get({ environmentId: affinity.environmentId })).hostId : undefined;
     if (pinnedHost === null) throw new Error("Cannot verify worktree machine.");
     const builderProviders = args.role === "review1" ? builderProvidersFor(factory, task.key) : [];
@@ -4882,25 +4995,25 @@ export default async function plugin(bb: BbPluginApi) {
     const base = {
       projectId: factory.bbProjectId,
       ...execution,
-      permissionMode: await permissionModeFor(providerId),
+      permissionMode: await permissionModeFor(providerId, factory),
       // The shadow reports to nobody: its findings must not reach the Lead or the gate.
       ...(isShadow ? { parentNotifications: "off" as const } : {
         parentThreadId: factory.leadThreadId,
         // QA under holdouts reports through the factory, which holds back a final message that quotes a scenario.
-        parentNotifications: (pr !== null && (PR_REVIEW_ROLES as readonly string[]).includes(args.role)) || (args.role === "qa" && factory.holdoutsEnabled) ? "stuck" as const : "auto" as const,
+        parentNotifications: (pr !== null && (PR_REVIEW_ROLES as readonly string[]).includes(args.role)) || (args.role === "qa" && assignEff.scalars.holdoutsEnabled) ? "stuck" as const : "auto" as const,
       }),
       title: `${task.key} · ${role.label}${pr === null ? "" : ` · PR #${pr.number}`}: ${task.title}`.slice(0, 200),
       prompt: workerPrompt({
         role: args.role,
-        evidenceContract: factory.evidenceContract,
+        evidenceContract: assignEff.scalars.evidenceContract,
         factoryName: factory.name,
         prefix: factory.prefix,
         task,
-        tracks: factory.tracksEnabled,
-        designReview: factory.designReviewEnabled,
-        fixChecks: factory.designFixChecksEnabled,
-        holdouts: factory.holdoutsEnabled,
-        visualProof: factory.visualProofEnabled,
+        tracks: assignEff.scalars.tracksEnabled,
+        designReview: assignEff.scalars.designReviewEnabled,
+        fixChecks: assignEff.scalars.designFixChecksEnabled,
+        holdouts: assignEff.scalars.holdoutsEnabled,
+        visualProof: assignEff.scalars.visualProofEnabled,
         instructions: [
           args.instructions,
           args.candidate === undefined ? null : exploreAssignment(args.candidate, EXPLORE_TIMEBOX_MINUTES),
@@ -5131,9 +5244,11 @@ export default async function plugin(bb: BbPluginApi) {
     return typeof rafterApiKey === "string" && rafterApiKey.trim() !== "" ? rafterApiKey.trim() : null;
   }
   /** Start new scans only when the switch is on and a key is set. Running scans keep polling with the key. */
-  async function rafterEnabled(): Promise<boolean> {
-    const { rafterScans } = await settings.get();
-    return rafterScans !== false && (await rafterKey()) !== null;
+  async function rafterEnabled(factory?: Factory): Promise<boolean> {
+    const scansOn = factory === undefined
+      ? (await settings.get()).rafterScans !== false
+      : (await effectiveSettings(factory)).scalars.rafterScans;
+    return scansOn && (await rafterKey()) !== null;
   }
   async function rafterStart(repo: string, branch: string): Promise<{ scanId: string } | { error: string }> {
     const key = await rafterKey();
@@ -5277,53 +5392,59 @@ export default async function plugin(bb: BbPluginApi) {
     comparedRuns: z.number().optional(),
   });
   type Trial = z.infer<typeof trialSchema>;
-  async function readTrial(): Promise<Trial & { comparedRuns: number }> {
-    const parsed = trialSchema.safeParse(await factoryStorage.readTrial());
+  async function readTrial(trialId = 0): Promise<Trial & { comparedRuns: number }> {
+    const parsed = trialSchema.safeParse(await factoryStorage.readTrial(trialId));
     const trial = parsed.success ? parsed.data : { runs: [], comparisonThreadId: null };
     // Older records: a comparison covered every run it had.
     const comparedRuns = trial.comparedRuns ?? (trial.comparisonThreadId !== null ? trial.runs.length : 0);
     return { ...trial, comparedRuns };
   }
-  let trialLock: Promise<unknown> = Promise.resolve();
-  function mutateTrial<T>(change: (trial: Trial & { comparedRuns: number }) => T): Promise<T> {
-    const next = trialLock.then(async () => {
-      const trial = await readTrial();
+  const trialLocks = new Map<number, Promise<unknown>>();
+  function mutateTrial<T>(change: (trial: Trial & { comparedRuns: number }) => T, trialId = 0): Promise<T> {
+    const previous = trialLocks.get(trialId) ?? Promise.resolve();
+    const next = previous.then(async () => {
+      const trial = await readTrial(trialId);
       const result = change(trial);
-      await factoryStorage.writeTrial(trial);
+      await factoryStorage.writeTrial(trial, null, trialId);
       return result;
     });
-    trialLock = next.catch(() => undefined);
+    trialLocks.set(trialId, next.catch(() => undefined));
     return next;
   }
   /**
    * Record a shadow run. A run on a different shadow model starts a new trial, so a comparison
    * never mixes two models' records; the database retains every retired trial.
    */
-  async function addTrialRun(run: Trial["runs"][number]): Promise<void> {
-    const next = trialLock.then(async () => {
-      const trial = await readTrial();
+  async function addTrialRun(run: Trial["runs"][number], trialId = 0): Promise<void> {
+    const previous = trialLocks.get(trialId) ?? Promise.resolve();
+    const next = previous.then(async () => {
+      const trial = await readTrial(trialId);
       const current = trial.runs[0]?.shadowModel;
       const retired = current !== undefined && current !== run.shadowModel ? trial : null;
       const updated = retired === null ? trial : { runs: [], comparisonThreadId: null, comparedRuns: 0 };
       updated.runs.push(run);
-      await factoryStorage.writeTrial(updated, retired);
+      await factoryStorage.writeTrial(updated, retired, trialId);
       if (retired !== null) bb.log.info(`shadow model changed to ${run.shadowModel}; started a new reviewer trial`);
     });
-    trialLock = next.catch(() => undefined);
+    trialLocks.set(trialId, next.catch(() => undefined));
     await next;
   }
 
   async function maybeStartShadow(prefix: string, pr: Pr, securityThreadId: string, findings: string | null, instructions: string | null) {
-    const { shadowMode, shadowPrs } = await settings.get();
+    const factory = await findFactory(prefix);
+    const eff = await effectiveSettings(factory);
+    const { shadowMode } = eff.scalars;
     if (shadowMode === "off") return;
     if (shadowMode === "sensitive" && !pr.shadow) return;
+    let trialId = eff.trial.trialId;
     if (shadowMode === "next") {
-      if (shadowPrs <= 0) return;
-      // Claim one slot before spawning, so two PRs can't both take the last one.
-      await settings.experimental_set({ shadowPrs: shadowPrs - 1 });
+      // Claim one slot before spawning on its owner (shared or private), so two PRs can't both take the last one.
+      const slot = await settingsService.claimShadowSlot(prefix);
+      if (!slot.claimed) return;
+      trialId = slot.trialId;
     }
     try {
-      const shadowModel = await agentLabel("shadow");
+      const shadowModel = await agentLabel("shadow", factory);
       const shadowThreadId = await assign({ taskKey: pr.taskKey, role: "shadow", instructions, pr: { number: pr.number, url: pr.url }, findings });
       await mutateFactory(prefix, (current) => {
         const target = current.prs.find((candidate) => candidate.number === pr.number);
@@ -5338,10 +5459,10 @@ export default async function plugin(bb: BbPluginApi) {
         shadowThreadId,
         shadowModel,
         startedAt: new Date().toISOString(),
-      });
+      }, trialId);
     } catch (error) {
       bb.log.warn(`could not start the shadow reviewer for PR #${pr.number}: ${String(error)}`);
-      if (shadowMode === "next") await settings.experimental_set({ shadowPrs: (await settings.get()).shadowPrs + 1 });
+      if (shadowMode === "next") await settingsService.refundShadowSlot(prefix, trialId);
     }
   }
 
@@ -5362,11 +5483,12 @@ export default async function plugin(bb: BbPluginApi) {
     return /REQUEST CHANGES/i.test(shadow.slice(0, 600));
   }
 
-  async function maybeCompareTrial(force = false): Promise<string> {
-    const trial = await readTrial();
+  async function maybeCompareSingleTrial(force: boolean, trialId: number, scopeFactory?: Factory): Promise<string> {
+    const trial = await readTrial(trialId);
     const fresh = trial.runs.slice(trial.comparedRuns);
     if (fresh.length === 0) return trial.comparisonThreadId === null ? "the trial has no runs yet" : `no new runs since ${trial.comparisonThreadId}`;
-    const { shadowMode, shadowPrs } = await settings.get();
+    const eff = await effectiveSettings(scopeFactory);
+    const { shadowMode, shadowPrs, shadowBlocks } = eff.scalars;
     for (const run of fresh) {
       if (!(await threadDone(run.securityThreadId))) return `waiting for ${run.securityThreadId} (PR #${run.pr})`;
       if (!(await threadDone(run.shadowThreadId))) return `waiting for ${run.shadowThreadId} (PR #${run.pr})`;
@@ -5397,7 +5519,7 @@ export default async function plugin(bb: BbPluginApi) {
         : `\nAn earlier comparison is in thread \`${trial.comparisonThreadId}\`; read it with \`bb thread output ${trial.comparisonThreadId}\`. Its scorecard already covers the first ${trial.comparedRuns} PRs. Re-check only the PRs marked NEW, then give an updated scorecard for the whole record.\n`;
     const prompt = `# Compare two security reviewers
 
-The person asked for this trial: on ${trial.runs.length} pull requests, a shadow Security reviewer (${first.shadowModel}) reviewed the same PR with the same inputs as the incumbent Security reviewer (${await agentLabel("security")}). ${(await settings.get()).shadowBlocks ? "A shadow REQUEST CHANGES holds the PR in draft until it is fixed or dismissed; the incumbent's verdict is the one that counts for merging." : "The shadow never gates merges."} ${shadowMode === "next" && !force ? "This comparison was triggered because the scheduled batch of shadow reviews finished." : "This comparison was triggered because at least one new PR had a blocking finding."} The question that matters most: **who caught the real blocker, and who raised false alarms?**
+The person asked for this trial: on ${trial.runs.length} pull requests, a shadow Security reviewer (${first.shadowModel}) reviewed the same PR with the same inputs as the incumbent Security reviewer (${await agentLabel("security", factory)}). ${shadowBlocks ? "A shadow REQUEST CHANGES holds the PR in draft until it is fixed or dismissed; the incumbent's verdict is the one that counts for merging." : "The shadow never gates merges."} ${shadowMode === "next" && !force ? "This comparison was triggered because the scheduled batch of shadow reviews finished." : "This comparison was triggered because at least one new PR had a blocking finding."} The question that matters most: **who caught the real blocker, and who raised false alarms?**
 
 The shadow is on probation: recommend removing it if, over the PRs marked NEW, it raised no true finding the incumbent missed, or if it stated facts that aren't true. Answer that question explicitly. The shadow is re-asked after every push and names the commit it reviewed in its verdict's first line; check that each verdict covers the PR's final head, and flag any that don't.
 ${previous}
@@ -5427,7 +5549,7 @@ ${sections.join("\n\n---\n\n")}`;
         hostId: (await projectHost(factory)).hostId,
         workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
       },
-      title: `Reviewer trial: ${first.shadowModel} vs ${await agentLabel("security")} on ${trial.runs.length} PRs`,
+      title: `Reviewer trial: ${first.shadowModel} vs ${await agentLabel("security", factory)} on ${trial.runs.length} PRs`,
       pinned: true,
       prompt,
       pluginMetadata: { factory: factory.prefix, role: "trial-comparison" },
@@ -5435,9 +5557,25 @@ ${sections.join("\n\n---\n\n")}`;
     await mutateTrial((current) => {
       current.comparisonThreadId = thread.id;
       current.comparedRuns = trial.runs.length;
-    });
+    }, trialId);
     bb.log.info(`started the reviewer trial comparison: ${thread.id}`);
     return `started ${thread.id}`;
+  }
+  async function maybeCompareTrial(force = false, scopePrefix?: string): Promise<string> {
+    if (scopePrefix !== undefined) {
+      const factory = await findFactory(scopePrefix);
+      const eff = await effectiveSettings(factory);
+      return maybeCompareSingleTrial(force, eff.trial.trialId, eff.trial.scope === "private" ? factory : undefined);
+    }
+    const results = [await maybeCompareSingleTrial(force, 0)];
+    for (const factory of await listFactories()) {
+      if (factory.archivedAt !== null) continue;
+      const eff = await effectiveSettings(factory);
+      if (eff.trial.scope === "private" && eff.scalars.prReviews) {
+        results.push(`${factory.prefix}: ${await maybeCompareSingleTrial(force, eff.trial.trialId, factory)}`);
+      }
+    }
+    return results.join("\n");
   }
 
   async function startScan(prefix: string, repo: string, prNumber: number, phase: "open" | "ready"): Promise<string | null> {
@@ -5467,8 +5605,8 @@ ${sections.join("\n\n---\n\n")}`;
    * error propagates, leaving the head unrecorded so the next pass retries, and a file list shorter
    * than the PR's real file count counts as deep, because the unseen files could be sensitive.
    */
-  async function classifyPr(hostId: string, repo: string, gp: GhPr): Promise<{ deep: boolean; sensitive: string[]; shadow: boolean }> {
-    const { deepReviewLines } = await settings.get();
+  async function classifyPr(hostId: string, repo: string, gp: GhPr, factory?: Factory): Promise<{ deep: boolean; sensitive: string[]; shadow: boolean }> {
+    const deepReviewLines = (await effectiveSettings(factory)).scalars.deepReviewLines;
     const view = JSON.parse(await gh(hostId, ["pr", "view", String(gp.number), "--repo", repo, "--json", "files,changedFiles"])) as { files?: { path: string }[]; changedFiles?: number };
     const files = (view.files ?? []).map((file) => file.path);
     const truncated = view.changedFiles !== undefined && files.length < view.changedFiles;
@@ -5483,7 +5621,7 @@ ${sections.join("\n\n---\n\n")}`;
   /** Track locally without spawning agents or writing to GitHub. Also used to
    * recover PRs that the watcher could not persist while legacy KV was full. */
   async function trackPr(factory: Factory, hostId: string, repo: string, gp: GhPr, taskKey: string): Promise<{ deep: boolean; sensitive: string[] }> {
-    const { deep, sensitive, shadow } = await classifyPr(hostId, repo, gp);
+    const { deep, sensitive, shadow } = await classifyPr(hostId, repo, gp, factory);
     await mutateFactory(factory.prefix, (current) => {
       if (current.prs.some((pr) => pr.number === gp.number)) return;
       current.prs.push({
@@ -5560,7 +5698,7 @@ ${sections.join("\n\n---\n\n")}`;
     await startPrReviewer(factory.prefix, gp.number, "review1", null, null);
     if (deep) await startPrReviewer(factory.prefix, gp.number, "review2", null, null);
     let securityNote = "";
-    if (await rafterEnabled()) {
+    if (await rafterEnabled(factory)) {
       const error = await startScan(factory.prefix, repo, gp.number, "open");
       if (error === null) securityNote = " A Rafter scan is running; the Security reviewer starts when it finishes.";
       else {
@@ -5598,7 +5736,7 @@ ${sections.join("\n\n---\n\n")}`;
   }
 
   async function onPrPushed(factory: Factory, hostId: string, repo: string, gp: GhPr, pr: Pr): Promise<void> {
-    const { deep, sensitive, shadow } = await classifyPr(hostId, repo, gp);
+    const { deep, sensitive, shadow } = await classifyPr(hostId, repo, gp, factory);
     const lines = gp.additions + gp.deletions;
     // A push can only raise a PR's review depth: a later smaller diff doesn't undo what it touched.
     await mutateFactory(factory.prefix, (current) => {
@@ -5634,7 +5772,7 @@ ${sections.join("\n\n---\n\n")}`;
 
   /** A required shadow review that hasn't started, whichever start failed: retried here, and its gate stays closed meanwhile. */
   async function retryMissingShadow(factory: Factory, pr: Pr): Promise<void> {
-    const { shadowBlocks, shadowMode } = await settings.get();
+    const { shadowBlocks, shadowMode } = (await effectiveSettings(factory)).scalars;
     if (!shadowMissing(pr, shadowBlocks, shadowMode)) return;
     const security = latestReview(pr, "security");
     if (security?.threadId == null) return; // It starts with the first Security reviewer.
@@ -5653,7 +5791,7 @@ ${sections.join("\n\n---\n\n")}`;
     const pr = factory.prs.find((candidate) => candidate.number === prNumber);
     if (pr === undefined || pr.pushFollowUp === null) return;
     const sha = pr.headSha;
-    const { shadowMode, shadowBlocks } = await settings.get();
+    const { shadowMode, shadowBlocks } = (await effectiveSettings(factory)).scalars;
 
     // Telling people comes first, so a reviewer that can't start doesn't hold back the message.
     const { notify } = pr.pushFollowUp;
@@ -6798,7 +6936,7 @@ ${sections.join("\n\n---\n\n")}`;
 
   async function maybeOfferMergeCard(prefix: string, hostId: string, repo: string, prNumber: number): Promise<void> {
     if (await held(prefix)) return;
-    if (!(await settings.get()).mergeCards) return;
+    if (!(await effectiveSettings(await findFactory(prefix))).scalars.mergeCards) return;
     // Fresh, so a PR announced earlier in this pass gets its card now.
     const factory = await findFactory(prefix);
     const pr = factory.prs.find((candidate) => candidate.number === prNumber);
@@ -6865,7 +7003,7 @@ ${sections.join("\n\n---\n\n")}`;
     if (open === undefined) return;
     const factory = await findFactory(prefix);
     const pr = factory.prs.find((candidate) => candidate.number === open.pr);
-    if (pr !== undefined && pr.headSha === open.sha && mergeCardDue(factory, pr) && (await settings.get()).mergeCards) return;
+    if (pr !== undefined && pr.headSha === open.sha && mergeCardDue(factory, pr) && (await effectiveSettings(factory)).scalars.mergeCards) return;
     open.controller.abort();
     openMergeCards.delete(prefix);
   }
@@ -6889,7 +7027,7 @@ ${sections.join("\n\n---\n\n")}`;
     const roles = requiredReviewRoles(pr);
     if (!approvalsCover(pr, pr.headSha)) return;
     if (await reportQaHold(factory, pr)) return;
-    const { shadowBlocks, shadowMode } = await settings.get();
+    const { shadowBlocks, shadowMode } = (await effectiveSettings(factory)).scalars;
     if (shadowHolds(pr, shadowBlocks, shadowMode)) {
       const shadow = latestReview(pr, "shadow");
       if (shadow?.verdict === "pending") await maybeReportShadowStall(factory, hostId, repo, pr, shadow);
@@ -6908,7 +7046,7 @@ ${sections.join("\n\n---\n\n")}`;
         target.isDraft = false;
       }
     });
-    if ((await rafterEnabled()) && !finalScanSpent(pr)) {
+    if ((await rafterEnabled(factory)) && !finalScanSpent(pr)) {
       await startScan(factory.prefix, repo, pr.number, "ready");
     }
     const labels = roles.map((role) => `${ROLES[role].label} ✓`).join(", ");
@@ -6995,7 +7133,7 @@ ${sections.join("\n\n---\n\n")}`;
     if (await held(factory.prefix)) return false;
     if (pr.draftNotice !== null) await deliverDraftNotice(factory.prefix, hostId, repo, pr.number);
     if (!factory.evidenceContract || pr.isDraft || !pr.readyRequested) return false;
-    const { shadowBlocks, shadowMode } = await settings.get();
+    const { shadowBlocks, shadowMode } = (await effectiveSettings(factory)).scalars;
     const qa = qaHold(factory, pr);
     // A shadow that hasn't answered is waiting, not blocking, so it's only a reason on a new commit.
     const shadowBlocked = shadowBlocks && latestReview(pr, "shadow")?.verdict === "changes";
@@ -7035,7 +7173,7 @@ ${sections.join("\n\n---\n\n")}`;
     if (pr.isDraft) return;
     // A running scan decides nothing yet. If it finds something, Security's verdict will say so.
     if (pr.scans.some((scan) => scan.status === "running")) return;
-    const { shadowBlocks, shadowMode } = await settings.get();
+    const { shadowBlocks, shadowMode } = (await effectiveSettings(factory)).scalars;
     const blocked = shadowHolds(pr, shadowBlocks, shadowMode) || requiredReviewRoles(pr).some((role) => latestReview(pr, role)?.verdict === "changes");
     if (blocked) {
       if (pr.approvedNotifiedSha !== null) {
@@ -7180,7 +7318,7 @@ ${sections.join("\n\n---\n\n")}`;
             const target = current.prs.find((pr) => pr.number === gp.number);
             if (target !== undefined) target.isDraft = gp.isDraft;
           });
-          if (!gp.isDraft && (await rafterEnabled()) && !finalScanSpent(known)) {
+          if (!gp.isDraft && (await rafterEnabled(factory)) && !finalScanSpent(known)) {
             await startScan(prefix, repo, gp.number, "ready");
           }
         }
@@ -7362,7 +7500,7 @@ ${sections.join("\n\n---\n\n")}`;
       (account === null || account.covered.length === 0 ? "" : ` (${account.reviewed} file(s) reviewed, ${account.skipped} skipped with a reason)`) +
       (unlisted > 0 ? `. GitHub didn't list ${unlisted} of this PR's files, so they weren't checked` : "");
     await comment(task.id, `**${ROLES[args.role].label}:** ${args.verdict === "approve" ? "APPROVE" : "REQUEST CHANGES"} on [PR #${pr.number}](${pr.url}) at \`${sha.slice(0, 7)}\`${accountNote}`);
-    if (args.role === "shadow" && args.verdict === "changes" && (await settings.get()).shadowBlocks) {
+    if (args.role === "shadow" && args.verdict === "changes" && (await effectiveSettings(factory)).scalars.shadowBlocks) {
       await onShadowBlock(factory, pr, args.threadId);
     }
     await maybeReportRound(factory, pr.number);
@@ -7395,7 +7533,7 @@ ${sections.join("\n\n---\n\n")}`;
     if (args.expectedHead !== undefined && view.headRefOid !== args.expectedHead) {
       throw new PluginCliError(`PR #${pr.number} has new commits since this card was shown, so it wasn't merged. A new card comes once they're reviewed.`, { code: "merge_head_moved" });
     }
-    const { shadowBlocks, shadowMode } = await settings.get();
+    const { shadowBlocks, shadowMode } = (await effectiveSettings(factory)).scalars;
     const blockers = mergeBlockers(pr, view, shadowBlocks, shadowMode, await requiredChecks(hostId, repo, pr.number));
     // The watcher hasn't caught up, so what's stored for this PR is from before it closed.
     if (pr.state === "closed" && view.state === "OPEN") blockers.push("it was reopened and the factory hasn't caught up yet, so try again in a couple of minutes");
@@ -7564,19 +7702,20 @@ ${findings}`;
     async start(signal) {
       while (!signal.aborted) {
         prWatchWakeRequested = false;
-        if ((await settings.get()).prReviews) {
-          for (const factory of await listFactories()) {
-            if (factory.archivedAt !== null) continue;
-            if ((await bb.storage.kv.get(`pr-watch-paused:${factory.prefix}`)) === true) continue;
-            try {
-              if(await held(factory.prefix))await heldReviewPass(factory);
-              else await watchPrs(factory.prefix);
-            } catch (error) {
-              bb.log.warn(`PR watch failed for ${factory.prefix}: ${String(error)}`);
-            }
+        let anyPrReviews = false;
+        for (const factory of await listFactories()) {
+          if (factory.archivedAt !== null) continue;
+          const eff = await effectiveSettings(factory);
+          if (!eff.scalars.prReviews) continue;
+          anyPrReviews = true;
+          try {
+            if(await held(factory.prefix))await heldReviewPass(factory);
+            else await watchPrs(factory.prefix);
+          } catch (error) {
+            bb.log.warn(`PR watch failed for ${factory.prefix}: ${String(error)}`);
           }
-          if (!(await settings.get()).migrationHold) await maybeCompareTrial().catch((error: unknown) => bb.log.warn(`trial comparison failed: ${String(error)}`));
         }
+        if ((anyPrReviews || (await effectiveSettings()).scalars.prReviews) && !(await settings.get()).migrationHold) await maybeCompareTrial().catch((error: unknown) => bb.log.warn(`trial comparison failed: ${String(error)}`));
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => {
             endPrWatchWait = null;
@@ -7800,7 +7939,7 @@ ${findings}`;
     let context: { usedTokens: number; windowTokens: number } | null = null;
     let record: LeadCompaction | null = null;
     try {
-      const threshold = (await settings.get()).leadCompactAtTokens;
+      const threshold = (await effectiveSettings(factory)).scalars.leadCompactAtTokens;
       if (threshold <= 0) return;
       // The size first: most idles end here, without the other reads.
       context = await leadContext(threadId);
@@ -7889,7 +8028,7 @@ ${findings}`;
     if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.agent.role !== "scenarios" || entry.agent.taskKey === null) return;
     const action = supervisorAction(event);
-    if (action === "leave" || (action === "retry" && (await settings.get()).superviseAgents)) return;
+    if (action === "leave" || (action === "retry" && (await effectiveSettings(entry.factory)).scalars.superviseAgents)) return;
     const taskKey = entry.agent.taskKey;
     await mutateFactory(entry.factory.prefix, (current) => {
       const set = current.holdouts.find((candidate) => candidate.taskKey === taskKey);
@@ -8005,7 +8144,7 @@ ${findings}`;
     const [latest] = await bb.sdk.threads.events.list({threadId, types:["client/turn/requested"], order:"desc", limit:"1"});
     if (z.object({requestId:z.string()}).safeParse(latest?.data).data?.requestId !== requestId) return;
     const current = await findFactory(factory.prefix);
-    if (!currentAssignment(current, agent) || (await settings.get()).quotaPolicy === "off") return;
+    if (!currentAssignment(current, agent) || (await effectiveSettings(current)).scalars.quotaPolicy === "off") return;
     const key = "handoff:" + threadId;
     if (await bb.storage.kv.get(key) === requestId) return;
     // At most once, even if the host restarts after dispatch but before saving the successor.
@@ -8063,7 +8202,7 @@ ${findings}`;
         !currentAssignment(entry.factory, entry.agent) || handingOff.has(event.threadId)) return;
     handingOff.add(event.threadId);
     try {
-      if ((await settings.get()).quotaPolicy !== "off") await quotaHandoff(event, entry.factory, entry.agent);
+      if ((await effectiveSettings(entry.factory)).scalars.quotaPolicy !== "off") await quotaHandoff(event, entry.factory, entry.agent);
     } catch (error) {
       bb.log.warn("Check queue and active agents before retrying " + event.threadId + ": " + String(error));
     } finally {
@@ -8078,7 +8217,7 @@ ${findings}`;
     const entry = agentsByThread.get(event.threadId);
     if (entry && await held(entry.factory.prefix)) return;
     if (entry === undefined || entry.factory.archivedAt !== null) return;
-    const policy = await settings.get();
+    const policy = (await effectiveSettings(entry.factory)).scalars;
     if (!policy.superviseAgents || (policy.quotaPolicy !== "off" && event.rateLimits?.kind === "subscription-window" &&
         event.rateLimits.status === "blocked" && !event.errorInfo)) return;
     const action = supervisorAction(event);
@@ -8419,10 +8558,10 @@ ${findings}`;
     return lines.join("\n");
   }
   bb.background.schedule("nightly-check", "0 3 * * *", async () => {
-    if (!(await settings.get()).nightlyChecks) return;
     const failed: string[] = [];
     for (const factory of await listFactories()) {
       if (factory.archivedAt !== null || await held(factory.prefix)) continue;
+      if (!(await effectiveSettings(factory)).scalars.nightlyChecks) continue;
       try {
         await nightlyCheck(factory);
       } catch (error) {
@@ -8500,12 +8639,11 @@ ${findings}`;
     factory_runs: async ({ prefix, taskKey }) => runReport(await findFactory(prefix), taskKey),
     factory_health: async ({ prefix, since, before }) => healthFor(await findFactory(prefix), since ?? null, before ?? null),
     factory_doctor: async ({ prefix }) => computeDoctorReport(await findFactory(prefix)),
-    factory_set_mode: async ({ prefix, projectMode }) => {
-      const updated = await mutateFactory(prefix, (factory) => {
-        factory.projectMode = projectMode;
-        return factory;
-      });
-      return computeDoctorReport(updated);
+    factory_set_mode: async ({ prefix, projectMode }, ctx) => {
+      const factory = await findFactory(prefix);
+      const caller: SettingsCaller = ctx.experimental_caller?.kind === "client" ? { kind: "page" } : { kind: "cli-person" };
+      await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "projectMode", value: projectMode }, caller);
+      return computeDoctorReport(await findFactory(factory.prefix));
     },
     factory_set_option: async ({ prefix, change }, ctx) => {
       // It only tightens a guard, or switches tracks or automatic PR actions, which remove no check: no notice.
@@ -8515,44 +8653,29 @@ ${findings}`;
         // may only tighten a guard. Loosening one stays with the CLI, which refuses agent threads.
         const loosens = factoryOptionLoosens(change);
         if (loosens !== null) throw new Error(`${loosens.what} is set from your own terminal, outside an agent thread: bb factory ${loosens.command(factory.prefix)}`);
-        switch (change.kind) {
-          case "tracks":
-            await mutateFactory(factory.prefix, (current) => { current.tracksEnabled = change.enabled; });
-            break;
-          case "designReview":
-            await mutateFactory(factory.prefix, (current) => { current.designReviewEnabled = change.enabled; });
-            break;
-          case "evidenceContract":
-            await mutateFactory(factory.prefix, (current) => { current.evidenceContract = change.enabled; });
-            break;
-          case "holdouts":
-            await mutateFactory(factory.prefix, (current) => { current.holdoutsEnabled = change.enabled; });
-            break;
-          case "riskSummary":
-            await mutateFactory(factory.prefix, (current) => { current.riskSummaryEnabled = change.enabled; });
-            wakePrWatch();
-            break;
-          case "visualProof":
-            if (factory.visualProofEnabled === change.enabled) break;
-            await mutateFactory(factory.prefix, (current) => { current.visualProofEnabled = change.enabled; });
+        if (change.kind === "reviewsPaused") {
+          await applySettingChange(
+            { kind: "project", prefix: factory.prefix },
+            change.paused ? { kind: "set", key: "prReviews", value: false } : { kind: "reset", key: "prReviews" },
+            { kind: "page" },
+          );
+        } else if (change.kind === "mergePolicy") {
+          await applySettingChange(
+            { kind: "project", prefix: factory.prefix },
+            { kind: "set", key: "mergePolicy", value: change.policy },
+            { kind: "page" },
+          );
+        } else {
+          const key = FACTORY_OPTION_SETTING_KEY[change.kind] as "tracksEnabled" | "designReviewEnabled" | "evidenceContract" | "holdoutsEnabled" | "riskSummaryEnabled" | "outcomesEnabled" | "visualProofEnabled" | "taskCleanupEnabled";
+          await applySettingChange(
+            { kind: "project", prefix: factory.prefix },
+            { kind: "set", key, value: change.enabled },
+            { kind: "page" },
+          );
+          if (change.kind === "visualProof" && factory.visualProofEnabled !== change.enabled) {
             await withdrawCardForProof(factory.prefix);
-            break;
-          case "taskCleanup":
-            await mutateFactory(factory.prefix, (current) => { current.taskCleanupEnabled = change.enabled; });
-            if (change.enabled) wakeCleanupWatch();
-            break;
-          case "outcomes":
-            await mutateFactory(factory.prefix, (current) => { current.outcomesEnabled = change.enabled; });
-            outcomeChecks.delete(factory.prefix);
-            wakePrWatch();
-            break;
-          case "mergePolicy":
-            await mutateFactory(factory.prefix, (current) => { current.mergePolicy = change.policy; });
-            break;
-          case "reviewsPaused":
-            if (change.paused) await bb.storage.kv.set(`pr-watch-paused:${factory.prefix}`, true);
-            else { await bb.storage.kv.delete(`pr-watch-paused:${factory.prefix}`); wakePrWatch(); }
-            break;
+          }
+          if (change.kind === "outcomes") outcomeChecks.delete(factory.prefix);
         }
         bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
         return summarize(await findFactory(factory.prefix));
@@ -8604,11 +8727,11 @@ ${findings}`;
       try {
         // Only while a card for this exact PR and commit is showing, so this call can't merge at any other
         // time, including after Not now. An agent could still make it while a card shows.
+        const factory = await findFactory(prefix);
         const card = openMergeCards.get(prefix);
-        if (!(await settings.get()).mergeCards || card === undefined || card.pr !== number || card.sha !== headSha) {
+        if (!(await effectiveSettings(factory)).scalars.mergeCards || card === undefined || card.pr !== number || card.sha !== headSha) {
           return { ok: false, message: `There's no merge card showing for PR #${number} at commit ${headSha.slice(0, 7)}, so it wasn't merged.` };
         }
-        const factory = await findFactory(prefix);
         const pr = factory.prs.find((candidate) => candidate.number === number);
         if (pr === undefined) return { ok: false, message: `PR #${number} isn't one this factory tracks.` };
         const { sha } = await withTaskLock(pr.taskKey, () => mergePr({ taskKey: pr.taskKey, pr: number, threadId: null, expectedHead: headSha, via: "card" }));
@@ -8717,7 +8840,46 @@ ${findings}`;
     },
   });
 
-  // ----- Change feed: agents move tasks with `bb tasks`, outside this plugin -----
+  async function applySettingChange(
+    scope: SettingsScope,
+    change: SettingsChange,
+    caller: SettingsCaller,
+    confirm?: string,
+  ) {
+    const snap = await settingsService.read(scope);
+    const outcome = await settingsService.apply(snap, change, caller, confirm);
+    if (outcome.kind === "invalid") {
+      const first = outcome.errors[0];
+      throw new PluginCliError(first?.message ?? "Invalid setting change.", {
+        code: first?.code ?? "invalid_setting",
+        ...(first?.command ? { hint: `Run from your own terminal: ${first.command}` } : {}),
+      });
+    }
+    if (outcome.kind === "conflict") {
+      throw new PluginCliError("Settings changed while saving; reload and try again.", { code: "settings_conflict" });
+    }
+    if (outcome.kind === "preview" && outcome.challenge) {
+      throw new PluginCliError(outcome.challenge.reasons.join(" "), {
+        code: "settings_confirm_required",
+        hint: outcome.challenge.suggestions.join(" "),
+      });
+    }
+    return outcome;
+  }
+  const FACTORY_OPTION_SETTING_KEY: Record<FactoryOptionChange["kind"], string> = {
+    tracks: "tracksEnabled",
+    designReview: "designReviewEnabled",
+    evidenceContract: "evidenceContract",
+    holdouts: "holdoutsEnabled",
+    riskSummary: "riskSummaryEnabled",
+    outcomes: "outcomesEnabled",
+    visualProof: "visualProofEnabled",
+    taskCleanup: "taskCleanupEnabled",
+    mergePolicy: "mergePolicy",
+    reviewsPaused: "prReviews",
+  };
+  const callerForCli = (ctx: { threadId?: string | null }): SettingsCaller =>
+    ctx.threadId != null ? { kind: "cli-agent", threadId: ctx.threadId } : { kind: "cli-person" };
 
   const signatures = new Map<string, string>();
   bb.background.service("board-watch", {
@@ -9107,18 +9269,18 @@ ${findings}`;
         "reviews pause": cliCommand({
           summary: "Pause a factory's automatic PR actions without archiving it or stopping verdict recording",
           positionals: [{ name: "factory", description: "Factory prefix", required: true }],
-          async run(input) {
+          async run(input, ctx) {
             const factory = await findFactory(input.positionals.factory);
-            await bb.storage.kv.set(`pr-watch-paused:${factory.prefix}`, true);
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "prReviews", value: false }, callerForCli(ctx));
             return { exitCode: 0, stdout: `Automatic PR actions paused for ${factory.prefix}; assignments and verdict recording remain available.` };
           },
         }),
         "reviews resume": cliCommand({
           summary: "Resume a factory's automatic PR actions, including starting reviewers and marking approved PRs ready",
           positionals: [{ name: "factory", description: "Factory prefix", required: true }],
-          async run(input) {
+          async run(input, ctx) {
             const factory = await findFactory(input.positionals.factory);
-            await bb.storage.kv.delete(`pr-watch-paused:${factory.prefix}`);
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "reset", key: "prReviews" }, callerForCli(ctx));
             wakePrWatch();
             return { exitCode: 0, stdout: `Automatic PR actions resumed for ${factory.prefix}.` };
           },
@@ -9253,7 +9415,7 @@ ${findings}`;
             if (requested === undefined) return { exitCode: 0, stdout: `${factory.prefix}: ${factory.evidenceContract ? "on" : "off"}` };
             if (requested !== "on" && requested !== "off") throw new PluginCliError("The state is on or off.", { code: "evidence_contract_input" });
             if (ctx.threadId != null) throw new PluginCliError("Only the person can change this, from outside an agent thread.", { code: "evidence_contract_person_only" });
-            await mutateFactory(factory.prefix, (current) => { current.evidenceContract = requested === "on"; });
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "evidenceContract", value: requested === "on" }, callerForCli(ctx));
             return { exitCode: 0, stdout: `${factory.prefix}: ${requested}. Agents already running keep their first brief; their standing rules change on their next turn.` };
           },
         }),
@@ -9363,7 +9525,7 @@ ${findings}`;
             if (requested !== "on" && requested !== "off") throw new PluginCliError("The state is on or off.", { code: "task_cleanup_input" });
             if (ctx.threadId != null) throw new PluginCliError("Only the person can change this, from outside an agent thread.", { code: "task_cleanup_person_only" });
             if (factory.taskCleanupEnabled === (requested === "on")) return { exitCode: 0, stdout: `${factory.prefix}: task cleanup is already ${requested}.` };
-            await mutateFactory(factory.prefix, (current) => { current.taskCleanupEnabled = requested === "on"; });
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "taskCleanupEnabled", value: requested === "on" }, callerForCli(ctx));
             if (requested === "on") wakeCleanupWatch();
             bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
             return { exitCode: 0, stdout: requested === "on"
@@ -9384,7 +9546,7 @@ ${findings}`;
             if (requested !== "on" && requested !== "off") throw new PluginCliError("The state is on or off.", { code: "visual_proof_input" });
             if (ctx.threadId != null) throw new PluginCliError("Only the person can change this, from outside an agent thread.", { code: "visual_proof_person_only" });
             if (factory.visualProofEnabled === (requested === "on")) return { exitCode: 0, stdout: `${factory.prefix}: visual proof is already ${requested}.` };
-            await mutateFactory(factory.prefix, (current) => { current.visualProofEnabled = requested === "on"; });
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "visualProofEnabled", value: requested === "on" }, callerForCli(ctx));
             await withdrawCardForProof(factory.prefix);
             bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
             return { exitCode: 0, stdout: requested === "on"
@@ -9421,7 +9583,7 @@ ${findings}`;
             if (requested === undefined) return { exitCode: 0, stdout: `${factory.prefix}: outcome signals ${factory.outcomesEnabled ? "on" : "off"}` };
             if (requested !== "on" && requested !== "off") throw new PluginCliError("The state is on or off.", { code: "outcomes_input" });
             if (ctx.threadId != null) throw new PluginCliError("Only the person can change this, from outside an agent thread.", { code: "outcomes_person_only" });
-            await mutateFactory(factory.prefix, (current) => { current.outcomesEnabled = requested === "on"; });
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "outcomesEnabled", value: requested === "on" }, callerForCli(ctx));
             outcomeChecks.delete(factory.prefix);
             bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
             wakePrWatch();
@@ -9442,7 +9604,7 @@ ${findings}`;
             if (requested === undefined) return { exitCode: 0, stdout: `${factory.prefix}: merge-risk summary ${factory.riskSummaryEnabled ? "on" : "off"}` };
             if (requested !== "on" && requested !== "off") throw new PluginCliError("The state is on or off.", { code: "risk_summary_input" });
             if (ctx.threadId != null) throw new PluginCliError("Only the person can change this, from outside an agent thread.", { code: "risk_summary_person_only" });
-            await mutateFactory(factory.prefix, (current) => { current.riskSummaryEnabled = requested === "on"; });
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "riskSummaryEnabled", value: requested === "on" }, callerForCli(ctx));
             bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
             wakePrWatch();
             return { exitCode: 0, stdout: requested === "on"
@@ -9491,9 +9653,7 @@ ${findings}`;
             if (ctx.threadId != null) {
               throw new PluginCliError("Only the person can change a merge policy, from outside an agent thread.", { code: "merge_policy_person_only" });
             }
-            await mutateFactory(factory.prefix, (current) => {
-              current.mergePolicy = policy.data;
-            });
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "mergePolicy", value: policy.data }, callerForCli(ctx));
             return { exitCode: 0, stdout: `${factory.prefix}: ${policy.data}` };
           },
         }),
@@ -9522,7 +9682,7 @@ ${findings}`;
             if (requested === undefined) return { exitCode: 0, stdout: `${factory.prefix}: design review ${factory.designReviewEnabled ? "on" : "off"}` };
             if (requested !== "on" && requested !== "off") throw new PluginCliError("The state is on or off.", { code: "design_review_input" });
             if (ctx.threadId != null) throw new PluginCliError("Only the person can change this, from outside an agent thread.", { code: "design_review_person_only" });
-            await mutateFactory(factory.prefix, (current) => { current.designReviewEnabled = requested === "on"; });
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "designReviewEnabled", value: requested === "on" }, callerForCli(ctx));
             bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
             return { exitCode: 0, stdout: `${factory.prefix}: design review ${requested}. It applies to plans marked ready from now on; agents already running keep their first brief, and their standing rules change on their next turn.` };
           },
@@ -9540,7 +9700,7 @@ ${findings}`;
             if (requested === undefined) return { exitCode: 0, stdout: `${factory.prefix}: design fix checks ${factory.designFixChecksEnabled ? "on" : "off"}.${inert}` };
             if (requested !== "on" && requested !== "off") throw new PluginCliError("The state is on or off.", { code: "design_fix_checks_input" });
             if (ctx.threadId != null) throw new PluginCliError("Only the person can change this, from outside an agent thread.", { code: "design_fix_checks_person_only" });
-            await mutateFactory(factory.prefix, (current) => { current.designFixChecksEnabled = requested === "on"; });
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "designFixChecksEnabled", value: requested === "on" }, callerForCli(ctx));
             return { exitCode: 0, stdout: `${factory.prefix}: design fix checks ${requested}. It applies to rounds started from now on; a round already running keeps its rules.${inert}` };
           },
         }),
@@ -9556,7 +9716,7 @@ ${findings}`;
             if (requested === undefined) return { exitCode: 0, stdout: `${factory.prefix}: holdout scenarios ${factory.holdoutsEnabled ? "on" : "off"}` };
             if (requested !== "on" && requested !== "off") throw new PluginCliError("The state is on or off.", { code: "holdouts_input" });
             if (ctx.threadId != null) throw new PluginCliError("Only the person can change this, from outside an agent thread.", { code: "holdouts_person_only" });
-            await mutateFactory(factory.prefix, (current) => { current.holdoutsEnabled = requested === "on"; });
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "holdoutsEnabled", value: requested === "on" }, callerForCli(ctx));
             bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
             return { exitCode: 0, stdout: requested === "on"
               ? `${factory.prefix}: holdout scenarios on. A Scenario writer starts with each Builder or QA assigned from now on, and a QA pass waits until QA has run them. Agents already running keep their first brief; their standing rules change on their next turn.`
@@ -9781,7 +9941,7 @@ ${findings}`;
             if (requested === undefined) return { exitCode: 0, stdout: `${factory.prefix}: tracks ${factory.tracksEnabled ? "on" : "off"}` };
             if (requested !== "on" && requested !== "off") throw new PluginCliError("The state is on or off.", { code: "tracks_input" });
             if (ctx.threadId != null) throw new PluginCliError("Only the person can change this, from outside an agent thread.", { code: "tracks_person_only" });
-            await mutateFactory(factory.prefix, (current) => { current.tracksEnabled = requested === "on"; });
+            await applySettingChange({ kind: "project", prefix: factory.prefix }, { kind: "set", key: "tracksEnabled", value: requested === "on" }, callerForCli(ctx));
             bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
             return { exitCode: 0, stdout: `${factory.prefix}: tracks ${requested}. Agents already running keep their first brief; their standing rules change on their next turn.` };
           },
@@ -9938,7 +10098,7 @@ ${findings}`;
             const factory = await findFactory(input.positionals.factory);
             if (factory.leadThreadId === null) throw new PluginCliError(`Factory ${factory.prefix} has no Lead yet.`, { code: "no_lead", hint: `Start one with \`bb factory start ${factory.prefix}\`.` });
             const context = await leadContext(factory.leadThreadId);
-            const threshold = (await settings.get()).leadCompactAtTokens;
+            const threshold = (await effectiveSettings(factory)).scalars.leadCompactAtTokens;
             const record = await leadCompactionRecord(factory);
             const last = record?.at == null ? null : { at: record.at, usedTokens: record.usedTokens, windowTokens: record.windowTokens };
             const failing = record === null || record.failures === 0 ? null : { failures: record.failures, failedAt: record.failedAt, error: record.error };
@@ -10012,7 +10172,7 @@ ${findings}`;
             if (incumbent === undefined || incumbent.threadId === null) {
               throw new PluginCliError(`PR #${pr.number} has no Security review to compare against.`, { code: "no_security_review" });
             }
-            if ((await readTrial()).runs.some((run) => run.prefix === factory.prefix && run.pr === pr.number)) {
+            if ((await readTrial((await effectiveSettings(factory)).trial.trialId)).runs.some((run) => run.prefix === factory.prefix && run.pr === pr.number)) {
               throw new PluginCliError(`PR #${pr.number} is already in the trial.`, { code: "already_in_trial" });
             }
             // Rebuild the input the Security reviewer got: the first finished Rafter scan, focused on the PR's files.
@@ -10031,8 +10191,9 @@ ${findings}`;
                 findings = findingsText(focusFindings(result.data, (view.files ?? []).map((file) => file.path)), saved.path);
               }
             }
-            const { shadowPrs } = await settings.get();
-            const shadowModel = await agentLabel("shadow");
+            const eff = await effectiveSettings(factory);
+            const trialId = eff.trial.trialId;
+            const shadowModel = await agentLabel("shadow", factory);
             const shadowThreadId = await assign({
               taskKey: task.key,
               role: "shadow",
@@ -10053,8 +10214,8 @@ ${findings}`;
               shadowThreadId,
               shadowModel,
               startedAt: new Date().toISOString(),
-            });
-            if (shadowPrs > 0) await settings.experimental_set({ shadowPrs: shadowPrs - 1 });
+            }, trialId);
+            if (eff.scalars.shadowPrs > 0) await settingsService.claimShadowSlot(factory.prefix);
             return { exitCode: 0, stdout: `Shadow reviewer ${shadowThreadId} started on PR #${pr.number}${findings === null ? " (no Rafter results available)" : ""}.` };
           },
         }),
@@ -10229,7 +10390,7 @@ ${findings}`;
             },
             json,
           },
-          async run(input) {
+          async run(input, ctx) {
             let factory: Factory;
             if (input.positionals.factory !== undefined) {
               factory = await findFactory(input.positionals.factory);
@@ -10244,10 +10405,12 @@ ${findings}`;
               factory = all[0];
             }
             if (input.options.mode !== undefined) {
-              factory = await mutateFactory(factory.prefix, (current) => {
-                current.projectMode = input.options.mode as ProjectMode;
-                return current;
-              });
+              await applySettingChange(
+                { kind: "project", prefix: factory.prefix },
+                { kind: "set", key: "projectMode", value: input.options.mode as ProjectMode },
+                callerForCli(ctx),
+              );
+              factory = await findFactory(factory.prefix);
             }
             const report = await computeDoctorReport(factory);
             if (input.options.json) return { exitCode: 0, stdout: JSON.stringify(report) };
@@ -10265,7 +10428,7 @@ ${findings}`;
             },
             json,
           },
-          async run(input) {
+          async run(input, ctx) {
             let factory: Factory;
             if (input.positionals.factory !== undefined) {
               factory = await findFactory(input.positionals.factory);
@@ -10280,10 +10443,12 @@ ${findings}`;
               factory = all[0];
             }
             if (input.options.mode !== undefined) {
-              factory = await mutateFactory(factory.prefix, (current) => {
-                current.projectMode = input.options.mode as "greenfield" | "brownfield";
-                return current;
-              });
+              await applySettingChange(
+                { kind: "project", prefix: factory.prefix },
+                { kind: "set", key: "projectMode", value: input.options.mode as "greenfield" | "brownfield" },
+                callerForCli(ctx),
+              );
+              factory = await findFactory(factory.prefix);
             }
             const { created, existing } = await scaffoldProjectSpecs(
               factory,
