@@ -2209,8 +2209,10 @@ const RETRY_WRAPPER_RE = new RegExp(
 );
 /** The listed error when every part of the reply is listed, else null. No other wording is ever read. */
 export function listedConnectionError(text: string | null | undefined): string | null {
-  const reply = text?.trim() ?? "";
-  if (reply === "" || reply.length > STARTUP_RETRY_MAX_TEXT || /[\r\n]/.test(reply)) return null;
+  const trimmed = text?.trim() ?? "";
+  if (trimmed === "" || trimmed.length > STARTUP_RETRY_MAX_TEXT || /[\r\n]/.test(trimmed)) return null;
+  const reply = trimmed.replace(/^⚠\uFE0F?[ \t]*/, "");
+  if (reply === "") return null;
   const parts = reply.replace(/\.$/, "").split(": ");
   const errors = parts.map((part) => RETRY_ERROR_RE.exec(part));
   const found = errors.find((match) => match !== null);
@@ -9492,7 +9494,7 @@ ${findings}`;
     const current = await findFactory(factory.prefix);
     if (!currentAssignment(current, agent)) return { ok: false, reason: "assignment changed" };
     await bb.storage.kv.set("handoff:" + threadId, record.requestId);
-    const shortError = asSentence(record.errorText, 240);
+    const shortError = record.errorText;
     const spawned = await spawnHandoffSuccessor({
       factory: current,
       agent,

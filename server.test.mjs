@@ -10878,9 +10878,62 @@ test('SF-27 retries only when every part of the reply is a listed connection err
     for (const reply of [`I fixed ${x}.`, `The error was: ${x}`, `\`${x}\``, `"${x}"`, `> ${x}`, `- ${x}`, `${x}\nSecond line.`, `${x} is now handled`]) check(reply, false);
   }
   check(SF25_STARTUP_ERROR, true);
+  check(`\n⚠ ${SF25_STARTUP_ERROR}\n`, true);
+  check(`\n\u26A0\uFE0F  ${SF25_STARTUP_ERROR}\n`, true);
   check('API Error: Connection error.', true);
-  for (const reply of [null, '', 'Done.', 'failed to list models', 'failed to list models: 401', 'connection_refused', `connection refused: ${'x'.repeat(500)}`]) check(reply, false);
+  for (const reply of [null, '', 'Done.', 'failed to list models', 'failed to list models: 401', 'connection_refused', '⚠', '⚠\nconnection refused', '❗ connection refused', '⚠ ⚠ connection refused', '⚠ failed to list models: 401', '⚠ connection_refused', '⚠ connection refused: fixed', `connection refused: ${'x'.repeat(500)}`]) check(reply, false);
   assert.deepEqual(wrong, []);
+});
+
+test('SF-27 retries the logged warning-sign reply end to end, and never retries an unlisted warning-sign reply', async t => {
+  for (const [name, reply, shouldRetry] of [
+    ['logged reply with warning sign', `\n⚠ ${SF25_STARTUP_ERROR}\n`, true],
+    ['same reply without warning sign', SF25_STARTUP_ERROR, true],
+    ['unlisted error with warning sign', '\n⚠ failed to list models: 401\n', false],
+  ]) await t.test(name, async t => {
+    const sent = [];
+    const comments = [];
+    const eventsByThread = new Map();
+    let { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_builder', idleTurnEvents('req_w0', reply));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: reply,
+    });
+    const rec = await bb.storage.kv.get('startup-retry:thr_builder');
+    if (!shouldRetry) {
+      assert.equal(rec, undefined);
+      assert.equal(sent.length, 0);
+      return;
+    }
+    assert.equal(rec?.status, 'waiting');
+    assert.equal(rec.errorText, 'unknown model key');
+    await bb.storage.kv.set('startup-retry:thr_builder', { ...rec, sendAt: Date.now() - 1 });
+    ({ bb, harness } = await harness.lifecycle.reload(plugin));
+    await runBoardWatchOnce(harness);
+    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 1);
+    eventsByThread.set('thr_builder', idleTurnEvents('req_w1', 'Done.', { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_w', command: 'true' } } }] }));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Done.',
+    });
+    assert.equal(comments.length, 1);
+    assert.match(comments[0], /`unknown model key`\)/);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+  });
 });
 
 test('SF-27 thread.idle goes by the retry list, the work done and the result, never by other wording', async t => {
@@ -11276,9 +11329,10 @@ test('SF-27 after two failed retries hands off to another provider when allowed,
     const eventsByThread = new Map();
     const { bb, harness, spawns } = await fixture(t, false, {}, routed({
       extra: {
-        tasksRpc: async ({ method }) => {
+        tasksRpc: async ({ method, input }) => {
           if (method === 'decision.get') return null;
           if (method === 'listTasks') return { tasks: [] };
+          if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
           return undefined;
         },
         threads: {
@@ -11322,7 +11376,10 @@ test('SF-27 after two failed retries hands off to another provider when allowed,
     assert.deepEqual(spawns[0].environment, { type: 'reuse', environmentId: 'env_builder' });
     assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'handed-off');
     assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
-    assert.match(sent.find(m => m.threadId === 'thr_lead').input[0].text, /handed off to claude-code/);
+    const handoffLead = sent.find(m => m.threadId === 'thr_lead').input[0].text;
+    assert.match(handoffLead, /handed off to claude-code/);
+    assert.match(handoffLead, /\(unknown model key\)/);
+    assert.equal(comments.filter(body => /\(`unknown model key`\)/.test(body)).length, 1);
   }
 
   // Path B: handoff unavailable (quotaPolicy off) -> blocks task and tells Lead once with error and what was tried.
