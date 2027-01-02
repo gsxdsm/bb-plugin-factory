@@ -159,6 +159,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const inFlightRef = useRef(false);
   const composingRef = useRef(false);
+  const submittedWhileComposingRef = useRef<string | null>(null);
   // Track real hardware Shift presses: iOS Safari reports shiftKey=true on Enter
   // whenever auto-capitalization lights the on-screen Shift key (e.g. after ". ").
   const shiftKeyDownRef = useRef(false);
@@ -186,6 +187,13 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           ? { prefix, title: plan.title }
           : { prefix, title: plan.title, description: plan.description };
       const created = await rpc.call("task_create", payload);
+      // Tapping Add keeps focus (mousedown prevented), so Chrome may drop an open
+      // composition without firing compositionend. Reset composingRef here and
+      // remember the submitted text so a late compositionend cannot restore it.
+      if (composingRef.current) {
+        submittedWhileComposingRef.current = title;
+      }
+      composingRef.current = false;
       setTitle("");
       if (plan.split) setNotice(QUICK_ADD_SPLIT_NOTICE);
       onCreated(created);
@@ -266,16 +274,26 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   };
 
   const handleBlur = () => {
+    composingRef.current = false;
+    submittedWhileComposingRef.current = null;
     shiftKeyDownRef.current = false;
     allowLineBreakRef.current = false;
     suppressBreakRef.current = false;
   };
 
   const handleCompositionStart = (_event: CompositionEvent<HTMLTextAreaElement>) => {
+    submittedWhileComposingRef.current = null;
     composingRef.current = true;
   };
-  const handleCompositionEnd = (_event: CompositionEvent<HTMLTextAreaElement>) => {
+  const handleCompositionEnd = (event: CompositionEvent<HTMLTextAreaElement>) => {
     composingRef.current = false;
+    const stale = submittedWhileComposingRef.current;
+    if (stale !== null) {
+      submittedWhileComposingRef.current = null;
+      if (event.data === stale || event.currentTarget.value === stale) {
+        setTitle("");
+      }
+    }
   };
 
   return (
@@ -286,6 +304,10 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           rows={1}
           value={title}
           onChange={(event) => {
+            if (submittedWhileComposingRef.current !== null) {
+              if (event.target.value === submittedWhileComposingRef.current) return;
+              submittedWhileComposingRef.current = null;
+            }
             setTitle(event.target.value);
             if (error !== null) setError(null);
             if (notice !== null) setNotice(null);

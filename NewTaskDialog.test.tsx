@@ -193,6 +193,51 @@ describe("QuickAdd", () => {
     expect(rpcCallMock).toHaveBeenCalledWith("task_create", { prefix: "DEMO", title: "Composing" });
   });
 
+  it("resets composition state when tapping Add without compositionend so the next Enter adds", async () => {
+    rpcCallMock
+      .mockResolvedValueOnce(createdTask({ title: "hello" }))
+      .mockResolvedValueOnce(createdTask({ title: "next" }));
+    render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    const addBtn = screen.getByRole("button", { name: "Add task" });
+    fireEvent.focus(input);
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "hello" } });
+    // Click Add with composition still open (no compositionend).
+    await userEvent.click(addBtn);
+
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(1));
+    expect(rpcCallMock).toHaveBeenCalledWith("task_create", { prefix: "DEMO", title: "hello" });
+    await waitFor(() => expect(input).toHaveValue(""));
+
+    // Late compositionend carrying the already-submitted word must not restore it.
+    fireEvent.compositionEnd(input, { data: "hello" });
+    expect(input).toHaveValue("");
+
+    // Plain Enter now submits the next task instead of inserting a line break.
+    fireEvent.change(input, { target: { value: "next" } });
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    input.dispatchEvent(enter);
+    expect(enter.defaultPrevented).toBe(true);
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(2));
+    expect(rpcCallMock).toHaveBeenLastCalledWith("task_create", { prefix: "DEMO", title: "next" });
+  });
+
+  it("resets composition state on blur so refocus + Enter submits", async () => {
+    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "after blur" }));
+    render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "after blur" } });
+    fireEvent.blur(input);
+    fireEvent.focus(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(1));
+    expect(rpcCallMock).toHaveBeenCalledWith("task_create", { prefix: "DEMO", title: "after blur" });
+  });
+
   it("submits once on Android keyCode 229 / Unidentified followed by beforeinput insertLineBreak", async () => {
     const onCreated = vi.fn();
     rpcCallMock.mockResolvedValueOnce(createdTask({ title: "Android task" }));
