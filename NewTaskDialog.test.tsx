@@ -426,6 +426,8 @@ describe("QuickAdd", () => {
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/Could not create the task/i);
+    // Error renders above the field so it stays visible above mobile keyboard bars.
+    expect(alert.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(input).toHaveValue("Fails to save");
     expect(input).toHaveAttribute("aria-invalid", "true");
     expect(input).toHaveFocus();

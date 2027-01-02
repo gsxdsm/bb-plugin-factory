@@ -168,6 +168,13 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   const submitRef = useRef<() => Promise<void>>(async () => {});
   const errorId = useId();
   const noticeId = useId();
+  const feedbackRef = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    if (error !== null || notice !== null) {
+      feedbackRef.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [error, notice]);
 
   const submit = async () => {
     if (title.trim() === "" || inFlightRef.current) return;
@@ -298,6 +305,16 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
 
   return (
     <form onSubmit={handleSubmit} className="space-y-1.5" noValidate>
+      {error === null ? null : (
+        <p ref={feedbackRef} id={errorId} role="alert" className="break-words text-[11px] leading-snug text-destructive">
+          {error}
+        </p>
+      )}
+      {notice === null ? null : (
+        <p ref={feedbackRef} id={noticeId} role="status" aria-live="polite" className="break-words text-[11px] leading-snug text-muted-foreground">
+          {notice}
+        </p>
+      )}
       <div className="flex items-start gap-1.5">
         <textarea
           ref={textareaRef}
@@ -345,16 +362,6 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           {pending ? "Adding…" : "Add"}
         </Button>
       </div>
-      {error === null ? null : (
-        <p id={errorId} role="alert" className="break-words text-[11px] leading-snug text-destructive">
-          {error}
-        </p>
-      )}
-      {notice === null ? null : (
-        <p id={noticeId} role="status" aria-live="polite" className="break-words text-[11px] leading-snug text-muted-foreground">
-          {notice}
-        </p>
-      )}
     </form>
   );
 }
@@ -538,7 +545,7 @@ export function NewTaskDialog({
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? undefined : requestClose())}>
       <DialogContent
-        className="max-h-[85vh] overflow-y-auto sm:max-w-lg max-md:max-h-full max-md:gap-3"
+        className="max-h-[85vh] overflow-y-auto sm:max-w-lg max-md:max-h-full max-md:gap-2 max-md:pt-1.5 max-md:pb-3"
         onEscapeKeyDown={handleEscape}
         onPointerDownOutside={handleOutsideInteract}
         onInteractOutside={handleOutsideInteract}
@@ -547,7 +554,7 @@ export function NewTaskDialog({
           titleInputRef.current?.focus();
         }}
       >
-        <DialogHeader>
+        <DialogHeader className="max-md:space-y-0.5">
           <DialogTitle>New task</DialogTitle>
           <DialogDescription>
             Adds a task to <span className="font-medium text-foreground">{projectName}</span>{" "}
@@ -555,7 +562,7 @@ export function NewTaskDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={handleSubmit} className="min-w-0 space-y-3" noValidate>
+        <form onSubmit={handleSubmit} className="min-w-0 space-y-2.5 sm:space-y-3" noValidate>
           <div className="min-w-0 space-y-1.5">
             <div className="flex items-baseline justify-between gap-2">
               <label htmlFor={titleId} className="text-sm font-medium">
@@ -625,8 +632,8 @@ export function NewTaskDialog({
               }}
               placeholder="What needs to happen, acceptance criteria, or context"
               disabled={pending}
-              rows={3}
-              className="min-h-[4.5rem] w-full min-w-0 resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm max-md:pointer-coarse:text-base placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              rows={2}
+              className="min-h-[3.5rem] w-full min-w-0 resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm sm:min-h-[4.5rem] max-md:pointer-coarse:text-base placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
             />
           </div>
 
@@ -687,13 +694,14 @@ export function NewTaskDialog({
             </div>
           )}
 
-          <DialogFooter className="sticky bottom-0 border-t border-border/60 bg-background pt-3 sm:static sm:border-0 sm:pt-1">
+          <DialogFooter className="sticky bottom-0 flex-row justify-end gap-2 border-t border-border/60 bg-background pt-2 sm:static sm:border-0 sm:pt-1">
             <Button
               type="button"
               variant="outline"
               disabled={pending}
               onMouseDown={(event) => event.preventDefault()}
               onClick={requestClose}
+              className="flex-1 sm:flex-none"
             >
               Cancel
             </Button>
@@ -701,6 +709,7 @@ export function NewTaskDialog({
               type="submit"
               disabled={pending}
               onMouseDown={(event) => event.preventDefault()}
+              className="flex-1 sm:flex-none"
             >
               {pending ? "Creating…" : "Create task"}
             </Button>
