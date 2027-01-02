@@ -1,6 +1,6 @@
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import "@testing-library/jest-dom/vitest";
 import {
@@ -1953,11 +1953,12 @@ describe("SettingsPage UI", () => {
       await vi.waitFor(() => {
         expect(screen.getByText("Checked just now")).toBeInTheDocument();
       });
-      vi.advanceTimersByTime(65_000);
-      await vi.waitFor(() => {
-        expect(screen.getByText("Checked 1 min ago")).toBeInTheDocument();
-        expect(screen.getByText("May have changed")).toBeInTheDocument();
+      await act(async () => {});
+      await act(async () => {
+        vi.advanceTimersByTime(65_000);
       });
+      expect(screen.getByText("Checked 1 min ago")).toBeInTheDocument();
+      expect(screen.getByText("May have changed")).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }

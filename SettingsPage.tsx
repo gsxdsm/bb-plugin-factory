@@ -2856,12 +2856,16 @@ function NumberSettingRow({
   const [blockedHelp, setBlockedHelp] = useState<{ reason: string; command: string | null } | null>(null);
   const draftRevisionRef = useRef<string | null>(null);
   const skipBlurCommitRef = useRef(false);
+  const dirtyRef = useRef(false);
   const prevResetSeqRef = useRef(resetSeq);
+  const prevCurrentRef = useRef(current);
 
   useEffect(() => {
     // Only clear a dirty draft when this page's own reset succeeded (never on an external reset or reload).
     if (resetSeq !== prevResetSeqRef.current) {
       prevResetSeqRef.current = resetSeq;
+      prevCurrentRef.current = current;
+      dirtyRef.current = false;
       setDirty(false);
       draftRevisionRef.current = null;
       skipBlurCommitRef.current = false;
@@ -2870,12 +2874,16 @@ function NumberSettingRow({
       setBlockedHelp(null);
       return;
     }
-    if (!dirty) {
-      setDraft(String(current));
-      draftRevisionRef.current = null;
-      skipBlurCommitRef.current = false;
+    if (current !== prevCurrentRef.current) {
+      prevCurrentRef.current = current;
+      // Check the live ref so a queued passive effect never overwrites a keystroke that just arrived.
+      if (!dirtyRef.current) {
+        setDraft(String(current));
+        draftRevisionRef.current = null;
+        skipBlurCommitRef.current = false;
+      }
     }
-  }, [current, dirty, resetSeq]);
+  }, [current, resetSeq]);
 
   if (!row) return null;
 
@@ -2893,6 +2901,7 @@ function NumberSettingRow({
       return;
     }
     if (num === current && row.source === "project") {
+      dirtyRef.current = false;
       setDirty(false);
       draftRevisionRef.current = null;
       skipBlurCommitRef.current = false;
@@ -2906,6 +2915,7 @@ function NumberSettingRow({
     const rev = draftRevisionRef.current ?? snapshot.revision;
     const result = await onSet(rowKey, num, rev);
     if (result.ok) {
+      dirtyRef.current = false;
       setDirty(false);
       draftRevisionRef.current = null;
       skipBlurCommitRef.current = false;
@@ -2938,6 +2948,7 @@ function NumberSettingRow({
             }}
             onChange={(e) => {
               if (draftRevisionRef.current === null) draftRevisionRef.current = snapshot.revision;
+              dirtyRef.current = true;
               setDraft(e.target.value);
               setDirty(true);
               skipBlurCommitRef.current = false;
@@ -2950,6 +2961,7 @@ function NumberSettingRow({
                 void commit("enter");
               } else if (/^[0-9]$/.test(e.key) || e.key === "Backspace" || e.key === "Delete") {
                 if (draftRevisionRef.current === null) draftRevisionRef.current = snapshot.revision;
+                dirtyRef.current = true;
                 setDirty(true);
                 skipBlurCommitRef.current = false;
                 setDraftError(null);
