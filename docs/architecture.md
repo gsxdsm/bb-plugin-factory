@@ -7,6 +7,7 @@ Software Factory runs as the `desvio-factory` plugin. The bb manifest in `packag
 1. The React board in `app.tsx` calls the server's typed `rpcContract`. The factory CLI also enters `server.ts`. The server combines tracker data with stored factory records and bb thread state. Page actions and CLI commands have their own permissions.
 2. The server checks the task track and applicable plan, design and person gates. It constructs role prompts, selects execution settings and starts bb threads. Fresh worktrees may use the configured pool. Existing work stays with its checkout. QA and reviewers need the Builder's work.
 3. The server uses `hostContract` to reach the worker on the checkout machine. Repository inspection, Git operations and permitted GitHub CLI commands run there. The PR watcher associates the Builder branch with its PR, tracks head changes and collects reviews. A ready PR still has to pass merge checks (including confirming the watcher has processed the latest head) and the configured merge policy.
+4. Recording a review verdict (`bb factory verdict`) or a merge-risk rating (`bb factory risk`) requires `--sha` naming a commit that thread was asked about (unique 7–40 hex prefixes resolve to the recorded commit). A verdict settles only the oldest unanswered request for its role, thread and commit (`openReviewIndices`), keeping newer requests open; quota handoffs prompt and move only those unanswered requests. Scan follow-ups and replacement reviewers target the scanned commit (`scan.sha`). While the shadow trial continues on a PR (`shadowContinues`), its approval must cover the head commit (`shadowHolds`); dismissing a shadow review records the dismissed review's commit.
 
 ## Module boundaries
 
@@ -28,7 +29,7 @@ Software Factory runs as the `desvio-factory` plugin. The bb manifest in `packag
 
 ## Migration boundaries
 
-For imported factories, `factoryThreads` in `server.ts` includes prior-origin threads only when their IDs match stored agents. Removing that lookup can hide migrated workers. `bb factory recover-agent` accepts a thread from the matching prior-origin plugin (`desvio` for `SF`, `factory` otherwise) using `pluginId: thread.originPluginId` after checking its project, factory and task metadata. Verdict recording does not use plugin origin: `recordVerdict` accepts only a thread already recorded as that role's reviewer on the PR (`not_the_reviewer` otherwise).
+For imported factories, `factoryThreads` in `server.ts` includes prior-origin threads only when their IDs match stored agents. Removing that lookup can hide migrated workers. `bb factory recover-agent` accepts a thread from the matching prior-origin plugin (`desvio` for `SF`, `factory` otherwise) using `pluginId: thread.originPluginId` after checking its project, factory and task metadata. Verdict recording does not use plugin origin: `recordVerdict` accepts only a thread already recorded as that role's reviewer on the PR (`not_the_reviewer` otherwise) and requires `--sha` naming a commit that thread was asked about.
 
 All migration commands (`bb desvio-stage` `rehearse`, `cutover`, `stage-legacy`, and `bb factory stage-legacy`) require explicit `allowFactoryStage` opt-in and reject calls from agent threads (`ctx.threadId != null`). `bb desvio-stage cutover` also requires `migrationHold` normalized to `LAB`.
 

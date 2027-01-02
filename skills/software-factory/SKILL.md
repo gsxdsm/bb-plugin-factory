@@ -133,7 +133,7 @@ detection, Low, Medium or High, and shows them on the merge card, as a PR commen
 `bb factory risk APP-12`. When the diff touches sensitive paths, migrations, dependencies or
 deploy config, or is large, it starts a Risk reviewer, which records its three ratings with
 `bb factory risk APP-12 --impact <level> --impact-why "..." --rollback <level> --rollback-why "..."
---errors <level> --errors-why "..."`. It's informational: it doesn't change who may merge. If
+--errors <level> --errors-why "..." --sha <commit>`. It's informational: it doesn't change who may merge. If
 you're the Lead, you don't start or wait for the Risk reviewer.
 
 ## Visual proof
@@ -231,11 +231,11 @@ skip docs-only changes. PRs stay drafts until every reviewer approves, so
 | `bb factory track APP-12 [direct\|plan\|explore]` | Lead or person: show or set the task's track. A Builder waits for a READY plan on plan, and isn't started on explore. |
 | `bb factory tracks APP [on\|off]` | Show whether the factory uses tracks, or set it (person only). |
 | `bb factory plan APP-12` | Print only the task's READY plan, then any Majors its design review left for the Builder. Reviewers use this because `bb tasks show` also prints other reviewers' verdicts. |
-| `bb factory verdict APP-12 --role review1\|review2\|security\|shadow --verdict approve\|changes [--pr N] [--coverage "..."]` | Record a reviewer's verdict on the task's PR, after posting it (as a PR comment; the shadow reviewer posts a task comment). Only the reviewer thread the factory started can record it. |
+| `bb factory verdict APP-12 --role review1\|review2\|security\|shadow --verdict approve\|changes --sha <commit> [--pr N] [--coverage "..."]` | Record a reviewer's verdict on the task's PR for the exact commit it reviewed, after posting it (as a PR comment; the shadow reviewer posts a task comment). Only the reviewer thread the factory started for that commit can record it. |
 | `bb factory qa APP-12 --verdict pass\|fail --sha <commit> [--pr N]` | Latest QA thread only: record QA's verdict on the task's PR. |
 | `bb factory qa-skip APP-12 --reason "..." [--pr N]` | Lead or person: record why the open PR's current commit doesn't need QA. Only the person can skip QA once it's been assigned on the task. |
 | `bb factory evidence-contract APP [on\|off]` | Show the evidence contract, or set it (person only). |
-| `bb factory risk APP-12 [--pr N]` | Show the PR's merge-risk summary. The Risk reviewer the factory started for the PR's latest commit records its ratings with `--impact`, `--rollback` and `--errors` (each low, medium or high) and a `-why` line for each. |
+| `bb factory risk APP-12 [--pr N]` | Show the PR's merge-risk summary. The Risk reviewer the factory started for the PR's latest commit records its ratings with `--impact`, `--rollback` and `--errors` (each low, medium or high), a `-why` line for each, and `--sha <commit>`. |
 | `bb factory proof APP-12 --sha <commit> (--attachment <id> --caption "..." \| --none --reason "...") [--gotchas "..."]` | The task's latest QA thread: record a screenshot attached to the task, or why there's none. |
 | `bb factory cleanup APP [on\|off]` | Show whether finished tasks' worktrees are cleaned up (caches at Done, worktree a day later), or set it (person only). |
 | `bb factory visual-proof APP [on\|off]` | Show whether QA records screenshots of UI changes, or set it (person only). |
