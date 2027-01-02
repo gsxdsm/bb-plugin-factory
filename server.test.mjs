@@ -13640,11 +13640,22 @@ test('SF-4 PR 2 review: failed thread read refuses second Builder/Designer unles
   const rGone = await fixture(t, false, {
     agents: [{ threadId: 'thr_gone', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
   }, {
-    threads: { get: async () => { const err = new Error('Thread not found'); err.status = 404; throw err; } },
+    threads: { get: async () => { const err = new Error('HTTP 404: Thread not found'); err.code = 'thread_not_found'; throw err; } },
   });
   const ok = await rGone.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
   assert.equal(ok.exitCode, 0, ok.stderr);
   assert.equal(rGone.spawns.length, 1);
+
+  // Unrelated error text containing "not found" must still refuse.
+  const rHostNotFound = await fixture(t, false, {
+    agents: [{ threadId: 'thr_live', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+  }, {
+    threads: { get: async () => { throw new Error('host not found'); } },
+  });
+  const refusedHost = await rHostNotFound.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+  assert.notEqual(refusedHost.exitCode, 0);
+  assert.match(refusedHost.stderr, /Could not check whether the latest/);
+  assert.equal(rHostNotFound.spawns.length, 0);
 });
 
 test('SF-4 PR 2 review: accurate load reasons, listRunning failure, any-work reasons, and re-saving mac on confirmed PR', async t => {
@@ -13683,20 +13694,37 @@ test('SF-4 PR 2 review: accurate load reasons, listRunning failure, any-work rea
   assert.match(fMixed.agents[0].machine.why, /fewest busy: 1 busy/);
   assert.doesNotMatch(fMixed.agents[0].machine.why, /most free/);
 
-  // For any work with machinePool and no ready provider under quotaPolicy off, per-machine reasons are preserved.
-  const noProv = poolFixture({
-    settings: { quotaPolicy: 'off', machinePool: 'a,b' },
-    problems: { a: ['wrong_repo'] },
-    providersByHost: { b: [] },
-    limits: [{ id: 'b', effectiveLimit: 4 }],
+  // For any work with machinePool and no ready provider under off, most_quota, or exhausted, per-machine reasons are preserved.
+  for (const policy of ['off', 'most_quota', 'exhausted']) {
+    const noProv = poolFixture({
+      settings: { quotaPolicy: policy, machinePool: 'a,b' },
+      problems: { a: ['wrong_repo'] },
+      providersByHost: { b: [] },
+      limits: [{ id: 'b', effectiveLimit: 4 }],
+    });
+    const rNoProv = await fixture(t, false, {
+      agents: [],
+      taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
+    }, noProv.overrides);
+    await assert.rejects(
+      assignBuild(rNoProv.harness),
+      (err) => /remote does not match/.test(err.message) && /chosen provider is not ready/.test(err.message),
+      `${policy}: must include per-machine reasons`,
+    );
+  }
+  // When both machines pass machine_check but neither has a signed-in provider under most_quota.
+  const bothSignedOut = poolFixture({
+    settings: { quotaPolicy: 'most_quota', machinePool: 'a,b' },
+    providersByHost: { a: [], b: [] },
+    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
   });
-  const rNoProv = await fixture(t, false, {
+  const rSignedOut = await fixture(t, false, {
     agents: [],
     taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
-  }, noProv.overrides);
+  }, bothSignedOut.overrides);
   await assert.rejects(
-    assignBuild(rNoProv.harness),
-    (err) => /remote does not match/.test(err.message) && /chosen provider is not ready/.test(err.message),
+    assignBuild(rSignedOut.harness),
+    (err) => /Host A: chosen provider is not ready/.test(err.message) && /Host B: chosen provider is not ready/.test(err.message),
   );
 
   // Re-saving mac on a task already mac with a PR confirmed on a Mac must not seed a hold.

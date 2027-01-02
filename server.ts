@@ -3135,7 +3135,7 @@ export default async function plugin(bb: BbPluginApi) {
         return { hostId, readyProviders };
       } catch {
         bb.log.warn("Factory could not check providers on " + hostId);
-        if (requiredPlatform !== null) {
+        if (multiHost) {
           machineReasons.push({ hostId, name: nameOf(hostId), reason: "could not check providers" });
         }
         return null;
@@ -3152,7 +3152,7 @@ export default async function plugin(bb: BbPluginApi) {
           !skipProviders.has(entry.provider) &&
           h.readyProviders.has(entry.provider);
       });
-      if (!hasReady && requiredPlatform !== null) {
+      if (!hasReady && multiHost) {
         machineReasons.push({ hostId: h.hostId, name: nameOf(h.hostId), reason: "chosen provider is not ready or signed in" });
       }
       return hasReady;
@@ -3376,7 +3376,7 @@ export default async function plugin(bb: BbPluginApi) {
               c.rank === winner.rank &&
               (winner.remainingPercent === null
                 ? c.remainingPercent === null
-                // shortcut: 10-point quota tolerance stops small differences between readings of one shared account from deciding the machine; remove once shared-account pooling covers every provider without accountEmail.
+                // shortcut: 10-point quota tolerance stops small differences between readings of one shared account from deciding the machine, remove once shared-account pooling covers every provider without accountEmail.
                 : c.remainingPercent !== null && c.score >= winner.score - 10),
             )
           : ordered.filter(c => c.rank === winner.rank);
@@ -6168,16 +6168,9 @@ export default async function plugin(bb: BbPluginApi) {
         try {
           existingThread = await bb.sdk.threads.get({ threadId: latest.threadId });
         } catch (error) {
-          const err = error as { status?: number; code?: string; serverCode?: string };
-          const message = String(error);
-          const notFound =
-            err?.status === 404 ||
-            err?.code === "not_found" ||
-            err?.serverCode === "not_found" ||
-            /\bnot found\b/i.test(message);
-          if (!notFound) {
+          if (!isThreadNotFoundError(error)) {
             throw new PluginCliError(
-              `Could not check whether the latest ${role.label} for ${task.key} (thread ${latest.threadId}) is still running: ${message}`,
+              `Could not check whether the latest ${role.label} for ${task.key} (thread ${latest.threadId}) is still running: ${String(error)}`,
               {
                 code: "agent_status_unknown",
                 hint: `Retry once bb answers, or inspect thread \`${latest.threadId}\`.`,
