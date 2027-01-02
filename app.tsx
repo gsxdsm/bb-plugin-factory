@@ -2526,7 +2526,7 @@ function ShadowDismiss({ taskKey }: { taskKey: string }) {
 
 // ---------- Create a factory ----------
 
-function CreateFactory({
+export function CreateFactory({
   onCreated,
   onCancel,
 }: {

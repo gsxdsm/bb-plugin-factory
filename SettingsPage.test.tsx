@@ -51,6 +51,13 @@ const rpcClient = {
 const realtimeListeners = new Map<string, Array<(payload?: unknown) => void>>();
 
 vi.mock("@get-bb/plugin-sdk/app", () => ({
+  Markdown: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
+  definePluginApp: (fn: unknown) => fn,
+  experimental_ProviderIcon: () => null,
+  experimental_ThreadStatusGlyph: () => null,
+  experimental_useProviders: () => [],
+  experimental_useSidebarThreads: () => [],
+  useBbNavigate: () => ({ toPluginPanel: vi.fn(), toThread: vi.fn() }),
   useRpc: () => rpcClient,
   useRealtime: (event: string, cb: (payload?: unknown) => void) => {
     const list = realtimeListeners.get(event) ?? [];
@@ -64,6 +71,7 @@ vi.mock("@/components/ui/icon", () => ({
 }));
 
 import { SettingsPage } from "./SettingsPage";
+import { CreateFactory } from "./app";
 
 const SECRET_SENTINEL = "sk-secret-do-not-render-99999";
 
@@ -2101,5 +2109,67 @@ describe("SettingsPage UI", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText(/Quota fallback changed while you were editing/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Save mine/i })).not.toBeInTheDocument();
+  });
+
+  it("SF-50 #10: CreateFactory displays inherited default projectMode while untouched and omits it on submit until changed", async () => {
+    const origResizeObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      const user = userEvent.setup();
+      const defaultSnap = makeSnapshot({ scope: { kind: "defaults" }, revision: "rev-defaults-1" });
+      defaultSnap.rows.find((r) => r.key === "projectMode")!.effective = "brownfield";
+      const createdPayloads: Array<Record<string, unknown>> = [];
+      const onCreated = vi.fn();
+
+      rpcCallMock.mockImplementation(async (name: string, payload?: Record<string, unknown>) => {
+        if (name === "settings_read") return defaultSnap;
+        if (name === "projects_list") return { projects: [{ id: "proj_1", name: "Demo App" }] };
+        if (name === "project_inspect") {
+          return {
+            projectPath: "/demo",
+            detectedMode: "greenfield",
+            commitCount: 0,
+            files: { agentsMd: null, constitution: null, specs: null, roadmap: null },
+          };
+        }
+        if (name === "factory_create") {
+          createdPayloads.push(payload ?? {});
+          return { prefix: String(payload?.prefix ?? "DEMO") };
+        }
+        throw new Error(`unexpected ${name}`);
+      });
+
+      const first = render(<CreateFactory onCreated={onCreated} onCancel={null} />);
+      const projectSelect = await screen.findByLabelText("Project");
+      await user.selectOptions(projectSelect, "proj_1");
+      const modeSelect = await screen.findByLabelText("How should the Factory treat this project?") as HTMLSelectElement;
+      await waitFor(() => expect(modeSelect.value).toBe("brownfield"));
+
+      // Untouched submit omits projectMode and revision so creation inherits the default.
+      await user.click(screen.getByRole("button", { name: "Create factory" }));
+      await waitFor(() => expect(createdPayloads).toHaveLength(1));
+      expect("projectMode" in createdPayloads[0]!).toBe(false);
+      expect("revision" in createdPayloads[0]!).toBe(false);
+      expect(onCreated).toHaveBeenCalledWith("DEMO");
+      first.unmount();
+
+      // Changing the select explicitly sends both projectMode and revision.
+      render(<CreateFactory onCreated={onCreated} onCancel={null} />);
+      await user.selectOptions(await screen.findByLabelText("Project"), "proj_1");
+      const modeSelect2 = await screen.findByLabelText("How should the Factory treat this project?") as HTMLSelectElement;
+      await waitFor(() => expect(modeSelect2.value).toBe("brownfield"));
+      await user.selectOptions(modeSelect2, "greenfield");
+      expect(modeSelect2.value).toBe("greenfield");
+      await user.click(screen.getByRole("button", { name: "Create factory" }));
+      await waitFor(() => expect(createdPayloads).toHaveLength(2));
+      expect(createdPayloads[1]!.projectMode).toBe("greenfield");
+      expect(createdPayloads[1]!.revision).toBe("rev-defaults-1");
+    } finally {
+      globalThis.ResizeObserver = origResizeObserver;
+    }
   });
 });
