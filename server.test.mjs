@@ -12630,6 +12630,8 @@ test('SF-27 detects recovery on long turns, skips mid-turn work, recovers failed
     await runBoardWatchOnce(current.harness);
     assert.equal(sendAttempts, 1, 'must never resend twice');
     assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'escalated');
+    assert.equal(leadMsgs.length, 0, 'sent->escalated waits for settle window before reporting');
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
     assert.equal(leadMsgs.length, 1);
     assert.equal(blocked.length, 1);
   }
@@ -13538,8 +13540,9 @@ test('SF-27 round 5: busy waits instead of dropping, self-started turns count as
       requestId: 'req_fe0', attempts: 1, errorText: SF25_STARTUP_ERROR,
       sendAt: Date.now() - 1, status, blocked: false, escalatedAt: null, note: null,
     });
-    const reloaded = await harness.lifecycle.reload(plugin);
+    let reloaded = await harness.lifecycle.reload(plugin);
     await runBoardWatchOnce(reloaded.harness);
+    reloaded = await settleAndWatch(reloaded.bb, reloaded.harness, 'thr_builder');
     await runBoardWatchOnce(reloaded.harness);
     assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 0);
     const leadMsgs = sent.filter(m => m.threadId === 'thr_lead');
@@ -13706,6 +13709,55 @@ test('SF-27 round 5: busy waits instead of dropping, self-started turns count as
   await t.test('8c: cancelled PR reviewer startup report does not suppress a later missing verdict', async () => {
     const sent = [];
     const eventsByThread = new Map();
+    let threadStatus = 'idle';
+    const { bb, harness } = await fixture(t, false, {
+      agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+    }, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadStatus, environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_review1', {
+      threadId: 'thr_review1', prefix: 'TEST', taskKey: 'TEST-1', role: 'review1', pr: 7,
+      requestId: 'req_prev', attempts: 1, errorText: 'connection refused',
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    eventsByThread.set('thr_review1', idleTurnEvents('req_empty', 'All done.'));
+    await current.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'All done.',
+    });
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), undefined);
+    threadStatus = 'active';
+    eventsByThread.set('thr_review1', idleTurnEvents('req_newer', 'Still thinking.'));
+    current = await settleAndWatch(current.bb, current.harness, 'thr_review1');
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_review1')).status, 'cancelled');
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    threadStatus = 'idle';
+    await current.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Still thinking.',
+    });
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /stopped without recording a verdict on PR #7/);
+  });
+
+  // 8c-2. Reviewer 1's order: newer turn already ended during the settle wait, so cancel must run checkPrReviewerStall.
+  for (const reply of ['Still thinking.', '401 Unauthorized']) await t.test(`8c-2: PR reviewer whose newer turn ended during settle wait is still reported (${reply})`, async () => {
+    const sent = [];
+    const eventsByThread = new Map();
     const { bb, harness } = await fixture(t, false, {
       agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
       prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
@@ -13733,19 +13785,116 @@ test('SF-27 round 5: busy waits instead of dropping, self-started turns count as
       thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
       lastAssistantText: 'All done.',
     });
-    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
-    assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), undefined);
-    eventsByThread.set('thr_review1', idleTurnEvents('req_newer', 'Still thinking.'));
-    current = await settleAndWatch(current.bb, current.harness, 'thr_review1');
-    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_review1')).status, 'cancelled');
-    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    eventsByThread.set('thr_review1', idleTurnEvents('req_newer', reply));
     await current.harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: 'Still thinking.',
+      lastAssistantText: reply,
     });
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    // Even before sendAt passes, board-watch cancels as newer and runs checkPrReviewerStall once idle.
+    await runBoardWatchOnce(current.harness);
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_review1')).status, 'cancelled');
     const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
     assert.equal(leadMsgs.length, 1);
     assert.match(leadMsgs[0], /stopped without recording a verdict on PR #7/);
+    // A repeat pass must not alert again.
+    await runBoardWatchOnce(current.harness);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
+  });
+
+  // 8d. A queued message held past the first 60 s restarts sendAt, so popping into the gap causes no handoff, block or report.
+  await t.test('8d: message held past first 60s wait resets sendAt and cancels when taken', async () => {
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    let queue = [{ id: 'q_held', state: 'queued', payload: { kind: 'inline' } }];
+    let active = false;
+    const { bb, harness, spawns } = await fixture(t, false, {}, routed({
+      extra: {
+        settings: { quotaPolicy: 'most_quota', providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }) },
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: active ? 'active' : 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => queue },
+          send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        },
+      },
+    }));
+    const oldSendAt = Date.now() - 1;
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_held', attempts: 2, errorText: SF25_STARTUP_ERROR,
+      sendAt: oldSendAt, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+    });
+    eventsByThread.set('thr_builder', idleTurnEvents('req_held', SF25_STARTUP_ERROR));
+    let current = await harness.lifecycle.reload(plugin);
+    // Past the first 60s, message is still queued -> board-watch restarts sendAt ~60s ahead.
+    await runBoardWatchOnce(current.harness);
+    const restarted = await current.bb.storage.kv.get('startup-retry:thr_builder');
+    assert.ok(restarted.sendAt > Date.now() + 30_000, `expected sendAt pushed forward, got ${restarted.sendAt}`);
+    assert.equal(spawns.length, 0);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    // bb pops the message into the gap (queue empty, still old request) -> must wait!
+    queue = [];
+    await runBoardWatchOnce(current.harness);
+    assert.equal(spawns.length, 0);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    // New turn is recorded before the restarted wait ends -> cancelled cleanly.
+    active = true;
+    eventsByThread.set('thr_builder', [
+      { type: 'client/turn/requested', data: { requestId: 'req_held_popped', input: [{ type: 'text', text: 'Follow-up', mentions: [] }] } },
+      { type: 'turn/started', data: {} },
+      ...idleTurnEvents('req_held', SF25_STARTUP_ERROR),
+    ]);
+    await runBoardWatchOnce(current.harness);
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled');
+    assert.equal(spawns.length, 0);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+  });
+
+  // 8e. A due sent record with an empty queue transitions to escalated with a settle wait instead of reporting on that pass.
+  await t.test('8e: due sent record with empty queue does not report on the same pass', async () => {
+    const sent = [];
+    const blocked = [];
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_due_sent', SF25_STARTUP_ERROR)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_due_sent', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: Date.now() - 1, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    const rec = await current.bb.storage.kv.get('startup-retry:thr_builder');
+    assert.equal(rec.status, 'escalated');
+    assert.equal(rec.escalatedAt, null);
+    assert.ok(rec.sendAt > Date.now() + 30_000, `expected 60s settle wait, got ${rec.sendAt}`);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
+    assert.equal(blocked.length, 1);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
   });
 
   // 9. Refused handoff note from assertWorktreeMachine drops stray trailing period inside parentheses.

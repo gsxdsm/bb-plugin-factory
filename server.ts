@@ -2217,7 +2217,7 @@ export function supervisorAction(
 export const MAX_STARTUP_RETRIES = 2;
 export const STARTUP_RETRY_WAIT_MS = 15_000;
 export const STARTUP_RETRY_SECOND_WAIT_MS = 30_000;
-export const STARTUP_SETTLE_MS = 5_000;
+export const STARTUP_SETTLE_MS = 60_000;
 const STARTUP_RETRY_CHECK_MS = 15_000;
 const STARTUP_RETRY_MAX_TEXT = 500;
 const STARTUP_RETRY_KV_PREFIX = "startup-retry:";
@@ -9946,7 +9946,7 @@ ${findings}`;
   type StartupStanding =
     | { kind: "ready"; factory: Factory; agent: Agent; input: Record<string, unknown>[] | null; stuck: boolean }
     | { kind: "busy" }
-    | { kind: "newer"; factory: Factory }
+    | { kind: "newer"; factory: Factory; agent: Agent; idle: boolean }
     | { kind: "gone"; factory: Factory | null }
     | null;
 
@@ -9968,14 +9968,29 @@ ${findings}`;
     const reqIndex = latestEvents.findIndex((event) => event.type === "client/turn/requested");
     const startedAboveRequest = (reqIndex === -1 ? latestEvents : latestEvents.slice(0, reqIndex)).filter((event) => event.type === "turn/started").length;
     const parsed = idleTurnRequestSchema.safeParse(reqIndex === -1 ? undefined : latestEvents[reqIndex]?.data);
-    if (!parsed.success || parsed.data.requestId !== record.requestId || startedAboveRequest > 1) return { kind: "newer", factory };
-    if (!isRetryableAssignment(factory, agent)) return { kind: "gone", factory };
     const stuck = queue.length > 0 && queue.every((row) => row.state === "failed_exhausted");
     const hasLiveQueue = queue.length > 0 && !stuck;
-    if (thread.status !== "idle" || Boolean(thread.activeBackgroundAgentCount) || hasLiveQueue || await hasProviderRetryDecision(record.threadId, record.requestId)) {
+    const idle = thread.status === "idle" && !thread.activeBackgroundAgentCount && !hasLiveQueue;
+    if (!parsed.success || parsed.data.requestId !== record.requestId || startedAboveRequest > 1) return { kind: "newer", factory, agent, idle };
+    if (!isRetryableAssignment(factory, agent)) return { kind: "gone", factory };
+    if (!idle || await hasProviderRetryDecision(record.threadId, record.requestId)) {
       return { kind: "busy" };
     }
     return { kind: "ready", factory, agent, input: parsed.data.input ?? null, stuck };
+  }
+
+  async function checkPrReviewerStall(factory: Factory, agent: Agent): Promise<void> {
+    if (factory.archivedAt !== null || agent.pr === null || agent.role === "shadow") return;
+    if (!(PR_REVIEW_ROLES as readonly string[]).includes(agent.role)) return;
+    if (startupRetryPending(agent.threadId)) return;
+    const pr = factory.prs.find((candidate) => candidate.number === agent.pr && candidate.state === "open");
+    if (pr === undefined) return;
+    const review = latestReview(pr, agent.role as PrReviewRole);
+    if (review?.threadId !== agent.threadId || review.verdict !== "pending") return;
+    const key = `review-stall:${agent.threadId}`;
+    if ((await bb.storage.kv.get(key)) === pr.headSha) return;
+    await tellLead(factory, `[factory] ${ROLES[agent.role].label} for ${pr.taskKey} stopped without recording a verdict on PR #${pr.number}. The review gate remains closed. Ask thread ${agent.threadId} to finish its review and record its verdict, or replace it if it cannot continue.`);
+    await bb.storage.kv.set(key, pr.headSha);
   }
 
   async function tellLeadAlreadyBlocked(factory: Factory, record: StartupRetryRecord, why: "newer" | "gone"): Promise<void> {
@@ -9993,12 +10008,17 @@ ${findings}`;
   /** Applies the startup-retry state table to one due record; the only caller of `tryStartupHandoff` and `deliverStartupEscalation`. */
   async function stepStartupRetry(record: StartupRetryRecord): Promise<void> {
     const waitingOrSentDue = (record.status === "waiting" || record.status === "sent") && record.sendAt !== null && Date.now() >= record.sendAt;
-    const escalationDue = record.status === "escalated" && record.escalatedAt === null && (record.sendAt === null || Date.now() >= record.sendAt);
-    if (!waitingOrSentDue && !escalationDue) return;
+    const escalationPending = record.status === "escalated" && record.escalatedAt === null;
+    if (!waitingOrSentDue && !escalationPending) return;
     const standing = await startupStanding(record);
     if (standing === null) return;
     if (record.status === "escalated") {
+      if (standing.kind === "busy") {
+        await saveStartupRetry({ ...record, sendAt: Date.now() + STARTUP_SETTLE_MS });
+        return;
+      }
       if (standing.kind === "ready") {
+        if (record.sendAt !== null && Date.now() < record.sendAt) return;
         let current = record;
         if (!current.noWork && current.note === null && !current.blocked && !standing.stuck) {
           try {
@@ -10014,9 +10034,14 @@ ${findings}`;
           }
           await saveStartupRetry(current);
           const after = await startupStanding(current);
-          if (after === null || after.kind === "busy") return;
+          if (after === null) return;
+          if (after.kind === "busy") {
+            await saveStartupRetry({ ...current, sendAt: Date.now() + STARTUP_SETTLE_MS });
+            return;
+          }
           if (after.kind === "newer" || after.kind === "gone") {
             await saveStartupRetry({ ...current, status: "cancelled", sendAt: null });
+            if (after.kind === "newer" && after.idle) await checkPrReviewerStall(after.factory, after.agent);
             return;
           }
           await deliverStartupEscalation(after.factory, after.agent, current);
@@ -10028,15 +10053,20 @@ ${findings}`;
           await tellLeadAlreadyBlocked(standing.factory, record, standing.kind);
         } else {
           await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
+          if (standing.kind === "newer" && standing.idle) await checkPrReviewerStall(standing.factory, standing.agent);
         }
       }
       return;
     }
     if (record.status === "sent") {
       if (standing.kind === "ready") {
-        const failed: StartupRetryRecord = { ...record, status: "escalated", sendAt: null, escalatedAt: null, note: record.note ?? (standing.stuck ? "a queued message on the thread could not be sent" : "resend did not land") };
-        await saveStartupRetry(failed);
-        await deliverStartupEscalation(standing.factory, standing.agent, failed);
+        await saveStartupRetry({
+          ...record,
+          status: "escalated",
+          sendAt: Date.now() + STARTUP_SETTLE_MS,
+          escalatedAt: null,
+          note: record.note ?? (standing.stuck ? "a queued message on the thread could not be sent" : "resend did not land"),
+        });
       } else if (standing.kind === "newer") {
         await saveStartupRetry({ ...record, sendAt: null });
       } else if (standing.kind === "gone") {
@@ -10046,9 +10076,14 @@ ${findings}`;
     }
     if (standing.kind === "busy") return;
     if (standing.kind === "ready" && standing.stuck) {
-      const failed: StartupRetryRecord = { ...record, attempts: Math.max(0, record.attempts - 1), status: "escalated", sendAt: null, escalatedAt: null, note: "a queued message on the thread could not be sent" };
-      await saveStartupRetry(failed);
-      await deliverStartupEscalation(standing.factory, standing.agent, failed);
+      await saveStartupRetry({
+        ...record,
+        attempts: Math.max(0, record.attempts - 1),
+        status: "escalated",
+        sendAt: Date.now() + STARTUP_SETTLE_MS,
+        escalatedAt: null,
+        note: "a queued message on the thread could not be sent",
+      });
       return;
     }
     if (standing.kind !== "ready" || !standing.input || standing.input.length === 0) {
@@ -10202,7 +10237,7 @@ ${findings}`;
     const due = [...startupRetryCache.values()].filter(
       (record) =>
         ((record.status === "waiting" || record.status === "sent") && record.sendAt !== null && Date.now() >= record.sendAt) ||
-        (record.status === "escalated" && record.escalatedAt === null && (record.sendAt === null || Date.now() >= record.sendAt)),
+        (record.status === "escalated" && record.escalatedAt === null),
     );
     for (const candidate of due) {
       try {
@@ -10294,16 +10329,7 @@ ${findings}`;
       return;
     }
     if (entry.factory.archivedAt === null && agent.pr !== null && agent.role !== "shadow" && (PR_REVIEW_ROLES as readonly string[]).includes(agent.role)) {
-      if (startupRetryPending(thread.id)) return;
-      const factory = await findFactory(entry.factory.prefix);
-      const pr = factory.prs.find((candidate) => candidate.number === agent.pr && candidate.state === "open");
-      if (pr === undefined) return;
-      const review = latestReview(pr, agent.role as PrReviewRole);
-      if (review?.threadId !== thread.id || review.verdict !== "pending") return;
-      const key = `review-stall:${thread.id}`;
-      if ((await bb.storage.kv.get(key)) === pr.headSha) return;
-      await tellLead(factory, `[factory] ${ROLES[agent.role].label} for ${pr.taskKey} stopped without recording a verdict on PR #${pr.number}. The review gate remains closed. Ask thread ${thread.id} to finish its review and record its verdict, or replace it if it cannot continue.`);
-      await bb.storage.kv.set(key, pr.headSha);
+      await checkPrReviewerStall(await findFactory(entry.factory.prefix), agent);
     }
   });
 
