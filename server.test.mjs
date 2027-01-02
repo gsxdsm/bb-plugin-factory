@@ -10,7 +10,7 @@ registerHooks({ resolve(specifier, context, next) {
   }
   return next(specifier, context);
 } });
-const { default: plugin, MERGE_HOLDS, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, holdsPlan, carriedFindings, planCarried, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, mergeQaHold, mergeDecision, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
+const { default: plugin, MERGE_HOLDS, listedConnectionError, analyzeIdleTurn, MAX_STARTUP_RETRIES, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, holdsPlan, carriedFindings, planCarried, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, mergeQaHold, mergeDecision, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
 const { revertedPrNumbers, ciVerdict, computeOutcomeHealth, outcomeHealthLine, cleanOutcomeNote, OUTCOME_WINDOW_MS } = await import('./outcomes.ts');
 const { lastAction, describeQuietAgent } = await import('./silence.ts');
 const { isUiPath } = await import('./risk.ts');
@@ -6966,7 +6966,7 @@ test('holdout health counts only QA\'s first run of each task, in the window', (
   assert.equal(holdoutHealthLine({ tasks: 2, scenarios: 4, passed: 2, failed: 1, invalid: 1 }), "Holdout scenarios on QA's first run: 2 of 3 passed (67%), on 2 tasks; 1 marked invalid");
 });
 
-const holdoutFixture = async (t, { initial = {}, running = new Set(), status = 'in_review', threads = {} } = {}) => {
+const holdoutFixture = async (t, { initial = {}, running = new Set(), status = 'in_review', threads = {}, settings } = {}) => {
   const posted = [];
   const updates = [];
   const notices = [];
@@ -6976,6 +6976,7 @@ const holdoutFixture = async (t, { initial = {}, running = new Set(), status = '
     agents: [builderAgent, leadAgent],
     ...initial,
   }, {
+    ...(settings === undefined ? {} : { settings }),
     threads: {
       list: threadList,
       get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder', status: running.has(threadId) ? 'active' : 'idle' }),
@@ -7670,6 +7671,8 @@ test('spawnHidden falls back cleanly when bb rejects visibility, keeps trial pin
     { role: 'scenarios', visibility: undefined },
   ], 'retries without visibility when unsupported and still starts Builder and Scenario writer');
   rejectUnsupported = false;
+  // End the first writer so the second assign starts a new one (a just-started writer is treated as still running).
+  await fx.harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_spawned_3' }) });
   assert.equal((await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).exitCode, 0);
   assert.deepEqual(attempts.at(-1), { role: 'scenarios', visibility: undefined }, 'does not retry visibility once marked unsupported');
 
@@ -11639,6 +11642,3190 @@ test('clean desvio-factory install can opt into staging and cutover after defaul
   const cut = await staged.harness.behavior.runCli(['cutover']);
   assert.equal(cut.exitCode, 0, cut.stderr);
   assert.equal(await fresh.bb.storage.kv.get('desvio-live-v1'), true);
+});
+
+// ----- SF-27: provider startup/connection errors reported as completed turns -----
+
+const SF25_STARTUP_ERROR = 'failed to construct executor: unknown model key MODEL_PLACEHOLDER_M556: model not found';
+
+function idleTurnEvents(requestId, replyText, { input = [{ type: 'text', text: 'Continue work', mentions: [] }], extraItems = [], status = 'completed', includeAgentMessage = true, midTurnRequest = null, longTurnCommands = 0 } = {}) {
+  const generated = [];
+  for (let i = 0; i < longTurnCommands; i++) {
+    generated.push({ type: 'item/completed', data: { item: { type: 'commandExecution', id: `cmd_${requestId}_${i}`, command: `echo step-${i}` } } });
+    generated.push({ type: 'item/started', data: { item: { type: 'commandExecution', id: `cmd_${requestId}_${i}`, command: `echo step-${i}` } } });
+  }
+  const events = [
+    { type: 'turn/completed', data: { status } },
+    ...(includeAgentMessage && replyText !== null ? [{ type: 'item/completed', data: { item: { type: 'agentMessage', id: `msg_${requestId}`, text: replyText } } }] : []),
+    ...(midTurnRequest === null ? [] : [{ type: 'client/turn/requested', data: { requestId: midTurnRequest.requestId, input: midTurnRequest.input ?? [{ type: 'text', text: 'Mid-turn note', mentions: [] }] } }]),
+    ...extraItems,
+    ...generated,
+    { type: 'item/completed', data: { item: { type: 'userMessage', id: `usr_${requestId}`, content: [] } } },
+    { type: 'turn/started', data: {} },
+    { type: 'client/turn/requested', data: { requestId, ...(input === null ? {} : { input }) } },
+  ];
+  return events;
+}
+
+function mockEventsList(getEvents) {
+  return async ({ threadId, types, limit }) => {
+    let list = getEvents(threadId) ?? [];
+    if (Array.isArray(types) && types.length > 0) list = list.filter(event => types.includes(event.type));
+    if (limit !== undefined) list = list.slice(0, Number(limit));
+    return list;
+  };
+}
+
+/** Saves a second resend that is about to fail, so the next listed error is out of retries. */
+async function seedLastRetry(bb, harness, { threadId = 'thr_builder', role = 'build', pr = null } = {}) {
+  await bb.storage.kv.set(`startup-retry:${threadId}`, {
+    threadId, prefix: 'TEST', taskKey: 'TEST-1', role, pr, requestId: 'req_last_retry', attempts: 2, errorText: 'connection refused',
+    sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+  });
+  return harness.lifecycle.reload(plugin);
+}
+
+async function runBoardWatchOnce(harness) {
+  const service = harness.behavior.runService('board-watch');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  service.controller.abort();
+  await service.done;
+}
+
+/** Expires an escalated startup-retry record's settle wait, reloads, and runs board-watch once. */
+async function settleAndWatch(bb, harness, threadId, onReload) {
+  const rec = await bb.storage.kv.get(`startup-retry:${threadId}`);
+  if (rec?.status === 'escalated' && rec.sendAt !== null) {
+    await bb.storage.kv.set(`startup-retry:${threadId}`, { ...rec, sendAt: Date.now() - 1 });
+    ({ bb, harness } = await harness.lifecycle.reload(plugin));
+    onReload?.({ bb, harness });
+  }
+  await runBoardWatchOnce(harness);
+  return { bb, harness };
+}
+
+test('SF-27 retries only when every part of the reply is a listed connection error', () => {
+  const secretUrl = 'https://user:FAKEPASS@api-gateway.example.invalid:8443/model_list?key=FAKEKEY123';
+  const wrappers = [
+    '', 'Error: ', 'API Error: ', 'request failed: ', 'failed to construct executor: ', 'failed to resume session: ', 'failed to list models: ',
+    'failed to connect to api-gateway.example.invalid:8443: ', `failed to connect to ${secretUrl}: `, `Get "${secretUrl}": `, `Post "${secretUrl}": `,
+    'dial tcp 192.0.2.1:443: connect: ', `failed to list models: Get "${secretUrl}": net/http: `,
+  ];
+  const listed = [
+    'connection error', 'connection refused', 'connection reset by peer', 'connection closed', 'connection timed out', 'TLS handshake timeout', 'tls: handshake failure',
+    'i/o timeout', 'context deadline exceeded', 'request timed out', 'no such host', 'network is unreachable', 'unexpected EOF', 'socket hang up', 'fetch failed',
+    'stream disconnected before completion', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'unknown model key FAKEKEY123: model not found',
+  ];
+  const wrong = [];
+  const check = (reply, retried) => {
+    const got = listedConnectionError(reply);
+    if ((got !== null) !== retried) wrong.push(`${reply}: got ${got}`);
+    if (/FAKE|example|model_list/.test(got ?? '')) wrong.push(`${reply}: saved ${got}`);
+  };
+  for (const wrapper of wrappers) for (const error of listed) {
+    const x = wrapper + error;
+    check(x, true);
+    for (const tail of ['please sign in', 'please check your plan and billing details', '401', 'permission denied', 'blocked by policy', 'fixed']) check(`${x}: ${tail}`, false);
+    for (const reply of [`I fixed ${x}.`, `The error was: ${x}`, `\`${x}\``, `"${x}"`, `> ${x}`, `- ${x}`, `${x}\nSecond line.`, `${x} is now handled`]) check(reply, false);
+  }
+  check(SF25_STARTUP_ERROR, true);
+  check(`\n⚠ ${SF25_STARTUP_ERROR}\n`, true);
+  check(`\n\u26A0\uFE0F  ${SF25_STARTUP_ERROR}\n`, true);
+  check('API Error: Connection error.', true);
+  for (const reply of [null, '', 'Done.', 'failed to list models', 'failed to list models: 401', 'connection_refused', '⚠', '⚠\nconnection refused', '❗ connection refused', '⚠ ⚠ connection refused', '⚠ failed to list models: 401', '⚠ connection_refused', '⚠ connection refused: fixed', `connection refused: ${'x'.repeat(500)}`]) check(reply, false);
+  assert.deepEqual(wrong, []);
+});
+
+test('SF-27 retries the logged warning-sign reply end to end, and never retries an unlisted warning-sign reply', async t => {
+  for (const [name, reply, shouldRetry] of [
+    ['logged reply with warning sign', `\n⚠ ${SF25_STARTUP_ERROR}\n`, true],
+    ['same reply without warning sign', SF25_STARTUP_ERROR, true],
+    ['unlisted error with warning sign', '\n⚠ failed to list models: 401\n', false],
+  ]) await t.test(name, async t => {
+    const sent = [];
+    const comments = [];
+    const eventsByThread = new Map();
+    let { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_builder', idleTurnEvents('req_w0', reply));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: reply,
+    });
+    const rec = await bb.storage.kv.get('startup-retry:thr_builder');
+    if (!shouldRetry) {
+      assert.equal(rec, undefined);
+      assert.equal(sent.length, 0);
+      return;
+    }
+    assert.equal(rec?.status, 'waiting');
+    assert.equal(rec.errorText, 'unknown model key');
+    await bb.storage.kv.set('startup-retry:thr_builder', { ...rec, sendAt: Date.now() - 1 });
+    ({ bb, harness } = await harness.lifecycle.reload(plugin));
+    await runBoardWatchOnce(harness);
+    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 1);
+    eventsByThread.set('thr_builder', idleTurnEvents('req_w1', 'Done.', { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_w', command: 'true' } } }] }));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Done.',
+    });
+    assert.equal(comments.length, 1);
+    assert.match(comments[0], /`unknown model key`\)/);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+  });
+});
+
+test('SF-27 thread.idle goes by the retry list, the work done and the result, never by other wording', async t => {
+  const KEY = 'FAKEKEY777';
+  const work = [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_1', command: 'npm test' } } }];
+  const anyReply = ['You exceeded your current quota, please check your plan and billing details.', '401 invalid x-api-key', `Error: unexpected wobble ${KEY}`, 'All done.'];
+  const cases = [
+    { name: 'the original incident waits for a retry', reply: SF25_STARTUP_ERROR, status: 'waiting' },
+    { name: 'a failed TLS handshake waits for a retry', reply: `Get "https://api.example.invalid/v1/models?key=${KEY}": tls: handshake failure`, status: 'waiting' },
+    ...anyReply.flatMap(reply => [
+      { name: `Builder, bb passes the reply on: ${reply}`, reply },
+      { name: `Lead, the person sees the thread: ${reply}`, role: 'lead', reply },
+      { name: `Scenario writer with nothing saved: ${reply}`, role: 'scenarios', reply, lead: /stopped without saving any scenarios/ },
+      { name: `Scenario writer with scenarios saved: ${reply}`, role: 'scenarios', saved: true, reply },
+      { name: `a resend that did no work: ${reply}`, retry: true, reply, status: 'escalated', lead: /1 automatic retry sent, but the resent turn did no work\): connection refused/ },
+      { name: `a Scenario writer's resend that did no work: ${reply}`, role: 'scenarios', retry: true, reply, status: 'escalated', lead: /1 automatic retry sent, but the resent turn did no work\): connection refused/ },
+      { name: `the Lead's resend that did no work: ${reply}`, role: 'lead', retry: true, reply, status: 'escalated', notices: 1 },
+      { name: `a resend that did work: ${reply}`, retry: true, items: work, reply, status: 'recovered', notes: 1 },
+      { name: `a resend that did no work, with a newer message waiting: ${reply}`, retry: true, newer: true, reply, status: 'cancelled' },
+    ]),
+    { name: 'a long resend is recovered', retry: true, commands: 30, reply: anyReply[0], status: 'recovered', notes: 1 },
+    { name: 'a resend that did work, with a newer message waiting', retry: true, newer: true, items: work, reply: 'All done.', status: 'recovered', notes: 1 },
+    { name: 'QA\'s resend that did no work: told, and its reply still goes through the holdout filter', role: 'qa', retry: true, reply: 'All done.', status: 'escalated', lead: /did no work/, leadCount: 2 },
+    ...['review1', 'review2', 'security'].map(role => ({
+      name: `${role}'s resend that did no work: one startup report, no duplicate stall alert`,
+      role, pr: 7, retry: true, reply: 'All done.', status: 'escalated', lead: /1 automatic retry sent, but the resent turn did no work\): connection refused/,
+    })),
+    { name: 'a resend with a mid-turn message and no work', retry: true, midTurn: true, reply: 'All done.', status: 'escalated', lead: /did no work/ },
+    { name: 'a resend that did no work, with a self-started turn above it', retry: true, selfStarted: true, reply: '401 Unauthorized', status: 'cancelled' },
+  ];
+  for (const c of cases) await t.test(c.name, async t => {
+    const { role = 'build', lead = null, leadCount = lead === null ? 0 : 1, notices = 0, notes = 0 } = c;
+    const threadId = `thr_${role === 'build' ? 'builder' : role}`;
+    const seen = { sent: [], blocked: 0, notes: [], notices: [], logs: [] };
+    let { bb, harness } = await fixture(t, false, role === 'build' ? {} : {
+      agents: [{ threadId, role, taskKey: role === 'lead' ? null : 'TEST-1', providerId: 'codex', createdAt: '', pr: c.pr ?? null, ...(role === 'qa' ? { relayFinal: true } : {}) }],
+      ...(c.pr ? { prs: [prRecord({ number: c.pr, headSha: FULL_A, reviews: [{ role, threadId, sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })] } : {}),
+      ...(role === 'scenarios' ? { holdoutsEnabled: true, holdouts: [holdoutSet({ writerThreadId: threadId, ...(c.saved ? {} : { version: 0, scenarios: [], savedBy: null }) })] } : {}),
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'notifications.send') { seen.notices.push(JSON.stringify(input)); return {}; }
+        if (method === 'createComment') { seen.notes.push(input.body); return { ok: true, comment: { id: 'c_1', kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        if (method === 'updateTask') seen.blocked += 1;
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId: id }) => makeThreadResponse({ id, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => [
+          ...(c.newer ? [{ type: 'client/turn/requested', data: { requestId: 'req_newer', input: [{ type: 'text', text: 'Next', mentions: [] }] } }] : []),
+          ...(c.selfStarted ? [{ type: 'turn/started', data: {} }] : []),
+          ...idleTurnEvents('req_now', c.reply, { extraItems: c.items ?? [], longTurnCommands: c.commands ?? 0, midTurnRequest: c.midTurn ? { requestId: 'req_mid' } : null }),
+        ]) },
+        queuedMessages: { list: async () => [] },
+        output: async () => ({ output: c.reply }),
+        send: async args => { seen.sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    if (c.retry) {
+      await bb.storage.kv.set(`startup-retry:${threadId}`, {
+        threadId, prefix: 'TEST', taskKey: role === 'lead' ? null : 'TEST-1', role, pr: c.pr ?? null, requestId: 'req_before', attempts: 1, errorText: 'connection refused',
+        sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+      });
+      ({ bb, harness } = await harness.lifecycle.reload(plugin));
+    }
+    for (const level of ['info', 'warn']) bb.log[level] = message => { seen.logs.push(message); };
+    // Twice, to show nothing is repeated. QA's reply is passed on at every idle, as before.
+    for (let i = 0; i < (role === 'qa' ? 1 : 2); i++) {
+      await harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: threadId, status: 'idle', providerId: 'codex' }), lastAssistantText: c.reply });
+    }
+    ({ bb, harness } = await settleAndWatch(bb, harness, threadId));
+    const record = await bb.storage.kv.get(`startup-retry:${threadId}`);
+    const toLead = seen.sent.filter(message => message.threadId === 'thr_lead').map(message => message.input[0].text);
+    assert.deepEqual(
+      { status: record?.status, resent: seen.sent.length - toLead.length, lead: toLead.length, notices: seen.notices.length, notes: seen.notes.length, blocked: seen.blocked },
+      { status: c.status, resent: 0, lead: leadCount, notices, notes, blocked: 0 },
+    );
+    if (lead !== null) assert.match(c.role === 'qa' ? toLead[1] : toLead[0], lead);
+    if (role === 'scenarios') assert.equal(toLead.join().includes(threadId), false, 'the Lead is never told which thread holds the scenarios');
+    const text = JSON.stringify([record, seen]);
+    assert.equal(text.includes(KEY) || text.includes('/v1/models') || text.includes('You exceeded'), false, 'the reply is never copied');
+  });
+});
+
+test('SF-27 a Scenario writer that saved nothing is reported once, and QA never passes as if it had', async t => {
+  const initial = (set = {}) => ({ agents: [builderAgent, leadAgent, qaAgent, writerAgent], prs: [prRecord({ headSha: SHA_A })], holdouts: [holdoutSet({ version: 0, scenarios: [], savedBy: null, ...set })] });
+  const pass = harness => harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', SHA_A], { threadId: 'thr_qa' });
+  const idle = harness => harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_writer' }), lastAssistantText: 'All done.' });
+  const told = r => r.messages.filter(message => message.threadId === 'thr_lead' && /Scenario writer for TEST-1/.test(message.input[0].text)).map(message => message.input[0].text);
+  const withList = { quotaPolicy: 'exhausted', providerChains: JSON.stringify({ scenarios: ['codex'] }) };
+
+  await t.test('without a scenarios list, the pass goes through and says none were written', async t => {
+    const r = await holdoutFixture(t, { initial: initial() });
+    await idle(r.harness);
+    await idle(r.harness);
+    assert.equal(told(r).length, 1);
+    assert.match(told(r)[0], /QA can still pass TEST-1/);
+    assert.equal((await pass(r.harness)).exitCode, 0);
+    assert.equal(r.posted.filter(body => /QA:\*\* PASS.*Holdouts: none written/.test(body)).length, 1);
+    assert.equal(told(r).length, 1);
+  });
+  await t.test('with routing on and a scenarios list, the pass waits for a writer or the person', async t => {
+    const r = await holdoutFixture(t, { initial: initial(), settings: withList });
+    await idle(r.harness);
+    assert.equal(told(r).length, 1);
+    assert.match(told(r)[0], /QA can't pass TEST-1 until.*holdouts-waive/);
+    const refused = await pass(r.harness);
+    assert.notEqual(refused.exitCode, 0);
+    assert.match(refused.stderr, /Scenario writer stopped without saving any scenarios, so QA can't pass/);
+    assert.notEqual((await r.harness.behavior.runCli(['holdouts-waive', 'TEST-1', '--reason', 'x'], { threadId: 'thr_lead' })).exitCode, 0);
+    assert.equal((await r.harness.behavior.runCli(['holdouts-waive', 'TEST-1', '--reason', 'outage'])).exitCode, 0);
+    assert.equal((await pass(r.harness)).exitCode, 0);
+  });
+  await t.test('a missed end is caught by QA\'s pass', async t => {
+    const r = await holdoutFixture(t, { initial: initial(), settings: withList });
+    assert.notEqual((await pass(r.harness)).exitCode, 0);
+    assert.equal(told(r).length, 1);
+  });
+  await t.test('a missed end, or a message the Lead didn\'t get, is caught by the watch; a finished task is left alone', async t => {
+    for (const status of ['in_review', 'done']) {
+      let reachable = false;
+      const sent = [];
+      const r = await holdoutFixture(t, { initial: initial(), status, threads: { send: async args => { if (!reachable) throw new Error('offline'); sent.push(args); return {}; } } });
+      await runBoardWatchOnce(r.harness);
+      assert.equal(sent.length, 0);
+      reachable = true;
+      await runBoardWatchOnce(r.harness);
+      await runBoardWatchOnce(r.harness);
+      assert.equal(sent.length, status === 'done' ? 0 : 1);
+    }
+  });
+  await t.test('a writer whose retry is waiting, that just started, or that bb may still retry isn\'t finished', async t => {
+    for (const [name, over, threads] of [
+      ['retry', {}, {}],
+      ['started', { startedAt: ago(1_000) }, {}],
+      ['error', { startedAt: ago(60_000) }, { get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder', status: threadId === 'thr_writer' ? 'error' : 'idle' }) }],
+    ]) {
+      const r = await holdoutFixture(t, { initial: initial({ startedAt: ago(120_000), ...over }), threads });
+      if (name === 'retry') {
+        await r.bb.storage.kv.set('startup-retry:thr_writer', {
+          threadId: 'thr_writer', prefix: 'TEST', taskKey: 'TEST-1', role: 'scenarios', pr: null, requestId: 'req_w', attempts: 1, errorText: 'connection refused',
+          sendAt: Date.now() + 60_000, status: 'waiting', blocked: false, escalatedAt: null, note: null,
+        });
+        r.harness = (await r.harness.lifecycle.reload(plugin)).harness;
+      }
+      assert.match((await pass(r.harness)).stderr, /still being written/, name);
+      assert.equal(told(r).length, 0, name);
+    }
+  });
+  await t.test('a failed hidden writer gives one Lead message and at most one person notice, with no repeats', async t => {
+    const writerThread = makeThreadResponse({ id: 'thr_writer', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error', environmentId: 'env_builder' });
+    const r = await holdoutFixture(t, {
+      initial: initial({ startedAt: ago(120_000) }),
+      threads: {
+        get: async ({ threadId }) => threadId === 'thr_writer' ? writerThread : makeThreadResponse({ id: threadId, environmentId: 'env_builder', status: 'idle' }),
+        list: async () => [writerThread],
+        queuedMessages: { list: async () => [] },
+        update: async () => { writerThread.visibility = 'visible'; return writerThread; },
+      },
+    });
+    const failEvent = { threadId: 'thr_writer', requestId: 'req_fail', attemptNumber: 1, errorMessage: 'auth failed', errorInfo: { category: 'unauthorized' } };
+    await r.harness.behavior.emitThreadEvent('turn.failed', failEvent);
+    await r.harness.behavior.emitThreadEvent('turn.failed', failEvent);
+    const runHelperWatch = async () => {
+      const svc = r.harness.behavior.runService('helper-visibility-watch');
+      await new Promise(resolve => setTimeout(resolve, 40));
+      svc.controller.abort();
+      await svc.done;
+    };
+    await runBoardWatchOnce(r.harness);
+    await runBoardWatchOnce(r.harness);
+    await runHelperWatch();
+    await runHelperWatch();
+    assert.equal(told(r).length, 1);
+    assert.equal(told(r)[0].includes('thr_writer'), false);
+    assert.equal(r.notices.filter(notice => /Scenario writer/.test(notice.title)).length, 1);
+  });
+});
+
+test('SF-27 analyzeIdleTurn requires zero work in the latest turn and preserves earlier-turn work safety', () => {
+  const zeroWork = analyzeIdleTurn(idleTurnEvents('req_1', SF25_STARTUP_ERROR), SF25_STARTUP_ERROR);
+  assert.equal(zeroWork?.kind, 'error');
+  assert.equal(zeroWork?.requestId, 'req_1');
+  assert.equal(zeroWork?.hasInput, true);
+
+  for (const item of [
+    { type: 'commandExecution', id: 'cmd_1', command: 'ls' },
+    { type: 'fileChange', id: 'fc_1', changes: [] },
+    { type: 'toolCall', id: 'tc_1', tool: 'read_file' },
+    { type: 'fileRead', id: 'fr_1' },
+    { type: 'reasoning', id: 'r_1', summary: [], content: [] },
+    { type: 'agentMessage', id: 'msg_other', text: 'I already finished the work.' },
+  ]) {
+    const withWork = analyzeIdleTurn(
+      idleTurnEvents('req_2', SF25_STARTUP_ERROR, { extraItems: [{ type: 'item/completed', data: { item } }] }),
+      SF25_STARTUP_ERROR,
+    );
+    assert.equal(withWork?.kind, 'completed', `work item ${item.type} must block retry`);
+  }
+
+  // Earlier turn did work, latest turn had zero work and startup error -> retryable.
+  const afterPriorTurn = [
+    ...idleTurnEvents('req_2', SF25_STARTUP_ERROR),
+    ...idleTurnEvents('req_1', 'Done with step 1', { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_old', command: 'echo hi' } } }] }),
+  ];
+  const latestOnly = analyzeIdleTurn(afterPriorTurn, SF25_STARTUP_ERROR);
+  assert.equal(latestOnly?.kind, 'error');
+  assert.equal(latestOnly?.requestId, 'req_2');
+
+  // Work before a mid-turn message must never be retried.
+  const withMidTurn = analyzeIdleTurn(
+    idleTurnEvents('req_mid_0', 'stream disconnected before completion', {
+      extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_mid', command: 'git push' } } }],
+      midTurnRequest: { requestId: 'req_mid_steer' },
+    }),
+    'stream disconnected before completion',
+  );
+  assert.equal(withMidTurn?.kind, 'completed');
+
+  // Interrupted, failed, missing request, or mismatched text never retry.
+  assert.equal(analyzeIdleTurn(idleTurnEvents('req_3', SF25_STARTUP_ERROR, { status: 'interrupted' }), SF25_STARTUP_ERROR)?.kind, 'interrupted');
+  assert.equal(analyzeIdleTurn(idleTurnEvents('req_4', SF25_STARTUP_ERROR, { status: 'failed' }), SF25_STARTUP_ERROR), null);
+  assert.equal(analyzeIdleTurn(idleTurnEvents('req_5', SF25_STARTUP_ERROR).slice(0, -1), SF25_STARTUP_ERROR), null);
+  assert.equal(analyzeIdleTurn(idleTurnEvents('req_6', SF25_STARTUP_ERROR), 'Different final text')?.kind, 'completed');
+});
+
+test('SF-27 retries after short wait, survives factory restart during wait, notes recovery once, and stays silent to Lead', async t => {
+  const sent = [];
+  const comments = [];
+  const blocked = [];
+  const eventsByThread = new Map();
+  const task = { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' };
+  const { bb, harness } = createFakePluginHost({
+    pluginId: 'desvio',
+    settings: { superviseAgents: false },
+    sdk: {
+      projects: { get: async () => ({ name: 'Test', gitRemoteUrl: 'https://github.com/owner/repo.git', sources: [{ hostId: 'host_test', isDefault: true, path: null }] }) },
+      providers: { models: async () => ({ models: [] }) },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'acp-antigravity' }),
+        list: async () => [],
+        events: { list: mockEventsList(threadId => eventsByThread.get(threadId)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        spawn: async () => makeThreadResponse({ id: 'thr_unexpected' }),
+        retry: async () => ({}),
+      },
+      plugins: { callRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [task] };
+        if (method === 'getTaskByKey') return { task };
+        if (method === 'listComments') return { comments };
+        if (method === 'createComment') { comments.push({ id: `c_${comments.length + 1}`, body: input.body }); return { comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { ...task, labelIds: input.labelIds } }; }
+        throw new Error(`Unexpected RPC: ${method}`);
+      } },
+    },
+  });
+  t.after(() => harness.lifecycle.dispose());
+  await bb.storage.kv.set('agents-migrated', true);
+  await bb.storage.kv.set('factory:TEST', {
+    prefix: 'TEST', name: 'Test', bbProjectId: 'proj_test', trackerProjectId: 'tracker', blockedLabelId: 'blocked', leadThreadId: 'thr_lead', createdAt: '',
+    prs: [], plans: [], repo: null, archivedAt: null,
+    agents: [{ threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'acp-antigravity', createdAt: '', pr: null }],
+  });
+  await plugin(bb);
+
+  const originalInput = [{ type: 'text', text: 'Finish SF-27 carefully', mentions: [] }];
+  eventsByThread.set('thr_builder', idleTurnEvents('req_0', SF25_STARTUP_ERROR, { input: originalInput }));
+  await harness.behavior.emitThreadEvent('thread.idle', {
+    thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'acp-antigravity' }),
+    lastAssistantText: SF25_STARTUP_ERROR,
+  });
+
+  const stored = await bb.storage.kv.get('startup-retry:thr_builder');
+  assert.equal(stored.status, 'waiting');
+  assert.equal(stored.attempts, 1);
+  assert.equal(sent.length, 0);
+  await runBoardWatchOnce(harness);
+  assert.equal(sent.length, 0, 'must wait until sendAt passes');
+
+  // Simulate factory restart during the wait.
+  const reloaded1 = await harness.lifecycle.reload(plugin);
+  await runBoardWatchOnce(reloaded1.harness);
+  assert.equal(sent.length, 0, 'must still wait until sendAt passes after restart');
+
+  // Advance sendAt past now, reload, and run board-watch -> sends exact original message once.
+  await reloaded1.bb.storage.kv.set('startup-retry:thr_builder', { ...stored, sendAt: Date.now() - 1 });
+  const reloaded2 = await reloaded1.harness.lifecycle.reload(plugin);
+  await runBoardWatchOnce(reloaded2.harness);
+  await runBoardWatchOnce(reloaded2.harness);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].threadId, 'thr_builder');
+  assert.equal(sent[0].mode, 'queue-if-active');
+  assert.deepEqual(sent[0].input, originalInput);
+  assert.equal((await reloaded2.bb.storage.kv.get('startup-retry:thr_builder')).status, 'sent');
+
+  // Restart while sent -> never repeats the retry.
+  const reloaded3 = await reloaded2.harness.lifecycle.reload(plugin);
+  await runBoardWatchOnce(reloaded3.harness);
+  assert.equal(sent.length, 1);
+
+  // Retry succeeds -> one recovery comment on the task, no message to Lead, no block.
+  eventsByThread.set('thr_builder', idleTurnEvents('req_1', 'Implemented and verified.', { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_done', command: 'true' } } }] }));
+  await reloaded3.harness.behavior.emitThreadEvent('thread.idle', {
+    thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'acp-antigravity' }),
+    lastAssistantText: 'Implemented and verified.',
+  });
+  await reloaded3.harness.behavior.emitThreadEvent('thread.idle', {
+    thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'acp-antigravity' }),
+    lastAssistantText: 'Implemented and verified.',
+  });
+  assert.equal(comments.length, 1);
+  assert.match(comments[0].body, /Automatic recovery/);
+  assert.match(comments[0].body, /1 of 2 retry/);
+  assert.equal(sent.filter(msg => msg.threadId === 'thr_lead').length, 0);
+  assert.equal(blocked.length, 0);
+});
+
+test('SF-27 never retries while active, queued, BB retry pending, or when a newer request arrived', async t => {
+  for (const mode of ['active', 'queued', 'bb-retry', 'work-done']) {
+    const queue = mode === 'queued' ? [{ id: 'q1', state: 'queued', payload: { kind: 'inline' } }] : [];
+    const threadStatus = mode === 'active' ? 'active' : 'idle';
+    const events = idleTurnEvents('req_0', SF25_STARTUP_ERROR, {
+      extraItems: mode === 'work-done' ? [{ type: 'item/completed', data: { item: { type: 'toolCall', id: 'tc_1', tool: 'run_command' } } }] : [],
+    });
+    const sent = [];
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return mode === 'bb-retry' ? { requestId: 'req_0', decision: { kind: 'retry', sendAt: Date.now() + 60_000 } } : null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadStatus, environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => events) },
+        queuedMessages: { list: async () => queue },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    const rec = await bb.storage.kv.get('startup-retry:thr_builder');
+    if (mode === 'work-done') {
+      assert.equal(rec, undefined, 'work-done: should not schedule retry');
+    } else {
+      assert.equal(rec?.status, 'waiting', `${mode}: should wait instead of dropping the record`);
+    }
+    assert.equal(sent.length, 0, `${mode}: should not send`);
+  }
+
+  // Also guard when state changes *during* the wait before sendAt.
+  for (const mode of ['active', 'queued', 'newer-request', 'bb-retry']) {
+    let queue = [];
+    let threadStatus = 'idle';
+    let events = idleTurnEvents('req_0', SF25_STARTUP_ERROR);
+    let bbRetry = false;
+    const sent = [];
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return bbRetry ? { requestId: 'req_0', decision: { kind: 'retry', sendAt: Date.now() + 60_000 } } : null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadStatus, environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => events) },
+        queuedMessages: { list: async () => queue },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    const rec = await bb.storage.kv.get('startup-retry:thr_builder');
+    assert.equal(rec.status, 'waiting');
+    if (mode === 'active') threadStatus = 'active';
+    if (mode === 'queued') queue = [{ id: 'q2', state: 'queued', payload: { kind: 'inline' } }];
+    if (mode === 'newer-request') events = idleTurnEvents('req_new', 'New prompt');
+    if (mode === 'bb-retry') bbRetry = true;
+    await bb.storage.kv.set('startup-retry:thr_builder', { ...rec, sendAt: Date.now() - 1 });
+    const next = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(next.harness);
+    assert.equal(sent.length, 0, `${mode} during wait must not send`);
+    const expected = mode === 'newer-request' ? 'cancelled' : 'waiting';
+    assert.equal((await next.bb.storage.kv.get('startup-retry:thr_builder')).status, expected, `${mode} during wait must be ${expected}`);
+  }
+});
+
+test('SF-27 after two failed retries hands off to another provider when allowed, or blocks and tells Lead once', async t => {
+  // Path A: handoff allowed for build with alternate provider in chain.
+  {
+    const sent = [];
+    const comments = [];
+    const eventsByThread = new Map();
+    const { bb, harness, spawns } = await fixture(t, false, {}, routed({
+      extra: {
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' }),
+          events: { list: mockEventsList(threadId => eventsByThread.get(threadId)) },
+          queuedMessages: { list: async () => [] },
+          send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        },
+      },
+    }));
+    let current = { bb, harness };
+    const emitFail = async (reqId) => {
+      eventsByThread.set('thr_builder', idleTurnEvents(reqId, SF25_STARTUP_ERROR));
+      await current.harness.behavior.emitThreadEvent('thread.idle', {
+        thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+        lastAssistantText: SF25_STARTUP_ERROR,
+      });
+    };
+    const advanceAndRun = async () => {
+      const rec = await current.bb.storage.kv.get('startup-retry:thr_builder');
+      await current.bb.storage.kv.set('startup-retry:thr_builder', { ...rec, sendAt: Date.now() - 1 });
+      current = await current.harness.lifecycle.reload(plugin);
+      await runBoardWatchOnce(current.harness);
+    };
+
+    await emitFail('req_0');
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).attempts, 1);
+    await advanceAndRun();
+    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 1);
+
+    await emitFail('req_1');
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).attempts, 2);
+    await advanceAndRun();
+    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 2);
+
+    // Third failure exhausts retries -> hands off to claude-code (no 3rd retry) after settle wait.
+    await emitFail('req_2');
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
+    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 2);
+    assert.equal(spawns.length, 1);
+    assert.equal(spawns[0].providerId, 'claude-code');
+    assert.equal(spawns[0].visibility, 'hidden');
+    assert.deepEqual(spawns[0].environment, { type: 'reuse', environmentId: 'env_builder' });
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'handed-off');
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
+    const handoffLead = sent.find(m => m.threadId === 'thr_lead').input[0].text;
+    assert.match(handoffLead, /handed off to claude-code/);
+    assert.match(handoffLead, /\(unknown model key\)/);
+    assert.equal(comments.filter(body => /\(`unknown model key`\)/.test(body)).length, 1);
+  }
+
+  // Path B: handoff unavailable (quotaPolicy off) -> blocks task and tells Lead once with error and what was tried.
+  {
+    const sent = [];
+    const blocked = [];
+    const comments = [];
+    const eventsByThread = new Map();
+    const { bb, harness, spawns } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(threadId => eventsByThread.get(threadId)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    let current = { bb, harness };
+    const emitAndAdvance = async (reqId, send = true) => {
+      eventsByThread.set('thr_builder', idleTurnEvents(reqId, SF25_STARTUP_ERROR));
+      await current.harness.behavior.emitThreadEvent('thread.idle', {
+        thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+        lastAssistantText: SF25_STARTUP_ERROR,
+      });
+      if (send) {
+        const rec = await current.bb.storage.kv.get('startup-retry:thr_builder');
+        await current.bb.storage.kv.set('startup-retry:thr_builder', { ...rec, sendAt: Date.now() - 1 });
+        current = await current.harness.lifecycle.reload(plugin);
+        await runBoardWatchOnce(current.harness);
+      }
+    };
+    await emitAndAdvance('req_0');
+    await emitAndAdvance('req_1');
+    await emitAndAdvance('req_2', false);
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
+    assert.equal(spawns.length, 0);
+    assert.equal(blocked.length, 1);
+    assert.deepEqual(blocked[0].labelIds, ['blocked']);
+    assert.equal(comments.filter(body => body.startsWith('**Blocked:**')).length, 1);
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead');
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0].input[0].text, /2 automatic retries failed/);
+    assert.match(leadMsgs[0].input[0].text, /unknown model key/);
+    assert.match(leadMsgs[0].input[0].text, /marked Blocked/);
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'escalated');
+  }
+});
+
+test('SF-27 listed error on superseded, closed-PR, archived, or deleted threads never blocks or escalates', async t => {
+  // Superseded builder thread.
+  {
+    const sent = [];
+    const blocked = [];
+    const { bb, harness } = await fixture(t, false, {
+      agents: [
+        { threadId: 'thr_old_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '2027-01-01T00:00:00.000Z', pr: null },
+        { threadId: 'thr_new_builder', role: 'build', taskKey: 'TEST-1', providerId: 'claude-code', createdAt: '2027-01-01T00:01:00.000Z', pr: null },
+      ],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return { task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_stale', 'connection refused')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_old_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'connection refused',
+    });
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.length, 0);
+    assert.equal(await bb.storage.kv.get('startup-retry:thr_old_builder'), undefined);
+
+    // Deferred escalation for a superseded thread is cancelled on board-watch without blocking or messaging Lead.
+    await bb.storage.kv.set('startup-retry:thr_old_builder', {
+      threadId: 'thr_old_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_stale', attempts: 0, errorText: 'connection refused',
+      sendAt: null, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.length, 0);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_old_builder')).status, 'cancelled');
+  }
+
+  // Reviewer on closed PR and archived/deleted current builder thread.
+  for (const scenario of ['closed-pr', 'archived', 'deleted']) {
+    const sent = [];
+    const blocked = [];
+    const isClosed = scenario === 'closed-pr';
+    const threadId = isClosed ? 'thr_rev_closed' : 'thr_builder';
+    const { bb, harness } = await fixture(t, false, isClosed ? {
+      agents: [{ threadId, role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 5 }],
+      prs: [{
+        number: 5, taskKey: 'TEST-1', url: 'https://github.com/owner/repo/pull/5', headSha: 'abc1234', state: 'closed', isDraft: false, readyRequested: false,
+        openedAt: '', closedAt: '2027-01-01T00:00:00.000Z', deep: false, branch: 'feat', scans: [], overlapNotified: [],
+        reviews: [{ role: 'review1', threadId, sha: 'abc1234', verdict: 'pending', covered: [], at: '' }],
+      }],
+    } : {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return { task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId: id }) => makeThreadResponse({
+          id, status: 'idle', environmentId: 'env_builder', providerId: 'codex',
+          archivedAt: scenario === 'archived' ? Date.now() : null,
+          deletedAt: scenario === 'deleted' ? Date.now() : null,
+        }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_skip', 'connection refused')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: threadId, status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'connection refused',
+    });
+    assert.equal(blocked.length, 0, `${scenario} must not block task`);
+    assert.equal(sent.length, 0, `${scenario} must not notify Lead`);
+    assert.equal(await bb.storage.kv.get(`startup-retry:${threadId}`), undefined, `${scenario} must not record a retry`);
+  }
+});
+
+test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without leaking holdouts or spamming stalls', async t => {
+  // Scenarios: retried, writerEndedAt withheld while waiting, recovery hides thread ID, exhaustion does not block and hides thread ID.
+  {
+    const sent = [];
+    const comments = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      agents: [{ threadId: 'thr_writer_secret', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      holdouts: [{ taskKey: 'TEST-1', writerThreadId: 'thr_writer_secret', startedAt: '', writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [] }],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        if (method === 'updateTask') { blocked.push(input); return { task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_proj', providerId: 'codex' }),
+        events: { list: mockEventsList(threadId => eventsByThread.get(threadId)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_writer_secret', idleTurnEvents('req_w0', SF25_STARTUP_ERROR));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_writer_secret', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    const rec = await bb.storage.kv.get('startup-retry:thr_writer_secret');
+    assert.equal(rec.status, 'waiting');
+    assert.equal((await storedFactory(bb)).holdouts[0].writerEndedAt, null);
+
+    // Retry succeeds -> recovery comment hides thread ID and Lead gets no message.
+    await bb.storage.kv.set('startup-retry:thr_writer_secret', { ...rec, sendAt: Date.now() - 1 });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal((await reloaded.harness.behavior.runCli(['scenarios-set', 'TEST-1', '--text', SCENARIOS], { threadId: 'thr_writer_secret' })).exitCode, 0);
+    comments.length = 0;
+    eventsByThread.set('thr_writer_secret', idleTurnEvents('req_w1', 'Saved 2 scenarios.', { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_done', command: 'true' } } }] }));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_writer_secret', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Saved 2 scenarios.',
+    });
+    assert.equal(comments.length, 1);
+    assert.equal(comments[0].includes('thr_writer_secret'), false);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    assert.notEqual((await storedFactory(reloaded.bb)).holdouts[0].writerEndedAt, null);
+    assert.equal(blocked.length, 0);
+  }
+
+  // Scenarios with SF-25 writerStartFailed / waived set: recovery NEVER clears either; already-notified failure does not tell Lead twice.
+  {
+    const sent = [];
+    const comments = [];
+    const eventsByThread = new Map();
+    const { bb: bbW, harness: hW } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      agents: [{ threadId: 'thr_writer_waived', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      holdouts: [{
+        taskKey: 'TEST-1', writerThreadId: 'thr_writer_waived', startedAt: '', writerEndedAt: null, version: 0, scenarios: [],
+        savedBy: null, savedAt: null, results: [],
+        writerStartFailed: { reason: 'prior start failure', at: '2027-01-01T00:00:00.000Z', notifiedAt: '2027-01-01T00:00:00.000Z' },
+        waived: null,
+      }],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_proj', providerId: 'codex' }),
+        events: { list: mockEventsList(threadId => eventsByThread.get(threadId)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_writer_waived', idleTurnEvents('req_sf25_0', SF25_STARTUP_ERROR));
+    await hW.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_writer_waived', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    const rec = await bbW.storage.kv.get('startup-retry:thr_writer_waived');
+    await bbW.storage.kv.set('startup-retry:thr_writer_waived', { ...rec, sendAt: Date.now() - 1 });
+    const reloaded = await hW.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    // Person waives while retry turn is in flight.
+    const waived = await reloaded.harness.behavior.runCli(['holdouts-waive', 'TEST-1', '--reason', 'person waived it']);
+    assert.equal(waived.exitCode, 0, waived.stderr);
+    eventsByThread.set('thr_writer_waived', idleTurnEvents('req_sf25_1', 'No scenarios saved.'));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_writer_waived', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'No scenarios saved.',
+    });
+    const afterWaivedRecovery = (await storedFactory(reloaded.bb)).holdouts[0];
+    assert.notEqual(afterWaivedRecovery.writerStartFailed, null, 'recovery must not clear writerStartFailed at version 0');
+    assert.equal(afterWaivedRecovery.waived?.reason, 'person waived it', 'recovery must not erase a person waiver');
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    // Without a waiver, recovery at version 0 leaves holdoutGate closed.
+    assert.match(holdoutGate({ ...afterWaivedRecovery, waived: null }, 'TEST-1', 'sha123', false) ?? '', /Scenario writer could not start/);
+
+    // If writerStartFailed already notified the Lead, a permanent failure does not notify Lead twice.
+    let { bb: bb2, harness: h2 } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      agents: [{ threadId: 'thr_writer_dup', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      holdouts: [{
+        taskKey: 'TEST-1', writerThreadId: 'thr_writer_dup', startedAt: '', writerEndedAt: null, version: 0, scenarios: [],
+        savedBy: null, savedAt: null, results: [],
+        writerStartFailed: { reason: 'prior start failure', at: '2027-01-01T00:00:00.000Z', notifiedAt: '2027-01-01T00:00:00.000Z' },
+        waived: null,
+      }],
+    }, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_proj', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_dup', 'connection refused')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    ({ bb: bb2, harness: h2 } = await seedLastRetry(bb2, h2, { threadId: 'thr_writer_dup', role: 'scenarios' }));
+    await h2.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_writer_dup', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'connection refused',
+    });
+    ({ bb: bb2, harness: h2 } = await settleAndWatch(bb2, h2, 'thr_writer_dup'));
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    assert.notEqual((await bb2.storage.kv.get('startup-retry:thr_writer_dup')).escalatedAt, null);
+  }
+
+  // Design review: multiple concurrent lenses are both eligible, and maintainDesignRounds suppresses quiet alert while waiting.
+  {
+    const sent = [];
+    const { bb, harness } = await fixture(t, false, {
+      designReviewEnabled: true,
+      agents: [
+        { threadId: 'thr_dr_1', role: 'designreview', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+        { threadId: 'thr_dr_2', role: 'designreview', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      ],
+      designRounds: [{
+        taskKey: 'TEST-1', round: 1, planCommentId: 'plan_1', planDigest: 'abc', depth: 'core', focused: false, fixCheck: false, startedAt: '',
+        lenses: [
+          { lens: 'zoom-out', threadId: 'thr_dr_1', findingsCommentId: null, recordedAt: null, quietNotifiedAt: null, worktreeDeletedAt: null, cleanedAt: null },
+          { lens: 'comprehension', threadId: 'thr_dr_2', findingsCommentId: null, recordedAt: null, quietNotifiedAt: null, worktreeDeletedAt: null, cleanedAt: null },
+        ],
+        findings: [], outcome: null, sentToPlannerAt: null, escalationsNotifiedAt: null, outcomeNotifiedAt: null,
+      }],
+    }, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_proj', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_dr', SF25_STARTUP_ERROR)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_dr_1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    assert.equal((await bb.storage.kv.get('startup-retry:thr_dr_1')).status, 'waiting', 'first concurrent lens must be retried');
+    const exploreWatch = harness.behavior.runService('explore-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    exploreWatch.controller.abort();
+    await exploreWatch.done;
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead' && m.input[0].text.includes('thr_dr_1')).length, 0);
+  }
+
+  // Risk reviewer: a failed second resend alerts Lead once and does NOT block task.
+  {
+    const sent = [];
+    const blocked = [];
+    let { bb, harness } = await fixture(t, false, {
+      riskSummaryEnabled: true,
+      agents: [{ threadId: 'thr_risk_1', role: 'risk', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [{
+        number: 7, taskKey: 'TEST-1', url: 'https://github.com/owner/repo/pull/7', headSha: 'abc1234', state: 'open', isDraft: false, readyRequested: false,
+        openedAt: '', closedAt: null, deep: false, branch: 'feat', reviews: [], scans: [], overlapNotified: [],
+        risk: { sha: 'abc1234', facts: { files: 1, lines: 10, ui: 0, sensitive: 0, migrations: 0, dependencies: 0, config: 0, tests: 0, code: 1, deep: false, qa: 'pass', qaGate: false, proof: true }, threadId: 'thr_risk_1', startedAt: '', review: null, reviewedAt: null, overall: null, source: null, settledAt: null, commentedAt: null, qaRefreshedAt: null, postedAt: null, updateReason: null },
+      }],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_risk', 'connection refused')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    ({ bb, harness } = await seedLastRetry(bb, harness, { threadId: 'thr_risk_1', role: 'risk', pr: 7 }));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_risk_1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'connection refused',
+    });
+    ({ bb, harness } = await settleAndWatch(bb, harness, 'thr_risk_1'));
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
+    assert.equal((await bb.storage.kv.get('startup-retry:thr_risk_1')).status, 'escalated');
+    assert.equal((await bb.storage.kv.get('startup-retry:thr_risk_1')).status, 'escalated');
+  }
+
+  // QA with relayFinal: error reply is NOT relayed to Lead, real retry reply IS relayed;
+  // review1 error does NOT trigger duplicate stall alert and suggests replacement on permanent error.
+  {
+    const sent = [];
+    const comments = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    let qaOut = SF25_STARTUP_ERROR;
+    const { bb, harness } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      agents: [
+        { threadId: 'thr_qa_relay', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, relayFinal: true },
+        { threadId: 'thr_rev_1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 9 },
+      ],
+      prs: [{
+        number: 9, taskKey: 'TEST-1', url: 'https://github.com/owner/repo/pull/9', headSha: 'def5678', state: 'open', isDraft: true, readyRequested: false,
+        openedAt: '', closedAt: null, deep: false, branch: 'feat', scans: [], overlapNotified: [],
+        reviews: [{ role: 'review1', threadId: 'thr_rev_1', sha: 'def5678', verdict: 'pending', covered: [], at: '' }],
+      }],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_review', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        output: async () => ({ output: qaOut }),
+        events: { list: mockEventsList(threadId => eventsByThread.get(threadId)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_qa_relay', idleTurnEvents('req_qa0', SF25_STARTUP_ERROR));
+    eventsByThread.set('thr_rev_1', idleTurnEvents('req_rev0', SF25_STARTUP_ERROR));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_qa_relay', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_rev_1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    assert.equal((await bb.storage.kv.get('startup-retry:thr_qa_relay')).status, 'waiting');
+    assert.equal((await bb.storage.kv.get('startup-retry:thr_rev_1')).status, 'waiting');
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0, 'neither QA relay nor review stall should fire while waiting');
+
+    // QA retry succeeds -> real output IS relayed to Lead, recovery comment posted once.
+    const qaRec = await bb.storage.kv.get('startup-retry:thr_qa_relay');
+    await bb.storage.kv.set('startup-retry:thr_qa_relay', { ...qaRec, sendAt: Date.now() - 1 });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    qaOut = 'QA verdict: PASS.';
+    eventsByThread.set('thr_qa_relay', idleTurnEvents('req_qa1', qaOut, { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_done', command: 'true' } } }] }));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_qa_relay', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: qaOut,
+    });
+    assert.equal(comments.length, 1);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead' && /QA verdict: PASS/.test(m.input[0].text)).length, 1);
+
+    // review1 sign-in error -> the stall alert every silent reviewer gets, once.
+    eventsByThread.set('thr_rev_1', idleTurnEvents('req_rev1', 'Error: 401 Unauthorized'));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_rev_1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Error: 401 Unauthorized',
+    });
+    assert.equal(blocked.length, 0);
+    const revMsgs = sent.filter(m => m.threadId === 'thr_lead' && /review1|Reviewer 1/.test(m.input[0].text));
+    assert.equal(revMsgs.length, 1);
+    assert.match(revMsgs[0].input[0].text, /stopped without recording a verdict on PR #9/);
+  }
+});
+
+test('SF-27 detects recovery on long turns, skips mid-turn work, recovers failed sends, blocks once, and holds risk settlement', async t => {
+  // 1. Mid-turn message after work must never be retried.
+  {
+    const sent = [];
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method }) => method === 'decision.get' ? null : method === 'listTasks' ? { tasks: [] } : undefined,
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_m0', 'stream disconnected before completion', {
+          extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_m', command: 'git push' } } }],
+          midTurnRequest: { requestId: 'req_m_steer' },
+        })) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'stream disconnected before completion',
+    });
+    assert.equal(await bb.storage.kv.get('startup-retry:thr_builder'), undefined);
+    assert.equal(sent.length, 0);
+  }
+
+  // 2. Recovery on a long retried turn (>50 item events) still notes recovery once.
+  {
+    const sent = [];
+    const comments = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_builder', idleTurnEvents('req_l0', SF25_STARTUP_ERROR));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    const rec = await bb.storage.kv.get('startup-retry:thr_builder');
+    await bb.storage.kv.set('startup-retry:thr_builder', { ...rec, sendAt: Date.now() - 1 });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    eventsByThread.set('thr_builder', idleTurnEvents('req_l1', 'Done.', { longTurnCommands: 30 }));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Done.',
+    });
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_builder')).status, 'recovered');
+    assert.equal(comments.length, 1);
+  }
+
+  // 3. Failed resend + failing events.list is treated as unknown, revisited once bb recovers, and escalated once (never sent twice).
+  {
+    let sendAttempts = 0;
+    let failEvents = false;
+    const leadMsgs = [];
+    const blocked = [];
+    const comments = [];
+    const { bb, harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: async args => { if (sendAttempts > 0 && failEvents) throw new Error('bb offline'); return mockEventsList(() => idleTurnEvents('req_u0', SF25_STARTUP_ERROR))(args); } },
+        queuedMessages: { list: async () => [] },
+        send: async args => {
+          if (args.threadId === 'thr_lead') { leadMsgs.push(args); return { delivery: 'sent', ok: true }; }
+          sendAttempts++;
+          failEvents = true;
+          throw new Error('bb offline');
+        },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_u0', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: Date.now() - 1, status: 'waiting', escalatedAt: null, note: null,
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    assert.equal(sendAttempts, 1);
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'sent');
+    // bb comes back -> next pass confirms resend never landed and escalates once without sending twice.
+    failEvents = false;
+    await current.bb.storage.kv.set('startup-retry:thr_builder', {
+      ...(await current.bb.storage.kv.get('startup-retry:thr_builder')),
+      sendAt: Date.now() - 1,
+    });
+    current = await current.harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    assert.equal(sendAttempts, 1, 'must never resend twice');
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'escalated');
+    assert.equal(leadMsgs.length, 0, 'sent->escalated waits for settle window before reporting');
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
+    assert.equal(leadMsgs.length, 1);
+    assert.equal(blocked.length, 1);
+  }
+
+  // 4. Unreachable Lead across 5 watcher passes posts only ONE Blocked comment.
+  {
+    const comments = [];
+    const blocked = [];
+    let leadReachable = false;
+    let { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_blk', 'connection refused')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => {
+          if (args.threadId === 'thr_lead' && !leadReachable) throw new Error('Lead unreachable');
+          return { delivery: 'sent', ok: true };
+        },
+      },
+    });
+    ({ bb, harness } = await seedLastRetry(bb, harness));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'connection refused',
+    });
+    ({ bb, harness } = await settleAndWatch(bb, harness, 'thr_builder'));
+    for (let i = 0; i < 4; i++) await runBoardWatchOnce(harness);
+    assert.equal(comments.filter(body => body.startsWith('**Blocked:**')).length, 1, 'must post only one Blocked comment while Lead is unreachable');
+    assert.equal(blocked.length, 1);
+    assert.equal((await bb.storage.kv.get('startup-retry:thr_builder')).escalatedAt, null);
+    leadReachable = true;
+    await runBoardWatchOnce(harness);
+    assert.notEqual((await bb.storage.kv.get('startup-retry:thr_builder')).escalatedAt, null);
+    assert.equal(comments.filter(body => body.startsWith('**Blocked:**')).length, 1);
+  }
+
+  // 5. Risk reviewer retry waiting/sent prevents pr-watch from settling the summary early, then settles after exhaustion.
+  {
+    const startedAt = new Date(Date.now() - 90_000).toISOString();
+    const facts = riskFacts([file('db/migrations/0003.sql')], riskEvidence());
+    const pending = { sha: FULL_A, facts, threadId: 'thr_risk_wait', startedAt, review: null, reviewedAt: null, overall: null, source: null, settledAt: null, commentedAt: null };
+    const { bb, harness } = await cardFixture(t, {
+      prs: [readyForPerson({ risk: pending })],
+      initial: { riskSummaryEnabled: true },
+      threadStatus: () => 'idle',
+    });
+    await bb.storage.kv.set('startup-retry:thr_risk_wait', {
+      threadId: 'thr_risk_wait', prefix: 'TEST', taskKey: 'TEST-1', role: 'risk', pr: 1,
+      requestId: 'req_rw', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: Date.now() + 60_000, status: 'waiting', escalatedAt: null, note: null,
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runPasses(reloaded.harness);
+    assert.equal((await storedFactory(reloaded.bb)).prs[0].risk.overall, null, 'risk must stay unsettled while retry is waiting');
+
+    await reloaded.bb.storage.kv.set('startup-retry:thr_risk_wait', {
+      threadId: 'thr_risk_wait', prefix: 'TEST', taskKey: 'TEST-1', role: 'risk', pr: 1,
+      requestId: 'req_rw', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'sent', escalatedAt: null, note: null,
+    });
+    const reloadedSent = await reloaded.harness.lifecycle.reload(plugin);
+    await runPasses(reloadedSent.harness);
+    assert.equal((await storedFactory(reloadedSent.bb)).prs[0].risk.overall, null, 'risk must stay unsettled while retry is sent');
+
+    await reloadedSent.bb.storage.kv.set('startup-retry:thr_risk_wait', {
+      threadId: 'thr_risk_wait', prefix: 'TEST', taskKey: 'TEST-1', role: 'risk', pr: 1,
+      requestId: 'req_rw', attempts: 2, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'escalated', escalatedAt: new Date().toISOString(), note: null,
+    });
+    const reloadedDone = await reloadedSent.harness.lifecycle.reload(plugin);
+    await runPasses(reloadedDone.harness);
+    assert.notEqual((await storedFactory(reloadedDone.bb)).prs[0].risk.overall, null, 'risk should settle after retry escalates');
+    await reloadedDone.harness.lifecycle.dispose();
+  }
+});
+
+test('SF-27 round 3: failed retry is never noted as recovered, quick writer keeps recovery note, and failed block is reported honestly', async t => {
+  // 1. Mid-turn message or work during a retry that replies only with an error escalates instead of noting recovery or resending.
+  for (const mode of ['mid-turn', 'did-work']) {
+    const reply = mode === 'mid-turn' ? SF25_STARTUP_ERROR : 'unexpected EOF';
+    const sent = [];
+    const comments = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_builder', idleTurnEvents('req_r0', SF25_STARTUP_ERROR));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    const rec = await bb.storage.kv.get('startup-retry:thr_builder');
+    await bb.storage.kv.set('startup-retry:thr_builder', { ...rec, sendAt: Date.now() - 1 });
+    let reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 1);
+
+    eventsByThread.set('thr_builder', idleTurnEvents('req_r1', reply, mode === 'mid-turn'
+      ? { midTurnRequest: { requestId: 'req_r1_steer' } }
+      : { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_r1', command: 'npm test' } } }, { type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_r2', command: 'git status' } } }] }));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: reply,
+    });
+    reloaded = await settleAndWatch(reloaded.bb, reloaded.harness, 'thr_builder');
+    assert.equal(comments.some(body => body.includes('Automatic recovery')), false, `${mode}: must not note recovery`);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_builder')).status, 'escalated', `${mode}: must escalate`);
+    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 1, `${mode}: must not send again`);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1, `${mode}: must notify Lead once`);
+    assert.equal(blocked.length, 1, `${mode}: must block task`);
+  }
+
+  // 2. Quick Scenario writer that saves before the 15s sent-check does not lose its recovery note.
+  {
+    const comments = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      agents: [{ threadId: 'thr_quick_writer', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      holdouts: [{ taskKey: 'TEST-1', writerThreadId: 'thr_quick_writer', startedAt: '', writerEndedAt: null, version: 1, scenarios: [{ id: 'S1', title: 't', body: 'b' }], savedBy: 'writer', savedAt: '', results: [], writerStartFailed: null, waived: null }],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'active', environmentId: 'env_proj', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async () => ({ delivery: 'sent', ok: true }),
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_quick_writer', {
+      threadId: 'thr_quick_writer', prefix: 'TEST', taskKey: 'TEST-1', role: 'scenarios', pr: null,
+      requestId: 'req_qw0', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: Date.now() - 1, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_quick_writer')).status, 'sent');
+    eventsByThread.set('thr_quick_writer', idleTurnEvents('req_qw1', 'Saved 1 scenario.', { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_done', command: 'true' } } }] }));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_quick_writer', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Saved 1 scenario.',
+    });
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_quick_writer')).status, 'recovered');
+    assert.equal(comments.length, 1);
+  }
+
+  // 3. When setBlocked fails across all 8 tries, the Lead message does not falsely claim the task is marked Blocked.
+  {
+    const sent = [];
+    let { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') throw new Error('tracker down');
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_nb', 'connection refused')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_nb', attempts: 2, errorText: 'connection refused',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: 'handoff off', tries: 7,
+    });
+    ({ bb, harness } = await harness.lifecycle.reload(plugin));
+    await runBoardWatchOnce(harness);
+    const leadMsg = sent.find(m => m.threadId === 'thr_lead')?.input[0].text ?? '';
+    assert.equal(leadMsg.includes('is marked Blocked'), false);
+    assert.match(leadMsg, /Could not mark TEST-1 Blocked/);
+  }
+});
+
+test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment scan', async t => {
+  const blockedTask = (input) => ({
+    ok: true,
+    task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' },
+  });
+
+  // 1. Resend fails, a new Builder is assigned, watcher runs: cancelled, no Blocked mark, no Lead message.
+  await t.test('1: resend fails then new Builder assigned cancels without blocking', async () => {
+    const sent = [];
+    const blocked = [];
+    const { bb, harness } = await fixture(t, false, {
+      agents: [
+        { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '2027-01-01T00:00:00.000Z', pr: null },
+        { threadId: 'thr_builder_new', role: 'build', taskKey: 'TEST-1', providerId: 'claude-code', createdAt: '2027-01-01T00:01:00.000Z', pr: null },
+      ],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_rf0', SF25_STARTUP_ERROR)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_rf0', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: Date.now() - 1, status: 'sent', blocked: false, escalatedAt: null, note: 'resend failed: offline',
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled');
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+  });
+
+  // 2. Retry fails while thread is already on a newer message; check again after that message finishes: still no Blocked mark.
+  await t.test('2: retry fails while already on newer message stays unblocked after it finishes', async () => {
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_n0', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    let reloaded = await harness.lifecycle.reload(plugin);
+    // Retried turn (req_n1) completed with error after work, while latest request is already req_n2.
+    eventsByThread.set('thr_builder', [
+      { type: 'client/turn/requested', data: { requestId: 'req_n2', input: [{ type: 'text', text: 'New task', mentions: [] }] } },
+      ...idleTurnEvents('req_n1', 'unexpected EOF', {
+        extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_n1', command: 'npm test' } } }],
+      }),
+    ]);
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'unexpected EOF',
+    });
+    // Now req_n2 finishes cleanly and board-watch runs again.
+    eventsByThread.set('thr_builder', idleTurnEvents('req_n2', 'All done.'));
+    reloaded = await settleAndWatch(reloaded.bb, reloaded.harness, 'thr_builder');
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled');
+  });
+
+  // 3. Third failure, handoff refused because (a) a newer request arrived or (b) the agent was replaced: cancelled, no Blocked mark.
+  for (const race of ['newer-request', 'replaced-agent']) await t.test(`3: third failure handoff refused (${race}) cancels without blocking`, async () => {
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    let raced = false;
+    let current = null;
+    const fx = await fixture(t, false, {}, routed({
+      extra: {
+        routingSdk: {
+          environments: {
+            get: async () => {
+              if (!raced) {
+                raced = true;
+                if (race === 'newer-request') {
+                  eventsByThread.set('thr_builder', idleTurnEvents('req_h_newer', 'Moved on'));
+                } else {
+                  await current.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+                }
+              }
+              return { hostId: 'b' };
+            },
+          },
+          hosts: { list: async () => ['a', 'b', 'offline'].map(id => ({ id, status: id === 'offline' ? 'disconnected' : 'connected', lifecycle: { phase: 'active' } })) },
+          system: {
+            providerStates: async () => ({ providers: ['codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' })) }),
+            usageLimits: async () => ({}),
+          },
+        },
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => [] },
+          send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        },
+      },
+    }));
+    current = { bb: fx.bb, harness: fx.harness };
+    await current.bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_h1', attempts: 2, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    current = await current.harness.lifecycle.reload(plugin);
+    eventsByThread.set('thr_builder', idleTurnEvents('req_h2', SF25_STARTUP_ERROR));
+    await current.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder', next => { current = next; });
+    assert.equal(raced, true, `${race}: handoff race hook must fire`);
+    assert.equal(blocked.length, 0, `${race}: must not block task`);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0, `${race}: must not alert Lead`);
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled', `${race}: must cancel`);
+  });
+
+  // 3b. Platform set: race occurring during machine_check (or routing wait) must not spawn a handoff successor.
+  for (const [waitAt, race] of [
+    ['machine_check', 'newer-request'],
+    ['machine_check', 'queued'],
+    ['machine_check', 'replaced-agent'],
+    ['machine_check', 'active'],
+    ['routing', 'active'],
+    ['routing', 'task-platform'],
+    ['routing', 'factory-platform'],
+  ]) await t.test(`3b: handoff race during ${waitAt} (${race}) spawns no successor`, async () => {
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    let queue = [];
+    let threadStatus = 'idle';
+    let machineChecked = false;
+    let raced = false;
+    let current = null;
+    const triggerRace = async () => {
+      if (raced) return;
+      raced = true;
+      if (race === 'newer-request') {
+        eventsByThread.set('thr_builder', idleTurnEvents('req_mc_newer', 'Moved on'));
+      } else if (race === 'queued') {
+        queue = [{ id: 'q_mc', state: 'queued', payload: { kind: 'inline' } }];
+      } else if (race === 'active') {
+        threadStatus = 'active';
+      } else if (race === 'task-platform') {
+        const res = await current.harness.behavior.runCli(['platform', 'TEST-1', 'mac']);
+        assert.equal(res.exitCode, 0, res.stderr);
+      } else if (race === 'factory-platform') {
+        const res = await current.harness.behavior.runCli(['platform', 'TEST', 'mac']);
+        assert.equal(res.exitCode, 0, res.stderr);
+      } else {
+        await current.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null });
+      }
+    };
+    const initialPlatform = race === 'factory-platform'
+      ? { platform: 'linux', taskPlatforms: {} }
+      : { taskPlatforms: { 'TEST-1': { platform: 'linux', by: 'person', at: '2027-01-01T00:00:00.000Z' } } };
+    const fx = await fixture(t, false, initialPlatform, routed({
+      extra: {
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'b' }) },
+          hosts: { list: async () => ['a', 'b', 'offline'].map(id => ({ id, status: id === 'offline' ? 'disconnected' : 'connected', lifecycle: { phase: 'active' } })) },
+          system: {
+            providerStates: async () => {
+              if (waitAt === 'routing') await triggerRace();
+              return { providers: ['codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' })) };
+            },
+            usageLimits: async () => ({}),
+          },
+        },
+        hostRpc: async ({ method }) => {
+          if (method === 'inspect_repo') return { isGit: true, branch: 'feat', dirty: false, xcodeDirs: [] };
+          if (method === 'machine_check') {
+            machineChecked = true;
+            if (waitAt === 'machine_check') await triggerRace();
+            return { platform: 'linux', problems: [] };
+          }
+          return undefined;
+        },
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadStatus, environmentId: 'env_builder', environmentHostId: 'b', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => queue },
+          send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        },
+      },
+    }));
+    current = { bb: fx.bb, harness: fx.harness };
+    await current.bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_mc1', attempts: 2, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    current = await current.harness.lifecycle.reload(plugin);
+    eventsByThread.set('thr_builder', idleTurnEvents('req_mc2', SF25_STARTUP_ERROR));
+    await current.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder', next => { current = next; });
+    const isPlatformRace = race === 'task-platform' || race === 'factory-platform';
+    assert.equal(raced, true, `${waitAt}/${race}: race hook must fire`);
+    assert.equal(machineChecked, true, `${waitAt}/${race}: machine_check must run`);
+    assert.equal(fx.spawns.length, race === 'replaced-agent' ? 1 : 0, `${waitAt}/${race}: must not spawn a handoff successor`);
+    assert.equal(blocked.length, isPlatformRace ? 1 : 0, `${waitAt}/${race}: unexpected blocked count`);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, isPlatformRace ? 1 : 0, `${waitAt}/${race}: unexpected Lead message count`);
+    if (isPlatformRace) assert.match(sent.find(m => m.threadId === 'thr_lead').input[0].text, /the required platform changed/);
+    const expectedStatus = race === 'queued' || race === 'active' || isPlatformRace ? 'escalated' : 'cancelled';
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, expectedStatus, `${waitAt}/${race}: expected ${expectedStatus}`);
+  });
+
+  // 4. Lead unreachable, then agent completes a newer turn:
+  //    (a) Builder already marked Blocked: one Lead message with bb factory unblock and without bb thread retry.
+  //    (b) Scenario writer: cancelled, no message.
+  await t.test('4a: already-Blocked Builder on newer turn tells Lead unblock without retry', async () => {
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    let leadReachable = false;
+    let { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => {
+          if (args.threadId === 'thr_lead' && !leadReachable) throw new Error('Lead offline');
+          sent.push(args);
+          return { delivery: 'sent', ok: true };
+        },
+      },
+    });
+    eventsByThread.set('thr_builder', idleTurnEvents('req_ub0', 'connection refused'));
+    ({ bb, harness } = await seedLastRetry(bb, harness));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'connection refused',
+    });
+    ({ bb, harness } = await settleAndWatch(bb, harness, 'thr_builder'));
+    assert.equal(blocked.length, 1);
+    assert.equal((await bb.storage.kv.get('startup-retry:thr_builder')).blocked, true);
+    assert.equal((await bb.storage.kv.get('startup-retry:thr_builder')).escalatedAt, null);
+
+    eventsByThread.set('thr_builder', idleTurnEvents('req_ub1', 'Completed new prompt.'));
+    leadReachable = true;
+    await runBoardWatchOnce(harness);
+    await runBoardWatchOnce(harness);
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead');
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0].input[0].text, /bb factory unblock TEST-1/);
+    assert.equal(leadMsgs[0].input[0].text.includes('bb thread retry'), false);
+  });
+  await t.test('4b: unblocked Scenario writer on newer turn cancels without messaging Lead', async () => {
+    const sent = [];
+    const { bb, harness } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      agents: [{ threadId: 'thr_writer_newer', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      holdouts: [{ taskKey: 'TEST-1', writerThreadId: 'thr_writer_newer', startedAt: '', writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [] }],
+    }, {
+      tasksRpc: async ({ method }) => method === 'decision.get' ? null : method === 'listTasks' ? { tasks: [] } : undefined,
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_proj', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_wn1', 'Saved scenarios.')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_writer_newer', {
+      threadId: 'thr_writer_newer', prefix: 'TEST', taskKey: 'TEST-1', role: 'scenarios', pr: null,
+      requestId: 'req_wn0', attempts: 0, errorText: 'connection refused',
+      sendAt: null, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_writer_newer')).status, 'cancelled');
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+  });
+
+  // 5. Retry fails with a message queued, then that message completes: no "Automatic recovery" note.
+  await t.test('5: retry fails with queued message then queued message completes with no recovery note', async () => {
+    const comments = [];
+    let queue = [{ id: 'q_next', state: 'queued', payload: { kind: 'inline' } }];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => queue },
+        send: async () => ({ delivery: 'sent', ok: true }),
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_q0', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    eventsByThread.set('thr_builder', idleTurnEvents('req_q1', SF25_STARTUP_ERROR));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    queue = [];
+    eventsByThread.set('thr_builder', idleTurnEvents('req_q2', 'Queued message finished.'));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Queued message finished.',
+    });
+    assert.equal(comments.some(body => body.includes('Automatic recovery')), false);
+  });
+
+  // 6. QA posts a comment quoting a scenario, then its retry ends in an error: person notified once and error not relayed.
+  await t.test('6: QA comment quoting scenario is flagged even when retry ends in error', async () => {
+    const sent = [];
+    const notices = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      agents: [{ threadId: 'thr_qa_leak', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, relayFinal: true }],
+      holdouts: [{
+        taskKey: 'TEST-1', writerThreadId: 'thr_writer', startedAt: '', writerEndedAt: '2027-01-01T00:00:00.000Z', version: 1,
+        scenarios: [{ id: 'S1', title: 'Refuses an empty payment', body: 'Start: open checkout\nExpect: rejects empty payment amount' }],
+        savedBy: 'writer', savedAt: '', results: [], writerStartFailed: null, waived: null,
+      }],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'listComments') return { comments: [{ id: 'c_leak_1', kind: 'agent', authorName: 'QA', threadId: 'thr_qa_leak', body: 'Checked S1: Refuses an empty payment failed.', createdAt: '' }] };
+        if (method === 'notifications.send') { notices.push(input); return {}; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        output: async () => ({ output: 'connection refused' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_qa_leak', {
+      threadId: 'thr_qa_leak', prefix: 'TEST', taskKey: 'TEST-1', role: 'qa', pr: null,
+      requestId: 'req_ql0', attempts: 2, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    eventsByThread.set('thr_qa_leak', idleTurnEvents('req_ql1', 'connection refused'));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_qa_leak', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'connection refused',
+    });
+    assert.equal(notices.filter(n => /QA quoted a holdout scenario/.test(n.title)).length, 1);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead' && /QA for TEST-1.*finished/.test(m.input[0].text)).length, 0);
+  });
+
+  // 7. Resend throws (note set), then another message completes: no "Automatic recovery" note.
+  await t.test('7: resend throws then another message completes with no recovery note', async () => {
+    const comments = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async () => ({ delivery: 'sent', ok: true }),
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_th0', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: 'resend failed: connection dropped',
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    eventsByThread.set('thr_builder', idleTurnEvents('req_th1', 'Completed after manual message.'));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Completed after manual message.',
+    });
+    assert.equal(comments.some(body => body.includes('Automatic recovery')), false);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled');
+  });
+
+  // 8. QA goes idle twice on the same failed turn while resend is in flight: error is not relayed as QA's result.
+  await t.test('8: QA idle twice while resend is in flight does not relay error', async () => {
+    const sent = [];
+    const { bb, harness } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      agents: [{ threadId: 'thr_qa_dup', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, relayFinal: true }],
+    }, {
+      tasksRpc: async ({ method }) => method === 'decision.get' ? null : method === 'listTasks' ? { tasks: [] } : undefined,
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        output: async () => ({ output: SF25_STARTUP_ERROR }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_qd0', SF25_STARTUP_ERROR)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_qa_dup', {
+      threadId: 'thr_qa_dup', prefix: 'TEST', taskKey: 'TEST-1', role: 'qa', pr: null,
+      requestId: 'req_qd0', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: Date.now() + 15_000, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_qa_dup', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+  });
+
+  // 9. QA's turn ends in the error with a message queued: error is not relayed as QA's result.
+  await t.test('9: QA error with message queued does not relay error', async () => {
+    const sent = [];
+    const { harness } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      agents: [{ threadId: 'thr_qa_q', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, relayFinal: true }],
+    }, {
+      tasksRpc: async ({ method }) => method === 'decision.get' ? null : method === 'listTasks' ? { tasks: [] } : undefined,
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        output: async () => ({ output: SF25_STARTUP_ERROR }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_qq0', SF25_STARTUP_ERROR)) },
+        queuedMessages: { list: async () => [{ id: 'q_qa', state: 'queued', payload: { kind: 'inline' } }] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_qa_q', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+  });
+});
+
+test('SF-27 round 5: busy waits instead of dropping, self-started turns count as newer, and dead queue rows escalate', async t => {
+  const blockedTask = (input) => ({
+    ok: true,
+    task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' },
+  });
+
+  // 1. Background agent active at error time for QA, Reviewer 1, Scenario writer, and Builder: waits, then resends once with no Lead message.
+  for (const role of ['qa', 'review1', 'scenarios', 'build']) await t.test(`1: background agent at error (${role}) waits then resends once`, async () => {
+    let bg = 1;
+    const sent = [];
+    const threadId = `thr_bg_${role}`;
+    const init = role === 'scenarios'
+      ? { holdoutsEnabled: true, agents: [{ threadId, role, taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }], holdouts: [{ taskKey: 'TEST-1', writerThreadId: threadId, startedAt: '', writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [] }] }
+      : role === 'review1'
+        ? { agents: [{ threadId, role, taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }], prs: [{ number: 7, taskKey: 'TEST-1', url: 'https://github.com/owner/repo/pull/7', headSha: FULL_A, state: 'open', isDraft: true, readyRequested: false, openedAt: '', closedAt: null, deep: false, branch: 'feat', scans: [], overlapNotified: [], reviews: [{ role: 'review1', threadId, sha: FULL_A, verdict: 'pending', covered: [], at: '' }] }] }
+        : { agents: [{ threadId, role, taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, ...(role === 'qa' ? { relayFinal: true } : {}) }] };
+    const { bb, harness } = await fixture(t, false, init, {
+      tasksRpc: async ({ method }) => method === 'decision.get' ? null : method === 'listTasks' ? { tasks: [] } : undefined,
+      threads: {
+        get: async ({ threadId: id }) => makeThreadResponse({ id, status: 'idle', environmentId: 'env_builder', providerId: 'codex', activeBackgroundAgentCount: bg }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_bg0', SF25_STARTUP_ERROR)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: threadId, status: 'idle', providerId: 'codex', activeBackgroundAgentCount: bg }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    const rec = await bb.storage.kv.get(`startup-retry:${threadId}`);
+    assert.equal(rec?.status, 'waiting');
+    await bb.storage.kv.set(`startup-retry:${threadId}`, { ...rec, sendAt: Date.now() - 1 });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(sent.length, 0, 'must not send while background agent runs');
+    assert.equal((await reloaded.bb.storage.kv.get(`startup-retry:${threadId}`)).status, 'waiting');
+    bg = 0;
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(sent.filter(m => m.threadId === threadId).length, 1);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+  });
+
+  // 2. Background agent ends and bb starts a turn without a new client/turn/requested: never resent (both after wait and inside wait).
+  for (const timing of ['after-wait', 'inside-wait']) await t.test(`2: self-started turn after background work (${timing}) cancels without resend`, async () => {
+    const sent = [];
+    const events = [
+      { type: 'turn/completed', data: { status: 'completed' } },
+      { type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_bg', command: 'npm test' } } },
+      { type: 'turn/started', data: {} },
+      ...idleTurnEvents('req_ss0', SF25_STARTUP_ERROR),
+    ];
+    let currentEvents = timing === 'inside-wait' ? events : idleTurnEvents('req_ss0', SF25_STARTUP_ERROR);
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method }) => method === 'decision.get' ? null : method === 'listTasks' ? { tasks: [] } : undefined,
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => currentEvents) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    if (timing === 'after-wait') {
+      await bb.storage.kv.set('startup-retry:thr_builder', {
+        threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+        requestId: 'req_ss0', attempts: 1, errorText: SF25_STARTUP_ERROR,
+        sendAt: Date.now() - 1, status: 'waiting', blocked: false, escalatedAt: null, note: null,
+      });
+      currentEvents = events;
+      const reloaded = await harness.lifecycle.reload(plugin);
+      await runBoardWatchOnce(reloaded.harness);
+      assert.equal(sent.length, 0);
+      assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled');
+    } else {
+      await harness.behavior.emitThreadEvent('thread.idle', {
+        thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+        lastAssistantText: SF25_STARTUP_ERROR,
+      });
+      assert.equal(await bb.storage.kv.get('startup-retry:thr_builder'), undefined);
+      assert.equal(sent.length, 0);
+    }
+  });
+
+  // 3. Background agent, queued message, or bb retry appears during the wait, then clears without a turn: one resend.
+  for (const reason of ['background', 'queued', 'bb-retry']) await t.test(`3: ${reason} during wait then cleared sends once`, async () => {
+    let bg = 0;
+    let queue = [];
+    let bbRetry = false;
+    const sent = [];
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return bbRetry ? { requestId: 'req_c0', decision: { kind: 'retry', sendAt: Date.now() + 60_000 } } : null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex', activeBackgroundAgentCount: bg }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_c0', SF25_STARTUP_ERROR)) },
+        queuedMessages: { list: async () => queue },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    const rec = await bb.storage.kv.get('startup-retry:thr_builder');
+    if (reason === 'background') bg = 1;
+    if (reason === 'queued') queue = [{ id: 'q_tmp', state: 'queued', payload: { kind: 'inline' } }];
+    if (reason === 'bb-retry') bbRetry = true;
+    await bb.storage.kv.set('startup-retry:thr_builder', { ...rec, sendAt: Date.now() - 1 });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(sent.length, 0);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_builder')).status, 'waiting');
+    bg = 0;
+    queue = [];
+    bbRetry = false;
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 1);
+  });
+
+  // 4. Queued message or bb retry present at error time, then clears without a turn: one resend.
+  for (const reason of ['queued', 'bb-retry']) await t.test(`4: ${reason} at error then cleared sends once`, async () => {
+    let queue = reason === 'queued' ? [{ id: 'q_e0', state: 'queued', payload: { kind: 'inline' } }] : [];
+    let bbRetry = reason === 'bb-retry';
+    const sent = [];
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return bbRetry ? { requestId: 'req_e0', decision: { kind: 'retry', sendAt: Date.now() + 60_000 } } : null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_e0', SF25_STARTUP_ERROR)) },
+        queuedMessages: { list: async () => queue },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    const rec = await bb.storage.kv.get('startup-retry:thr_builder');
+    assert.equal(rec?.status, 'waiting');
+    await bb.storage.kv.set('startup-retry:thr_builder', { ...rec, sendAt: Date.now() - 1 });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(sent.length, 0);
+    queue = [];
+    bbRetry = false;
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 1);
+  });
+
+  // 5. Retries exhausted while a background agent runs: one Blocked mark and one Lead message, only after it ends.
+  await t.test('5: exhausted retries while background agent runs escalate only after it ends', async () => {
+    let bg = 1;
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex', activeBackgroundAgentCount: bg }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_x1', attempts: 2, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    eventsByThread.set('thr_builder', idleTurnEvents('req_x2', SF25_STARTUP_ERROR));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex', activeBackgroundAgentCount: bg }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_builder')).status, 'escalated');
+    bg = 0;
+    await settleAndWatch(reloaded.bb, reloaded.harness, 'thr_builder');
+    assert.equal(blocked.length, 1);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
+  });
+
+  // 6. waiting and sent records behind a failed_exhausted queue row: no resend, Lead told once.
+  for (const status of ['waiting', 'sent']) await t.test(`6: ${status} record behind failed_exhausted row escalates without resending`, async () => {
+    const sent = [];
+    const blocked = [];
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_fe0', SF25_STARTUP_ERROR)) },
+        queuedMessages: { list: async () => [{ id: 'q_dead', state: 'failed_exhausted', payload: { kind: 'inline' } }] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_fe0', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: Date.now() - 1, status, blocked: false, escalatedAt: null, note: null,
+    });
+    let reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    reloaded = await settleAndWatch(reloaded.bb, reloaded.harness, 'thr_builder');
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 0);
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead');
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0].input[0].text, /queued message on the thread could not be sent/);
+    if (status === 'waiting') {
+      assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_builder')).attempts, 0);
+    }
+    assert.equal(blocked.length, 1);
+  });
+
+  // 7. Queued message runs and completes: no resend and no recovery note.
+  await t.test('7: queued message runs and completes without resend or recovery note', async () => {
+    const sent = [];
+    const comments = [];
+    let queue = [{ id: 'q_runs', state: 'queued', payload: { kind: 'inline' } }];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => queue },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_builder', idleTurnEvents('req_qr0', SF25_STARTUP_ERROR));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    queue = [];
+    eventsByThread.set('thr_builder', idleTurnEvents('req_qr1', 'Queued work done.'));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Queued work done.',
+    });
+    assert.equal(sent.length, 0);
+    assert.equal(comments.some(body => body.includes('Automatic recovery')), false);
+    assert.equal((await bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled');
+  });
+
+  // 8. Queue-pop gap (~80 ms): bb pops a queued message before recording its new turn,
+  //    so thread.idle briefly sees an idle thread and empty queue. Escalation waits for board-watch.
+  for (const kind of ['noWork', 'exhausted', 'scenarios-noWork']) await t.test(`8: queue-pop gap before next turn suppresses false report (${kind})`, async () => {
+    const isScenarios = kind === 'scenarios-noWork';
+    const threadId = isScenarios ? 'thr_writer_gap' : 'thr_builder';
+    const role = isScenarios ? 'scenarios' : 'build';
+    const sent = [];
+    const blocked = [];
+    const comments = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, isScenarios ? {
+      holdoutsEnabled: true,
+      agents: [
+        leadAgent,
+        { threadId, role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      ],
+      holdouts: [holdoutSet({ writerThreadId: threadId, version: 0, scenarios: [], savedBy: null })],
+    } : {}, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId: id }) => makeThreadResponse({ id, status: id === threadId && eventsByThread.has('active') ? 'active' : 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set(`startup-retry:${threadId}`, {
+      threadId, prefix: 'TEST', taskKey: 'TEST-1', role, pr: null,
+      requestId: 'req_prev', attempts: kind === 'exhausted' ? 2 : 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    let reloaded = await harness.lifecycle.reload(plugin);
+    const reply = kind === 'exhausted' ? SF25_STARTUP_ERROR : 'unexpected wobble';
+    eventsByThread.set(threadId, idleTurnEvents('req_resent', reply));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: threadId, status: 'idle', providerId: 'codex' }),
+      lastAssistantText: reply,
+    });
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0, `${kind}: thread.idle must not report yet`);
+    assert.equal(blocked.length, 0, `${kind}: thread.idle must not block yet`);
+    // A board-watch pass landing inside the settle window (before bb records the new turn) must also wait.
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0, `${kind}: board-watch inside settle wait must not report`);
+    assert.equal(blocked.length, 0, `${kind}: board-watch inside settle wait must not block`);
+    assert.equal((await reloaded.bb.storage.kv.get(`startup-retry:${threadId}`)).escalatedAt, null);
+    // bb records the popped queued message's new turn before the settle wait ends.
+    eventsByThread.set('active', true);
+    eventsByThread.set(threadId, [
+      { type: 'client/turn/requested', data: { requestId: 'req_popped', input: [{ type: 'text', text: 'Follow-up', mentions: [] }] } },
+      { type: 'turn/started', data: {} },
+      ...idleTurnEvents('req_resent', reply),
+    ]);
+    reloaded = await settleAndWatch(reloaded.bb, reloaded.harness, threadId);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0, `${kind}: board-watch must not report`);
+    assert.equal(blocked.length, 0, `${kind}: board-watch must not block`);
+    assert.equal(comments.some(body => body.includes('Automatic recovery')), false);
+    assert.equal((await reloaded.bb.storage.kv.get(`startup-retry:${threadId}`)).status, 'cancelled');
+  });
+
+  // 8b. Handoff inside the queue-pop gap with routing on must wait for the settle window, then cancel with no successor.
+  await t.test('8b: handoff inside queue-pop gap with routing on spawns no successor', async () => {
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness, spawns } = await fixture(t, false, {}, routed({
+      extra: {
+        settings: { quotaPolicy: 'most_quota', providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }) },
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: eventsByThread.has('active') ? 'active' : 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => [] },
+          send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        },
+      },
+    }));
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_prev', attempts: 2, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    let reloaded = await harness.lifecycle.reload(plugin);
+    eventsByThread.set('thr_builder', idleTurnEvents('req_resent', SF25_STARTUP_ERROR));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    assert.equal(spawns.length, 0, 'thread.idle must not hand off inside gap');
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(spawns.length, 0, 'board-watch inside settle wait must not hand off');
+    eventsByThread.set('active', true);
+    eventsByThread.set('thr_builder', [
+      { type: 'client/turn/requested', data: { requestId: 'req_popped', input: [{ type: 'text', text: 'Follow-up', mentions: [] }] } },
+      { type: 'turn/started', data: {} },
+      ...idleTurnEvents('req_resent', SF25_STARTUP_ERROR),
+    ]);
+    reloaded = await settleAndWatch(reloaded.bb, reloaded.harness, 'thr_builder');
+    assert.equal(spawns.length, 0, 'post-settle board-watch must not spawn a successor');
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled');
+  });
+
+  // 8c. If a PR reviewer's deferred startup report is cancelled by a newer turn, a later missing verdict is still reported.
+  await t.test('8c: cancelled PR reviewer startup report does not suppress a later missing verdict', async () => {
+    const sent = [];
+    const eventsByThread = new Map();
+    let threadStatus = 'idle';
+    const { bb, harness } = await fixture(t, false, {
+      agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+    }, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadStatus, environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_review1', {
+      threadId: 'thr_review1', prefix: 'TEST', taskKey: 'TEST-1', role: 'review1', pr: 7,
+      requestId: 'req_prev', attempts: 1, errorText: 'connection refused',
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    eventsByThread.set('thr_review1', idleTurnEvents('req_empty', 'All done.'));
+    await current.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'All done.',
+    });
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), undefined);
+    threadStatus = 'active';
+    eventsByThread.set('thr_review1', idleTurnEvents('req_newer', 'Still thinking.'));
+    current = await settleAndWatch(current.bb, current.harness, 'thr_review1');
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_review1')).status, 'cancelled');
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    threadStatus = 'idle';
+    await current.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Still thinking.',
+    });
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /stopped without recording a verdict on PR #7/);
+  });
+
+  // 8c-2. Reviewer 1's order: newer turn already ended during the settle wait, so cancel must run checkPrReviewerStall.
+  for (const reply of ['Still thinking.', '401 Unauthorized']) await t.test(`8c-2: PR reviewer whose newer turn ended during settle wait is still reported (${reply})`, async () => {
+    const sent = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {
+      agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+    }, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_review1', {
+      threadId: 'thr_review1', prefix: 'TEST', taskKey: 'TEST-1', role: 'review1', pr: 7,
+      requestId: 'req_prev', attempts: 1, errorText: 'connection refused',
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    eventsByThread.set('thr_review1', idleTurnEvents('req_empty', 'All done.'));
+    await current.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'All done.',
+    });
+    eventsByThread.set('thr_review1', idleTurnEvents('req_newer', reply));
+    await current.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: reply,
+    });
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    // Even before sendAt passes, board-watch cancels as newer and runs checkPrReviewerStall once idle.
+    await runBoardWatchOnce(current.harness);
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_review1')).status, 'cancelled');
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /stopped without recording a verdict on PR #7/);
+    // A repeat pass must not alert again.
+    await runBoardWatchOnce(current.harness);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
+  });
+
+  // 8c-3. Every cancellation path goes through cancelStartupRetry and runs checkPrReviewerStall if the reviewer is idle.
+  for (const reason of [
+    'push-empty',
+    'push-exhausted',
+    'ends-during-pass',
+    'missing-input',
+    'interrupted',
+    'waiting-completed',
+    'sent-with-note',
+    'turn-failed',
+    'post-refused-handoff',
+  ]) await t.test(`8c-3: PR reviewer stall alert still fires after cancel (${reason})`, async () => {
+    const sent = [];
+    const eventsByThread = new Map();
+    let getCount = 0;
+    let headSha = FULL_A;
+    let current = null;
+    const isHandoffRace = reason === 'post-refused-handoff';
+    const baseOpts = {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => {
+          getCount++;
+          if (reason === 'ends-during-pass' && threadId === 'thr_review1') {
+            return makeThreadResponse({ id: threadId, status: getCount <= 1 ? 'active' : 'idle', environmentId: 'env_builder', providerId: 'codex' });
+          }
+          return makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' });
+        },
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    };
+    let raced = false;
+    const fx = await fixture(t, false, {
+      agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+    }, isHandoffRace ? routed({
+      extra: {
+        ...baseOpts,
+        routingSdk: {
+          environments: {
+            get: async () => {
+              if (!raced) {
+                raced = true;
+                eventsByThread.set('thr_review1', idleTurnEvents('req_newer', 'Still thinking.'));
+              }
+              return { hostId: 'b' };
+            },
+          },
+          hosts: { list: async () => ['a', 'b', 'offline'].map(id => ({ id, status: id === 'offline' ? 'disconnected' : 'connected', lifecycle: { phase: 'active' } })) },
+          system: {
+            providerStates: async () => ({ providers: ['codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' })) }),
+            usageLimits: async () => ({}),
+          },
+        },
+      },
+    }) : baseOpts);
+    const { bb, harness } = fx;
+    const seededStatus = ['missing-input', 'waiting-completed'].includes(reason) ? 'waiting'
+      : reason === 'sent-with-note' ? 'sent'
+      : ['push-empty', 'push-exhausted', 'ends-during-pass', 'post-refused-handoff'].includes(reason) ? 'escalated'
+      : 'waiting';
+    await bb.storage.kv.set('startup-retry:thr_review1', {
+      threadId: 'thr_review1', prefix: 'TEST', taskKey: 'TEST-1', role: 'review1', pr: 7,
+      requestId: 'req_prev', attempts: reason === 'push-exhausted' || isHandoffRace ? 2 : 1,
+      errorText: 'connection refused',
+      sendAt: ['missing-input', 'post-refused-handoff'].includes(reason) ? Date.now() - 1 : Date.now() + 60_000,
+      status: seededStatus,
+      blocked: false,
+      escalatedAt: null,
+      note: reason === 'sent-with-note' ? 'resend failed: offline' : null,
+    });
+    current = await harness.lifecycle.reload(plugin);
+
+    if (reason === 'push-empty' || reason === 'push-exhausted') {
+      // Push moves the PR head: reviewer record becomes `gone` in startupStanding, review stays pending.
+      eventsByThread.set('thr_review1', idleTurnEvents('req_prev', reason === 'push-empty' ? 'All done.' : SF25_STARTUP_ERROR));
+      const store = createFactoryStorage(current.bb.storage, v => v);
+      const latest = await store.read('TEST');
+      latest.prs[0].headSha = FULL_B;
+      await store.write(latest);
+      headSha = FULL_B;
+      current = await current.harness.lifecycle.reload(plugin);
+      await runBoardWatchOnce(current.harness);
+    } else if (reason === 'ends-during-pass') {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_newer', 'Finished during pass.'));
+      await runBoardWatchOnce(current.harness);
+    } else if (reason === 'missing-input') {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_prev', 'connection refused', { input: [] }));
+      await runBoardWatchOnce(current.harness);
+    } else if (reason === 'interrupted') {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_prev', null, { status: 'interrupted', includeAgentMessage: false }));
+      await current.harness.behavior.emitThreadEvent('thread.idle', {
+        thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+        lastAssistantText: null,
+      });
+    } else if (reason === 'waiting-completed') {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_next', 'Done without verdict.'));
+      await current.harness.behavior.emitThreadEvent('thread.idle', {
+        thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+        lastAssistantText: 'Done without verdict.',
+      });
+    } else if (reason === 'sent-with-note') {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_next', 'Done without verdict.'));
+      await current.harness.behavior.emitThreadEvent('thread.idle', {
+        thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+        lastAssistantText: 'Done without verdict.',
+      });
+    } else if (reason === 'turn-failed') {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_prev', SF25_STARTUP_ERROR));
+      await current.harness.behavior.emitThreadEvent('turn.failed', makeTurnFailedEvent({
+        threadId: 'thr_review1',
+        requestId: 'req_prev',
+        errorInfo: { category: 'rate-limit', httpStatusCode: 429 },
+      }));
+    } else if (isHandoffRace) {
+      eventsByThread.set('thr_review1', idleTurnEvents('req_prev', SF25_STARTUP_ERROR));
+      await runBoardWatchOnce(current.harness);
+      assert.equal(raced, true);
+    }
+
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_review1')).status, 'cancelled', `${reason}: expected cancelled`);
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1, `${reason}: expected 1 stall alert, got ${leadMsgs.length}`);
+    assert.match(leadMsgs[0], /stopped without recording a verdict on PR #7/);
+    assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), headSha);
+  });
+
+  // 8c-4. checkPrReviewerStall must not save review-stall: when tellLead fails.
+  await t.test('8c-4: failed tellLead does not mark review-stall as sent', async () => {
+    const sent = [];
+    let leadOnline = false;
+    const { bb, harness } = await fixture(t, false, {
+      agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+    }, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_r', 'All done.')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => {
+          if (args.threadId === 'thr_lead' && !leadOnline) throw new Error('Lead offline');
+          sent.push(args);
+          return { delivery: 'sent', ok: true };
+        },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'All done.',
+    });
+    assert.equal(await bb.storage.kv.get('review-stall:thr_review1'), undefined);
+    leadOnline = true;
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'All done.',
+    });
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
+    assert.equal(await bb.storage.kv.get('review-stall:thr_review1'), FULL_A);
+  });
+
+  // 8c-5. Overlapping cancelStartupRetry and thread.idle stall checks send once, and release the guard on failure.
+  await t.test('8c-5: overlapping cancel and idle stall checks send once and release on failure', async () => {
+    for (const failFirst of [false, true]) {
+      const sent = [];
+      let leadCalls = 0;
+      let releaseFirst = null;
+      let enteredFirst = null;
+      const firstInFlight = new Promise(resolve => { enteredFirst = resolve; });
+      const gateFirst = new Promise(resolve => { releaseFirst = resolve; });
+      const eventsByThread = new Map();
+      const { bb, harness } = await fixture(t, false, {
+        agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+        prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+      }, {
+        tasksRpc: async ({ method }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => [] },
+          send: async args => {
+            if (args.threadId === 'thr_lead') {
+              leadCalls++;
+              if (leadCalls === 1) {
+                enteredFirst();
+                await gateFirst;
+                if (failFirst) throw new Error('Lead offline');
+              }
+            }
+            sent.push(args);
+            return { delivery: 'sent', ok: true };
+          },
+        },
+      });
+      await bb.storage.kv.set('startup-retry:thr_review1', {
+        threadId: 'thr_review1', prefix: 'TEST', taskKey: 'TEST-1', role: 'review1', pr: 7,
+        requestId: 'req_prev', attempts: 1, errorText: 'connection refused',
+        sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+      });
+      eventsByThread.set('thr_review1', idleTurnEvents('req_newer', 'Done without verdict.'));
+      const current = await harness.lifecycle.reload(plugin);
+      const watchRun = runBoardWatchOnce(current.harness);
+      await firstInFlight;
+      // While cancelStartupRetry's tellLead is still in flight, thread.idle fires for the same reviewer.
+      await current.harness.behavior.emitThreadEvent('thread.idle', {
+        thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+        lastAssistantText: 'Done without verdict.',
+      });
+      releaseFirst();
+      await watchRun;
+      if (failFirst) {
+        assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+        assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), undefined);
+        // Guard was released after failure, so a follow-up idle sends exactly one alert.
+        await current.harness.behavior.emitThreadEvent('thread.idle', {
+          thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+          lastAssistantText: 'Done without verdict.',
+        });
+      }
+      assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1, `failFirst=${failFirst}: expected 1 Lead message`);
+      assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), FULL_A);
+    }
+  });
+
+  // 8d. A queued message held past the first 60 s restarts sendAt, so popping into the gap causes no handoff, block or report.
+  await t.test('8d: message held past first 60s wait resets sendAt and cancels when taken', async () => {
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    let queue = [{ id: 'q_held', state: 'queued', payload: { kind: 'inline' } }];
+    let active = false;
+    const { bb, harness, spawns } = await fixture(t, false, {}, routed({
+      extra: {
+        settings: { quotaPolicy: 'most_quota', providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }) },
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: active ? 'active' : 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => queue },
+          send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        },
+      },
+    }));
+    const oldSendAt = Date.now() - 1;
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_held', attempts: 2, errorText: SF25_STARTUP_ERROR,
+      sendAt: oldSendAt, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+    });
+    eventsByThread.set('thr_builder', idleTurnEvents('req_held', SF25_STARTUP_ERROR));
+    let current = await harness.lifecycle.reload(plugin);
+    // Past the first 60s, message is still queued -> board-watch restarts sendAt ~60s ahead.
+    await runBoardWatchOnce(current.harness);
+    const restarted = await current.bb.storage.kv.get('startup-retry:thr_builder');
+    assert.ok(restarted.sendAt > Date.now() + 30_000, `expected sendAt pushed forward, got ${restarted.sendAt}`);
+    assert.equal(spawns.length, 0);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    // bb pops the message into the gap (queue empty, still old request) -> must wait!
+    queue = [];
+    await runBoardWatchOnce(current.harness);
+    assert.equal(spawns.length, 0);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    // New turn is recorded before the restarted wait ends -> cancelled cleanly.
+    active = true;
+    eventsByThread.set('thr_builder', [
+      { type: 'client/turn/requested', data: { requestId: 'req_held_popped', input: [{ type: 'text', text: 'Follow-up', mentions: [] }] } },
+      { type: 'turn/started', data: {} },
+      ...idleTurnEvents('req_held', SF25_STARTUP_ERROR),
+    ]);
+    await runBoardWatchOnce(current.harness);
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled');
+    assert.equal(spawns.length, 0);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+  });
+
+  // 8e. A due sent record with an empty queue transitions to escalated with a settle wait instead of reporting on that pass.
+  await t.test('8e: due sent record with empty queue does not report on the same pass', async () => {
+    const sent = [];
+    const blocked = [];
+    const { bb, harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_due_sent', SF25_STARTUP_ERROR)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_due_sent', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      sendAt: Date.now() - 1, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    const rec = await current.bb.storage.kv.get('startup-retry:thr_builder');
+    assert.equal(rec.status, 'escalated');
+    assert.equal(rec.escalatedAt, null);
+    assert.ok(rec.sendAt > Date.now() + 30_000, `expected 60s settle wait, got ${rec.sendAt}`);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
+    assert.equal(blocked.length, 1);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
+  });
+
+  // 9. Refused handoff note from assertWorktreeMachine drops stray trailing period inside parentheses.
+  await t.test('9: refused handoff message has no stray period before closing parenthesis', async () => {
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness, spawns } = await fixture(t, false, { platform: 'mac' }, routed({
+      extra: {
+        settings: { quotaPolicy: 'most_quota', providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }) },
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'host_linux', name: 'linux' }) },
+          hosts: { list: async () => ['host_mac', 'host_linux'].map(id => ({ id, status: 'connected', lifecycle: { phase: 'active' } })) },
+          system: {
+            providerStates: async () => ({ providers: ['codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' })) }),
+            usageLimits: async () => ({}),
+          },
+        },
+        hostRpc: async ({ method, hostId }) => {
+          if (method === 'machine_check') return { platform: hostId === 'host_mac' ? 'mac' : 'linux', problems: [] };
+          throw new Error(`unexpected host method ${method}`);
+        },
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', environmentHostId: 'host_linux', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => [] },
+          send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        },
+      },
+    }));
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_m2', attempts: 2, errorText: 'unknown model key',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: null, tries: 7,
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    eventsByThread.set('thr_builder', idleTurnEvents('req_m2', SF25_STARTUP_ERROR));
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(spawns.length, 0);
+    assert.equal(blocked.length, 1);
+    const leadMsg = sent.find(m => m.threadId === 'thr_lead')?.input[0].text ?? '';
+    assert.equal(leadMsg.includes('.)'), false, `unexpected stray punctuation in: ${leadMsg}`);
+    assert.match(leadMsg, /on a linux machine \(host_linux\)\): unknown model key\./);
+  });
+
+  // 11. Restart-recovery retries for transient handoff and Blocked-mark failures (up to 8 tries, 15s apart).
+  await t.test('11.1: routing on, providers not ready on first pass and ready on second hands off once', async () => {
+    let ready = false;
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness, spawns } = await fixture(t, false, {}, routed({
+      extra: {
+        settings: { quotaPolicy: 'most_quota', providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }) },
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'b' }) },
+          hosts: { list: async () => ['a', 'b'].map(id => ({ id, status: 'connected', lifecycle: { phase: 'active' } })) },
+          system: {
+            providerStates: async () => ({ providers: ready ? ['codex', 'claude-code'].map(providerId => ({ providerId, status: 'ready' })) : [] }),
+            usageLimits: async () => ({}),
+          },
+        },
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => [] },
+          send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        },
+      },
+    }));
+    eventsByThread.set('thr_builder', idleTurnEvents('req_r1', SF25_STARTUP_ERROR));
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_r1', attempts: 2, errorText: 'unknown model key',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    const after1 = await current.bb.storage.kv.get('startup-retry:thr_builder');
+    assert.equal(after1.status, 'escalated');
+    assert.equal(after1.note, null);
+    assert.equal(after1.tries, 1);
+    assert.equal(spawns.length, 0);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    ready = true;
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
+    assert.equal(spawns.length, 1);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
+    assert.match(sent.find(m => m.threadId === 'thr_lead').input[0].text, /handed off to claude-code/);
+  });
+
+  await t.test('11.2: routing on, providers never ready waits 7 tries and marks/reports once on the 8th', async () => {
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness, spawns } = await fixture(t, false, {}, routed({
+      extra: {
+        settings: { quotaPolicy: 'most_quota', providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }) },
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'b' }) },
+          hosts: { list: async () => ['a', 'b'].map(id => ({ id, status: 'connected', lifecycle: { phase: 'active' } })) },
+          system: {
+            providerStates: async () => ({ providers: [] }),
+            usageLimits: async () => ({}),
+          },
+        },
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => [] },
+          send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        },
+      },
+    }));
+    eventsByThread.set('thr_builder', idleTurnEvents('req_r2', SF25_STARTUP_ERROR));
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_r2', attempts: 2, errorText: 'unknown model key',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    for (let i = 1; i <= 7; i++) {
+      current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
+      const rec = await current.bb.storage.kv.get('startup-retry:thr_builder');
+      assert.equal(rec.tries, i);
+      assert.equal(rec.note, null);
+      assert.equal(blocked.length, 0);
+      assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    }
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
+    assert.equal(spawns.length, 0);
+    assert.equal(blocked.length, 1);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
+    await runBoardWatchOnce(current.harness);
+    assert.equal(blocked.length, 1);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
+  });
+
+  await t.test('11.3: routing off, updateTask fails once then works -> one mark and one Blocked message', async () => {
+    let fail = true;
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') {
+          if (fail) throw new Error('plugin "tasks" is not running (status: starting)');
+          blocked.push(input);
+          return blockedTask(input);
+        }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_builder', idleTurnEvents('req_r3', SF25_STARTUP_ERROR));
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_r3', attempts: 2, errorText: 'unknown model key',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: 'handoff off (quotaPolicy=off)',
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).tries, 1);
+    fail = false;
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
+    assert.equal(blocked.length, 1);
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /TEST-1 is marked Blocked/);
+  });
+
+  await t.test('11.4: routing off, updateTask always fails -> Could not mark with bb factory block after 8th try', async () => {
+    const sent = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') throw new Error('plugin "tasks" is not running');
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_builder', idleTurnEvents('req_r4', SF25_STARTUP_ERROR));
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_r4', attempts: 2, errorText: 'unknown model key',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: 'handoff off (quotaPolicy=off)',
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    for (let i = 1; i <= 7; i++) {
+      current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
+      assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+      assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).tries, i);
+    }
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /Could not mark TEST-1 Blocked/);
+    assert.match(leadMsgs[0], /bb factory block TEST-1/);
+    await runBoardWatchOnce(current.harness);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
+  });
+
+  await t.test('11.5: Blocked mark works and its comment fails -> one message that says Blocked', async () => {
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+        if (method === 'createComment') throw new Error('comment write failed');
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_builder', idleTurnEvents('req_r5', SF25_STARTUP_ERROR));
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_r5', attempts: 2, errorText: 'unknown model key',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: 'handoff off (quotaPolicy=off)',
+    });
+    const current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    assert.equal(blocked.length, 1);
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /TEST-1 is marked Blocked/);
+  });
+
+  await t.test('11.6: newer turn starts between tries -> cancelled with no mark, message or new agent', async () => {
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness, spawns } = await fixture(t, false, {}, routed({
+      extra: {
+        settings: { quotaPolicy: 'most_quota', providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }) },
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'b' }) },
+          hosts: { list: async () => ['a', 'b'].map(id => ({ id, status: 'connected', lifecycle: { phase: 'active' } })) },
+          system: {
+            providerStates: async () => ({ providers: [] }),
+            usageLimits: async () => ({}),
+          },
+        },
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => [] },
+          send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        },
+      },
+    }));
+    eventsByThread.set('thr_builder', idleTurnEvents('req_r6', SF25_STARTUP_ERROR));
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_r6', attempts: 2, errorText: 'unknown model key',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).tries, 1);
+    eventsByThread.set('thr_builder', idleTurnEvents('req_r6_new', 'New turn done.'));
+    current = await settleAndWatch(current.bb, current.harness, 'thr_builder');
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled');
+    assert.equal(spawns.length, 0);
+    assert.equal(blocked.length, 0);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+  });
+
+  await t.test('11.7: spawn throws after handoff key saved -> not tried again', async () => {
+    let spawnCalls = 0;
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {}, routed({
+      extra: {
+        settings: { quotaPolicy: 'most_quota', providerChains: JSON.stringify({ build: ['codex', 'claude-code'] }) },
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => [] },
+          spawn: async () => { spawnCalls++; throw new Error('spawn boom'); },
+          send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        },
+      },
+    }));
+    eventsByThread.set('thr_builder', idleTurnEvents('req_r7', SF25_STARTUP_ERROR));
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_r7', attempts: 2, errorText: 'unknown model key',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+    });
+    const current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    assert.equal(spawnCalls, 1);
+    assert.equal(blocked.length, 1);
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /spawn boom/);
+    await runBoardWatchOnce(current.harness);
+    assert.equal(spawnCalls, 1);
+  });
+
+  // 11.8–11.10: suppressRoleStallSignals must run only after tellLead succeeds, never before setBlocked or a failed send.
+  await t.test('11.8: Reviewer 1 whose Blocked mark fails once then completes a newer turn is still reported', async () => {
+    const sent = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {
+      agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+    }, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') throw new Error('plugin "tasks" is not running (status: starting)');
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_review1', idleTurnEvents('req_rv1', SF25_STARTUP_ERROR));
+    await bb.storage.kv.set('startup-retry:thr_review1', {
+      threadId: 'thr_review1', prefix: 'TEST', taskKey: 'TEST-1', role: 'review1', pr: 7,
+      requestId: 'req_rv1', attempts: 2, errorText: 'unknown model key',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: 'handoff off (quotaPolicy=off)',
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), undefined, 'must not suppress stall before Lead is told');
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    eventsByThread.set('thr_review1', idleTurnEvents('req_rv1_new', 'Done without verdict.'));
+    current = await settleAndWatch(current.bb, current.harness, 'thr_review1');
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_review1')).status, 'cancelled');
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /stopped without recording a verdict on PR #7/);
+  });
+
+  await t.test('11.9: design reviewer whose Blocked mark fails once then completes a newer turn is still reported', async () => {
+    const sent = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {
+      designReviewEnabled: true,
+      agents: [leadAgent, { threadId: 'thr_d1', role: 'designreview', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      designRounds: [{ taskKey: 'TEST-1', round: 1, planCommentId: 'plan_1', depth: 'core', startedAt: '', lenses: [{ lens: 'zoom-out', threadId: 'thr_d1', findingsCommentId: null, recordedAt: null, quietNotifiedAt: null, worktreeDeletedAt: null, cleanedAt: null }], findings: [], outcome: null }],
+    }, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') throw new Error('plugin "tasks" is not running (status: starting)');
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_d1', idleTurnEvents('req_dr1', SF25_STARTUP_ERROR));
+    await bb.storage.kv.set('startup-retry:thr_d1', {
+      threadId: 'thr_d1', prefix: 'TEST', taskKey: 'TEST-1', role: 'designreview', pr: null,
+      requestId: 'req_dr1', attempts: 2, errorText: 'unknown model key',
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: 'handoff off (quotaPolicy=off)',
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    const mid = await createFactoryStorage(current.bb.storage, v => v).read('TEST');
+    assert.equal(mid.designRounds[0].lenses[0].quietNotifiedAt, null, 'must not set quietNotifiedAt before Lead is told');
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+    eventsByThread.set('thr_d1', idleTurnEvents('req_dr1_new', 'Done without findings.'));
+    current = await settleAndWatch(current.bb, current.harness, 'thr_d1');
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_d1')).status, 'cancelled');
+    await exploreWatch(current.harness);
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /design reviewer of TEST-1 \(thr_d1\) finished without recording findings/);
+  });
+
+  await t.test('11.10: Reviewer 1 empty resend where tellLead fails once then newer turn ends is still reported', async () => {
+    const sent = [];
+    let leadOnline = false;
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {
+      agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+    }, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => {
+          if (args.threadId === 'thr_lead' && !leadOnline) throw new Error('Lead offline');
+          sent.push(args);
+          return { delivery: 'sent', ok: true };
+        },
+      },
+    });
+    eventsByThread.set('thr_review1', idleTurnEvents('req_nw1', 'All done.'));
+    await bb.storage.kv.set('startup-retry:thr_review1', {
+      threadId: 'thr_review1', prefix: 'TEST', taskKey: 'TEST-1', role: 'review1', pr: 7,
+      requestId: 'req_nw1', attempts: 1, errorText: 'connection refused', noWork: true,
+      sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+    });
+    let current = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(current.harness);
+    assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), undefined, 'must not suppress stall when tellLead failed');
+    leadOnline = true;
+    eventsByThread.set('thr_review1', idleTurnEvents('req_nw1_new', 'Done without verdict.'));
+    current = await settleAndWatch(current.bb, current.harness, 'thr_review1');
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_review1')).status, 'cancelled');
+    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead').map(m => m.input[0].text);
+    assert.equal(leadMsgs.length, 1);
+    assert.match(leadMsgs[0], /stopped without recording a verdict on PR #7/);
+  });
+
+  // 10. Per-project quotaPolicy override governs startup handoff and missingScenariosBlock.
+  await t.test('10: per-project quotaPolicy override controls startup handoff and scenario blocking', async () => {
+    const sent = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness, spawns } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      settingsOverrides: { initialized: true, values: { quotaPolicy: 'off' } },
+      agents: [
+        builderAgent,
+        leadAgent,
+        { threadId: 'thr_writer_ov', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      ],
+      holdouts: [holdoutSet({ writerThreadId: 'thr_writer_ov', version: 0, scenarios: [], savedBy: null })],
+    }, routed({
+      extra: {
+        settings: { quotaPolicy: 'most_quota', providerChains: JSON.stringify({ build: ['codex', 'claude-code'], scenarios: ['codex'] }) },
+        tasksRpc: async ({ method, input }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          if (method === 'updateTask') { blocked.push(input); return blockedTask(input); }
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => [] },
+          send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+        },
+      },
+    }));
+    await bb.storage.kv.set('startup-retry:thr_builder', {
+      threadId: 'thr_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
+      requestId: 'req_ov1', attempts: 2, errorText: SF25_STARTUP_ERROR,
+      sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    let reloaded = await harness.lifecycle.reload(plugin);
+    eventsByThread.set('thr_builder', idleTurnEvents('req_ov2', SF25_STARTUP_ERROR));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    reloaded = await settleAndWatch(reloaded.bb, reloaded.harness, 'thr_builder');
+    assert.equal(spawns.length, 0, 'project override quotaPolicy=off must prevent handoff');
+    assert.equal(blocked.length, 1);
+    const builderMsg = sent.find(m => m.threadId === 'thr_lead' && m.input[0].text.includes('Builder'))?.input[0].text ?? '';
+    assert.match(builderMsg, /handoff off \(quotaPolicy=off\)/);
+
+    eventsByThread.set('thr_writer_ov', idleTurnEvents('req_w_ov', 'All done.'));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_writer_ov', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'All done.',
+    });
+    const writerMsg = sent.find(m => m.threadId === 'thr_lead' && m.input[0].text.includes('Scenario writer'))?.input[0].text ?? '';
+    assert.match(writerMsg, /Without holdout scenarios, QA can still pass TEST-1\./);
+  });
 });
 
 // ----- SF-13 PR 1: Effective values and overrides -----
@@ -18748,8 +21935,9 @@ test('SF-34 Security: an agent starting during task check stops cache clear', as
 
 // ----- Every merge hold has a way out -----
 // Whatever holds a merge, the agents the factory started and the Lead can clear it by doing only what the
-// factory told them, under every setting that changes the hold. Each name in MERGE_HOLDS needs a row here,
-// or an entry in CLEARED_ON_GITHUB when a push, CI or the repository's rules clears it.
+// factory told them. Each row covers `evidenceContract` on and off, small PRs under `when-green`, and small
+// and large PRs under `when-green-all`; merge policy `person` and holdouts aren't varied. Each name in
+// MERGE_HOLDS needs a row here, or an entry in CLEARED_ON_GITHUB when a push, CI or the repository's rules clears it.
 // What is faked: GitHub (onGh and the live view), the scan service (fetch) and thread delivery.
 // The factory's commands, gates and messages are the real code.
 // Terms: a large PR is one the factory stores as deep: true. The evidence contract is the evidenceContract
