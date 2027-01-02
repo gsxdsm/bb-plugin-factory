@@ -157,6 +157,8 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const titleRef = useRef(title);
+  titleRef.current = title;
   const inFlightRef = useRef(false);
   // Set synchronously on a successful save and cleared only on the next edit,
   // so a second tap arriving after a fast RPC resolves (before React commits
@@ -186,7 +188,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
 
   const submit = async () => {
     if (clearedUntilEditRef.current || inFlightRef.current) return;
-    const currentText = textareaRef.current?.value ?? title;
+    const currentText = textareaRef.current?.value ?? titleRef.current;
     if (currentText.trim() === "") return;
     const plan = planQuickAdd(currentText);
     if (!plan.ok) {
@@ -204,16 +206,21 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           ? { prefix, title: plan.title }
           : { prefix, title: plan.title, description: plan.description };
       const created = await rpc.call("task_create", payload);
-      // Tapping Add keeps focus (mousedown prevented), so Chrome may drop an open
-      // composition without firing compositionend. Reset composingRef here and
-      // remember the submitted text so a late compositionend cannot restore it.
-      if (composingRef.current) {
-        submittedWhileComposingRef.current = currentText;
+      const liveText = textareaRef.current?.value ?? titleRef.current;
+      // Only clear if the user has not typed new text while the save was pending.
+      if (liveText === currentText) {
+        // Tapping Add keeps focus (mousedown prevented), so Chrome may drop an open
+        // composition without firing compositionend. Reset composingRef here and
+        // remember the submitted text so a late compositionend cannot restore it.
+        if (composingRef.current) {
+          submittedWhileComposingRef.current = currentText;
+        }
+        composingRef.current = false;
+        clearedUntilEditRef.current = true;
+        if (textareaRef.current !== null) textareaRef.current.value = "";
+        titleRef.current = "";
+        setTitle("");
       }
-      composingRef.current = false;
-      clearedUntilEditRef.current = true;
-      if (textareaRef.current !== null) textareaRef.current.value = "";
-      setTitle("");
       if (plan.split) setNotice(QUICK_ADD_SPLIT_NOTICE);
       onCreated(created);
     } catch (cause) {
@@ -337,6 +344,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
               submittedWhileComposingRef.current = null;
             }
             clearedUntilEditRef.current = false;
+            titleRef.current = event.target.value;
             setTitle(event.target.value);
             if (error !== null) setError(null);
             if (notice !== null) setNotice(null);
@@ -353,7 +361,6 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           aria-busy={pending || undefined}
           enterKeyHint="done"
           autoComplete="off"
-          readOnly={pending}
           className={cn(
             "h-8 min-h-8 w-full min-w-0 flex-1 resize-none rounded-md border border-input bg-transparent px-2.5 py-1.5 text-xs leading-[18px] placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 max-md:pointer-coarse:h-10 max-md:pointer-coarse:min-h-10 max-md:pointer-coarse:py-2 max-md:pointer-coarse:text-base max-md:pointer-coarse:leading-[22px]",
             /[\r\n]/.test(title) ? "overflow-y-auto whitespace-pre" : "overflow-x-auto overflow-y-hidden whitespace-nowrap",

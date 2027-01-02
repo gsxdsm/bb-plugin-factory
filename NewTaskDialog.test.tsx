@@ -218,11 +218,42 @@ describe("QuickAdd", () => {
     fireEvent.click(button);
     fireEvent.click(button);
     expect(rpcCallMock).toHaveBeenCalledTimes(1);
+    expect(input).not.toHaveAttribute("readonly");
 
     pending.resolve(createdTask({ title: "Slow task" }));
     await waitFor(() => expect(input).toHaveValue(""));
     expect(rpcCallMock).toHaveBeenCalledTimes(1);
     expect(onCreated).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the textarea editable while saving and preserves text typed during the save", async () => {
+    const first = deferred<ReturnType<typeof createdTask>>();
+    rpcCallMock
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(createdTask({ title: "Second typed while saving" }));
+    const onCreated = vi.fn();
+    render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    fireEvent.change(input, { target: { value: "First in flight" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input).not.toHaveAttribute("readonly");
+
+    // User immediately types the next task while the first save is still pending.
+    fireEvent.change(input, { target: { value: "Second typed while saving" } });
+    first.resolve(createdTask({ title: "First in flight" }));
+
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    expect(input).toHaveValue("Second typed while saving");
+
+    // After the first save settles, Enter submits the preserved second task.
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(2));
+    expect(rpcCallMock).toHaveBeenLastCalledWith("task_create", {
+      prefix: "DEMO",
+      title: "Second typed while saving",
+    });
+    await waitFor(() => expect(input).toHaveValue(""));
   });
 
   it("creates only one task on double tap when the save fails, and keeps the text for retry", async () => {
