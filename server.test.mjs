@@ -7436,6 +7436,8 @@ test('spawnHidden falls back cleanly when bb rejects visibility, keeps trial pin
     { role: 'scenarios', visibility: undefined },
   ], 'retries without visibility when unsupported and still starts Scenario writer');
   rejectUnsupported = false;
+  // End the first writer so the second assign starts a new one (a just-started writer is treated as still running).
+  await fx.harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_spawned_3' }) });
   assert.equal((await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).exitCode, 0);
   assert.deepEqual(attempts.at(-1), { role: 'scenarios', visibility: undefined }, 'does not retry visibility once marked unsupported');
 
@@ -11011,7 +11013,7 @@ test('SF-27 a Scenario writer that saved nothing is reported once, and QA never 
         update: async () => { writerThread.visibility = 'visible'; return writerThread; },
       },
     });
-    const failEvent = { threadId: 'thr_writer', requestId: 'req_fail', attemptNumber: 1, errorMessage: 'auth failed', errorInfo: { category: 'auth' } };
+    const failEvent = { threadId: 'thr_writer', requestId: 'req_fail', attemptNumber: 1, errorMessage: 'auth failed', errorInfo: { category: 'unauthorized' } };
     await r.harness.behavior.emitThreadEvent('turn.failed', failEvent);
     await r.harness.behavior.emitThreadEvent('turn.failed', failEvent);
     const runHelperWatch = async () => {
