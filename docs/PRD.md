@@ -1,5 +1,20 @@
 # Software Factory PRD
 
+## Factory overview
+
+People with several factories should see what needs them, where work is, how today went and how the factories compare, without opening each board.
+
+- It's a view on the existing Factory page, in front of the factory tabs and open by default. Links to boards and settings keep working.
+- Four views over one summary: Needs you, The line, Today and Numbers. Each has its own link, and the page opens on the one used last. One filter applies to all four.
+- Every count is the length of the list it opens, with and without a filter. Every row leads to its thread, task or pull request. Ratios and medians say what they measure and open nothing.
+- A figure that can't be read says so, and so does any total it belongs to. It's never shown as 0.
+- Headlines come from fixed rules over the counts, without a model: 3 tasks of one factory in Review, QA or Merging is piling up, and a pull request open for 12 hours is old.
+- The person can start a task whose blockers have finished, resume one they paused, and take a report they've decided on off the list. Start and Resume go through the Lead, so planning and review still apply.
+- The Lead records what went live. Merged is never counted as live.
+- It works at 360 px and on a computer, in light and dark, with one factory, a paused one, no open work, and a provider whose quota can't be read.
+
+Out of scope: who was working or what was waiting on an earlier day, which the factory doesn't keep, and dates for holds, whose reasons are free text.
+
 ## Settings clarity and per-project overrides (SF-13)
 
 People should be able to see and change how their factory picks providers, falls back, uses quota, selects machines, and enforces guards without typing JSON or internal IDs, and each project should be able to override those settings independently.

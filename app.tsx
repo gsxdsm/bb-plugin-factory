@@ -1,6 +1,7 @@
 // bb-plugin-factory frontend: the Factory page in the left navigation rail.
 //
-// One page per factory (/plugins/desvio-factory/factory/<PREFIX>): the agents strip
+// The page opens on the Overview of every factory (OverviewPage.tsx). Each factory also has its
+// own tab (/plugins/desvio-factory/factory/<PREFIX>): the agents strip
 // on top, with live status from the host's own thread cache, and the board
 // below, read from the server and refetched on its "board-changed" signal.
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -34,14 +35,16 @@ import type {
   rpcContract,
 } from "./server";
 import { describeClearedBlocker } from "./blockers";
+import type { OverviewView } from "./overview";
 import { describeQuietAgent, quietKey, type QuietAgent } from "./silence";
 import type { RepoInspection } from "./host-contract";
 import { DESIGN_LENS_LABELS, ROLES, TRACKS, WORKER_ROLE_IDS, type AssignableRoleId, type ProjectMode, type Track } from "./roles";
 import { TOKEN_OUTCOME_LABELS, shareBarWidth, sharePercent } from "./token-profile";
 import { holdoutCounts, holdoutPassRate } from "./holdout-text";
 import { NewTaskDialog, QuickAdd } from "./NewTaskDialog";
+import { OverviewPage, lastView } from "./OverviewPage";
 import { SettingsPage } from "./SettingsPage";
-import { buildSettingsSubPath, parseFactorySubPath } from "./settings-page-helpers";
+import { buildOverviewSubPath, buildSettingsSubPath, parseFactorySubPath } from "./settings-page-helpers";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -659,8 +662,15 @@ function FactoryPage({ subPath }: { subPath: string }) {
   const factories = useMemo(() => all?.filter((factory) => factory.archivedAt === null) ?? null, [all]);
   const archived = useMemo(() => all?.filter((factory) => factory.archivedAt !== null) ?? [], [all]);
   const parsedRoute = useMemo(() => parseFactorySubPath(subPath), [subPath]);
-  const selected = parsedRoute.kind === "board" ? parsedRoute.prefix : (parsedRoute.scope.kind === "project" ? parsedRoute.scope.prefix : "");
-  const first = factories?.[0]?.prefix ?? null;
+  const selected = parsedRoute.kind === "board" ? parsedRoute.prefix : "";
+  // Kept here so it survives a visit to a board and back.
+  const [overviewFilter, setOverviewFilter] = useState<string | null>(null);
+  const openOverview = useCallback(
+    (view: OverviewView, day: string | null) => navigate.toPluginPanel(PANEL_PATH, { subPath: buildOverviewSubPath(view, day) }),
+    [navigate],
+  );
+  const openBoard = useCallback((prefix: string) => navigate.toPluginPanel(PANEL_PATH, { subPath: prefix }), [navigate]);
+  const loaded = factories !== null && factories.length > 0;
   const known = parsedRoute.kind === "board" && (factories?.some((factory) => factory.prefix === selected) ?? false);
 
   const setArchived = (factory: FactorySummary, archive: boolean) => {
@@ -700,8 +710,8 @@ function FactoryPage({ subPath }: { subPath: string }) {
     );
 
   useEffect(() => {
-    if (parsedRoute.kind === "board" && first !== null && !known) navigate.toPluginPanel(PANEL_PATH, { subPath: first, replace: true });
-  }, [parsedRoute.kind, first, known, navigate]);
+    if (parsedRoute.kind === "board" && loaded && !known) navigate.toPluginPanel(PANEL_PATH, { subPath: "overview", replace: true });
+  }, [parsedRoute.kind, loaded, known, navigate]);
 
   if (error !== null && factories === null) {
     return (
@@ -763,6 +773,14 @@ function FactoryPage({ subPath }: { subPath: string }) {
   return (
     <div className="@container flex h-full min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-4 py-2 md:px-5">
+        <Button
+          variant="ghost"
+          size="sm"
+          aria-pressed={parsedRoute.kind === "overview"}
+          onClick={() => navigate.toPluginPanel(PANEL_PATH, { subPath: "overview" })}
+        >
+          Overview
+        </Button>
         {factories.map((factory) => (
           <ContextMenu key={factory.prefix}>
             <ContextMenuTrigger asChild>
@@ -804,6 +822,17 @@ function FactoryPage({ subPath }: { subPath: string }) {
           <Alert>{actionError}</Alert>
         </div>
       )}
+      {parsedRoute.kind === "overview" ? (
+        <OverviewPage
+          view={parsedRoute.view ?? lastView()}
+          day={parsedRoute.day}
+          filter={overviewFilter}
+          onFilter={setOverviewFilter}
+          onOpen={openOverview}
+          onOpenBoard={openBoard}
+          renderTask={renderOverviewTask}
+        />
+      ) : null}
       {known ? <FactoryView key={selected} prefix={selected} /> : null}
       {dialogs}
     </div>
@@ -1054,6 +1083,59 @@ function FactoryView({ prefix }: { prefix: string }) {
     </div>
   );
 }
+const renderOverviewTask = (taskId: string, close: () => void) => <OverviewTask key={taskId} taskId={taskId} onClose={close} />;
+
+/** The board's task dialog for one task, without loading the board it's on. */
+function OverviewTask({ taskId, onClose }: { taskId: string; onClose: () => void }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [data, setData] = useState<OverviewTaskData | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const live = useLiveAgents(data?.agents ?? EMPTY_AGENTS, data?.liveThreads ?? EMPTY_LIVE_THREADS);
+  const refetch = useCallback(() => {
+    rpc.call("factory_task", { taskId }).then(
+      (result) => {
+        setData(result);
+        setError(null);
+      },
+      (cause) => setError(errorText(cause)),
+    );
+  }, [rpc, taskId]);
+  useEffect(refetch, [refetch]);
+  const prefix = data?.prefix;
+  useRealtime("board-changed", (payload) => {
+    const changed = (payload as { prefix?: string } | null)?.prefix;
+    if (changed === undefined || prefix === undefined || changed === prefix) refetch();
+  });
+  const move = (id: string, column: Column) => {
+    if (data === null) return;
+    setError(null);
+    rpc.call("task_move", { prefix: data.prefix, taskId: id, column }).then(refetch, (cause) => setError(errorText(cause)));
+  };
+  if (data === null || error !== null) {
+    return (
+      <Dialog open onOpenChange={(open) => (open ? undefined : onClose())}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{error === null ? "Opening the task…" : "That didn't work"}</DialogTitle>
+            <DialogDescription>{error ?? "Reading it from Tasks."}</DialogDescription>
+          </DialogHeader>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+  return (
+    <TaskDialog
+      task={data.task}
+      hasLead={data.hasLead}
+      tracksEnabled={data.tracksEnabled}
+      holdoutsEnabled={data.holdoutsEnabled}
+      live={live}
+      onMove={move}
+      onClose={onClose}
+    />
+  );
+}
+type OverviewTaskData = Pick<FactorySummary, "prefix" | "tracksEnabled" | "holdoutsEnabled"> & { task: BoardTask; hasLead: boolean; agents: Agent[]; liveThreads: LiveThread[] };
 const EMPTY_AGENTS: Agent[] = [];
 const EMPTY_LIVE_THREADS: LiveThread[] = [];
 

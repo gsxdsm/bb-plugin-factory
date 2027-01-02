@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import "@testing-library/jest-dom/vitest";
 import {
   buildDraftApplyPayload,
+  buildOverviewSubPath,
   buildRoleDraftFromRow,
   buildSettingsSubPath,
   decomposeQuotaPolicy,
@@ -186,6 +187,12 @@ function setCompactViewport(compact: boolean) {
 
 describe("settings-page-helpers", () => {
   it("parses lowercase settings before canonical uppercase prefixes including SETTINGS", () => {
+    expect(parseFactorySubPath("")).toEqual({ kind: "overview", view: null, day: null });
+    expect(parseFactorySubPath("overview")).toEqual({ kind: "overview", view: null, day: null });
+    expect(parseFactorySubPath("overview/line")).toEqual({ kind: "overview", view: "line", day: null });
+    expect(parseFactorySubPath("overview/nowhere")).toEqual({ kind: "overview", view: null, day: null });
+    expect(parseFactorySubPath(buildOverviewSubPath("today", "2027-01-08"))).toEqual({ kind: "overview", view: "today", day: "2027-01-08" });
+    expect(parseFactorySubPath("OVERVIEW")).toEqual({ kind: "board", prefix: "OVERVIEW" });
     expect(parseFactorySubPath("settings")).toEqual({ kind: "settings", scope: { kind: "defaults" }, section: null });
     expect(parseFactorySubPath("settings/quota")).toEqual({ kind: "settings", scope: { kind: "defaults" }, section: "quota" });
     expect(parseFactorySubPath("shop/settings/machines")).toEqual({ kind: "settings", scope: { kind: "project", prefix: "SHOP" }, section: "machines" });
