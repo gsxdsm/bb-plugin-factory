@@ -253,6 +253,38 @@ test('went live: the Lead records merged tasks with the commit, and all of them 
   assert.deepEqual((await fx.app()).live.map((entry) => entry.taskKey).sort(), ['APP-1', 'APP-2']);
 });
 
+test('went live: recording a task again keeps its first day and commit', async (t) => {
+  const first = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: first });
+  const fx = await fixture(t, {
+    tasks: [1, 2].map((number) => task(number, 'done')),
+    initial: { prs: [pr(1, { state: 'merged', mergedAt: ago(2) }), pr(2, { state: 'merged', mergedAt: ago(1) })] },
+  });
+  const day = async (from) => (await fx.rpc('factory_overview_day', { start: from - HOUR, end: from + HOUR, before: from - 25 * HOUR })).factories[0].live.map((entry) => [entry.taskKey, entry.at]);
+  await fx.cli(['live', 'APP-1', '--sha', 'abc1234'], 'thr_lead');
+  assert.deepEqual(await day(first), [['APP-1', first]]);
+
+  const next = first + 24 * HOUR;
+  t.mock.timers.setTime(next);
+  const again = await fx.cli(['live', 'APP-1', 'APP-2', '--sha', 'def5678'], 'thr_lead');
+  assert.equal(again.exitCode, 0);
+  assert.equal(again.stdout, `Recorded as live: APP-2 (PR #102).\nAlready recorded, so left as it was: APP-1 (PR #101, ${new Date(first).toISOString()}, commit abc1234).`);
+  assert.deepEqual(await day(first), [['APP-1', first]], 'the first day keeps its list');
+  assert.deepEqual(await day(next), [['APP-2', next]], 'and the next day counts only what is new');
+  assert.equal(fx.marks().find((mark) => mark.ref === '101').payload.sha, 'abc1234');
+
+  const repeat = await fx.cli(['live', 'APP-1', '--sha', 'def5678'], 'thr_lead');
+  assert.equal(repeat.exitCode, 0, 'repeating the command is safe');
+  assert.match(repeat.stdout, /^Already recorded, so left as it was: APP-1/);
+});
+
+test('went live: a record left by an earlier factory does not stop a new one', async (t) => {
+  const fx = await fixture(t, { tasks: [task(1, 'done')], initial: { prs: [pr(1, { state: 'merged', mergedAt: ago(2) })] } });
+  createFactoryStorage(fx.bb.storage, (value) => value).putMark('APP', 'live', '101', { taskKey: 'APP-1', sha: 'abc1234' }, ago(200));
+  assert.equal((await fx.cli(['live', 'APP-1', '--sha', 'def5678'], 'thr_lead')).stdout, 'Recorded as live: APP-1 (PR #101).');
+  assert.deepEqual((await fx.app()).live.map((entry) => entry.taskKey), ['APP-1']);
+});
+
 test('a day counts its own merges and hours, and compares with the day before', async (t) => {
   const start = Date.now() - 24 * HOUR;
   const at = (hours) => new Date(start + hours * HOUR).toISOString();

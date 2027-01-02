@@ -13710,8 +13710,11 @@ ${findings}`;
     if (advice !== undefined) factoryStorage.putMark(factory.prefix, "decided", `close:${advice.commentId}`);
     bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
   }
-  /** The Lead's record of what a deploy or an update made live. Every task is checked before any is recorded. */
-  async function recordLive(taskKeys: readonly string[], sha: string, threadId: string | null): Promise<{ taskKey: string; pr: number }[]> {
+  /**
+   * The Lead's record of what a deploy or an update made live. Every task is checked before any is recorded.
+   * A pull request goes live once: naming it again after a later deploy keeps its first date and commit.
+   */
+  async function recordLive(taskKeys: readonly string[], sha: string, threadId: string | null): Promise<{ recorded: Pr[]; already: { pr: Pr; mark: Mark }[] }> {
     const commit = sha.trim().toLowerCase();
     if (!/^[0-9a-f]{7,40}$/.test(commit)) throw new PluginCliError("--sha must be the commit that went live, 7 to 40 characters of its hash.", { code: "bad_sha" });
     const found: { factory: Factory; pr: Pr }[] = [];
@@ -13723,9 +13726,22 @@ ${findings}`;
       found.push({ factory, pr });
     }
     if (found.length === 0) throw new PluginCliError("Name at least one task.", { code: "no_tasks" });
-    for (const { factory, pr } of found) factoryStorage.putMark(factory.prefix, "live", String(pr.number), { taskKey: pr.taskKey, sha: commit, by: threadId === null ? "person" : "lead" });
-    for (const prefix of new Set(found.map(({ factory }) => factory.prefix))) bb.realtime.publish(BOARD_CHANGED, { prefix });
-    return found.map(({ pr }) => ({ taskKey: pr.taskKey, pr: pr.number }));
+    const recorded: Pr[] = [];
+    const already: { pr: Pr; mark: Mark }[] = [];
+    const changed = new Set<string>();
+    for (const { factory, pr } of found) {
+      const ref = String(pr.number);
+      const mark = factoryMarks(factory).find((entry) => entry.kind === "live" && entry.ref === ref);
+      if (mark !== undefined) {
+        already.push({ pr, mark });
+        continue;
+      }
+      factoryStorage.putMark(factory.prefix, "live", ref, { taskKey: pr.taskKey, sha: commit, by: threadId === null ? "person" : "lead" });
+      recorded.push(pr);
+      changed.add(factory.prefix);
+    }
+    for (const prefix of changed) bb.realtime.publish(BOARD_CHANGED, { prefix });
+    return { recorded, already };
   }
 
   // ----- Settings Page RPC helpers (SF-13 PR 2) -----
@@ -16635,8 +16651,12 @@ ${findings}`;
           positionals: [{ name: "tasks", description: "Task keys that are now live", required: true, variadic: true }],
           options: { sha: { type: "string", required: true, description: "The commit that went live" } },
           async run(input, ctx) {
-            const recorded = await recordLive(input.positionals.tasks, input.options.sha, ctx.threadId ?? null);
-            return { exitCode: 0, stdout: `Recorded as live: ${recorded.map(({ taskKey, pr }) => `${taskKey} (PR #${pr})`).join(", ")}.` };
+            const { recorded, already } = await recordLive(input.positionals.tasks, input.options.sha, ctx.threadId ?? null);
+            const lines = [
+              ...(recorded.length === 0 ? [] : [`Recorded as live: ${recorded.map((pr) => `${pr.taskKey} (PR #${pr.number})`).join(", ")}.`]),
+              ...(already.length === 0 ? [] : [`Already recorded, so left as it was: ${already.map(({ pr, mark }) => `${pr.taskKey} (PR #${pr.number}, ${mark.at}, commit ${String(mark.payload.sha)})`).join(", ")}.`]),
+            ];
+            return { exitCode: 0, stdout: lines.join("\n") };
           },
         }),
         status: cliCommand({

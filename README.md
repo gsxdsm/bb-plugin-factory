@@ -795,8 +795,9 @@ Four buttons and records go with it:
 - **Decided** takes an Explorer's report, or advice to close a task, off your list. It also
   leaves by itself when the task's track changes or a Planner or Builder starts on it.
 - **Live** counts what the Lead records after a deploy or a plugin update, with
-  `bb factory live APP-12 APP-13 --sha <commit>`. Nothing is recorded for earlier merges, so a
-  factory shows "not recorded yet" until its first one.
+  `bb factory live APP-12 APP-13 --sha <commit>`. Naming a task again after a later deploy keeps
+  its first date and commit. Nothing is recorded for earlier merges, so a factory shows "not
+  recorded yet" until its first one.
 
 **Quota left** says when a limit runs out if its use goes on at the speed it's had since it last
 reset. It reads the limits again every few minutes, not with each change.
