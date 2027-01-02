@@ -909,8 +909,9 @@ export function holdoutWriterLost(set: Pick<HoldoutSet, "startedAt" | "writerEnd
 export function holdoutGate(set: HoldoutSet | undefined, taskKey: string, sha: string, writerRunning: boolean | null): string | null {
   if (set === undefined) return null;
   if (set.version === 0) {
-    if (set.writerStartFailed !== null && set.waived === null) {
-      return `${taskKey}'s Scenario writer could not start (${set.writerStartFailed.reason}), so QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`;
+    const missing = set.writerStartFailed ? `could not start (${set.writerStartFailed.reason})` : set.writerEmpty?.blocks ? set.writerEmpty.reason : null;
+    if (missing !== null && !set.waived) {
+      return `${taskKey}'s Scenario writer ${missing}, so QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`;
     }
     if (writerRunning === false) return null;
     return writerRunning === null
@@ -1474,7 +1475,13 @@ const holdoutSetSchema = z.object({
     at: z.string(),
     notifiedAt: z.string().nullable().default(null),
   }).nullable().default(null),
-  /** Set when the person explicitly waives a failed Scenario writer start. */
+  /** Set when a writer ended with nothing saved. `blocks` follows the rule for a writer that couldn't start. */
+  writerEmpty: z.object({
+    reason: z.string(),
+    blocks: z.boolean(),
+    notifiedAt: z.string().nullable().default(null),
+  }).nullable().default(null),
+  /** Set when the person explicitly waives missing scenarios. */
   waived: z.object({
     reason: z.string(),
     at: z.string(),
@@ -2161,10 +2168,6 @@ const STARTUP_RETRY_EVENT_LIMIT = 50;
 const NON_WORK_ITEM_TYPES = new Set(["userMessage", "agentMessage"]);
 const HANDOFF_ROLES = ["lead", "build", "qa", "plan", "review1", "review2", "design", "security"] as const;
 
-export type CompletedErrorClassification =
-  | { kind: "retryable"; errorText: string }
-  | { kind: "report" };
-
 const ERROR_ADDRESS = `(?:https?://[^\\s"]+|[\\w.\\[\\]:-]+)`;
 /** The only errors that are ever retried. The match is the saved text, so it can never hold a key, a URL or the reply. */
 const RETRY_ERROR_RE = /^(?:(unknown model key) [\w.:/-]+|(connection (?:error|refused|reset(?: by peer)?|closed|timed out)|tls handshake timeout|handshake failure|i\/o timeout|context deadline exceeded|request timed out|no such host|network is unreachable|unexpected eof|socket hang up|fetch failed|stream disconnected before completion|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN))$/i;
@@ -2173,22 +2176,15 @@ const RETRY_WRAPPER_RE = new RegExp(
   `^(?:error|api error|request failed|failed to (?:construct executor|(?:start|resume) session|(?:list|fetch) models|connect(?: to ${ERROR_ADDRESS})?)|(?:get|post) "https?://[^\\s"]+"|dial tcp(?: ${ERROR_ADDRESS})?|lookup ${ERROR_ADDRESS}(?: on ${ERROR_ADDRESS})?|net/http|tls|connect|read|model not found)$`,
   "i",
 );
-/** The opening clause is itself an error, not a sentence about one. Only decides whether the Lead is told. */
-const ERROR_CLAUSE_RE = /^(?:(?:http )?[45]\d\d|(?:invalid|insufficient|failed to|unable to|could not)(?: [\w/'"-]+){1,4}|(?:(?:connect|read|getaddrinfo) )?(?:econn\w+|etimedout|enotfound|eai|epipe|ehostunreach|enetunreach|und err)\b.*|(?!(?:I|we) )(?:\w[\w/'-]* ){0,4}(?:error|failed|failure|refused|denied|unauthori[sz]ed|unauthenticated|forbidden|suspended|deactivated|disabled|expired|revoked|invalid|violation|exceeded|unavailable|unreachable|overloaded|disconnected|bad gateway|broken pipe|unexpected eof|socket hang up|no such host|time(?:d )?out|limit reached|out of credits|too low(?: to .*)?|by policy|request blocked|connection (?:reset|closed|aborted)|(?:key|token) missing|billing not active|not (?:logged in|signed in|authenticated|authorized)|(?:login|sign in|reauth|authentication|payment) required))$/i;
-
-/** Retries only when every part is listed. Anything else that opens like an error is only reported. */
-export function classifyCompletedErrorReply(text: string | null | undefined): CompletedErrorClassification | null {
+/** The listed error when every part of the reply is listed, else null. No other wording is ever read. */
+export function listedConnectionError(text: string | null | undefined): string | null {
   const reply = text?.trim() ?? "";
   if (reply === "" || reply.length > STARTUP_RETRY_MAX_TEXT || /[\r\n]/.test(reply)) return null;
   const parts = reply.replace(/\.$/, "").split(": ");
   const errors = parts.map((part) => RETRY_ERROR_RE.exec(part));
   const found = errors.find((match) => match !== null);
-  if (found && parts.every((part, index) => errors[index] !== null || RETRY_WRAPPER_RE.test(part))) {
-    return { kind: "retryable", errorText: found[1] ?? found[2]! };
-  }
-  const clause = reply.split(/[:.,·({]/)[0]!.trim().replace(/(?<=[a-z])[_-](?=[a-z])/gi, " ");
-  const opensLikeError = errors[0] !== null || (parts.length > 1 && RETRY_WRAPPER_RE.test(parts[0]!)) || ERROR_CLAUSE_RE.test(clause);
-  return opensLikeError ? { kind: "report" } : null;
+  if (!found || !parts.every((part, index) => errors[index] !== null || RETRY_WRAPPER_RE.test(part))) return null;
+  return found[1] ?? found[2]!;
 }
 
 const startupRetryRecordSchema = z.object({
@@ -2199,8 +2195,10 @@ const startupRetryRecordSchema = z.object({
   pr: z.number().nullable(),
   requestId: z.string(),
   attempts: z.number().int().min(0).max(MAX_STARTUP_RETRIES),
-  /** The matched retry error, or null for an error-like reply that is only reported. */
-  errorText: z.string().nullable(),
+  /** The matched list entry, never the reply. */
+  errorText: z.string(),
+  /** The resent turn did no work and its reply isn't a listed error, so the Lead is told but the task isn't blocked. */
+  noWork: z.boolean().default(false),
   sendAt: z.number().nullable(),
   status: z.enum(["waiting", "sent", "recovered", "handed-off", "escalated", "cancelled"]),
   blocked: z.boolean().default(false),
@@ -2217,13 +2215,13 @@ const idleTurnRequestSchema = z.object({
 
 /**
  * Inspects a thread's latest turn events (newest first) to verify whether the latest turn completed
- * with zero work, no mid-turn messages, and a reply that is or looks like an error.
+ * with zero work, no mid-turn messages, and a listed connection error as its whole reply.
  */
 export function analyzeIdleTurn(
   events: readonly IdleTurnEvent[],
   lastAssistantText: string | null | undefined,
 ):
-  | { kind: "error"; requestId: string; latestRequestId: string; hasInput: boolean; classification: CompletedErrorClassification }
+  | { kind: "error"; requestId: string; latestRequestId: string; hasInput: boolean; errorText: string }
   | { kind: "completed"; requestId: string; latestRequestId: string; didWork: boolean }
   | { kind: "interrupted"; requestId: string; latestRequestId: string }
   | null {
@@ -2294,9 +2292,9 @@ export function analyzeIdleTurn(
   if (itemTrimmed !== "" && fallbackTrimmed !== "" && itemTrimmed !== fallbackTrimmed) {
     return { kind: "completed", requestId, latestRequestId, didWork };
   }
-  const classification = classifyCompletedErrorReply(replyText);
-  if (classification === null) return { kind: "completed", requestId, latestRequestId, didWork };
-  return { kind: "error", requestId, latestRequestId, hasInput, classification };
+  const errorText = listedConnectionError(replyText);
+  if (errorText === null) return { kind: "completed", requestId, latestRequestId, didWork };
+  return { kind: "error", requestId, latestRequestId, hasInput, errorText };
 }
 
 /** One page of a project's unarchived threads, and how many hidden quiet agents a factory remembers. */
@@ -4591,9 +4589,51 @@ export default async function plugin(bb: BbPluginApi) {
    */
   async function holdoutWriterRunning(set: HoldoutSet | undefined, now = Date.now()): Promise<boolean | null> {
     if (set === undefined || set.version > 0 || set.writerThreadId === null) return false;
+    const lost = holdoutWriterLost(set, now);
+    const retry = startupRetryCache.get(set.writerThreadId)?.status;
+    if (!lost && (retry === "waiting" || retry === "sent")) return true;
     const thread = await bb.sdk.threads.get({ threadId: set.writerThreadId }).catch(() => null);
-    if (thread === null) return holdoutWriterLost(set, now) ? false : null;
-    return !(thread.deletedAt !== null || thread.status === "idle" || thread.status === "error");
+    if (thread === null) return lost ? false : null;
+    if (thread.deletedAt !== null) return false;
+    // A failed turn that bb may still retry has no recorded end yet.
+    if (thread.status === "error") return set.writerEndedAt === null && !lost;
+    if (thread.status !== "idle" || thread.activeBackgroundAgentCount) return true;
+    // A thread that was just spawned may not have started its turn yet.
+    return set.writerEndedAt === null && now - Date.parse(set.startedAt) < 60_000;
+  }
+
+  /** With routing on and a `scenarios` list set, missing scenarios hold a QA pass. Otherwise QA passes without them. */
+  async function missingScenariosBlock(): Promise<boolean> {
+    const config = await settings.get();
+    return config.quotaPolicy !== "off" && parseProviderChains(config.providerChains).chains.scenarios !== undefined;
+  }
+
+  /** A writer that ended with nothing saved is recorded, and the Lead told once. What its reply says plays no part. */
+  async function reportEmptyWriter(prefix: string, taskKey: string, reason = "stopped without saving any scenarios"): Promise<void> {
+    const open = (set: HoldoutSet | undefined): set is HoldoutSet =>
+      set !== undefined && set.version === 0 && set.writerThreadId !== null && set.writerStartFailed === null && set.waived === null && set.writerEmpty?.notifiedAt == null;
+    await withTaskLock(`holdouts-empty:${taskKey}`, async () => {
+      let factory = await findFactory(prefix);
+      const found = factory.holdouts.find((entry) => entry.taskKey === taskKey);
+      if (!factory.holdoutsEnabled || !open(found) || (await holdoutWriterRunning(found)) !== false) return;
+      const blocks = await missingScenariosBlock();
+      const update = (change: (set: HoldoutSet) => void) => mutateFactory(prefix, (current) => {
+        const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
+        if (open(set) && set.writerThreadId === found.writerThreadId) change(set);
+      });
+      await update((set) => { set.writerEmpty ??= { reason, blocks, notifiedAt: null }; });
+      factory = await findFactory(prefix);
+      const empty = factory.holdouts.find((entry) => entry.taskKey === taskKey)?.writerEmpty;
+      if (empty == null) return;
+      const effect = empty.blocks
+        ? `QA can't pass ${taskKey} until a writer saves some or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`
+        : `Without holdout scenarios, QA can still pass ${taskKey}.`;
+      // No thread ID: the writer's thread is where the scenarios would be.
+      if (await tellLead(factory, `[factory] ${ROLES.scenarios.label} for ${taskKey} ${empty.reason}. ${effect} Assigning QA again starts a new writer.`)) {
+        await update((set) => { if (set.writerEmpty != null) set.writerEmpty.notifiedAt = new Date().toISOString(); });
+      }
+      bb.realtime.publish(BOARD_CHANGED, { prefix });
+    }).catch((error: unknown) => bb.log.warn(`could not report ${taskKey}'s missing holdout scenarios: ${String(error)}`));
   }
 
   /**
@@ -4617,8 +4657,7 @@ export default async function plugin(bb: BbPluginApi) {
           question: question.text,
           answer: question.answer.choice === "keep" ? `As assumed: ${question.assumed ?? "the plan's assumption"}` : question.answer.text ?? "A different answer, with no text recorded",
         }]);
-        const config = await settings.get();
-        hasScenariosList = config.quotaPolicy !== "off" && parseProviderChains(config.providerChains).chains.scenarios !== undefined;
+        hasScenariosList = await missingScenariosBlock();
         // A seat on a provider this machine doesn't have falls back to QA's, as design review falls back to the Planner's.
         const { execution, fellBack, quotaSource } = await auxiliaryExecution(factory, "scenarios", "qa");
         const thread = await bb.sdk.threads.spawn({
@@ -4651,12 +4690,13 @@ export default async function plugin(bb: BbPluginApi) {
           });
           const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
           if (set === undefined) {
-            current.holdouts.push({ taskKey, writerThreadId: thread.id, startedAt: now, writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, waived: null });
+            current.holdouts.push({ taskKey, writerThreadId: thread.id, startedAt: now, writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, writerEmpty: null, waived: null });
           } else {
             set.writerThreadId = thread.id;
             set.startedAt = now;
             set.writerEndedAt = null;
             set.writerStartFailed = null;
+            set.writerEmpty = null;
             set.waived = null;
           }
         });
@@ -4688,7 +4728,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (set !== undefined && set.version > 0) return;
           const record = { reason, at: now, notifiedAt: alreadyTold ? set!.writerStartFailed!.notifiedAt : now };
           if (set === undefined) {
-            current.holdouts.push({ taskKey, writerThreadId: null, startedAt: now, writerEndedAt: now, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: record, waived: null });
+            current.holdouts.push({ taskKey, writerThreadId: null, startedAt: now, writerEndedAt: now, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: record, writerEmpty: null, waived: null });
           } else {
             set.writerStartFailed = record;
           }
@@ -4724,7 +4764,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (set.version > 0) throw new PluginCliError(`${task.key}'s holdout scenarios are already saved. Only the person can change them now.`, { code: "scenarios_saved" });
       }
       if (set === undefined) {
-        set = { taskKey: task.key, writerThreadId: null, startedAt: now, writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, waived: null };
+        set = { taskKey: task.key, writerThreadId: null, startedAt: now, writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: null, writerEmpty: null, waived: null };
         current.holdouts.push(set);
       }
       ranBefore = set.version > 0 && set.results.some((entry) => entry.version === set!.version);
@@ -8543,9 +8583,7 @@ ${findings}`;
   }
 
   async function suppressRoleStallSignals(factory: Factory, agent: Agent): Promise<void> {
-    if (agent.role === "scenarios" && agent.taskKey !== null) {
-      await markScenarioWriterEnded(factory.prefix, agent.taskKey, agent.threadId);
-    } else if (agent.role === "designreview" && agent.taskKey !== null) {
+    if (agent.role === "designreview" && agent.taskKey !== null) {
       const round = factory.designRounds.find((candidate) => candidate.taskKey === agent.taskKey && candidate.outcome === null && candidate.lenses.some((lens) => lens.threadId === agent.threadId));
       if (round !== undefined) {
         await updateDesignRound(factory.prefix, round.taskKey, round.round, (target) => {
@@ -8563,23 +8601,23 @@ ${findings}`;
     if (record.escalatedAt !== null) return;
     await suppressRoleStallSignals(factory, agent);
     const told = (latest: StartupRetryRecord) => saveStartupRetry({ ...latest, escalatedAt: new Date().toISOString() });
-    const who = `${ROLES[agent.role].label}${agent.taskKey === null ? "" : ` for ${agent.taskKey}`}${agent.role === "scenarios" ? "" : ` (\`${agent.threadId}\`)`}`;
-    const what = record.errorText === null
-      ? `${who} did no work, and its short reply reads like an error. It was not retried. The reply is left out because it could hold a key`
-      : `${who} hit a provider startup/connection error (${record.attempts} automatic ${record.attempts === 1 ? "retry" : "retries"} failed${record.note ? `; ${record.note}` : ""}): ${record.errorText}`;
+    const failure = `hit a provider startup/connection error (${record.attempts} automatic ${record.attempts === 1 ? "retry" : "retries"} ${record.noWork ? "sent, but the resent turn did no work" : "failed"}${record.note ? `; ${record.note}` : ""}): ${record.errorText}`;
+    if (agent.role === "scenarios" && agent.taskKey !== null) {
+      await markScenarioWriterEnded(factory.prefix, agent.taskKey, agent.threadId);
+      await reportEmptyWriter(factory.prefix, agent.taskKey, failure);
+      await told(record);
+      return;
+    }
+    const what = `${ROLES[agent.role].label}${agent.taskKey === null ? "" : ` for ${agent.taskKey}`} (\`${agent.threadId}\`) ${failure}`;
     if (agent.role === "lead" || agent.taskKey === null) {
       bb.log.warn(`startup recovery: ${what}`);
       await notifyPageAction({ title: `${factory.prefix}: ${ROLES[agent.role].label} stopped`, body: what, threadId: null }, false);
       await told(record);
       return;
     }
-    if (agent.role === "scenarios" && factory.holdouts.find((entry) => entry.taskKey === agent.taskKey && entry.writerThreadId === agent.threadId)?.writerStartFailed?.notifiedAt != null) {
-      await told(record);
-      return;
-    }
     let current = record;
     let statusText = "";
-    if (record.errorText !== null && agent.role !== "scenarios" && agent.role !== "risk" && agent.role !== "shadow") {
+    if (!record.noWork && agent.role !== "risk" && agent.role !== "shadow") {
       if (!current.blocked) {
         try {
           await setBlocked(agent.taskKey, true, what);
@@ -8591,8 +8629,7 @@ ${findings}`;
       }
       statusText = current.blocked ? ` ${agent.taskKey} is marked Blocked.` : ` Could not mark ${agent.taskKey} Blocked.`;
     }
-    const next = agent.role === "scenarios" ? `Without holdout scenarios, QA can still pass ${agent.taskKey}. Assigning QA again starts a new writer.`
-      : agent.role === "risk" ? `The merge summary for PR #${agent.pr} will settle without its rating.`
+    const next = agent.role === "risk" ? `The merge summary for PR #${agent.pr} will settle without its rating.`
       : agent.role === "shadow" ? "Its comparison has no result."
       : agent.pr !== null && (PR_REVIEW_ROLES as readonly string[]).includes(agent.role) ? `Replace it with \`bb factory assign ${agent.taskKey} --role ${agent.role} --pr ${agent.pr}\`, or ask the person.`
       : agent.role === "designreview" ? "Ask the Planner to mark the plan ready again, or ask the person."
@@ -8633,7 +8670,7 @@ ${findings}`;
     const current = await findFactory(factory.prefix);
     if (!currentAssignment(current, agent)) return { ok: false, reason: "assignment changed" };
     await bb.storage.kv.set("handoff:" + threadId, record.requestId);
-    const shortError = asSentence(record.errorText ?? "", 240);
+    const shortError = asSentence(record.errorText, 240);
     const spawned = await spawnHandoffSuccessor({
       factory: current,
       agent,
@@ -8794,7 +8831,7 @@ ${findings}`;
     threadId: string,
     lastAssistantText: string | null | undefined,
   ): Promise<IdleStartupOutcome> {
-    const quick = classifyCompletedErrorReply(lastAssistantText);
+    const quick = listedConnectionError(lastAssistantText);
     const cached = startupRetryCache.get(threadId);
     if (quick === null && cached?.status !== "sent" && cached?.status !== "waiting") return "normal";
     return withStartupRetryLock(threadId, async () => {
@@ -8802,8 +8839,6 @@ ${findings}`;
       if (factory === null || factory.archivedAt !== null || await held(factory.prefix)) return "normal";
       const agent = factory.agents.find((candidate) => candidate.threadId === threadId) ?? entry.agent;
       const existing = startupRetryCache.get(threadId) ?? null;
-      // QA's reply reaches the Lead through the holdout filter instead.
-      const qaRelaysReply = agent.role === "qa" && agent.relayFinal === true;
       const events = await bb.sdk.threads.events.list({
         threadId,
         types: ["client/turn/requested", "turn/started", "turn/completed", "item/started", "item/completed"],
@@ -8813,29 +8848,26 @@ ${findings}`;
       if (events === null) return "normal";
       const finishSentTurn = async (nextRequestId: string, didWork: boolean): Promise<IdleStartupOutcome> => {
         if (existing === null || existing.status !== "sent") return "normal";
-        // A turn that worked is an ordinary result, however its reply opens.
-        if (quick === null || (quick.kind === "report" && didWork)) {
-          if (existing.note !== null) {
-            await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
-            return "normal";
-          }
-          await noteStartupRecovery(factory, agent, existing);
-          return "recovered";
-        }
-        if (quick.kind === "report" && qaRelaysReply) {
+        if (quick === null && existing.note !== null) {
           await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
           return "normal";
+        }
+        // Only work shows that the retry got through: a bare reply may be another error, in any wording.
+        if (quick === null && didWork) {
+          await noteStartupRecovery(factory, agent, existing);
+          return "recovered";
         }
         const failed: StartupRetryRecord = {
           threadId, prefix: factory.prefix, taskKey: agent.taskKey, role: agent.role, pr: agent.pr,
           requestId: nextRequestId, attempts: existing.attempts,
-          errorText: quick.kind === "report" ? null : quick.errorText,
+          errorText: quick ?? existing.errorText, noWork: quick === null,
           sendAt: null, status: "escalated", blocked: false, escalatedAt: null,
-          note: quick.kind === "report" ? null : "retry ended in an error after work or a mid-turn message",
+          note: quick === null ? null : "retry ended in an error after work or a mid-turn message",
         };
         await saveStartupRetry(failed);
         await stepStartupRetry(failed);
-        return "escalated";
+        // Without a listed error the role's own steps still run, such as passing QA's reply through the holdout filter.
+        return quick === null ? "normal" : "escalated";
       };
       const analysis = analyzeIdleTurn(events, lastAssistantText);
       if (analysis === null) {
@@ -8848,7 +8880,10 @@ ${findings}`;
             await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
           } else if (latest?.status === "completed" && latest.requestId !== null && latest.requestId !== existing.requestId) {
             // If a newer request already sits above turn/completed, keep existing.requestId so stepStartupRetry sees `newer` and cancels instead of blocking on the newer turn.
-            if (existing.status === "sent") return finishSentTurn(newerRequestAboveDone && quick !== null ? existing.requestId : latest.requestId, true);
+            // With a newer request on top, read the finished turn on its own. A turn past the event window did work.
+            const finished = newerRequestAboveDone ? analyzeIdleTurn(events.slice(doneIndex), lastAssistantText) : null;
+            const didWork = finished === null || (finished.kind === "completed" && finished.didWork);
+            if (existing.status === "sent") return finishSentTurn(newerRequestAboveDone && (quick !== null || !didWork) ? existing.requestId : latest.requestId, didWork);
             await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
           }
         }
@@ -8869,7 +8904,7 @@ ${findings}`;
         return "normal";
       }
 
-      const { requestId, hasInput, classification } = analysis;
+      const { requestId, hasInput, errorText } = analysis;
       if (existing !== null && existing.requestId === requestId) {
         if (existing.status === "waiting") return "retry-pending";
         if (existing.status === "handed-off") return "handed-off";
@@ -8890,31 +8925,20 @@ ${findings}`;
           await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
         }
       };
-      if (classification.kind === "report" && qaRelaysReply) {
-        await cancelPending();
-        return "normal";
-      }
       if (standing?.kind === "newer" || standing?.kind === "gone") {
         await cancelPending();
         return standing.kind === "gone" ? "normal" : "retry-pending";
       }
       const baseRecord = {
         threadId, prefix: factory.prefix, taskKey: agent.taskKey, role: agent.role, pr: agent.pr, requestId,
-        errorText: classification.kind === "report" ? null : classification.errorText, blocked: false, escalatedAt: null,
+        errorText, noWork: false, blocked: false, escalatedAt: null,
       };
-      if (classification.kind === "report") {
-        const record: StartupRetryRecord = { ...baseRecord, attempts: 0, sendAt: null, status: "escalated", note: null };
-        await saveStartupRetry(record);
-        await stepStartupRetry(record);
-        return "escalated";
-      }
-
       const priorAttempts = existing !== null && existing.status === "sent" && existing.requestId !== requestId ? existing.attempts : 0;
       if (priorAttempts < MAX_STARTUP_RETRIES && hasInput) {
         const attempt = priorAttempts + 1;
         const waitMs = attempt === 1 ? STARTUP_RETRY_WAIT_MS : STARTUP_RETRY_SECOND_WAIT_MS;
         await saveStartupRetry({ ...baseRecord, attempts: attempt, sendAt: Date.now() + waitMs, status: "waiting", note: null });
-        bb.log.info(`startup recovery: scheduled retry ${attempt}/${MAX_STARTUP_RETRIES} for ${ROLES[agent.role].label} ${threadId} in ${Math.round(waitMs / 1000)}s (${classification.errorText})`);
+        bb.log.info(`startup recovery: scheduled retry ${attempt}/${MAX_STARTUP_RETRIES} for ${ROLES[agent.role].label} ${threadId} in ${Math.round(waitMs / 1000)}s (${errorText})`);
         return "retry-pending";
       }
 
@@ -8994,7 +9018,10 @@ ${findings}`;
     }
     const { agent } = entry;
     if (agent.role === "scenarios" && agent.taskKey !== null) {
-      if (outcome !== "retry-pending") await markScenarioWriterEnded(entry.factory.prefix, agent.taskKey, thread.id);
+      if (outcome !== "retry-pending") {
+        await markScenarioWriterEnded(entry.factory.prefix, agent.taskKey, thread.id);
+        await reportEmptyWriter(entry.factory.prefix, agent.taskKey);
+      }
       return;
     }
     if (agent.role === "qa" && agent.relayFinal === true && agent.taskKey !== null) {
@@ -9299,7 +9326,8 @@ ${findings}`;
     const again = event.attemptNumber > 1 ? " again after a retry" : "";
     // The writer is a helper: without its scenarios, QA can still pass, so the task isn't blocked.
     if (agent.role === "scenarios") {
-      await tellLead(factory, `[factory] ${who} failed${again}: ${why}. Without holdout scenarios, QA can still pass ${agent.taskKey}. Assigning QA again starts a new writer.`);
+      await markScenarioWriterEnded(factory.prefix, agent.taskKey, event.threadId);
+      await reportEmptyWriter(factory.prefix, agent.taskKey, `failed${again}: ${why}`);
       return;
     }
     try {
@@ -9908,6 +9936,10 @@ ${findings}`;
           for (const factory of await listFactories()) {
             if (factory.archivedAt !== null || await held(factory.prefix)) continue;
             const tasks = await listTasks(factory);
+            // Catches a writer whose end was missed, and a message that didn't reach the Lead.
+            for (const task of tasks) {
+              if (task.status !== "done" && task.status !== "canceled" && factory.holdouts.some((set) => set.taskKey === task.key && set.version === 0)) await reportEmptyWriter(factory.prefix, task.key);
+            }
             const signature = tasks
               .map((task) => `${task.id}:${task.status}:${task.updatedAt}:${task.labelIds.join(",")}`)
               .join("|");
@@ -10348,6 +10380,7 @@ ${findings}`;
             const owner = closedOwner ?? open;
             const verdict = input.options.verdict as "pass" | "fail";
             const holdouts = factory.holdoutsEnabled ? factory.holdouts.find((entry) => entry.taskKey === task.key) : undefined;
+            if (verdict === "pass") await reportEmptyWriter(factory.prefix, task.key);
             const writerRunning = verdict === "pass" ? await holdoutWriterRunning(holdouts) : false;
             await mutateFactory(factory.prefix, (target) => {
               // Reading the head from GitHub can take a while, so what was checked above may have changed.
@@ -10379,7 +10412,7 @@ ${findings}`;
               pr.qaHoldNotifiedSha = null;
             });
             const recorded = factory.holdoutsEnabled ? (await findFactory(factory.prefix)).holdouts.find((entry) => entry.taskKey === task.key) : undefined;
-            await comment(task.id, `**QA:** ${verdict === "pass" ? "PASS" : "FAIL"} at \`${sha.slice(0, 7)}\`${recorded === undefined || recorded.version === 0 ? "" : ` · ${holdoutLine(holdoutSummary(recorded, false, sha))}`}`);
+            await comment(task.id, `**QA:** ${verdict === "pass" ? "PASS" : "FAIL"} at \`${sha.slice(0, 7)}\`${recorded === undefined ? "" : ` · ${holdoutLine(holdoutSummary(recorded, false, sha))}`}`);
             wakePrWatch();
             return { exitCode: 0, stdout: `Recorded QA ${verdict} on ${task.key}.` };
           },
@@ -10754,7 +10787,7 @@ ${findings}`;
           },
         }),
         "holdouts-waive": cliCommand({
-          summary: "Waive a failed Scenario writer start so QA can pass (person only)",
+          summary: "Waive missing holdout scenarios so QA can pass (person only)",
           positionals: [{ name: "task", description: "Task key, such as APP-12", required: true }],
           options: { reason: { type: "string", required: true, description: "Why holdout scenarios are waived" } },
           async run(input, ctx) {
@@ -10769,14 +10802,14 @@ ${findings}`;
             const now = new Date().toISOString();
             await mutateFactory(factory.prefix, (current) => {
               const set = current.holdouts.find((entry) => entry.taskKey === task.key);
-              if (set === undefined || set.writerStartFailed === null) {
-                throw new PluginCliError(`${task.key} has no failed Scenario writer start to waive.`, { code: "holdouts_not_failed" });
+              if (set === undefined || (set.writerStartFailed === null && set.writerEmpty === null)) {
+                throw new PluginCliError(`${task.key} has no missing holdout scenarios to waive.`, { code: "holdouts_not_failed" });
               }
               set.waived = { reason, at: now };
             });
-            await comment(task.id, `**Holdout scenarios:** waived after the Scenario writer couldn't start — ${reason}.`);
+            await comment(task.id, `**Holdout scenarios:** waived by the person, with none saved — ${reason}.`);
             bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
-            return { exitCode: 0, stdout: `Waived the failed Scenario writer start for ${task.key}.` };
+            return { exitCode: 0, stdout: `Waived the missing holdout scenarios for ${task.key}.` };
           },
         }),
         scenarios: cliCommand({

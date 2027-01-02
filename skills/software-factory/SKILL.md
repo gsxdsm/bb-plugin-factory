@@ -243,7 +243,7 @@ skip docs-only changes. PRs stay drafts until every reviewer approves, so
 | `bb factory outcomes APP [on\|off]` | Show whether merged PRs are watched for reverts and post-merge CI failures, or set it (person only). |
 | `bb factory risk-summary APP [on\|off]` | Show whether ready PRs get a merge-risk summary, or set it (person only). |
 | `bb factory holdouts APP [on\|off]` | Show whether a Scenario writer drafts holdout scenarios for QA, or set it (person only). |
-| `bb factory holdouts-waive APP-12 --reason "..."` | Person only: waive a failed Scenario writer start when a `scenarios` list is set so QA can pass. |
+| `bb factory holdouts-waive APP-12 --reason "..."` | Person only: waive missing holdout scenarios when a `scenarios` list is set so QA can pass. |
 | `bb factory scenarios APP-12 [--json]` | The task's latest QA thread, or the person: show its holdout scenarios and QA's latest results. |
 | `bb factory scenarios-set APP-12 --text "..."` | The task's Scenario writer, once, or the person: save the scenarios, each under a `## S1. <title>` heading. A person's save is a new version, and earlier results stop counting. |
 | `bb factory scenario APP-12 S2 --result pass\|fail\|invalid --sha <commit> [--note "..."]` | Latest QA thread only: record one scenario's result at a commit. Invalid needs a note. |

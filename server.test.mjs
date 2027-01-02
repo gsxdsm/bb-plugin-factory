@@ -10,7 +10,7 @@ registerHooks({ resolve(specifier, context, next) {
   }
   return next(specifier, context);
 } });
-const { default: plugin, classifyCompletedErrorReply, analyzeIdleTurn, MAX_STARTUP_RETRIES, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, holdsPlan, carriedFindings, planCarried, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
+const { default: plugin, listedConnectionError, analyzeIdleTurn, MAX_STARTUP_RETRIES, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, holdsPlan, carriedFindings, planCarried, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
 const { revertedPrNumbers, ciVerdict, computeOutcomeHealth, outcomeHealthLine, cleanOutcomeNote, OUTCOME_WINDOW_MS } = await import('./outcomes.ts');
 const { lastAction, describeQuietAgent } = await import('./silence.ts');
 const { isUiPath } = await import('./risk.ts');
@@ -6729,7 +6729,7 @@ test('holdout health counts only QA\'s first run of each task, in the window', (
   assert.equal(holdoutHealthLine({ tasks: 2, scenarios: 4, passed: 2, failed: 1, invalid: 1 }), "Holdout scenarios on QA's first run: 2 of 3 passed (67%), on 2 tasks; 1 marked invalid");
 });
 
-const holdoutFixture = async (t, { initial = {}, running = new Set(), status = 'in_review', threads = {} } = {}) => {
+const holdoutFixture = async (t, { initial = {}, running = new Set(), status = 'in_review', threads = {}, settings } = {}) => {
   const posted = [];
   const updates = [];
   const notices = [];
@@ -6739,6 +6739,7 @@ const holdoutFixture = async (t, { initial = {}, running = new Set(), status = '
     agents: [builderAgent, leadAgent],
     ...initial,
   }, {
+    ...(settings === undefined ? {} : { settings }),
     threads: {
       list: threadList,
       get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder', status: running.has(threadId) ? 'active' : 'idle' }),
@@ -10269,78 +10270,66 @@ async function runBoardWatchOnce(harness) {
   await service.done;
 }
 
-test('SF-27 retries only listed connection errors and reports every other error-like reply', () => {
-  const kindOf = reply => classifyCompletedErrorReply(reply)?.kind ?? null;
+test('SF-27 retries only when every part of the reply is a listed connection error', () => {
   const secretUrl = 'https://user:FAKEPASS@api-gateway.example.invalid:8443/model_list?key=FAKEKEY123';
   const wrappers = [
     '', 'Error: ', 'API Error: ', 'request failed: ', 'failed to construct executor: ', 'failed to resume session: ', 'failed to list models: ',
     'failed to connect to api-gateway.example.invalid:8443: ', `failed to connect to ${secretUrl}: `, `Get "${secretUrl}": `, `Post "${secretUrl}": `,
     'dial tcp 192.0.2.1:443: connect: ', `failed to list models: Get "${secretUrl}": net/http: `,
   ];
-  const retried = [
+  const listed = [
     'connection error', 'connection refused', 'connection reset by peer', 'connection closed', 'connection timed out', 'TLS handshake timeout', 'tls: handshake failure',
     'i/o timeout', 'context deadline exceeded', 'request timed out', 'no such host', 'network is unreachable', 'unexpected EOF', 'socket hang up', 'fetch failed',
     'stream disconnected before completion', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'unknown model key FAKEKEY123: model not found',
   ];
-  const reported = [
-    'insufficient_quota', 'billing_error', 'credit balance is too low', 'payment_required', 'unauthorized', '401', '401 Unauthorized', 'invalid_api_key', 'token_expired',
-    'Not logged in · Please run /login', 'permission-denied', 'access_denied', '403 Forbidden', 'content_policy_violation', 'blocked_by_policy', 'account_suspended',
-    'connection_refused', 'tls-handshake-timeout', 'connect ECONNREFUSED 192.0.2.1:443', '502 Bad Gateway', 'overloaded_error',
-    'connection refused: please sign in', 'connection error: please check your plan and billing details', 'fetch failed: 401', 'please run /login: connection refused',
-  ];
   const wrong = [];
-  const check = (reply, want) => {
-    const got = classifyCompletedErrorReply(reply);
-    if ((got?.kind ?? null) !== want) wrong.push(`${reply}: got ${got?.kind ?? null}, want ${want}`);
-    if (/FAKE|example|model_list/.test(JSON.stringify(got))) wrong.push(`${reply}: saved ${got.errorText}`);
+  const check = (reply, retried) => {
+    const got = listedConnectionError(reply);
+    if ((got !== null) !== retried) wrong.push(`${reply}: got ${got}`);
+    if (/FAKE|example|model_list/.test(got ?? '')) wrong.push(`${reply}: saved ${got}`);
   };
-  for (const wrapper of wrappers) {
-    for (const error of retried) check(wrapper + error, 'retryable');
-    for (const error of reported) if (wrapper !== '' || !error.startsWith('please')) check(wrapper + error, 'report');
-    // A reply that quotes an error is never retried. Quoted inside a sentence, it isn't reported either.
-    for (const error of [...retried, ...reported]) {
-      const x = wrapper + error;
-      for (const reply of [`I fixed ${x}.`, `The error was: ${x}`, `\`${x}\``, `"${x}"`, `> ${x}`, `- ${x}`, `${x}\nSecond line.`]) check(reply, null);
-      for (const reply of [`${x}: fixed`, `${x}: handled in auth.ts`, `${x} is now handled`, `${x} — I retried and fixed it.`]) {
-        if (kindOf(reply) === 'retryable') wrong.push(`${reply}: retried`);
-      }
-    }
+  for (const wrapper of wrappers) for (const error of listed) {
+    const x = wrapper + error;
+    check(x, true);
+    for (const tail of ['please sign in', 'please check your plan and billing details', '401', 'permission denied', 'blocked by policy', 'fixed']) check(`${x}: ${tail}`, false);
+    for (const reply of [`I fixed ${x}.`, `The error was: ${x}`, `\`${x}\``, `"${x}"`, `> ${x}`, `- ${x}`, `${x}\nSecond line.`, `${x} is now handled`]) check(reply, false);
   }
-  for (const wrapper of ['failed to list models', 'failed to connect', 'Error: 401']) {
-    check(wrapper, 'report');
-    for (const tail of ['please sign in', 'please log in', 'please run /login', 'please check your plan and billing details']) check(`${wrapper}: ${tail}`, 'report');
-  }
-  check(SF25_STARTUP_ERROR, 'retryable');
-  check('API Error: Connection error.', 'retryable');
-  for (const reply of [null, '', 'Done.', 'Waiting for the review.', 'No errors found.', '412 tests pass.', 'Error handling is done.', 'Permission denied is now handled.', 'Added a missing test.', `Error: ${'x'.repeat(500)}`]) check(reply, null);
+  check(SF25_STARTUP_ERROR, true);
+  check('API Error: Connection error.', true);
+  for (const reply of [null, '', 'Done.', 'failed to list models', 'failed to list models: 401', 'connection_refused', `connection refused: ${'x'.repeat(500)}`]) check(reply, false);
   assert.deepEqual(wrong, []);
 });
 
-test('SF-27 thread.idle retries, reports, or settles by the reply and the work done', async t => {
+test('SF-27 thread.idle goes by the retry list, the work done and the result, never by other wording', async t => {
   const KEY = 'FAKEKEY777';
   const work = [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_1', command: 'npm test' } } }];
+  const anyReply = ['You exceeded your current quota, please check your plan and billing details.', '401 invalid x-api-key', `Error: unexpected wobble ${KEY}`, 'All done.'];
   const cases = [
     { name: 'the original incident waits for a retry', reply: SF25_STARTUP_ERROR, status: 'waiting' },
     { name: 'a failed TLS handshake waits for a retry', reply: `Get "https://api.example.invalid/v1/models?key=${KEY}": tls: handshake failure`, status: 'waiting' },
-    ...['failed to list models: please sign in', 'connection error: please sign in again', 'failed to get models: please check your plan and billing details',
-      '403 Forbidden', 'content policy violation', `invalid api key: ${KEY}`, `Error: unexpected wobble ${KEY}`].map(reply => ({ name: `reported once: ${reply}`, reply, status: 'escalated', lead: 1 })),
-    { name: 'a Scenario writer is reported without its thread ID', role: 'scenarios', reply: `Error: wobble ${KEY}`, status: 'escalated', lead: 1 },
-    { name: 'the Lead is reported to the person', role: 'lead', reply: `Error: 401 Unauthorized ${KEY}`, status: 'escalated', notices: 1 },
-    { name: 'work that ends error-like is an ordinary result', reply: 'Error: 2 tests still fail on main.', items: work },
-    { name: 'a retry that worked is recovered however its reply opens', retry: true, reply: 'Error: 2 tests still fail on main.', items: work, status: 'recovered', notes: 1 },
-    { name: 'a long retry that worked is recovered too', retry: true, reply: 'Error: 2 tests still fail on main.', commands: 30, status: 'recovered', notes: 1 },
-    { name: 'a retry that ends in a sign-in error is reported, not recovered', retry: true, reply: '401 Unauthorized', status: 'escalated', lead: 1 },
-    { name: 'a retry with a mid-turn message and no work is reported too', retry: true, midTurn: true, reply: '401 Unauthorized', status: 'escalated', lead: 1 },
-    { name: 'a quoted error is an ordinary result', reply: 'The error was: connection refused' },
+    ...anyReply.flatMap(reply => [
+      { name: `Builder, bb passes the reply on: ${reply}`, reply },
+      { name: `Lead, the person sees the thread: ${reply}`, role: 'lead', reply },
+      { name: `Scenario writer with nothing saved: ${reply}`, role: 'scenarios', reply, lead: /stopped without saving any scenarios/ },
+      { name: `Scenario writer with scenarios saved: ${reply}`, role: 'scenarios', saved: true, reply },
+      { name: `a resend that did no work: ${reply}`, retry: true, reply, status: 'escalated', lead: /1 automatic retry sent, but the resent turn did no work\): connection refused/ },
+      { name: `a Scenario writer's resend that did no work: ${reply}`, role: 'scenarios', retry: true, reply, status: 'escalated', lead: /1 automatic retry sent, but the resent turn did no work\): connection refused/ },
+      { name: `the Lead's resend that did no work: ${reply}`, role: 'lead', retry: true, reply, status: 'escalated', notices: 1 },
+      { name: `a resend that did work: ${reply}`, retry: true, items: work, reply, status: 'recovered', notes: 1 },
+      { name: `a resend that did no work, with a newer message waiting: ${reply}`, retry: true, newer: true, reply, status: 'cancelled' },
+    ]),
+    { name: 'a long resend is recovered', retry: true, commands: 30, reply: anyReply[0], status: 'recovered', notes: 1 },
+    { name: 'a resend that did work, with a newer message waiting', retry: true, newer: true, items: work, reply: 'All done.', status: 'recovered', notes: 1 },
+    { name: 'QA\'s resend that did no work: told, and its reply still goes through the holdout filter', role: 'qa', retry: true, reply: 'All done.', status: 'escalated', lead: /did no work/, leadCount: 2 },
+    { name: 'a resend with a mid-turn message and no work', retry: true, midTurn: true, reply: 'All done.', status: 'escalated', lead: /did no work/ },
   ];
   for (const c of cases) await t.test(c.name, async t => {
-    const { role = 'build', lead = 0, notices = 0, notes = 0 } = c;
+    const { role = 'build', lead = null, leadCount = lead === null ? 0 : 1, notices = 0, notes = 0 } = c;
     const threadId = `thr_${role === 'build' ? 'builder' : role}`;
     const seen = { sent: [], blocked: 0, notes: [], notices: [], logs: [] };
-    const agent = { threadId, role, taskKey: role === 'lead' ? null : 'TEST-1', providerId: 'codex', createdAt: '', pr: null };
     let { bb, harness } = await fixture(t, false, role === 'build' ? {} : {
-      agents: [agent],
-      ...(role === 'scenarios' ? { holdoutsEnabled: true, holdouts: [{ taskKey: 'TEST-1', writerThreadId: threadId, startedAt: '', writerEndedAt: null, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [] }] } : {}),
+      agents: [{ threadId, role, taskKey: role === 'lead' ? null : 'TEST-1', providerId: 'codex', createdAt: '', pr: null, ...(role === 'qa' ? { relayFinal: true } : {}) }],
+      ...(role === 'scenarios' ? { holdoutsEnabled: true, holdouts: [holdoutSet({ writerThreadId: threadId, ...(c.saved ? {} : { version: 0, scenarios: [], savedBy: null }) })] } : {}),
     }, {
       tasksRpc: async ({ method, input }) => {
         if (method === 'decision.get') return null;
@@ -10352,32 +10341,104 @@ test('SF-27 thread.idle retries, reports, or settles by the reply and the work d
       },
       threads: {
         get: async ({ threadId: id }) => makeThreadResponse({ id, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_now', c.reply, { extraItems: c.items ?? [], longTurnCommands: c.commands ?? 0, midTurnRequest: c.midTurn ? { requestId: 'req_mid' } : null })) },
+        events: { list: mockEventsList(() => [
+          ...(c.newer ? [{ type: 'client/turn/requested', data: { requestId: 'req_newer', input: [{ type: 'text', text: 'Next', mentions: [] }] } }] : []),
+          ...idleTurnEvents('req_now', c.reply, { extraItems: c.items ?? [], longTurnCommands: c.commands ?? 0, midTurnRequest: c.midTurn ? { requestId: 'req_mid' } : null }),
+        ]) },
         queuedMessages: { list: async () => [] },
+        output: async () => ({ output: c.reply }),
         send: async args => { seen.sent.push(args); return { delivery: 'sent', ok: true }; },
       },
     });
     if (c.retry) {
       await bb.storage.kv.set(`startup-retry:${threadId}`, {
-        threadId, prefix: 'TEST', taskKey: 'TEST-1', role, pr: null, requestId: 'req_before', attempts: 1, errorText: 'connection refused',
+        threadId, prefix: 'TEST', taskKey: role === 'lead' ? null : 'TEST-1', role, pr: null, requestId: 'req_before', attempts: 1, errorText: 'connection refused',
         sendAt: null, status: 'sent', blocked: false, escalatedAt: null, note: null,
       });
       ({ bb, harness } = await harness.lifecycle.reload(plugin));
     }
     for (const level of ['info', 'warn']) bb.log[level] = message => { seen.logs.push(message); };
-    for (let i = 0; i < 2; i++) {
+    // Twice, to show nothing is repeated. QA's reply is passed on at every idle, as before.
+    for (let i = 0; i < (role === 'qa' ? 1 : 2); i++) {
       await harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: threadId, status: 'idle', providerId: 'codex' }), lastAssistantText: c.reply });
     }
     const record = await bb.storage.kv.get(`startup-retry:${threadId}`);
-    const toLead = seen.sent.filter(message => message.threadId === 'thr_lead');
+    const toLead = seen.sent.filter(message => message.threadId === 'thr_lead').map(message => message.input[0].text);
     assert.deepEqual(
       { status: record?.status, resent: seen.sent.length - toLead.length, lead: toLead.length, notices: seen.notices.length, notes: seen.notes.length, blocked: seen.blocked },
-      { status: c.status, resent: 0, lead, notices, notes, blocked: 0 },
+      { status: c.status, resent: 0, lead: leadCount, notices, notes, blocked: 0 },
     );
+    if (lead !== null) assert.match(toLead[0], lead);
+    if (role === 'scenarios') assert.equal(toLead.join().includes(threadId), false, 'the Lead is never told which thread holds the scenarios');
     const text = JSON.stringify([record, seen]);
-    assert.equal(text.includes(KEY) || text.includes('/v1/models'), false);
-    if (lead > 0) assert.match(toLead[0].input[0].text, /did no work.*not retried/);
-    if (role === 'scenarios') assert.equal(toLead[0].input[0].text.includes(threadId), false);
+    assert.equal(text.includes(KEY) || text.includes('/v1/models') || text.includes('You exceeded'), false, 'the reply is never copied');
+  });
+});
+
+test('SF-27 a Scenario writer that saved nothing is reported once, and QA never passes as if it had', async t => {
+  const initial = (set = {}) => ({ agents: [builderAgent, leadAgent, qaAgent, writerAgent], prs: [prRecord({ headSha: SHA_A })], holdouts: [holdoutSet({ version: 0, scenarios: [], savedBy: null, ...set })] });
+  const pass = harness => harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', SHA_A], { threadId: 'thr_qa' });
+  const idle = harness => harness.behavior.emitThreadEvent('thread.idle', { thread: makeThreadResponse({ id: 'thr_writer' }), lastAssistantText: 'All done.' });
+  const told = r => r.messages.filter(message => message.threadId === 'thr_lead' && /Scenario writer for TEST-1/.test(message.input[0].text)).map(message => message.input[0].text);
+  const withList = { quotaPolicy: 'exhausted', providerChains: JSON.stringify({ scenarios: ['codex'] }) };
+
+  await t.test('without a scenarios list, the pass goes through and says none were written', async t => {
+    const r = await holdoutFixture(t, { initial: initial() });
+    await idle(r.harness);
+    await idle(r.harness);
+    assert.equal(told(r).length, 1);
+    assert.match(told(r)[0], /QA can still pass TEST-1/);
+    assert.equal((await pass(r.harness)).exitCode, 0);
+    assert.equal(r.posted.filter(body => /QA:\*\* PASS.*Holdouts: none written/.test(body)).length, 1);
+    assert.equal(told(r).length, 1);
+  });
+  await t.test('with routing on and a scenarios list, the pass waits for a writer or the person', async t => {
+    const r = await holdoutFixture(t, { initial: initial(), settings: withList });
+    await idle(r.harness);
+    assert.equal(told(r).length, 1);
+    assert.match(told(r)[0], /QA can't pass TEST-1 until.*holdouts-waive/);
+    const refused = await pass(r.harness);
+    assert.notEqual(refused.exitCode, 0);
+    assert.match(refused.stderr, /Scenario writer stopped without saving any scenarios, so QA can't pass/);
+    assert.notEqual((await r.harness.behavior.runCli(['holdouts-waive', 'TEST-1', '--reason', 'x'], { threadId: 'thr_lead' })).exitCode, 0);
+    assert.equal((await r.harness.behavior.runCli(['holdouts-waive', 'TEST-1', '--reason', 'outage'])).exitCode, 0);
+    assert.equal((await pass(r.harness)).exitCode, 0);
+  });
+  await t.test('a missed end is caught by QA\'s pass', async t => {
+    const r = await holdoutFixture(t, { initial: initial(), settings: withList });
+    assert.notEqual((await pass(r.harness)).exitCode, 0);
+    assert.equal(told(r).length, 1);
+  });
+  await t.test('a missed end, or a message the Lead didn\'t get, is caught by the watch; a finished task is left alone', async t => {
+    for (const status of ['in_review', 'done']) {
+      let reachable = false;
+      const sent = [];
+      const r = await holdoutFixture(t, { initial: initial(), status, threads: { send: async args => { if (!reachable) throw new Error('offline'); sent.push(args); return {}; } } });
+      await runBoardWatchOnce(r.harness);
+      assert.equal(sent.length, 0);
+      reachable = true;
+      await runBoardWatchOnce(r.harness);
+      await runBoardWatchOnce(r.harness);
+      assert.equal(sent.length, status === 'done' ? 0 : 1);
+    }
+  });
+  await t.test('a writer whose retry is waiting, that just started, or that bb may still retry isn\'t finished', async t => {
+    for (const [name, over, threads] of [
+      ['retry', {}, {}],
+      ['started', { startedAt: ago(1_000) }, {}],
+      ['error', { startedAt: ago(60_000) }, { get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder', status: threadId === 'thr_writer' ? 'error' : 'idle' }) }],
+    ]) {
+      const r = await holdoutFixture(t, { initial: initial({ startedAt: ago(120_000), ...over }), threads });
+      if (name === 'retry') {
+        await r.bb.storage.kv.set('startup-retry:thr_writer', {
+          threadId: 'thr_writer', prefix: 'TEST', taskKey: 'TEST-1', role: 'scenarios', pr: null, requestId: 'req_w', attempts: 1, errorText: 'connection refused',
+          sendAt: Date.now() + 60_000, status: 'waiting', blocked: false, escalatedAt: null, note: null,
+        });
+        r.harness = (await r.harness.lifecycle.reload(plugin)).harness;
+      }
+      assert.match((await pass(r.harness)).stderr, /still being written/, name);
+      assert.equal(told(r).length, 0, name);
+    }
   });
 });
 
@@ -10505,7 +10566,7 @@ test('SF-27 retries after short wait, survives factory restart during wait, note
   assert.equal(sent.length, 1);
 
   // Retry succeeds -> one recovery comment on the task, no message to Lead, no block.
-  eventsByThread.set('thr_builder', idleTurnEvents('req_1', 'Implemented and verified.'));
+  eventsByThread.set('thr_builder', idleTurnEvents('req_1', 'Implemented and verified.', { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_done', command: 'true' } } }] }));
   await reloaded3.harness.behavior.emitThreadEvent('thread.idle', {
     thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'acp-antigravity' }),
     lastAssistantText: 'Implemented and verified.',
@@ -10703,7 +10764,7 @@ test('SF-27 after two failed retries hands off to another provider when allowed,
   }
 });
 
-test('SF-27 reported error on superseded, closed-PR, archived, or deleted threads never blocks or escalates', async t => {
+test('SF-27 listed error on superseded, closed-PR, archived, or deleted threads never blocks or escalates', async t => {
   // Superseded builder thread.
   {
     const sent = [];
@@ -10722,14 +10783,14 @@ test('SF-27 reported error on superseded, closed-PR, archived, or deleted thread
       },
       threads: {
         get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_stale', 'Error: 401 Unauthorized')) },
+        events: { list: mockEventsList(() => idleTurnEvents('req_stale', 'connection refused')) },
         queuedMessages: { list: async () => [] },
         send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
       },
     });
     await harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_old_builder', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: 'Error: 401 Unauthorized',
+      lastAssistantText: 'connection refused',
     });
     assert.equal(blocked.length, 0);
     assert.equal(sent.length, 0);
@@ -10738,7 +10799,7 @@ test('SF-27 reported error on superseded, closed-PR, archived, or deleted thread
     // Deferred escalation for a superseded thread is cancelled on board-watch without blocking or messaging Lead.
     await bb.storage.kv.set('startup-retry:thr_old_builder', {
       threadId: 'thr_old_builder', prefix: 'TEST', taskKey: 'TEST-1', role: 'build', pr: null,
-      requestId: 'req_stale', attempts: 0, errorText: null,
+      requestId: 'req_stale', attempts: 0, errorText: 'connection refused',
       sendAt: null, status: 'escalated', blocked: false, escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
@@ -10774,18 +10835,18 @@ test('SF-27 reported error on superseded, closed-PR, archived, or deleted thread
           archivedAt: scenario === 'archived' ? Date.now() : null,
           deletedAt: scenario === 'deleted' ? Date.now() : null,
         }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_skip', 'insufficient quota')) },
+        events: { list: mockEventsList(() => idleTurnEvents('req_skip', 'connection refused')) },
         queuedMessages: { list: async () => [] },
         send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
       },
     });
     await harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: threadId, status: 'idle', providerId: 'codex' }),
-      lastAssistantText: 'insufficient quota',
+      lastAssistantText: 'connection refused',
     });
     assert.equal(blocked.length, 0, `${scenario} must not block task`);
     assert.equal(sent.length, 0, `${scenario} must not notify Lead`);
-    assert.equal(await bb.storage.kv.get(`startup-retry:${threadId}`), undefined, `${scenario} must not record a report`);
+    assert.equal(await bb.storage.kv.get(`startup-retry:${threadId}`), undefined, `${scenario} must not record a retry`);
   }
 });
 
@@ -10828,26 +10889,18 @@ test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without 
     await bb.storage.kv.set('startup-retry:thr_writer_secret', { ...rec, sendAt: Date.now() - 1 });
     const reloaded = await harness.lifecycle.reload(plugin);
     await runBoardWatchOnce(reloaded.harness);
-    eventsByThread.set('thr_writer_secret', idleTurnEvents('req_w1', 'Saved 3 scenarios.'));
+    assert.equal((await reloaded.harness.behavior.runCli(['scenarios-set', 'TEST-1', '--text', SCENARIOS], { threadId: 'thr_writer_secret' })).exitCode, 0);
+    comments.length = 0;
+    eventsByThread.set('thr_writer_secret', idleTurnEvents('req_w1', 'Saved 2 scenarios.', { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_done', command: 'true' } } }] }));
     await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_writer_secret', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: 'Saved 3 scenarios.',
+      lastAssistantText: 'Saved 2 scenarios.',
     });
     assert.equal(comments.length, 1);
     assert.equal(comments[0].includes('thr_writer_secret'), false);
     assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
-
-    // New permanent error -> writerEndedAt set, task NOT blocked, Lead told WITHOUT thread ID.
-    eventsByThread.set('thr_writer_secret', idleTurnEvents('req_w2', 'Error: 401 Unauthorized'));
-    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
-      thread: makeThreadResponse({ id: 'thr_writer_secret', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: 'Error: 401 Unauthorized',
-    });
     assert.notEqual((await storedFactory(reloaded.bb)).holdouts[0].writerEndedAt, null);
     assert.equal(blocked.length, 0);
-    const leadMsgs = sent.filter(m => m.threadId === 'thr_lead');
-    assert.equal(leadMsgs.length, 1);
-    assert.equal(leadMsgs[0].input[0].text.includes('thr_writer_secret'), false);
   }
 
   // Scenarios with SF-25 writerStartFailed / waived set: recovery NEVER clears either; already-notified failure does not tell Lead twice.
@@ -10903,7 +10956,7 @@ test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without 
     assert.match(holdoutGate({ ...afterWaivedRecovery, waived: null }, 'TEST-1', 'sha123', false) ?? '', /Scenario writer could not start/);
 
     // If writerStartFailed already notified the Lead, a permanent failure does not notify Lead twice.
-    const { bb: bb2, harness: h2 } = await fixture(t, false, {
+    let { bb: bb2, harness: h2 } = await fixture(t, false, {
       holdoutsEnabled: true,
       agents: [{ threadId: 'thr_writer_dup', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
       holdouts: [{
@@ -10920,14 +10973,15 @@ test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without 
       },
       threads: {
         get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_proj', providerId: 'codex' }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_dup', 'Error: 401 Unauthorized')) },
+        events: { list: mockEventsList(() => idleTurnEvents('req_dup', 'connection refused')) },
         queuedMessages: { list: async () => [] },
         send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
       },
     });
+    ({ bb: bb2, harness: h2 } = await seedLastRetry(bb2, h2, { threadId: 'thr_writer_dup', role: 'scenarios' }));
     await h2.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_writer_dup', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: 'Error: 401 Unauthorized',
+      lastAssistantText: 'connection refused',
     });
     assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
     assert.notEqual((await bb2.storage.kv.get('startup-retry:thr_writer_dup')).escalatedAt, null);
@@ -10975,11 +11029,11 @@ test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without 
     assert.equal(sent.filter(m => m.threadId === 'thr_lead' && m.input[0].text.includes('thr_dr_1')).length, 0);
   }
 
-  // Risk reviewer: permanent error alerts Lead once and does NOT block task.
+  // Risk reviewer: a failed second resend alerts Lead once and does NOT block task.
   {
     const sent = [];
     const blocked = [];
-    const { bb, harness } = await fixture(t, false, {
+    let { bb, harness } = await fixture(t, false, {
       riskSummaryEnabled: true,
       agents: [{ threadId: 'thr_risk_1', role: 'risk', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
       prs: [{
@@ -10996,19 +11050,20 @@ test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without 
       },
       threads: {
         get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
-        events: { list: mockEventsList(() => idleTurnEvents('req_risk', '403 Forbidden')) },
+        events: { list: mockEventsList(() => idleTurnEvents('req_risk', 'connection refused')) },
         queuedMessages: { list: async () => [] },
         send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
       },
     });
+    ({ bb, harness } = await seedLastRetry(bb, harness, { threadId: 'thr_risk_1', role: 'risk', pr: 7 }));
     await harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_risk_1', status: 'idle', providerId: 'codex' }),
-      lastAssistantText: '403 Forbidden',
+      lastAssistantText: 'connection refused',
     });
     assert.equal(blocked.length, 0);
     assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1);
     assert.equal((await bb.storage.kv.get('startup-retry:thr_risk_1')).status, 'escalated');
-    assert.equal((await bb.storage.kv.get('startup-retry:thr_risk_1')).errorText, null);
+    assert.equal((await bb.storage.kv.get('startup-retry:thr_risk_1')).status, 'escalated');
   }
 
   // QA with relayFinal: error reply is NOT relayed to Lead, real retry reply IS relayed;
@@ -11066,7 +11121,7 @@ test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without 
     const reloaded = await harness.lifecycle.reload(plugin);
     await runBoardWatchOnce(reloaded.harness);
     qaOut = 'QA verdict: PASS.';
-    eventsByThread.set('thr_qa_relay', idleTurnEvents('req_qa1', qaOut));
+    eventsByThread.set('thr_qa_relay', idleTurnEvents('req_qa1', qaOut, { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_done', command: 'true' } } }] }));
     await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_qa_relay', status: 'idle', providerId: 'codex' }),
       lastAssistantText: qaOut,
@@ -11074,7 +11129,7 @@ test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without 
     assert.equal(comments.length, 1);
     assert.equal(sent.filter(m => m.threadId === 'thr_lead' && /QA verdict: PASS/.test(m.input[0].text)).length, 1);
 
-    // review1 sign-in error -> not blocked, tells Lead ONCE with replacement command (no duplicate stall alert).
+    // review1 sign-in error -> the stall alert every silent reviewer gets, once.
     eventsByThread.set('thr_rev_1', idleTurnEvents('req_rev1', 'Error: 401 Unauthorized'));
     await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_rev_1', status: 'idle', providerId: 'codex' }),
@@ -11083,7 +11138,7 @@ test('SF-27 covers designreview, scenarios, risk, qa relay, and review1 without 
     assert.equal(blocked.length, 0);
     const revMsgs = sent.filter(m => m.threadId === 'thr_lead' && /review1|Reviewer 1/.test(m.input[0].text));
     assert.equal(revMsgs.length, 1);
-    assert.match(revMsgs[0].input[0].text, /bb factory assign TEST-1 --role review1 --pr 9/);
+    assert.match(revMsgs[0].input[0].text, /stopped without recording a verdict on PR #9/);
   }
 });
 
@@ -11356,7 +11411,7 @@ test('SF-27 round 3: failed retry is never noted as recovered, quick writer keep
     const reloaded = await harness.lifecycle.reload(plugin);
     await runBoardWatchOnce(reloaded.harness);
     assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_quick_writer')).status, 'sent');
-    eventsByThread.set('thr_quick_writer', idleTurnEvents('req_qw1', 'Saved 1 scenario.'));
+    eventsByThread.set('thr_quick_writer', idleTurnEvents('req_qw1', 'Saved 1 scenario.', { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_done', command: 'true' } } }] }));
     await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
       thread: makeThreadResponse({ id: 'thr_quick_writer', status: 'idle', providerId: 'codex' }),
       lastAssistantText: 'Saved 1 scenario.',
@@ -11601,7 +11656,7 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     });
     await bb.storage.kv.set('startup-retry:thr_writer_newer', {
       threadId: 'thr_writer_newer', prefix: 'TEST', taskKey: 'TEST-1', role: 'scenarios', pr: null,
-      requestId: 'req_wn0', attempts: 0, errorText: null,
+      requestId: 'req_wn0', attempts: 0, errorText: 'connection refused',
       sendAt: null, status: 'escalated', blocked: false, escalatedAt: null, note: null,
     });
     const reloaded = await harness.lifecycle.reload(plugin);
