@@ -311,9 +311,13 @@ Settings → Plugins → Factory, or `bb plugin config desvio-factory`:
     the Lead's cached tokens per turn.
 - **Scan PRs with Rafter** (on by default): turn off to stop new Rafter scans
   without removing the key; the Security reviewer then reviews the diff by hand.
+  If a final scan can't start, the Lead is told and the PR comment notes it
+  without Rafter's error text; the PR isn't held.
 - **Rafter API key** and an optional GitHub token for Rafter (both secret).
 - **When the shadow security reviewer runs**: off, the next N PRs, or every
-  sensitive PR.
+  sensitive PR. With blocking on, a sensitive PR waits if the shadow can't start
+  and the Lead hears after five failed passes, while a "next N" PR continues and
+  the Lead hears once.
 - **Retry a failed agent once** (off by default): retry an interrupted agent
   once for failures outside bb's Provider retry policy; if it fails again,
   mark its task Blocked and tell the Lead. Overloads, rate limits, server errors
@@ -511,7 +515,8 @@ Holdouts are on for new factories. Existing factories turn them on with
 `bb factory holdouts APP on`, or from **Settings** on the Factory page; turning them off
 is from your own terminal only. The Scenario writer seat in Agents defaults to QA's
 provider, Codex; if its provider isn't available, the writer runs on QA's and the task
-says so. If a writer fails or saves nothing, the task isn't blocked: the Lead hears, and QA
+says so. A writer that can't start is reported to the Lead and on the task, with or without a `scenarios` list.
+If a writer fails or saves nothing, the task isn't blocked: the Lead hears, and QA
 can still pass, with "Holdouts: none written" in its comment. The exception is when quota
 routing is on and a `scenarios` list is set in **Provider chains by role**: then QA can't
 pass until a writer saves some or the person runs
