@@ -17367,6 +17367,7 @@ test('SF-13 PR 2 round 3 & 4: real editor payload -> settings_apply -> settings_
       entries: eff.entries ?? null,
       builtin: roleRow.effectiveChain ?? [],
       off: quotaPolicy === 'off',
+      agentRole: role,
     });
     const nextDraft = edit(draft);
     const built = buildDraftApplyPayload(nextDraft, { role });
@@ -17455,7 +17456,7 @@ test('SF-13 PR 2 round 3 & 4: real editor payload -> settings_apply -> settings_
     seedRole: { providerId: 'codex', model: null, reasoningLevel: 'high' },
     seedChains: ['codex', 'claude-code'],
     edit: d => editRoleDraft(d, ['move', 1, 0]),
-    expectInvalid: /Row 2: Choose a concrete model or restore the matching role choice/,
+    expectInvalid: /Row 2: Pick a specific model for this row, or remove this row\./,
   });
 
   // Round 4 cases (R1-1, R1-2, R1-3, R1-4, R2 move-then-edit & swap-then-edit)
@@ -17547,6 +17548,189 @@ test('SF-13 PR 2 round 3 & 4: real editor payload -> settings_apply -> settings_
     expectedAfter: { p: 'acp-antigravity', m: 'gemini-4', r: 'medium' },
   });
   assert.equal(r2Swap.snapshot.rows.find(r => r.key === 'build').effective.providerId, 'claude-code');
+});
+
+test('SF-13 PR 2 round 5: model-only edit keeps entries null & preserves direct fallbacks, shadow custom clears on move, displacedChoices stays honest', async t => {
+  const { buildRoleDraftFromRow } = await import('./settings-page-helpers.ts');
+  const { editRoleDraft, buildDraftApplyPayload } = await import('./role-ownership.ts');
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  const mkFixture = async ({ quotaPolicy = 'balanced', providerChains = '', rolesPatch = {}, ready = { codex: true, 'claude-code': true, 'acp-cursor': true }, shadowCustomModel = null }) => {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy, providerChains, machinePool: '' },
+      providers: {
+        list: async () => ['codex', 'claude-code', 'acp-cursor'].map(id => ({ id, available: Boolean(ready[id]) })),
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: providerId === 'codex'
+            ? [
+              { id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+              { id: 'gpt-5-max', model: 'gpt-5-max', isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+            ]
+            : [
+              { id: 'opus', model: 'opus', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+              { id: 'sonnet', model: 'sonnet', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+            ],
+          selectedOnlyModels: [],
+        }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: ['codex', 'claude-code', 'acp-cursor'].map(pid => ({
+              providerId: pid,
+              displayName: pid,
+              status: ready[pid] ? 'ready' : 'unauthenticated',
+              canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null,
+            })),
+          }),
+          usageLimits: async () => ({
+            codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+            'claude-code': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+            'acp-cursor': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+          }),
+        },
+      },
+    });
+    const baseAgents = {
+      lead: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      plan: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      explore: { providerId: 'claude-code', model: 'opus', reasoningLevel: null },
+      build: { providerId: 'codex', model: 'gpt-5', reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'claude-code', model: 'opus', reasoningLevel: null },
+      review1: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      review2: { providerId: 'claude-code', model: null, reasoningLevel: null },
+      security: { providerId: 'claude-code', model: 'opus', reasoningLevel: null },
+      designreview: { providerId: 'codex', model: 'gpt-5', reasoningLevel: null },
+      scenarios: { providerId: 'claude-code', model: 'opus', reasoningLevel: null },
+      comparison: { providerId: 'codex', model: 'gpt-5', reasoningLevel: null },
+      shadow: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' },
+    };
+    const merged = { ...baseAgents, ...rolesPatch };
+    await fx.bb.storage.kv.set('agents', { roles: merged, shadowCustomModel });
+    return { fx, merged };
+  };
+
+  // 1. Design reviewer, Scenario writer, and Comparison: model-only edit with no saved list keeps entries: null and preserves direct fallback
+  for (const [role, initialProv, fallbackProv, nextModel] of [
+    ['designreview', 'codex', 'claude-code', 'gpt-5-max'],
+    ['scenarios', 'claude-code', 'codex', 'sonnet'],
+    ['comparison', 'codex', null, 'gpt-5-max'],
+  ]) {
+    const ready = fallbackProv
+      ? { codex: initialProv !== 'codex', 'claude-code': initialProv !== 'claude-code', 'acp-cursor': true }
+      : { codex: true, 'claude-code': true, 'acp-cursor': true };
+    const { fx } = await mkFixture({ ready });
+    const beforeNow = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const beforeRole = beforeNow.roles.find(r => r.role === role);
+    assert.equal(beforeRole.outcome, 'direct', `${role} before edit should use direct seat`);
+    assert.equal(beforeRole.providerId, fallbackProv ?? initialProv, `${role} before edit provider`);
+
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const rowDto = snap.rows.find(r => r.key === role);
+    assert.equal(rowDto.effective.entries, null);
+    const edited = editRoleDraft(buildRoleDraftFromRow(role, rowDto, 'balanced'), ['model', 0, nextModel]);
+    const built = buildDraftApplyPayload(edited, { role });
+    assert.equal(built.ok, true);
+    assert.equal(built.payload.entries, null, `${role} model-only payload must keep entries: null`);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: role, value: built.payload },
+    }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const afterSnap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const afterRow = afterSnap.rows.find(r => r.key === role);
+    assert.equal(afterRow.effective.entries, null, `${role} saved entries must remain null`);
+    assert.equal(afterRow.effective.model, nextModel);
+    assert.equal(afterRow.routesViaChain, false, `${role} must stay on direct seat`);
+
+    const afterNow = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const afterRole = afterNow.roles.find(r => r.role === role);
+    assert.equal(afterRole.outcome, 'direct', `${role} after edit must still use direct seat`);
+    if (fallbackProv) assert.equal(afterRole.providerId, fallbackProv, `${role} after edit must still fall back to ${fallbackProv}`);
+  }
+
+  // 2. Explorer, Designer, Security: model-only edit keeps entries: null so a later roster provider change still takes effect
+  for (const role of ['explore', 'design', 'security']) {
+    const { fx, merged } = await mkFixture({});
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const rowDto = snap.rows.find(r => r.key === role);
+    const edited = editRoleDraft(buildRoleDraftFromRow(role, rowDto, 'balanced'), ['model', 0, 'sonnet']);
+    const built = buildDraftApplyPayload(edited, { role });
+    assert.equal(built.ok, true);
+    assert.equal(built.payload.entries, null, `${role} model-only payload must keep entries: null`);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: role, value: built.payload },
+    }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const afterSnap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    assert.equal(afterSnap.rows.find(r => r.key === role).effective.entries, null);
+    // Simulate `bb factory agents set <role> --provider codex`
+    await fx.bb.storage.kv.set('agents', { roles: { ...merged, [role]: { providerId: 'codex', model: null, reasoningLevel: null } }, shadowCustomModel: null });
+    const afterNow = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(afterNow.roles.find(r => r.role === role).providerId, 'codex', `${role} must follow updated roster provider`);
+  }
+
+  // 3. Shadow custom model moved off first place succeeds, clears custom, and reports ONLY custom shadow model in displacedChoices
+  {
+    const { fx } = await mkFixture({
+      providerChains: JSON.stringify({ shadow: ['claude-code', 'codex'] }),
+      shadowCustomModel: 'custom-sec-v1',
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const shRow = snap.rows.find(r => r.key === 'shadow');
+    const edited = editRoleDraft(buildRoleDraftFromRow('shadow', shRow, 'balanced'), ['move', 1, 0]);
+    const built = buildDraftApplyPayload(edited, { role: 'shadow' });
+    assert.equal(built.ok, true);
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'shadow', value: built.payload },
+    }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    assert.deepEqual(applied.impact.displacedChoices, ['claude-code/custom-sec-v1 (custom shadow model)']);
+    const afterSh = applied.snapshot.rows.find(r => r.key === 'shadow').effective;
+    assert.equal(afterSh.providerId, 'codex');
+    assert.equal(afterSh.shadowCustomModel, null);
+    assert.deepEqual(afterSh.entries, ['codex', { provider: 'claude-code', model: 'opus', reasoningLevel: 'high' }]);
+  }
+
+  // 4. Reviewer 1 note: moving pinned claude-code row down does NOT report its kept model/level as cleared; removing it DOES
+  {
+    const { fx } = await mkFixture({
+      providerChains: JSON.stringify({ build: ['claude-code', 'codex'] }),
+      rolesPatch: { build: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high' } },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const buildRow = snap.rows.find(r => r.key === 'build');
+    const moved = editRoleDraft(buildRoleDraftFromRow('build', buildRow, 'balanced'), ['move', 1, 0]);
+    const builtMove = buildDraftApplyPayload(moved, { role: 'build' });
+    const appliedMove = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'build', value: builtMove.payload },
+    }, caller);
+    assert.equal(appliedMove.kind, 'ok', JSON.stringify(appliedMove));
+    assert.deepEqual(appliedMove.impact.displacedChoices, []);
+
+    const snap2 = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const buildRow2 = snap2.rows.find(r => r.key === 'build');
+    const removed = editRoleDraft(buildRoleDraftFromRow('build', buildRow2, 'balanced'), ['remove', 1]);
+    const builtRm = buildDraftApplyPayload(removed, { role: 'build' });
+    const appliedRm = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap2.revision,
+      change: { kind: 'set', key: 'build', value: builtRm.payload },
+    }, caller);
+    assert.equal(appliedRm.kind, 'ok', JSON.stringify(appliedRm));
+    assert.deepEqual(appliedRm.impact.displacedChoices, ['claude-code/opus reasoning=high']);
+  }
 });
 
 test('SF-13 PR 2 round 3 (R1-3): settings_now placement parity matrix across pool/platform/fresh/policy/load', async t => {

@@ -469,6 +469,65 @@ describe("SettingsPage UI", () => {
     expect(await screen.findByText(/will clear its custom model \(custom-sec-v1\)/)).toBeInTheDocument();
   });
 
+  it("R5-2: moving another provider above shadow clears its custom model and saves cleanly", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot();
+    const shadowRowDto = snap.rows.find((r) => r.key === "shadow")!;
+    shadowRowDto.effective = {
+      providerId: "claude-code",
+      model: "opus",
+      reasoningLevel: "high",
+      entries: ["claude-code", "codex"],
+      shadowCustomModel: "custom-sec-v1",
+    };
+    shadowRowDto.effectiveChain = ["claude-code", "codex"];
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snap;
+      return {
+        kind: "ok",
+        snapshot: snap,
+        impact: {
+          affectedProjects: ["SHOP"],
+          unchangedProjects: [],
+          displacedChoices: ["claude-code/custom-sec-v1 (custom shadow model)"],
+          warnings: [],
+          overlaps: [],
+          trialChange: null,
+        },
+      };
+    });
+    render(
+      <SettingsPage
+        scope={{ kind: "defaults" }}
+        section="trial"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const shadowRow = (await screen.findByText("Trial reviewer model")).closest("div.flex") as HTMLElement;
+    await user.click(within(shadowRow).getByRole("button", { name: "Edit" }));
+    await user.click(await screen.findByRole("button", { name: "Move Codex up" }));
+    expect(screen.queryByText(/Custom model: custom-sec-v1/)).not.toBeInTheDocument();
+    expect(await screen.findByText(/Replacing Claude Code will clear its custom model \(custom-sec-v1\)/)).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/Overrides the ordinary model/)).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(rpcCallMock).toHaveBeenCalledWith("settings_apply", expect.objectContaining({
+        change: expect.objectContaining({
+          kind: "set",
+          key: "shadow",
+          value: expect.objectContaining({
+            providerId: "codex",
+            shadowCustomModel: null,
+          }),
+        }),
+      }));
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("renders list-then-detail navigation on a 390px phone viewport", async () => {
     setCompactViewport(true);
     const onSelectSection = vi.fn();
@@ -658,7 +717,7 @@ describe("SettingsPage UI", () => {
     await user.selectOptions(screen.getByLabelText("Model for Claude Code"), "");
     // Picking "Its default model" preserves quotaSource and refuses clearly until cleared explicitly.
     await user.click(screen.getByRole("button", { name: "Save" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(/Row 1: Pick a model or explicitly clear the quota source/);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Row 1: Pick a model, or set Quota source/);
     await user.selectOptions(screen.getByLabelText("Quota source for Claude Code"), "");
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => {

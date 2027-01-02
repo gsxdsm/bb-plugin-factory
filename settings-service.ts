@@ -289,7 +289,7 @@ function deriveRoleUpdate(
     const baseEntries = currentRole.explicitEntries === null ? null : toWireChainEntries(currentRole.explicitEntries);
     const builtin = toWireChainEntries(context?.builtin ?? defaultChain(role, currentRole.exec.providerId));
     const off = (context?.quotaPolicy ?? "off") === "off";
-    const base = openRoleDraft({ role: baseRole, entries: baseEntries, builtin, off }).base;
+    const base = openRoleDraft({ role: baseRole, entries: baseEntries, builtin, off, agentRole: role }).base;
     const packed = packRoleDraft({ base, rows: parsedRows.data as DraftRow[], active: parsedActive });
     if (!packed.ok) {
       return { ok: false, code: "invalid_chain", message: `Row ${packed.index + 1}: ${packed.error}` };
@@ -301,20 +301,29 @@ function deriveRoleUpdate(
     const nextEntries = wireToChainEntries(packed.stored.entries);
     const entriesChanged = stableJson(baseEntries) !== stableJson(packed.stored.entries);
 
+    const savedRows: RoleRowValue[] = [
+      ...parsedRows.data,
+      ...(parsedActive ? [parsedActive] : []),
+    ];
+    const hasExecModel = currentRole.exec.model !== null
+      && savedRows.some((r) => r.provider === currentRole.exec.providerId && r.model === currentRole.exec.model);
+    const hasExecLevel = currentRole.exec.reasoningLevel !== null
+      && savedRows.some((r) => r.provider === currentRole.exec.providerId && r.reasoningLevel === currentRole.exec.reasoningLevel);
+
     if (nextExec.providerId !== currentRole.exec.providerId) {
-      if (currentRole.exec.model !== null) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.model}`);
-      if (currentRole.exec.reasoningLevel !== null) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.reasoningLevel} (reasoning level)`);
+      if (currentRole.exec.model !== null && !hasExecModel) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.model}`);
+      if (currentRole.exec.reasoningLevel !== null && !hasExecLevel) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.reasoningLevel} (reasoning level)`);
       if (role === "shadow" && currentRole.shadowCustomModel !== null && nextCustom === null) {
         displaced.push(`${currentRole.exec.providerId}/${currentRole.shadowCustomModel} (custom shadow model)`);
       }
     } else {
-      if (currentRole.exec.model !== null && nextExec.model === null) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.model}`);
-      if (currentRole.exec.reasoningLevel !== null && nextExec.reasoningLevel === null) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.reasoningLevel} (reasoning level)`);
+      if (currentRole.exec.model !== null && nextExec.model === null && !hasExecModel) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.model}`);
+      if (currentRole.exec.reasoningLevel !== null && nextExec.reasoningLevel === null && !hasExecLevel) displaced.push(`${currentRole.exec.providerId}/${currentRole.exec.reasoningLevel} (reasoning level)`);
       if (role === "shadow" && currentRole.shadowCustomModel !== null && nextCustom === null) {
         displaced.push(`${currentRole.exec.providerId}/${currentRole.shadowCustomModel} (custom shadow model)`);
       }
     }
-    const nextKeys = new Set((nextEntries ?? []).map((e) => JSON.stringify([e.provider, e.model ?? null, e.reasoningLevel ?? null, e.quotaSource ?? null])));
+    const nextKeys = new Set(savedRows.map((r) => JSON.stringify([r.provider, r.model ?? null, r.reasoningLevel ?? null, r.quotaSource ?? null])));
     for (const prev of currentRole.explicitEntries ?? []) {
       if (prev.model !== undefined) {
         const k = JSON.stringify([prev.provider, prev.model ?? null, prev.reasoningLevel ?? null, prev.quotaSource ?? null]);

@@ -3,7 +3,7 @@
 // Field mapping: role.provider <-> exec.providerId, role.custom <-> shadowCustomModel.
 // null means dynamic provider/model default, never a catalog snapshot.
 import type { AgentKey, Exec } from "./roster";
-import type { ChainEntry } from "./routing";
+import { defaultChain, type ChainEntry } from "./routing";
 
 export type RawWireEntry =
   | string
@@ -32,6 +32,8 @@ export type DraftBase = {
   builtin: RawWireEntry[];
   off: boolean;
   rows: DraftRow[];
+  /** Optional role key so `packRoleDraft` computes the built-in list from the new role's provider. */
+  agentRole?: AgentKey;
 };
 
 export type RoleDraft = {
@@ -99,6 +101,7 @@ export function openRoleDraft(input: {
   entries: readonly RawWireEntry[] | null;
   builtin: readonly RawWireEntry[];
   off: boolean;
+  agentRole?: AgentKey;
 }): RoleDraft {
   const entries = input.entries === null ? null : input.entries.map((w) => (typeof w === "string" ? w : { ...w }));
   const builtin = input.builtin.map((w) => (typeof w === "string" ? w : { ...w }));
@@ -107,10 +110,28 @@ export function openRoleDraft(input: {
   const baseRows: DraftRow[] = rows.map((r) => ({ ...r }));
   const roleCopy = execution(input.role);
   return {
-    base: { role: roleCopy, entries, builtin, off: input.off, rows: baseRows },
+    base: {
+      role: roleCopy,
+      entries,
+      builtin,
+      off: input.off,
+      rows: baseRows,
+      ...(input.agentRole !== undefined ? { agentRole: input.agentRole } : {}),
+    },
     rows,
     active: input.off && rows.length > 0 && !equalExec(roleCopy, rows[0]!) ? execution(roleCopy) : null,
   };
+}
+
+function clearDisplacedCustom(d: RoleDraft): RoleDraft {
+  if (d.active !== null) {
+    return d.rows.some((r) => r.custom !== null)
+      ? { ...d, rows: d.rows.map((r) => (r.custom !== null ? { ...r, custom: null } : r)) }
+      : d;
+  }
+  return d.rows.some((r, i) => i > 0 && r.custom !== null)
+    ? { ...d, rows: d.rows.map((r, i) => (i > 0 && r.custom !== null ? { ...r, custom: null } : r)) }
+    : d;
 }
 
 /** Edit one value row, move a whole row, add, or remove. Index -1 edits the separate `active` row. */
@@ -120,16 +141,16 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
   if (kind === "move") {
     if (i < 0 || i >= rows.length || value < 0 || value >= rows.length) return d;
     [rows[i], rows[value]] = [rows[value]!, rows[i]!];
-    return { ...d, rows };
+    return clearDisplacedCustom({ ...d, rows });
   }
   if (kind === "remove") {
     if (i < 0 || i >= rows.length) return d;
     rows.splice(i, 1);
-    return { ...d, rows };
+    return clearDisplacedCustom({ ...d, rows });
   }
   if (kind === "add") {
     rows.push({ ...row(value), preferObject: false });
-    return { ...d, rows };
+    return clearDisplacedCustom({ ...d, rows });
   }
   const before = i === -1 ? d.active : rows[i];
   if (!before) return d;
@@ -138,9 +159,9 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
     : kind === "default"
       ? { ...row(before.provider, null, null, before.quotaSource, before.custom), preferObject: (before as DraftRow).preferObject }
       : { ...before, [kind]: value };
-  if (i === -1) return { ...d, active: execution(after) };
+  if (i === -1) return clearDisplacedCustom({ ...d, active: execution(after) });
   rows[i] = after;
-  return { ...d, rows };
+  return clearDisplacedCustom({ ...d, rows });
 }
 
 /** The execution that will run after saving (`active` if separate, otherwise `rows[0]`). */
@@ -163,8 +184,11 @@ function objectFor(r: RoleRowValue): RawWireEntry {
  */
 export function packRoleDraft(d: RoleDraft): PackRoleResult {
   const { base, rows } = d;
-  if (!rows.length || rows.length > 8) {
-    return { ok: false, index: rows.length ? 8 : 0, error: "Keep 1–8 rows" };
+  if (rows.length === 0) {
+    return { ok: false, index: 0, error: "Add at least one provider." };
+  }
+  if (rows.length > 8) {
+    return { ok: false, index: 8, error: "Keep at most 8 providers. Remove one before saving." };
   }
   const picked = draftChoice(d)!;
   // Enabled list order and a dormant role can already disagree; a tail edit must not rewrite the dormant role.
@@ -182,33 +206,57 @@ export function packRoleDraft(d: RoleDraft): PackRoleResult {
     const chosen = candidates.find((x) => !seen.has(JSON.stringify(x)));
     if (chosen === undefined) {
       const error = candidates.length
-        ? "Remove duplicate"
+        ? "Remove this duplicate row, or pick a different provider or model."
         : r.quotaSource !== null && r.model === null
-          ? "Pick a model or explicitly clear the quota source"
+          ? "Pick a model, or set Quota source to \"Same as ...\" for this provider."
           : r.custom !== null
-            ? "Keep custom model on role or explicitly clear it"
-            : "Choose a concrete model or restore the matching role choice";
+            ? "Keep custom model on row 1, or clear the Custom model ID field."
+            : "Pick a specific model for this row, or remove this row.";
       return { ok: false, index: i, error };
     }
     entries.push(chosen);
     seen.add(JSON.stringify(chosen));
   }
-  const absent = base.entries === null && (base.off
-    ? rows.length === 1 && sameRow(rows[0]!, role)
-    : sameList(rows, base.rows));
+  const nextBuiltin: RawWireEntry[] = base.agentRole
+    ? defaultChain(base.agentRole, role.provider).map((e) => (
+      e.model
+        ? {
+          provider: e.provider,
+          model: e.model,
+          ...(e.reasoningLevel !== undefined ? { reasoningLevel: e.reasoningLevel } : {}),
+          ...(e.quotaSource !== undefined ? { quotaSource: e.quotaSource } : {}),
+        }
+        : e.provider
+    ))
+    : base.builtin;
+  let absent = false;
+  if (base.entries === null) {
+    const backNull = openRoleDraft({
+      role,
+      entries: null,
+      builtin: nextBuiltin,
+      off: base.off,
+      ...(base.agentRole !== undefined ? { agentRole: base.agentRole } : {}),
+    });
+    const backNullChoice = draftChoice(backNull);
+    absent = sameList(backNull.rows, rows) && backNullChoice !== undefined && equalExec(backNullChoice, picked);
+  }
   const stored: StoredRoleState = {
     role,
     entries: absent ? null : entries,
-    builtin: base.builtin,
+    builtin: absent ? nextBuiltin : base.builtin,
     off: base.off,
   };
-  const back = openRoleDraft(stored);
+  const back = openRoleDraft({
+    ...stored,
+    ...(base.agentRole !== undefined ? { agentRole: base.agentRole } : {}),
+  });
   const backChoice = draftChoice(back);
   if (!sameList(back.rows, rows) || !backChoice || !equalExec(backChoice, picked)) {
     return {
       ok: false,
       index: 0,
-      error: "Round-trip check failed: saved values would not match what is shown. Undo the last change or pick explicit models.",
+      error: "Saved values would not match what is shown. Pick a specific model for each row, or click Cancel to discard your edits.",
     };
   }
   return { ok: true, stored };

@@ -296,6 +296,7 @@ export function buildRoleDraftFromRow(
     entries: val.entries ?? null,
     builtin: row.effectiveChain ?? [],
     off: quotaPolicy === "off",
+    agentRole: role,
   });
 }
 

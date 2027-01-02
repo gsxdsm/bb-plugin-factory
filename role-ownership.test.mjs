@@ -9,6 +9,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
+const { defaultChain } = await import('./routing.ts');
 const {
   buildDraftApplyPayload,
   draftChoice,
@@ -86,26 +87,45 @@ function checkDraft(d, depth) {
   const run = s.off ? tuple(s.role) : got[0];
   assert.ok(eq(run, tuple(d.active ?? d.rows[0]).map((v, i) => (s.off && i === 3 ? null : v))));
   if (depth === 0) assert.deepEqual(s.entries, d.base.entries);
+  if (d.base.entries === null) {
+    const nextBuiltin = d.base.agentRole
+      ? defaultChain(d.base.agentRole, s.role.provider).map((e) => e.provider)
+      : d.base.builtin;
+    const nullGot = decode({ role: s.role, entries: null, builtin: nextBuiltin, off: s.off });
+    const nullRun = s.off ? tuple(s.role) : nullGot[0];
+    const nullFits = nullGot.length === d.rows.length
+      && nullGot.every((g, i) => eq(g, tuple(d.rows[i])))
+      && eq(nullRun, tuple(d.active ?? d.rows[0]).map((v, i) => (s.off && i === 3 ? null : v)));
+    if (nullFits) {
+      assert.equal(s.entries, null, `expected entries to remain null at depth ${depth} (role=${d.base.agentRole ?? 'generic'})`);
+    }
+  }
   return true;
 }
 
-// Fast bounded generator from Planner's check-rows.mjs: all 38 initial states × depths 0..2 (~1-2s).
+// Fast bounded generator from Planner's check-rows.mjs: initial states × depths 0..2 (~1-2s).
 test('role-ownership generator: open -> edit -> pack matches independent decoder and feasibility check (depth 0..2)', () => {
   const fixtures = [
-    [row('pi', 'glm'), [{ provider: 'pi', model: 'glm', quotaSource: 'spent-src' }, c]],
-    [pin, [c, obj]], [pin, [obj, c]], [pin, [obj, a]], [pin, [c, a]], [pin, null],
-    [pin, [{ ...obj, model: pin.model }, a]], [pin, [{ ...obj, reasoningLevel: 'low', quotaSource: c }, a]],
-    [opus, [a, c]], [opus, [c, a]], [opus, null], [opus, builtin],
-    [row(c, null, 'high'), null], [row(c, null, 'high'), [c, a]],
-    [row(a, null, 'high'), [c, a, x]], [row(c), builtin], [row(g, 'gemini-4', 'low'), [c, a]],
-    [row(a, 'opus', 'high', null, 'custom-sec-v1'), [a, c]],
-    [pin, [c, a, x, 'acp-opencode', 'acp-omp', 'p6', 'p7', 'p8']],
+    [row('pi', 'glm'), [{ provider: 'pi', model: 'glm', quotaSource: 'spent-src' }, c], builtin, undefined],
+    [pin, [c, obj], builtin, undefined], [pin, [obj, c], builtin, undefined], [pin, [obj, a], builtin, undefined],
+    [pin, [c, a], builtin, undefined], [pin, null, builtin, 'build'],
+    [pin, [{ ...obj, model: pin.model }, a], builtin, undefined], [pin, [{ ...obj, reasoningLevel: 'low', quotaSource: c }, a], builtin, undefined],
+    [opus, [a, c], builtin, undefined], [opus, [c, a], builtin, undefined], [opus, null, [a, c, x], 'lead'],
+    [opus, builtin, builtin, undefined],
+    [row(c, null, 'high'), null, builtin, 'build'], [row(c, null, 'high'), [c, a], builtin, undefined],
+    [row(a, null, 'high'), [c, a, x], builtin, undefined], [row(c), builtin, builtin, undefined],
+    [row(g, 'gemini-4', 'low'), [c, a], builtin, undefined],
+    [row(a, 'opus', 'high', null, 'custom-sec-v1'), [a, c], [a], 'shadow'],
+    [row(c, 'gpt-5'), null, [c], 'designreview'],
+    [row(a, 'opus'), null, [a], 'scenarios'],
+    [row(a, 'opus'), null, [a], 'explore'],
+    [pin, [c, a, x, 'acp-opencode', 'acp-omp', 'p6', 'p7', 'p8'], builtin, undefined],
   ];
   let saved = 0;
   let rejected = 0;
-  for (const [role, entries] of fixtures) {
+  for (const [role, entries, roleBuiltin, agentRole] of fixtures) {
     for (const off of [false, true]) {
-      const start = openRoleDraft({ role, entries, builtin, off });
+      const start = openRoleDraft({ role, entries, builtin: roleBuiltin, off, ...(agentRole ? { agentRole } : {}) });
       let frontier = [start];
       for (let depth = 0; depth <= 2; depth++) {
         const next = new Map();
@@ -147,14 +167,22 @@ test('role-ownership literal review cases (rounds 2-4): reorder, inactive edits,
     assert.equal(addDup.ok, false);
     assert.equal(addDup.index, 2);
 
-    // R1-4 (round 4): Shadow editing reasoning level keeps ordinary model opus and custom-sec-v1
+    // R1-4 (round 4) & R5-2: Shadow editing reasoning keeps custom-sec-v1; moving off first place clears it cleanly
     const shadow = row(a, 'opus', 'high', null, 'custom-sec-v1');
     const shEdit = scenario(shadow, [a, c], off, ['reasoningLevel', 0, 'low']);
     assert.equal(shEdit.ok, true);
     assert.deepEqual(shEdit.stored.role, { ...shadow, reasoningLevel: 'low' });
-    const shBounce = scenario(shadow, [a, c], off, up, up);
-    assert.equal(shBounce.ok, true);
-    assert.deepEqual(shBounce.stored.role, shadow);
+    const shMove = scenario(shadow, [a, c], off, up);
+    assert.equal(shMove.ok, true);
+    assert.deepEqual(shMove.stored.role, row(c));
+    assert.deepEqual(decode(shMove.stored)[1], [a, 'opus', 'high', null, null]);
+    // Same-provider move off first place also clears custom-sec-v1
+    const shSame = openRoleDraft({ role: shadow, entries: [a, { provider: a, model: 'sonnet' }], builtin: [a], off, agentRole: 'shadow' });
+    const shSameMoved = packRoleDraft(editRoleDraft(shSame, up));
+    assert.equal(shSameMoved.ok, true);
+    assert.equal(shSameMoved.stored.role.custom, null);
+    assert.equal(shSameMoved.stored.role.model, 'sonnet');
+    assert.deepEqual(decode(shSameMoved.stored)[1], [a, 'opus', 'high', null, null]);
 
     // R2 (round 4): move codex up, then edit claude-code row to sonnet / low / default
     for (const [action, m, l] of [[['model', 1, 'sonnet'], 'sonnet', 'high'], [['reasoningLevel', 1, 'low'], 'opus', 'low'], [['default', 1], null, null]]) {
@@ -203,11 +231,39 @@ test('role-ownership literal review cases (rounds 2-4): reorder, inactive edits,
     const refused = packRoleDraft(changed);
     assert.equal(refused.ok, false);
     assert.equal(refused.index, 0);
-    assert.match(refused.error, /quota source/);
+    assert.match(refused.error, /quota source/i);
     const cleared = packRoleDraft(editRoleDraft(changed, ['quotaSource', 0, null]));
     assert.equal(cleared.ok, true);
     assert.deepEqual(cleared.stored.entries, ['pi', c]);
   }
+
+  // R5-1: model-only, reasoning-only, and provider-only edits with no saved list keep entries: null
+  for (const agentRole of ['designreview', 'scenarios', 'comparison', 'explore', 'design', 'security', 'shadow', 'build']) {
+    for (const off of [false, true]) {
+      const startRole = agentRole === 'build' ? row(c, 'gpt-5') : row(c, 'gpt-5');
+      const roleBuiltin = defaultChain(agentRole, c).map((e) => e.provider);
+      const d = openRoleDraft({ role: startRole, entries: null, builtin: roleBuiltin, off, agentRole });
+      const byModel = packRoleDraft(editRoleDraft(d, ['model', 0, 'gpt-5-max']));
+      assert.equal(byModel.ok, true);
+      assert.equal(byModel.stored.entries, null, `${agentRole} off=${off} model-only must keep entries: null`);
+      const byLevel = packRoleDraft(editRoleDraft(d, ['reasoningLevel', 0, 'high']));
+      assert.equal(byLevel.ok, true);
+      assert.equal(byLevel.stored.entries, null, `${agentRole} off=${off} reasoning-only must keep entries: null`);
+      if (agentRole !== 'build') {
+        const byProv = packRoleDraft(editRoleDraft(d, ['provider', 0, a]));
+        assert.equal(byProv.ok, true);
+        assert.equal(byProv.stored.entries, null, `${agentRole} off=${off} provider-only must keep entries: null`);
+      }
+    }
+  }
+
+  // Actionable error wording checks
+  const zeroRows = packRoleDraft(editRoleDraft(openRoleDraft({ role: pin, entries: [c], builtin, off: false }), ['remove', 0]));
+  assert.equal(zeroRows.ok, false);
+  assert.equal(zeroRows.error, 'Add at least one provider.');
+  const nineRows = packRoleDraft(editRoleDraft(openRoleDraft({ role: pin, entries: [c, a, x, 'p4', 'p5', 'p6', 'p7', 'p8'], builtin, off: false }), ['add', 8, 'p9']));
+  assert.equal(nineRows.ok, false);
+  assert.match(nineRows.error, /at most 8 providers/i);
 
   // Payload carries independent draft values
   const d = openRoleDraft({ role: opus, entries: [a, c], builtin, off: false });
