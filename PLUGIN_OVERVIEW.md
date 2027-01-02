@@ -27,7 +27,7 @@ Agents use the `bb factory` command: `create`, `start`, `doctor`, `init-specs`, 
 
 ## Safety
 
-- You merge by default. Under `when-green` the Lead may merge once approvals and required checks pass on the exact head, except large or sensitive PRs. This is a rule, not a security boundary.
+- You merge by default. Under `when-green` the Lead may merge once approvals and required checks pass on the exact head, except large or sensitive PRs. Under `when-green-all` it may merge large and sensitive PRs too (requiring a QA pass on the exact commit), and the factory reports each merge with how to undo it. This is a rule, not a security boundary.
 - New agents start in auto mode, so commands outside the sandbox ask for approval. Setting Agent permissions to full removes every approval: agents can then run any command on the machine.
 - A verdict counts only when the reviewer thread the factory started for that PR records it, so a builder can't approve its own work.
 - The host worker runs only `gh pr list`, `view`, `checks`, `ready`, `comment` and `merge`, plus a read-only `gh run list` for one commit's CI runs, and deletes Explorer branches.
