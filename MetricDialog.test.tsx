@@ -694,7 +694,9 @@ describe("buildMetricViews", () => {
     expect(leadRow?.kind === "agent" && leadRow.attentionReason).toBe("Open the thread to answer or approve");
     expect(leadRow?.kind === "agent" && leadRow.sinceMs).toBe(Date.parse("2027-01-02T10:14:00.000Z"));
     expect(freshRow?.kind === "agent" && freshRow.attentionReason).toBe("Waiting for your answer: Approve smoke test skip?");
-    expect(genericRow?.kind === "agent" && genericRow.attentionReason).toBe("Open the thread to answer the agent's question");
+    // When pendingPrompt is null (e.g. reading the pending interaction failed) and quietAgents only says "a question",
+    // it may be an approval rather than a question.
+    expect(genericRow?.kind === "agent" && genericRow.attentionReason).toBe("Open the thread to answer or approve");
   });
 
   it("in-flight excludes factory-started roles and prefers working, then waiting, then newest with state", () => {

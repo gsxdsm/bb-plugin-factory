@@ -201,7 +201,7 @@ function waitingReason(
   if (quiet !== undefined) {
     const trimmed = quiet.last.trim();
     if (trimmed === "" || trimmed.toLowerCase() === "a question") {
-      return "Open the thread to answer the agent's question";
+      return "Open the thread to answer or approve";
     }
     return `Waiting for your answer: ${trimmed}`;
   }
