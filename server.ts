@@ -2175,6 +2175,7 @@ const PERMANENT_CLAUSES: Record<PermanentReplyCategory, string> = {
   permission: "permission (?:denied|error)|forbidden|access denied|insufficient permissions?|not authorized(?: to (?:access|use|call|run) [\\w./:-]+)?|(?:http\\s+)?403",
   policy: "policy violation|(?:content|safety|usage) policy(?: violation)?|blocked by (?:content |safety |usage |organization )?policy|violat(?:es|ed) (?:our |the )?(?:content |safety |usage )?policy|terms of service violation|account (?:suspended|banned|disabled|deactivated)|request blocked(?: by (?:policy|safety|content filter))?",
 };
+const GO_NET_PREFIX = `(?:(?:Get|Post|Put|Delete)\\s+"https?://[^\\s"]+":\\s+)?(?:dial tcp\\s+[^\\s:]+(?::\\d+)?:\\s+)?`;
 const ALL_PERMANENT_BODY = Object.values(PERMANENT_CLAUSES).join("|");
 const PERMANENT_REPLY_TAIL = `(?:\\.\\s*please (?:run \\/login|check [\\w .-]+)|:\\s*(?:(?:${ALL_PERMANENT_BODY})(?:,\\s*please check your plan and billing details)?|please (?:sign|log) in(?: again)?|(?=\\S*\\d)\\S+))?\\.?$`;
 const permanentReplyRe = (body: string) =>
@@ -2195,7 +2196,6 @@ const TRANSPORT_ERROR_CLAUSE = [
   "failed to connect(?: to [A-Za-z0-9._:/-]+)?|model list (?:request )?(?:failed|timed out)",
 ].join("|");
 const TRANSPORT_TAIL = `(?::\\s*(?:${TRANSPORT_ERROR_CLAUSE}))?\\.?$`;
-const GO_NET_PREFIX = `(?:(?:Get|Post|Put|Delete)\\s+"https?://[^\\s"]+":\\s+)?(?:dial tcp\\s+[^\\s:]+(?::\\d+)?:\\s+)?`;
 
 const RETRYABLE_REPLY_PATTERNS: readonly RegExp[] = [
   new RegExp(`^${ERROR_REPLY_PREFIX}failed to construct executor:\\s+unknown model key\\s+[A-Za-z0-9._:/-]+:\\s+model not found\\.?$`, "i"),
