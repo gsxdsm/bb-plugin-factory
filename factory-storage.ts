@@ -2,6 +2,11 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Factory } from "./server";
 import type { TokenTurn } from "./token-profile";
 
+declare const committedBrand: unique symbol;
+/** A record returned from committed storage read or write; only these may update shared caches. */
+export type Committed<T> = T & { readonly [committedBrand]: true };
+export type CommittedFactory = Committed<Factory>;
+
 /** One finished agent turn, with the tokens from the usage events reported while it was the latest turn. */
 export type RunRow = {
   threadId: string;
@@ -123,7 +128,7 @@ export function createFactoryStorage(storage: BbPluginApi["storage"], parse: (va
     });
   });
 
-  function readRows(prefix: string): Factory | undefined {
+  function readRows(prefix: string): CommittedFactory | undefined {
     const meta = metadata.get(prefix) as { payload: string } | undefined;
     if (meta === undefined) return undefined;
     const factory = { ...JSON.parse(meta.payload), agents: [], prs: [], plans: [] } as Factory;
@@ -140,12 +145,12 @@ export function createFactoryStorage(storage: BbPluginApi["storage"], parse: (va
     }
     const holdouts = (holdoutRows.all(prefix) as { payload: string }[]).map((row) => JSON.parse(row.payload));
     if (holdouts.length > 0) factory.holdouts = holdouts;
-    return parse(factory);
+    return parse(factory) as CommittedFactory;
   }
 
   // KV and the plugin DB cannot share a transaction. Commit all rows + backup
   // first; a crash/failed KV write is recoverable because DB is authoritative.
-  async function read(prefix: string): Promise<Factory | undefined> {
+  async function read(prefix: string): Promise<CommittedFactory | undefined> {
     const legacy = await storage.kv.get("factory:" + prefix);
     const stored = readRows(prefix);
     if (stored !== undefined) {
@@ -159,7 +164,7 @@ export function createFactoryStorage(storage: BbPluginApi["storage"], parse: (va
     await storage.kv.set("factory:" + prefix, pointer(prefix));
     return readRows(prefix);
   }
-  async function write(factory: Factory): Promise<void> {
+  async function write(factory: Factory): Promise<CommittedFactory> {
     // Existing locators never need another KV write, so growing histories
     // cannot fail at the KV limit.
     const key = "factory:" + factory.prefix;
@@ -167,6 +172,7 @@ export function createFactoryStorage(storage: BbPluginApi["storage"], parse: (va
     if (current !== undefined && !isPointer(current, factory.prefix)) await read(factory.prefix);
     writeRows(factory);
     if (current === undefined) await storage.kv.set(key, pointer(factory.prefix));
+    return readRows(factory.prefix)!;
   }
   async function remove(prefix: string): Promise<void> {
     await storage.kv.delete("factory:" + prefix);
