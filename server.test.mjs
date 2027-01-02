@@ -22483,3 +22483,48 @@ test("SF-30: shadowStartFailed is cleared even when PR handling fails on the sam
   await runPasses(harness, 1);
   assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 0, 'shadowStartFailed was cleared on pass 5');
 });
+
+test("SF-30: failed base-branch restart counts toward the PR failure streak without a second alert (can't start suite)", async t => {
+  const fx = await sf41Fixture(t, {
+    settings: { shadowMode: 'sensitive', shadowBlocks: true },
+    initial: {
+      agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({
+        deep: false,
+        shadow: true,
+        baseBranch: 'main',
+        qa: { verdict: 'pass', threadId: 'thr_qa_old', sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+    onSend: async args => {
+      if (args.threadId === 'thr_sec' || args.threadId === 'thr_shadow') throw new Error('thread gone');
+      return {};
+    },
+    onSpawn: async args => {
+      if (['security', 'qa', 'shadow'].includes(args.pluginMetadata?.role)) throw new Error('provider down');
+      return undefined;
+    },
+  });
+
+  await runPasses(fx.harness, 4);
+  const alerts = () => fx.messages.filter(m => m.threadId === 'thr_lead' && /failed \d+ passes in a row/.test(m.input[0].text));
+  const shadowAlerts = () => fx.messages.filter(m => m.threadId === 'thr_lead' && /shadow reviewer can't start/.test(m.input[0].text));
+  assert.equal(alerts().length, 0, 'no alert before pass 5');
+  assert.equal(shadowAlerts().length, 0);
+
+  await runPasses(fx.harness, 3);
+  assert.equal(alerts().length, 1, 'one alert after pass 5');
+  assert.match(alerts()[0].input[0].text, /Security/);
+  assert.match(alerts()[0].input[0].text, /QA/);
+  assert.match(alerts()[0].input[0].text, /bb factory assign/);
+  assert.match(alerts()[0].input[0].text, /bb plugin logs desvio-factory/);
+  assert.equal(shadowAlerts().length, 0, 'no second alert when shadow also failed in the same pass');
+  const mid = (await fx.readFactory()).prs[0];
+  assert.ok(mid.baseFollowUp != null, 'baseFollowUp still holds merge');
+});

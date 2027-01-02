@@ -8182,6 +8182,8 @@ ${sections.join("\n\n---\n\n")}`;
           await removeRole(role, null, sha);
         } else if (role === "shadow") {
           shadowStalled = true;
+        } else {
+          recordPrFailureStep(prefix, prNumber, ROLES[role].label);
         }
       }
     }
@@ -8208,6 +8210,7 @@ ${sections.join("\n\n---\n\n")}`;
         });
       } catch (error) {
         bb.log.warn(`could not restart QA on PR #${beforeQaPr.number} after base-branch change: ${String(error)}`);
+        recordPrFailureStep(prefix, prNumber, ROLES.qa.label);
       }
     }
 
@@ -9858,6 +9861,16 @@ ${sections.join("\n\n---\n\n")}`;
   type FailureStreak = { passes: number; told: boolean };
   const prFailureStreaks = new Map<string, FailureStreak>();
   const shadowStartFailed = new Set<string>();
+  const prFailureSteps = new Map<string, Set<string>>();
+  function recordPrFailureStep(prefix: string, prNumber: number, step: string): void {
+    const key = `${prefix}#${prNumber}`;
+    let steps = prFailureSteps.get(key);
+    if (steps === undefined) {
+      steps = new Set<string>();
+      prFailureSteps.set(key, steps);
+    }
+    steps.add(step);
+  }
   async function recordFailureStreak(key: string, failedThisPass: boolean, send: (passes: number) => Promise<boolean>): Promise<void> {
     if (!failedThisPass) {
       prFailureStreaks.delete(key);
@@ -10374,12 +10387,19 @@ ${sections.join("\n\n---\n\n")}`;
     const tracked = new Set([...sameRepo.map((gp) => gp.number), ...factory.prs.map((pr) => pr.number)]);
     for (const number of tracked) {
       const key = `${prefix}#${number}`;
-      const prFailed = failed.has(number);
+      const steps = prFailureSteps.get(key);
+      prFailureSteps.delete(key);
+      const prFailed = failed.has(number) || (steps !== undefined && steps.size > 0);
       const shadowFailed = shadowStartFailed.delete(key);
       // The error text isn't included: it can quote PR content, and the plugin log has it.
-      await recordFailureStreak(key, prFailed, (passes) =>
-        tellLead(factory, `[factory] Automatic handling of PR #${number} has failed ${passes} passes in a row, so its reviews and gates aren't moving. The factory keeps retrying. Tell the person: \`bb plugin logs desvio-factory\` has the error.`),
-      );
+      await recordFailureStreak(key, prFailed, (passes) => {
+        const hasSteps = steps !== undefined && steps.size > 0;
+        const stepText = hasSteps ? ` Failed base-branch restart: ${[...steps].join(", ")}.` : "";
+        const actionText = hasSteps
+          ? `Fix the provider or replace it with \`bb factory assign\`; \`bb plugin logs desvio-factory\` has the error.`
+          : `Tell the person: \`bb plugin logs desvio-factory\` has the error.`;
+        return tellLead(factory, `[factory] Automatic handling of PR #${number} has failed ${passes} passes in a row, so its reviews and gates aren't moving.${stepText} The factory keeps retrying. ${actionText}`);
+      });
       // If handling the PR itself failed, the shadow may not have been tried: keep its streak as it is.
       if (!prFailed) {
         await recordFailureStreak(`${key}:shadow`, shadowFailed, async () => {
@@ -10399,6 +10419,9 @@ ${sections.join("\n\n---\n\n")}`;
     }
     for (const key of [...shadowStartFailed]) {
       if (key.startsWith(`${prefix}#`)) shadowStartFailed.delete(key);
+    }
+    for (const key of [...prFailureSteps.keys()]) {
+      if (key.startsWith(`${prefix}#`)) prFailureSteps.delete(key);
     }
   }
 
