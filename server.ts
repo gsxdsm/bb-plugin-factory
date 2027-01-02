@@ -23,6 +23,7 @@ import {
 } from "./quota";
 import {
   DEFAULT_PROVIDERS,
+  QUOTA_POLICIES,
   builderReview1Overlap,
   createProviderChainsSettingSchema,
   factorySettingsOverridesSchema,
@@ -2483,7 +2484,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     quotaPolicy: {
       type: "select", label: "Provider chain policy",
-      options: ["off", "most_quota", "exhausted", "balanced", "save_quota", "critical_ops"], default: "off",
+      options: [...QUOTA_POLICIES], default: "off",
       description: "Opt in to cross-provider routing and workspace/history handoffs. See README for chains and quota thresholds.",
     },
     providerChains: {
@@ -8994,12 +8995,24 @@ ${sections.join("\n\n---\n\n")}`;
     // If anything here fails, the PR is already ready, so maybeAnnounceReapproval delivers this on a
     // later pass. The same goes for a running final scan: the PR can't merge until it clears, so the
     // merge instruction waits, and this commit doesn't count as announced yet.
+    const readyOverlapNote = await currentOverlapNote(factory, pr, overlaps);
+    const latestFactory = await activeForPrs(prefix);
+    if (latestFactory === null) return;
+    const latestPr = latestFactory.prs.find((candidate) => candidate.number === prNumber);
+    if (latestPr === undefined || latestPr.state !== "open" || latestPr.wrongMachine !== null || latestPr.headSha !== pr.headSha) return;
+    const latestEff = (await effectiveSettings(latestFactory)).scalars;
+    if (
+      !approvalsCover(latestPr, latestPr.headSha)
+      || requiredReviewRoles(latestPr).some((role) => latestReview(latestPr, role)?.verdict === "changes")
+      || shadowHolds(latestPr, latestEff.shadowBlocks, latestEff.shadowMode)
+      || qaHold(latestFactory, latestPr) !== null
+    ) return;
     await deliverThenMark(
-      factory,
-      pr.number,
-      [`[factory] PR #${pr.number} (${pr.taskKey}) has every approval and is marked ready for review.`, await currentOverlapNote(factory, pr, overlaps), qaNote, scanning ? "A final security scan is running; you'll hear again when the PR can merge." : mergeInstruction(factory, pr)].filter((part) => part !== "").join(" "),
+      latestFactory,
+      latestPr.number,
+      [`[factory] PR #${latestPr.number} (${latestPr.taskKey}) has every approval and is marked ready for review.`, readyOverlapNote, qaNote, scanning ? "A final security scan is running; you'll hear again when the PR can merge." : mergeInstruction(latestFactory, latestPr)].filter((part) => part !== "").join(" "),
       (target) => {
-        if (!scanning) target.approvedNotifiedSha = pr.headSha;
+        if (!scanning) target.approvedNotifiedSha = latestPr.headSha;
         markOverlapsNotified(target, overlaps);
       },
     );
@@ -9117,9 +9130,19 @@ ${sections.join("\n\n---\n\n")}`;
     }
     if (!approvalsCover(pr, pr.headSha) || (await reportQaHold(factory, pr)) || pr.approvedNotifiedSha === pr.headSha) return;
     const overlaps = await findMergeOverlaps(factory, hostId, repo, pr);
-    const announcement = [`[factory] PR #${pr.number} (${pr.taskKey}) has every approval on its latest commit \`${pr.headSha.slice(0, 7)}\`.`, await currentOverlapNote(factory, pr, overlaps), await currentQaCarryNote(factory, hostId, repo, pr), mergeInstruction(factory, pr)].filter((part) => part !== "").join(" ");
-    const delivered = await deliverThenMark(factory, pr.number, announcement, (target) => {
-      target.approvedNotifiedSha = pr.headSha;
+    const overlapNote = await currentOverlapNote(factory, pr, overlaps);
+    const qaCarryNote = await currentQaCarryNote(factory, hostId, repo, pr);
+    const freshFactory = await activeForPrs(prefix);
+    if (freshFactory === null) return;
+    const freshPr = freshFactory.prs.find((candidate) => candidate.number === prNumber);
+    if (freshPr === undefined || freshPr.state !== "open" || freshPr.isDraft || freshPr.wrongMachine !== null || freshPr.headSha !== pr.headSha) return;
+    if (freshPr.scans.some((scan) => scan.status === "running")) return;
+    const freshEff = (await effectiveSettings(freshFactory)).scalars;
+    if (shadowHolds(freshPr, freshEff.shadowBlocks, freshEff.shadowMode) || requiredReviewRoles(freshPr).some((role) => latestReview(freshPr, role)?.verdict === "changes")) return;
+    if (!approvalsCover(freshPr, freshPr.headSha) || qaHold(freshFactory, freshPr) !== null || freshPr.approvedNotifiedSha === freshPr.headSha) return;
+    const announcement = [`[factory] PR #${freshPr.number} (${freshPr.taskKey}) has every approval on its latest commit \`${freshPr.headSha.slice(0, 7)}\`.`, overlapNote, qaCarryNote, mergeInstruction(freshFactory, freshPr)].filter((part) => part !== "").join(" ");
+    const delivered = await deliverThenMark(freshFactory, freshPr.number, announcement, (target) => {
+      target.approvedNotifiedSha = freshPr.headSha;
       markOverlapsNotified(target, overlaps);
     });
     if (!delivered) return;
@@ -10312,6 +10335,18 @@ ${findings}`;
         if (record.cachesClearedAt === null) {
           const fresh = await findFactory(prefix);
           if (!fresh.taskCleanupEnabled || fresh.archivedAt !== null) return;
+          let tasksBeforeClear: Task[];
+          try {
+            tasksBeforeClear = await listTasks(fresh);
+          } catch (error) {
+            warnCleanupOnce(`tasks:${prefix}:${taskKey}`, `cleanup of ${taskKey}: could not re-check task status: ${String(error)}`);
+            allCleared = allArchived = false;
+            continue;
+          }
+          if (!tasksBeforeClear.some((task) => task.key === taskKey && (task.status === "done" || task.status === "canceled"))) {
+            allCleared = allArchived = false;
+            continue;
+          }
           if (projectPath === null || (sample.environmentHostId !== null && sample.environmentHostId !== hostId)) {
             warnCleanupOnce(`host:${environmentId}`, `cleanup of ${taskKey}: ${sample.environmentPath} isn't on the project's machine; its caches are left to its teardown`);
           } else {

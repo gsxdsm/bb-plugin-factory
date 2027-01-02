@@ -19,6 +19,7 @@ const { shareBarWidth, sharePercent } = await import('./token-profile.ts');
 const { leadCharter, leadPrompt, reReviewMessage, workerPrompt, workerReminder, designReviewPrompt, parseHoldoutScenarios, formatHoldoutScenarios, scenarioWriterPrompt, WORKER_ROLE_IDS, MERGE_CHOICES, mergeChoice } = await import('./roles.ts');
 const { holdoutCounts, holdoutPassRate } = await import('./holdout-text.ts');
 const { createFactoryStorage } = await import('./factory-storage.ts');
+const { QUOTA_POLICIES } = await import('./settings.ts');
 
 const failure = (category, httpStatusCode = null, attemptNumber = 1) =>
   makeTurnFailedEvent({ attemptNumber, errorInfo: { category, httpStatusCode } });
@@ -15438,21 +15439,37 @@ test('SF-4 PR 2 review: reservation survives concurrent newer snapshot, off wait
   assert.equal(rNull.spawns[1].environment.hostId, 'b', 'reservation must remain active while thread hostId is null');
 });
 
-test('SF-4 PR 2 review: all active quota policies balance by free slots when one machine quota is unreadable', async t => {
-  for (const policy of ['most_quota', 'exhausted', 'balanced', 'save_quota', 'critical_ops']) {
+// Every policy from the one list, so a new policy can't be left out. Policies named here prefer a machine
+// whose quota can be read; every other policy must place work by free slots alone.
+const PREFERS_READABLE_QUOTA = new Set(['most_quota']);
+const readableQuota = { codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } };
+for (const policy of QUOTA_POLICIES) {
+  for (const unreadable of ['a', 'b']) {
+    test(`quota policy ${policy}: picks the right machine when only ${unreadable}'s quota is unreadable`, async t => {
+      const pf = poolFixture({
+        settings: { quotaPolicy: policy, machinePool: 'a,b' },
+        limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
+        running: makeRunning({ a: 9, b: 0 }),
+        usage: hostId => hostId === unreadable ? { codex: { status: 'error' } } : readableQuota,
+      });
+      const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
+      await assignBuild(harness);
+      const expected = PREFERS_READABLE_QUOTA.has(policy) && unreadable === 'b' ? 'a' : 'b';
+      assert.equal(spawns[0].environment.hostId, expected);
+    });
+  }
+  test(`quota policy ${policy}: names each machine whose provider is signed out`, async t => {
     const pf = poolFixture({
       settings: { quotaPolicy: policy, machinePool: 'a,b' },
-      limits: [{ id: 'a', effectiveLimit: 10 }, { id: 'b', effectiveLimit: 10 }],
-      running: makeRunning({ a: 9, b: 0 }),
-      usage: (hostId) => hostId === 'a'
-        ? { codex: { status: 'error' } }
-        : { codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] } },
+      providersByHost: { a: [], b: [] },
+      limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
     });
     const { harness, spawns } = await fixture(t, false, { agents: [] }, pf.overrides);
-    await assignBuild(harness);
-    assert.equal(spawns[0].environment.hostId, 'b', `${policy} must pick idle host b`);
-  }
-});
+    await assert.rejects(assignBuild(harness), err =>
+      /Host A: chosen provider is not ready/.test(err.message) && /Host B: chosen provider is not ready/.test(err.message));
+    assert.equal(spawns.length, 0);
+  });
+}
 
 test('SF-4 PR 2 review: failed thread read refuses second Builder/Designer unless thread is gone', async t => {
   for (const role of ['build', 'design']) {
@@ -15524,8 +15541,8 @@ test('SF-4 PR 2 review: accurate load reasons, listRunning failure, any-work rea
   assert.match(fMixed.agents[0].machine.why, /fewest busy: 1 busy/);
   assert.doesNotMatch(fMixed.agents[0].machine.why, /most free/);
 
-  // For any work with machinePool and no ready provider under off, most_quota, or exhausted, per-machine reasons are preserved.
-  for (const policy of ['off', 'most_quota', 'exhausted']) {
+  // For any work with machinePool and mixed machine/provider failures across every policy, per-machine reasons are preserved.
+  for (const policy of QUOTA_POLICIES) {
     const noProv = poolFixture({
       settings: { quotaPolicy: policy, machinePool: 'a,b' },
       problems: { a: ['wrong_repo'] },
@@ -15542,20 +15559,6 @@ test('SF-4 PR 2 review: accurate load reasons, listRunning failure, any-work rea
       `${policy}: must include per-machine reasons`,
     );
   }
-  // When both machines pass machine_check but neither has a signed-in provider under most_quota.
-  const bothSignedOut = poolFixture({
-    settings: { quotaPolicy: 'most_quota', machinePool: 'a,b' },
-    providersByHost: { a: [], b: [] },
-    limits: [{ id: 'a', effectiveLimit: 4 }, { id: 'b', effectiveLimit: 4 }],
-  });
-  const rSignedOut = await fixture(t, false, {
-    agents: [],
-    taskPlatforms: { 'TEST-1': { platform: 'any', by: 'person', at: '2027-01-01T00:00:00Z' } },
-  }, bothSignedOut.overrides);
-  await assert.rejects(
-    assignBuild(rSignedOut.harness),
-    (err) => /Host A: chosen provider is not ready/.test(err.message) && /Host B: chosen provider is not ready/.test(err.message),
-  );
 
   // Re-saving mac on a task already mac with a PR confirmed on a Mac must not seed a hold.
   let releaseCheck;
@@ -17543,4 +17546,249 @@ test('SF-34 recheck (PR #12): pausing reviews while GitHub is read suppresses ma
     const res = await harness.behavior.runCli(['reviews', 'pause', 'TEST']);
     assert.equal(res.exitCode, 0, res.stderr);
   });
+});
+
+async function runQa1ReapprovalRace(t, change) {
+  const overlapView = deferred();
+  const releaseOverlap = deferred();
+  const prs = [
+    prRecord({
+      number: 7, taskKey: 'TEST-1', branch: 'b1', isDraft: false, readyRequested: true, readySha: FULL_A, approvedNotifiedSha: null, headSha: FULL_A,
+      reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+    }),
+    prRecord({
+      number: 8, taskKey: 'TEST-2', branch: 'b2', isDraft: false, readyRequested: true, readySha: FULL_A, approvedNotifiedSha: FULL_A, headSha: FULL_A,
+      reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+    }),
+  ];
+  const { harness, messages } = await fixture(t, false, {
+    repo: 'owner/repo',
+    evidenceContract: false,
+    prs,
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b2', role: 'build', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_security', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_b1', environmentBranchName: 'b1' }, { id: 'thr_b2', environmentBranchName: 'b2' }],
+    },
+    hostRpc: async ({ input }) => {
+      if (input.args[1] === 'list') {
+        return {
+          code: 0, stderr: '', stdout: JSON.stringify([
+            { number: 7, url: 'https://example.org/7', title: 'PR 7', headRefName: 'b1', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 1, isCrossRepository: false },
+            { number: 8, url: 'https://example.org/8', title: 'PR 8', headRefName: 'b2', headRefOid: FULL_A, isDraft: false, additions: 1, deletions: 1, isCrossRepository: false },
+          ]),
+        };
+      }
+      if (input.args[1] === 'view' && input.args[2] === '7') {
+        overlapView.resolve();
+        await releaseOverlap.promise;
+        return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'src/a.ts' }] }) };
+      }
+      if (input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'src/b.ts' }] }) };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  await harness.behavior.setSettings({ prReviews: true });
+  const service = harness.behavior.runService('pr-watch');
+  await overlapView.promise;
+  try {
+    await change(harness);
+  } finally {
+    releaseOverlap.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.equal(messages.filter(m => m.threadId === 'thr_lead' && /has every approval/.test(m.input[0].text)).length, 0, 'Lead must not get stale every-approval message');
+}
+
+test('SF-34 QA1: Security requesting changes while overlaps are read suppresses maybeAnnounceReapproval', async t => {
+  await runQa1ReapprovalRace(t, async harness => {
+    const res = await harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'changes', '--pr', '7', '--sha', FULL_A], { threadId: 'thr_security' });
+    assert.equal(res.exitCode, 0, res.stderr);
+  });
+});
+
+test('SF-34 QA1: archiving while overlaps are read suppresses maybeAnnounceReapproval', async t => {
+  await runQa1ReapprovalRace(t, async harness => {
+    const res = await harness.behavior.runCli(['archive', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  });
+});
+
+test('SF-34 QA1: Security requesting changes while ready comment posts suppresses maybeMarkReady announcement', async t => {
+  const commentStarted = deferred();
+  const releaseComment = deferred();
+  const pr = prRecord({
+    number: 7, taskKey: 'TEST-1', branch: 'b1', isDraft: true, readyRequested: false, approvedNotifiedSha: null, headSha: FULL_A,
+    reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+  });
+  const { harness, messages } = await fixture(t, false, {
+    repo: 'owner/repo',
+    evidenceContract: false,
+    prs: [pr],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_security', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_b1', environmentBranchName: 'b1' }],
+    },
+    hostRpc: async ({ input }) => {
+      if (input.args[1] === 'list') {
+        return {
+          code: 0, stderr: '', stdout: JSON.stringify([
+            { number: 7, url: 'https://example.org/7', title: 'PR 7', headRefName: 'b1', headRefOid: FULL_A, isDraft: true, additions: 1, deletions: 1, isCrossRepository: false },
+          ]),
+        };
+      }
+      if (input.args[1] === 'comment') {
+        commentStarted.resolve();
+        await releaseComment.promise;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ files: [{ path: 'src/a.ts' }] }) };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  await harness.behavior.setSettings({ prReviews: true });
+  const service = harness.behavior.runService('pr-watch');
+  await commentStarted.promise;
+  try {
+    const res = await harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'changes', '--pr', '7', '--sha', FULL_A], { threadId: 'thr_security' });
+    assert.equal(res.exitCode, 0, res.stderr);
+  } finally {
+    releaseComment.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.equal(messages.filter(m => m.threadId === 'thr_lead' && /has every approval/.test(m.input[0].text)).length, 0, 'Lead must not get stale every-approval message from maybeMarkReady');
+});
+
+test('SF-34 QA2: reopening task 2 while task 1 caches are cleared skips clearing task 2 caches', async t => {
+  const dayAgo = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+  const clearStarted = deferred();
+  const releaseClear = deferred();
+  let task2Status = 'done';
+  const hostCalls = [];
+  const all = [
+    { id: 'thr_b1', environmentId: 'env_b1', environmentPath: '/wt/env_b1', archivedAt: null, deletedAt: null, environmentIsWorktree: true, environmentWorkspaceDisplayKind: 'managed-worktree', environmentHostId: 'host_test', status: 'idle' },
+    { id: 'thr_b2', environmentId: 'env_b2', environmentPath: '/wt/env_b2', archivedAt: null, deletedAt: null, environmentIsWorktree: true, environmentWorkspaceDisplayKind: 'managed-worktree', environmentHostId: 'host_test', status: 'idle' },
+  ];
+  const { harness } = await fixture(t, false, {
+    taskCleanupEnabled: true,
+    taskCleanups: {
+      'TEST-1': { doneAt: dayAgo, cachesClearedAt: null, archivedAt: null },
+      'TEST-2': { doneAt: dayAgo, cachesClearedAt: null, archivedAt: null },
+    },
+    agents: [
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b2', role: 'build', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    projectPath: '/repo/test',
+    hostRpc: async ({ method, input }) => {
+      if (method === 'clear_worktree_caches') {
+        hostCalls.push(input.worktreePath);
+        if (hostCalls.length === 1) {
+          clearStarted.resolve();
+          await releaseClear.promise;
+        }
+        return { teardown: 0, cleaned: true, error: null };
+      }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+    tasksRpc: async ({ method }) => {
+      if (method === 'listTasks') {
+        return {
+          tasks: [
+            { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: '1', description: '', status: 'done', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+            { id: 'task_2', key: 'TEST-2', projectId: 'tracker', title: '2', description: '', status: task2Status, priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' },
+          ],
+        };
+      }
+      return undefined;
+    },
+    threads: {
+      list: async ({ threadIds, environmentId }) => all.filter(thread => (threadIds === undefined || threadIds.includes(thread.id)) && (environmentId === undefined || thread.environmentId === environmentId)),
+      archive: async () => ({}),
+    },
+  });
+  const service = harness.behavior.runService('cleanup-watch');
+  await clearStarted.promise;
+  task2Status = 'in_progress';
+  releaseClear.resolve();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.deepEqual(hostCalls, ['/wt/env_b1'], 'must not clear caches for reopened task 2');
+});
+
+test('SF-34 QA3: setting task to mac while machine check is pending holds PR in draft (PR #13 fix)', async t => {
+  const checkStarted = deferred();
+  const releaseCheck = deferred();
+  let envGetCalls = 0;
+  const ghCalls = [];
+  const pr = prRecord({
+    number: 7, taskKey: 'TEST-1', branch: 'b1', isDraft: true, readyRequested: false, headSha: FULL_A,
+    reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+  });
+  const { bb, harness } = await fixture(t, false, {
+    repo: 'owner/repo',
+    evidenceContract: false,
+    prs: [pr],
+    agents: [
+      { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    ],
+  }, {
+    threads: {
+      list: async () => [{ id: 'thr_b1', environmentBranchName: 'b1', environmentId: 'env_b1', deletedAt: null }],
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_b1' }),
+    },
+    environments: {
+      get: async () => {
+        envGetCalls += 1;
+        if (envGetCalls === 1) {
+          checkStarted.resolve();
+          await releaseCheck.promise;
+        }
+        return { id: 'env_b1', hostId: 'host_test' };
+      },
+    },
+    hostRpc: async ({ method, input }) => {
+      if (method === 'check_machine') return { platform: 'linux', problems: [] };
+      if (method !== 'gh') return { code: 0, stdout: '{}', stderr: '' };
+      ghCalls.push(input.args);
+      if (input.args[1] === 'list') {
+        return {
+          code: 0, stderr: '', stdout: JSON.stringify([
+            { number: 7, url: 'https://example.org/7', title: 'PR 7', headRefName: 'b1', headRefOid: FULL_A, isDraft: true, additions: 1, deletions: 1, isCrossRepository: false },
+          ]),
+        };
+      }
+      return { code: 0, stdout: '{}', stderr: '' };
+    },
+  });
+  const setting = harness.behavior.runCli(['platform', 'TEST-1', 'mac']);
+  await checkStarted.promise;
+  try {
+    const storedMid = await createFactoryStorage(bb.storage, value => value).read('TEST');
+    assert.ok(storedMid.prs[0].wrongMachine !== null, 'wrongMachine must be set atomically with platform before machine check finishes');
+    await harness.behavior.setSettings({ prReviews: true });
+    await runPasses(harness, 1);
+    assert.equal(ghCalls.filter(args => args[1] === 'ready').length, 0, 'PR must not be marked ready while mac machine check is pending');
+  } finally {
+    releaseCheck.resolve();
+  }
+  const setRes = await setting;
+  assert.equal(setRes.exitCode, 0, setRes.stderr);
 });
