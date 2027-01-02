@@ -3,6 +3,7 @@ import type { Committed } from "./factory-storage";
 import { AGENT_KEYS, AGENT_LABELS, computePreset, sameExec, type AgentKey, type Exec, type PresetSeat, type RosterCatalog, type RosterPreset } from "./roster";
 import { defaultChain, type ChainEntry } from "./routing";
 import { execFromRoleRow, openRoleDraft, packRoleDraft, roleRowFromExec, wireToChainEntries, type DraftRow, type RoleRowValue } from "./role-ownership";
+import { checkProviderPermissionMode } from "./settings-page-helpers";
 import {
   SETTINGS_REGISTRY,
   INITIAL_FACTORY_DEFAULTS,
@@ -119,7 +120,7 @@ export type SettingsServiceDeps<TFactory extends FactorySettingsInput = FactoryS
   validateFactory?: (factory: TFactory) => void;
   onFactoriesChanged: (prefixes: string[], reason: string) => void;
   onNativeChanged?: (changedKeys: string[]) => void;
-  listProviders?: () => Promise<ReadonlyArray<{ id: string; available: boolean }> | null>;
+  listProviders?: () => Promise<ReadonlyArray<{ id: string; available: boolean; capabilities?: { permissionModes?: readonly string[] } }> | null>;
   providerModels?: (providerId: string) => Promise<ReadonlyArray<{
     id: string;
     model: string;
@@ -570,6 +571,7 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     exec: Exec,
     entries: ChainEntry[] | null,
     currentRole?: ResolvedRole,
+    agentPermissions: "auto" | "accept-edits" | "full" = "auto",
   ): Promise<{ errors: SettingsError[]; warnings: string[] }> {
     const errors: SettingsError[] = [];
     const warnings: string[] = [];
@@ -598,6 +600,11 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       if (!providers.some((p) => p.id === item.provider && p.available)) {
         warnings.push(`Provider "${item.provider}" for ${item.label} is currently unavailable.`);
       }
+      const listed = providers.find((p) => p.id === item.provider);
+      const compat = checkProviderPermissionMode(item.provider, agentPermissions, listed?.capabilities?.permissionModes ?? null);
+      if (compat.state === "incompatible") {
+        warnings.push(compat.message);
+      }
       if (item.model === null && item.reasoningLevel === null) continue;
       if (!deps.providerModels) continue;
       if (!modelCache.has(item.provider)) modelCache.set(item.provider, await deps.providerModels(item.provider).catch(() => null));
@@ -620,6 +627,21 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
             code: "unsupported_reasoning",
             message: `${prefix}${item.provider}/${entry.id} doesn't offer reasoning level ${item.reasoningLevel}. Pick "Default reasoning" to save.`,
           });
+        }
+      }
+    }
+    if (errors.length === 0 && currentRole) {
+      const effectiveProviders = entries && entries.length > 0 ? entries.map((e) => e.provider) : [exec.providerId];
+      const compats = effectiveProviders.map((pid) =>
+        checkProviderPermissionMode(pid, agentPermissions, providers.find((p) => p.id === pid)?.capabilities?.permissionModes ?? null),
+      );
+      const allIncompatible = compats.length > 0 && compats.every((c) => c.state === "incompatible");
+      const prevKey = JSON.stringify([currentRole.exec.providerId, currentRole.explicitEntries?.map((e) => e.provider) ?? null]);
+      const nextKey = JSON.stringify([exec.providerId, entries?.map((e) => e.provider) ?? null]);
+      if (allIncompatible && prevKey !== nextKey) {
+        const first = compats[0]!;
+        if (first.state === "incompatible") {
+          errors.push({ field: role, code: "incompatible_permission_mode", message: `${first.message} ${first.remedy}` });
         }
       }
     }
@@ -977,6 +999,7 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
           derived.exec,
           entriesChanged ? derived.entries : null,
           currentSnapshot.resolved.roles[role],
+          currentSnapshot.resolved.scalars.agentPermissions,
         );
         if (catalogCheck.errors.length > 0) return { ok: false, errors: catalogCheck.errors };
         warnings.push(...catalogCheck.warnings);

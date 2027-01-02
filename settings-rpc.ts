@@ -78,6 +78,7 @@ export const settingsCatalogProviderSchema = z.object({
   available: z.boolean(),
   signedOut: z.boolean(),
   status: z.string(),
+  permissionModes: z.array(z.string()).nullable().optional(),
   modelsStatus: z.enum(["ok", "unavailable"]),
   models: z.array(settingsCatalogModelSchema),
   error: z.string().nullable(),
@@ -261,7 +262,7 @@ export const settingsNowSchema = z.object({
 });
 export type SettingsNowDto = z.infer<typeof settingsNowSchema>;
 
-import { describeProviderReadiness } from "./settings-page-helpers";
+import { checkProviderPermissionMode, describeProviderReadiness } from "./settings-page-helpers";
 
 /** Compute scope-specific warnings for unknown machines, unknown/unavailable providers, and overlap. */
 export function buildScopeWarnings(args: {
@@ -269,7 +270,7 @@ export function buildScopeWarnings(args: {
   resolved: ResolvedSettings;
   overlap: OverlapResult;
   catalogStatus: "ok" | "unavailable";
-  providers: ReadonlyArray<{ id: string; name: string; available: boolean; signedOut: boolean; status?: string }>;
+  providers: ReadonlyArray<{ id: string; name: string; available: boolean; signedOut: boolean; status?: string; permissionModes?: readonly string[] | null }>;
   machines: ReadonlyArray<{ id: string; name: string; connected: boolean; hasCheckout: boolean }>;
   baseWarnings: readonly string[];
 }): string[] {
@@ -306,6 +307,12 @@ export function buildScopeWarnings(args: {
         } else {
           const issue = describeProviderReadiness(prov);
           if (issue) push(`${AGENT_LABELS[role]}: ${prov.name} ${issue.warningDetail}`);
+          if (Array.isArray(prov.permissionModes) && prov.permissionModes.length > 0) {
+            const compat = checkProviderPermissionMode(prov.id, resolved.scalars.agentPermissions, prov.permissionModes, prov.name);
+            if (compat.state === "incompatible") {
+              push(`${AGENT_LABELS[role]}: ${compat.message}`);
+            }
+          }
         }
       }
     }

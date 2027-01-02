@@ -21485,6 +21485,148 @@ test('SF-13 QA F3: shared Next 3 refuses non-count trial edits with actionable g
   assert.equal(ok0.snapshot.rows.find(r => r.key === 'shadowPrs').effective, 0);
 });
 
+test('SF-13 QA F8: permission-mode compatibility is shared across save, warning, preview, and start without escalating permissions', async t => {
+  const { checkProviderPermissionMode } = await import('./settings-page-helpers.ts');
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  // Unit assertions for Cursor exception & missing metadata.
+  assert.equal(checkProviderPermissionMode('acp-cursor', 'auto', ['accept-edits', 'full'], 'Cursor').state, 'ok');
+  assert.equal(checkProviderPermissionMode('acp-gamma', 'auto', undefined, 'Gamma Agent').state, 'unknown');
+  assert.match(checkProviderPermissionMode('acp-gamma', 'auto', null, 'Gamma Agent').message, /permission support unknown/i);
+
+  const mkPermFx = async ({ quotaPolicy = 'balanced', agentPermissions = 'auto', chain = ['acp-gamma', 'codex'], hostModes, machinePool = '' }) => {
+    const defaultModes = {
+      'acp-gamma': ['accept-edits', 'full'],
+      codex: ['auto', 'accept-edits', 'full'],
+      'acp-cursor': ['accept-edits', 'full'],
+    };
+    const hosts = hostModes
+      ? Object.keys(hostModes).map((id) => ({ id, name: id.toUpperCase(), status: 'connected', lifecycle: { phase: 'active' } }))
+      : [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }];
+    return fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy, agentPermissions, machinePool, providerChains: JSON.stringify({ build: chain }) },
+      hostRpc: async ({ method }) => {
+        if (method === 'inspect_repo') {
+          return { exists: true, isGitRepo: true, commitCount: 1, sourceDirs: [], detectedMode: 'brownfield', files: { agentsMd: null, constitution: null, specs: null, roadmap: null }, existingDocs: [], xcodeDirs: [] };
+        }
+        if (method === 'machine_check') return { platform: 'linux', problems: [] };
+        return undefined;
+      },
+      providers: {
+        list: async (input) => {
+          const modesMap = (hostModes && input?.hostId ? hostModes[input.hostId] : null) ?? defaultModes;
+          return Object.entries(modesMap).map(([id, modes]) => ({
+            id,
+            available: true,
+            ...(modes === undefined ? {} : { capabilities: { permissionModes: modes } }),
+          }));
+        },
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: hosts.map((h, i) => ({ hostId: h.id, ...(i === 0 ? { isDefault: true } : {}), path: '/r' })) }) },
+      routingSdk: {
+        hosts: { list: async () => hosts },
+        system: {
+          providerStates: async () => ({
+            providers: [
+              { providerId: 'acp-gamma', displayName: 'Gamma Agent', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              { providerId: 'codex', displayName: 'Codex', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+              { providerId: 'acp-cursor', displayName: 'Cursor', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null },
+            ],
+          }),
+          usageLimits: async () => ({
+            'acp-gamma': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 10, resetsAt: null }] },
+            codex: { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: null }] },
+            'acp-cursor': { status: 'ok', windows: [{ label: 'Weekly', usedPercent: 20, resetsAt: null }] },
+          }),
+        },
+      },
+    });
+  };
+
+  // 1. Fallback on, Ask first, Gamma (accept-edits/full) then Codex (auto) -> warns, skips Gamma, spawns Codex at auto.
+  {
+    const fx = await mkPermFx({});
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+    assert.ok(snap.warnings.some((w) => /Gamma Agent does not support "Ask first"/.test(w)));
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find((r) => r.role === 'build');
+    assert.equal(build.outcome, 'start');
+    assert.equal(build.providerId, 'codex');
+    assert.match(build.reason, /Gamma Agent does not support "Ask first"/);
+    assert.equal(fx.spawns.length, 0);
+    await assignBuild(fx.harness);
+    assert.equal(fx.spawns[0].providerId, 'codex');
+    assert.equal(fx.spawns[0].permissionMode, 'auto');
+  }
+
+  // 2. Fallback off, Gamma only -> cannot_start and real start fails without escalating permission.
+  {
+    const fx = await mkPermFx({ quotaPolicy: 'off', chain: ['acp-gamma'] });
+    await fx.bb.storage.kv.set('agents', { roles: { build: { providerId: 'acp-gamma', model: null, reasoningLevel: null } }, shadowCustomModel: null });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find((r) => r.role === 'build');
+    assert.equal(build.outcome, 'cannot_start');
+    assert.match(build.reason, /does not support "Ask first"/);
+    await assert.rejects(assignBuild(fx.harness), /does not support "Ask first"/);
+    assert.equal(fx.spawns.length, 0);
+  }
+
+  // 3. Save rejects newly chosen all-incompatible provider list; tightening permissions preserves existing list and flags role.
+  {
+    const fx = await mkPermFx({ agentPermissions: 'auto', chain: ['codex'] });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const bad = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'build', value: { providerId: 'acp-gamma', model: null, reasoningLevel: null, entries: ['acp-gamma'] } },
+    }, caller);
+    assert.equal(bad.kind, 'invalid');
+    assert.equal(bad.errors[0].code, 'incompatible_permission_mode');
+
+    const fxFull = await mkPermFx({ agentPermissions: 'full', chain: ['acp-gamma'] });
+    const snapFull = await fxFull.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const tightened = await fxFull.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' },
+      revision: snapFull.revision,
+      change: { kind: 'set', key: 'agentPermissions', value: 'auto' },
+    }, caller);
+    assert.equal(tightened.kind, 'ok');
+    assert.deepEqual(tightened.snapshot.rows.find((r) => r.key === 'build').effective.entries, ['acp-gamma']);
+    assert.ok(tightened.snapshot.warnings.some((w) => /acp-gamma|Gamma/i.test(w) && /Ask first/.test(w)));
+  }
+
+  // 4. Host-specific support: Gamma supports auto only on h2, not h1 -> preview and spawn both pick h2.
+  {
+    const fx = await mkPermFx({
+      chain: ['acp-gamma'],
+      machinePool: 'h1,h2',
+      hostModes: {
+        h1: { 'acp-gamma': ['accept-edits', 'full'] },
+        h2: { 'acp-gamma': ['auto', 'accept-edits', 'full'] },
+      },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find((r) => r.role === 'build');
+    assert.equal(build.outcome, 'start');
+    assert.equal(build.hostId, 'h2');
+    await assignBuild(fx.harness);
+    assert.equal(fx.spawns[0].environment.hostId, 'h2');
+  }
+
+  // 5. Missing metadata proceeds normally (no false block).
+  {
+    const fx = await mkPermFx({
+      chain: ['acp-gamma'],
+      hostModes: { h1: { 'acp-gamma': undefined } },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.equal(now.roles.find((r) => r.role === 'build').outcome, 'start');
+    await assignBuild(fx.harness);
+    assert.equal(fx.spawns[0].providerId, 'acp-gamma');
+  }
+});
+
 test('SF-13 PR 2 round 3 (R1-3): settings_now placement parity matrix across pool/platform/fresh/policy/load', async t => {
   // Exact R1-3 failing case: platform linux, no pool, both hosts paused -> both off and balanced say cannot_start
   for (const policy of ['off', 'balanced']) {

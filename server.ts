@@ -67,7 +67,7 @@ import {
   type SettingsScopeInput,
   type SettingsSnapshotDto,
 } from "./settings-rpc";
-import { describeProviderReadiness } from "./settings-page-helpers";
+import { checkProviderPermissionMode, describeProviderReadiness, effectivePermissionModeForProvider, type PermissionMode } from "./settings-page-helpers";
 import {
   PluginCliError,
   cliCommand,
@@ -3020,9 +3020,7 @@ export default async function plugin(bb: BbPluginApi) {
     return mode === "full" || mode === "accept-edits" ? mode : "auto";
   }
   async function permissionModeFor(providerId: string, factory: Factory): Promise<"auto" | "accept-edits" | "full"> {
-    const mode = await permissionMode(factory);
-    // Cursor offers only accept-edits and full.
-    return providerId === "acp-cursor" && mode === "auto" ? "accept-edits" : mode;
+    return effectivePermissionModeForProvider(providerId, await permissionMode(factory));
   }
 
   // ----- Agents: provider, model and reasoning level per role -----
@@ -3036,13 +3034,27 @@ export default async function plugin(bb: BbPluginApi) {
     return { roles, shadowCustomModel: "gemini-4-argon-high" };
   }
   /** The provider list, or null if it can't be read, which the roster check must not read as "unavailable". */
-  async function listProviders(): Promise<{ id: string; available: boolean }[] | null> {
+  async function listProviders(hostId?: string): Promise<{ id: string; available: boolean; capabilities?: { permissionModes?: readonly string[] } }[] | null> {
     try {
-      return await bb.sdk.providers.list();
+      return hostId === undefined ? await bb.sdk.providers.list() : await bb.sdk.providers.list({ hostId });
     } catch (error) {
       bb.log.warn(`could not read the provider list: ${String(error)}`);
       return null;
     }
+  }
+  async function loadPermissionModesByHost(hostIds: readonly string[]): Promise<Map<string, Map<string, readonly string[] | null>>> {
+    const map = new Map<string, Map<string, readonly string[] | null>>();
+    await Promise.all(hostIds.map(async (hid) => {
+      const list = await listProviders(hid);
+      if (list === null) return;
+      const inner = new Map<string, readonly string[] | null>();
+      for (const p of list) {
+        const modes = p.capabilities?.permissionModes;
+        inner.set(p.id, Array.isArray(modes) ? modes : null);
+      }
+      map.set(hid, inner);
+    }));
+    return map;
   }
   /** Copy the old per-role settings into AGENTS_KV once, then reload so the old fields leave the settings page. */
   async function migrateLegacyAgents(): Promise<void> {
@@ -3477,6 +3489,8 @@ export default async function plugin(bb: BbPluginApi) {
     skipProviders: ReadonlySet<string>;
     hostNames: ReadonlyMap<string, string>;
     providerDisplayName?: (hostId: string, providerId: string) => string;
+    permissionMode?: PermissionMode;
+    permissionModesByHost?: ReadonlyMap<string, ReadonlyMap<string, readonly string[] | null>>;
   }): {
     eligibleByHost: Map<string, EligibleRouteCandidate[]>;
     warnings: string[];
@@ -3485,7 +3499,7 @@ export default async function plugin(bb: BbPluginApi) {
     const {
       role, effRole, quotaPolicy, chain, ids, readyByHost, observationByHost, observations,
       catalogs, primaryModelsByKey, nowMs, skipEntries, skipQuotaSources, skipProviders,
-      hostNames, providerDisplayName,
+      hostNames, providerDisplayName, permissionMode: activePermissionMode, permissionModesByHost,
     } = args;
     const labelOf = (hostId: string, providerId: string) =>
       providerDisplayName ? providerDisplayName(hostId, providerId) : providerId;
@@ -3513,6 +3527,15 @@ export default async function plugin(bb: BbPluginApi) {
         if (!host.readyProviders.has(entry.provider)) {
           skippedNotes.push(`${pName} is not ready or signed in on ${hostNames.get(hostId) ?? hostId}`);
           continue;
+        }
+        if (activePermissionMode !== undefined && permissionModesByHost !== undefined) {
+          const supportedModes = permissionModesByHost.get(hostId)?.get(entry.provider);
+          const compat = checkProviderPermissionMode(entry.provider, activePermissionMode, supportedModes, pName);
+          if (compat.state === "incompatible") {
+            warnings.push(compat.message);
+            skippedNotes.push(compat.message);
+            continue;
+          }
         }
         // Credential exclusions apply to the execution provider itself.
         const ownInfo = usageObj?.[entry.provider];
@@ -3874,7 +3897,17 @@ export default async function plugin(bb: BbPluginApi) {
       machinePool: eff.scalars.machinePool,
       platform: options?.platform,
     });
+    const activePermissionMode: PermissionMode = eff.scalars.agentPermissions;
     if (!multiHost && quotaPolicy === "off") {
+      const hostInfo = await projectHost(factory).catch(() => null);
+      if (hostInfo) {
+        const permMap = await loadPermissionModesByHost([hostInfo.hostId]);
+        const supported = permMap.get(hostInfo.hostId)?.get(effRole.exec.providerId);
+        const compat = checkProviderPermissionMode(effRole.exec.providerId, activePermissionMode, supported);
+        if (compat.state === "incompatible") {
+          throw new PluginCliError(`Can't start ${roleName(role)}: ${compat.message} ${compat.remedy}`, { code: "incompatible_permission_mode" });
+        }
+      }
       const execution = await executionFor(role, undefined, factory);
       const log = () => logStart(factory.prefix, role, execution, "quotaPolicy=off");
       if (!options?.deferLog) log();
@@ -3932,6 +3965,8 @@ export default async function plugin(bb: BbPluginApi) {
     };
     if (multiHost && ids.length === 0) throwNoMachine();
 
+    const permissionModesByHost = await loadPermissionModesByHost(ids);
+
     // Sharded / platform-checked off branch: readiness only, zero usage calls, zero batch catalog probes.
     if (quotaPolicy === "off") {
       const readyHosts = await Promise.all(ids.map(async (hostId) => {
@@ -3952,6 +3987,11 @@ export default async function plugin(bb: BbPluginApi) {
             if (multiHost) {
               machineReasons.push({ hostId, name: nameOf(hostId), reason: "chosen provider is not ready or signed in" });
             }
+            return null;
+          }
+          const compat = checkProviderPermissionMode(entry.provider, activePermissionMode, permissionModesByHost.get(hostId)?.get(entry.provider));
+          if (compat.state === "incompatible") {
+            if (multiHost) machineReasons.push({ hostId, name: nameOf(hostId), reason: compat.message });
             return null;
           }
           return hostId;
@@ -4135,6 +4175,8 @@ export default async function plugin(bb: BbPluginApi) {
       skipQuotaSources,
       skipProviders,
       hostNames,
+      permissionMode: activePermissionMode,
+      permissionModesByHost,
     });
     for (const warning of evaluated.warnings) bb.log.warn(warning);
     const { eligibleByHost } = evaluated;
@@ -12851,7 +12893,7 @@ ${findings}`;
     let catalogStatus: "ok" | "unavailable" = "ok";
     let catalogError: string | null = null;
     let providers: SettingsCatalogProvider[] = [];
-    const listedProviders = includeCatalog ? await listProviders() : [];
+    const listedProviders = includeCatalog ? await listProviders(inspectHostId ?? undefined) : [];
     if (listedProviders === null) {
       catalogStatus = "unavailable";
       catalogError = "Couldn't read the provider list.";
@@ -12904,6 +12946,7 @@ ${findings}`;
           available: p.available,
           signedOut,
           status,
+          permissionModes: Array.isArray(p.capabilities?.permissionModes) ? [...p.capabilities.permissionModes] : null,
           modelsStatus,
           models,
           error,
@@ -13149,10 +13192,12 @@ ${findings}`;
       ).then((outcome) => ({ target, outcome })),
     );
 
-    const [observations, catalogResults] = await Promise.all([
+    const [observations, catalogResults, permissionModesByHost] = await Promise.all([
       Promise.all(usageProbes),
       Promise.all(catalogProbes),
+      loadPermissionModesByHost(probeHostIds),
     ]);
+    const activePermissionMode: PermissionMode = eff.scalars.agentPermissions;
     const nowMs = Date.now();
 
     const catalogs = new Map<string, CatalogProjectionEntry>();
@@ -13330,12 +13375,14 @@ ${findings}`;
         const pName = safeProviderLabel(entry.provider, st?.displayName);
         const fallbackRole: AgentKey | null = role === "designreview" ? "plan" : role === "scenarios" ? "qa" : null;
         const entryIssue = st ? describeProviderReadiness({ status: st.status }) : null;
-        if (entryIssue && fallbackRole !== null) {
+        const entryPerm = checkProviderPermissionMode(entry.provider, activePermissionMode, permissionModesByHost.get(hid)?.get(entry.provider), pName);
+        if ((entryIssue || entryPerm.state === "incompatible") && fallbackRole !== null) {
           const fbExec = eff.roles[fallbackRole].exec;
           const fbSt = stateByHost.get(hid)?.get(fbExec.providerId);
           const fbName = safeProviderLabel(fbExec.providerId, fbSt?.displayName);
           const fbLabel = AGENT_LABELS[fallbackRole];
-          if (!fbSt || fbSt.status === "ready") {
+          const fbPerm = checkProviderPermissionMode(fbExec.providerId, activePermissionMode, permissionModesByHost.get(hid)?.get(fbExec.providerId), fbName);
+          if ((!fbSt || fbSt.status === "ready") && fbPerm.state !== "incompatible") {
             return {
               role,
               label,
@@ -13347,7 +13394,9 @@ ${findings}`;
               hostId: hid,
               hostName: hostNames.get(hid) ?? hid,
               quotaSource: null,
-              reason: `${pName} is ${entryIssue.shortLabel}; falls back to ${fbLabel}'s seat.`,
+              reason: entryIssue
+                ? `${pName} is ${entryIssue.shortLabel}; falls back to ${fbLabel}'s seat.`
+                : `${entryPerm.state === "incompatible" ? entryPerm.message : pName} Falls back to ${fbLabel}'s seat.`,
               remedy: null,
               ageMs: null,
             };
@@ -13364,7 +13413,25 @@ ${findings}`;
             hostName: hostNames.get(hid) ?? hid,
             quotaSource: null,
             reason: `${pName} and ${fbLabel} fallback (${fbName}) are not ready on ${hostNames.get(hid) ?? hid}.`,
-            remedy: `${entryIssue.remedy(pName)} Or fix ${fbName}.`,
+            remedy: `${entryIssue ? entryIssue.remedy(pName) : (entryPerm.state === "incompatible" ? entryPerm.remedy : "")} Or fix ${fbName}.`.trim(),
+            ageMs: null,
+          };
+        }
+        if (entryPerm.state === "incompatible") {
+          const hostLabel = hostNames.get(hid) ?? hid;
+          return {
+            role,
+            label,
+            outcome: "cannot_start",
+            providerId: entry.provider,
+            providerName: pName,
+            model: effRole.exec.model,
+            reasoningLevel: effRole.exec.reasoningLevel,
+            hostId: hid,
+            hostName: hostLabel,
+            quotaSource: null,
+            reason: entryPerm.message,
+            remedy: entryPerm.remedy,
             ageMs: null,
           };
         }
@@ -13410,9 +13477,11 @@ ${findings}`;
 
       if (quotaPolicy === "off") {
         const entry = chain[0] ?? { provider: effRole.exec.providerId };
-        const readyHostIds = roleIds.map((hid) =>
-          readyByHost.get(hid)?.readyProviders.has(entry.provider) ? hid : null,
-        );
+        const readyHostIds = roleIds.map((hid) => {
+          if (!readyByHost.get(hid)?.readyProviders.has(entry.provider)) return null;
+          const compat = checkProviderPermissionMode(entry.provider, activePermissionMode, permissionModesByHost.get(hid)?.get(entry.provider));
+          return compat.state === "incompatible" ? null : hid;
+        });
         const offPick = selectOffHostCandidate({
           ids: roleIds,
           readyHostIds,
@@ -13447,6 +13516,24 @@ ${findings}`;
           const pausedText = offPick.pausedReasons.length > 0
             ? `; ${offPick.pausedReasons.map((m) => `${m.name}: ${m.reason}`).join("; ")}`
             : "";
+          const offCompat = checkProviderPermissionMode(entry.provider, activePermissionMode, permissionModesByHost.get(chosenHost)?.get(entry.provider), pName);
+          if (offCompat.state === "incompatible") {
+            return {
+              role,
+              label,
+              outcome: "cannot_start",
+              providerId: entry.provider,
+              providerName: pName,
+              model: offModel,
+              reasoningLevel: effRole.exec.reasoningLevel,
+              hostId: chosenHost,
+              hostName: hostNames.get(chosenHost) ?? chosenHost,
+              quotaSource: null,
+              reason: offCompat.message,
+              remedy: offCompat.remedy,
+              ageMs: null,
+            };
+          }
           const offIssue = describeProviderReadiness(st ? { status: st.status } : { status: "not_installed" });
           const hostJoined = roleIds.map((id) => hostNames.get(id) ?? id).join(", ");
           return {
@@ -13500,6 +13587,8 @@ ${findings}`;
         skipProviders: emptySkip,
         hostNames,
         providerDisplayName: (hid, pid) => safeProviderLabel(pid, stateByHost.get(hid)?.get(pid)?.displayName),
+        permissionMode: activePermissionMode,
+        permissionModesByHost,
       });
       const pick = selectRouteCandidate({
         ids: roleIds,

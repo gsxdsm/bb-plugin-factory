@@ -223,6 +223,61 @@ export const PERMISSION_EXPLANATIONS: Record<"auto" | "accept-edits" | "full", s
   full: "Agents run commands without asking for approval.",
 };
 
+export type PermissionMode = "auto" | "accept-edits" | "full";
+
+export function effectivePermissionModeForProvider(
+  providerId: string,
+  baseMode: PermissionMode,
+): PermissionMode {
+  // Cursor offers only accept-edits and full.
+  return providerId === "acp-cursor" && baseMode === "auto" ? "accept-edits" : baseMode;
+}
+
+export type PermissionCompatibility =
+  | { state: "ok"; requiredMode: PermissionMode }
+  | { state: "unknown"; requiredMode: PermissionMode; message: string }
+  | { state: "incompatible"; requiredMode: PermissionMode; supportedModes: PermissionMode[]; message: string; remedy: string };
+
+/** One shared permission-mode compatibility rule for save validation, warnings, preview, and routing. */
+export function checkProviderPermissionMode(
+  providerId: string,
+  baseMode: PermissionMode,
+  supportedModes: readonly string[] | null | undefined,
+  providerName?: string,
+): PermissionCompatibility {
+  const requiredMode = effectivePermissionModeForProvider(providerId, baseMode);
+  const name = providerName ?? providerId;
+  const modeLabel = PERMISSION_LABELS[requiredMode];
+  if (!Array.isArray(supportedModes) || supportedModes.length === 0) {
+    return {
+      state: "unknown",
+      requiredMode,
+      message: `${name}: permission support unknown. Start may fail.`,
+    };
+  }
+  const normalized = supportedModes.filter(
+    (m): m is PermissionMode => m === "auto" || m === "accept-edits" || m === "full",
+  );
+  if (normalized.length === 0) {
+    return {
+      state: "unknown",
+      requiredMode,
+      message: `${name}: permission support unknown. Start may fail.`,
+    };
+  }
+  if (normalized.includes(requiredMode)) {
+    return { state: "ok", requiredMode };
+  }
+  const supportedLabels = normalized.map((m) => PERMISSION_LABELS[m]).join(", ");
+  return {
+    state: "incompatible",
+    requiredMode,
+    supportedModes: normalized,
+    message: `${name} does not support "${modeLabel}" (supports: ${supportedLabels}).`,
+    remedy: "Pick a different provider, or change permissions in Machines and permissions.",
+  };
+}
+
 export const SHADOW_MODE_LABELS: Record<"off" | "next" | "sensitive", string> = {
   off: "Off",
   next: "Next N pull requests",
