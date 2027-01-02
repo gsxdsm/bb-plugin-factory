@@ -3896,7 +3896,7 @@ const duringLookup = async (t, change) => {
   const result = await contractFixture(t, {
     initial: { agents: [builderAgent, qaAgent, leadAgent] },
     view: async (args) => {
-      if (args.includes('headRefOid')) await change(context);
+      if (args.at(-1)?.includes('headRefOid')) await change(context);
       return { code: 0, stderr: '', stdout: JSON.stringify({ headRefOid: SHA_B }) };
     },
   });
@@ -16685,9 +16685,9 @@ function sf41Fixture(t, { initial = {}, view = sf35View({ baseRefName: 'main' })
       if (input.args[1] === 'view') {
         const jsonArg = input.args[input.args.indexOf('--json') + 1] ?? '';
         const v = typeof view === 'function' ? view() : view;
-        if (jsonArg === 'files,changedFiles') {
+        if (jsonArg === 'files,changedFiles' || jsonArg === 'files,changedFiles,baseRefName') {
           const f = typeof files === 'function' ? files() : files;
-          return { code: 0, stderr: '', stdout: JSON.stringify({ files: f, changedFiles: changedFiles ?? f.length }) };
+          return { code: 0, stderr: '', stdout: JSON.stringify({ files: f, changedFiles: changedFiles ?? f.length, baseRefName: v.baseRefName }) };
         }
         if (jsonArg === 'files') {
           const f = typeof files === 'function' ? files() : files;
@@ -16699,8 +16699,11 @@ function sf41Fixture(t, { initial = {}, view = sf35View({ baseRefName: 'main' })
         if (jsonArg === 'state,headRefOid,mergedAt') {
           return { code: 0, stderr: '', stdout: JSON.stringify({ state: v.state, headRefOid: v.headRefOid, mergedAt: v.mergedAt ?? null }) };
         }
-        if (jsonArg === 'headRefOid') {
-          return { code: 0, stderr: '', stdout: JSON.stringify({ headRefOid: v.headRefOid }) };
+        if (jsonArg === 'headRefOid' || jsonArg === 'headRefOid,baseRefName') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ headRefOid: v.headRefOid, baseRefName: v.baseRefName }) };
+        }
+        if (jsonArg === 'baseRefName') {
+          return { code: 0, stderr: '', stdout: JSON.stringify({ baseRefName: v.baseRefName }) };
         }
         if (jsonArg.includes('title,files,commits')) {
           const f = typeof files === 'function' ? files() : files;
@@ -16788,12 +16791,14 @@ test('SF-41: base-branch change holds Lead, person, and card merges and clears w
   assert.equal(legacyRes.exitCode, 0, legacyRes.stderr);
   assert.equal(legacy.merges().length, 1);
 
-  // Lead merge prompt does not tell the Lead to merge while base branch mismatches.
+  // Lead merge prompt does not tell the Lead to merge while GitHub's view base mismatches the stored base.
   const promptFx = await sf41Fixture(t, {
     initial: { mergePolicy: 'when-green', mergeLarge: true, prs: [fullDeepPr({ deep: false, baseBranch: 'main', reviews: [approved('review1', FULL_A), approved('security', FULL_A)] })] },
+    list: [{ number: 7, url: 'https://example.org/7', title: 'Test PR', headRefName: 'feat', headRefOid: FULL_A, baseRefName: 'main', isDraft: false, additions: 5, deletions: 1, isCrossRepository: false }],
     view: () => sf35View({ baseRefName: 'desvio' }),
   });
-  // Only test the prompt directly without watcher updating baseBranch by checking view mismatch on gh pr view while list keeps main.
+  await runPasses(promptFx.harness, 1);
+  assert.equal(promptFx.messages.filter(m => /can merge now/i.test(m.input[0].text)).length, 0);
   const promptHold = mergeDecision({
     factory: { evidenceContract: true, agents: [], mergePolicy: 'when-green', mergeLarge: true },
     pr: fullDeepPr({ deep: false, baseBranch: 'main', reviews: [approved('review1', FULL_A), approved('security', FULL_A)] }),
@@ -16803,7 +16808,6 @@ test('SF-41: base-branch change holds Lead, person, and card merges and clears w
   assert.ok(promptHold.blockers.some(b => /base branch changed from main to desvio/i.test(b)));
   assert.equal(promptHold.waiting, 'other');
   assert.match(promptHold.hint, /restart reviews and QA|change the base branch back/i);
-  assert.ok(promptFx);
 });
 
 test('SF-41: watcher detects base-branch change, reclassifies, restarts reviews and QA, and clears hold after re-approval', async t => {
@@ -17020,17 +17024,15 @@ test('SF-41: qa verdict resolves short prefix to full hash, rejects ambiguous pr
   assert.equal(legacyFx.merges().length, 1);
 });
 
-test('SF-41: race where base branch changes while mergePr waits on required checks holds the merge', async t => {
-  let fx;
-  fx = await sf41Fixture(t, {
+test('SF-41: race where GitHub base branch changes while mergePr waits on required checks holds the merge', async t => {
+  let liveBase = 'main';
+  const fx = await sf41Fixture(t, {
     initial: { prs: [fullDeepPr({ deep: false, baseBranch: 'main', reviews: [approved('review1', FULL_A), approved('security', FULL_A)] })] },
-    view: () => sf35View({ baseRefName: 'main' }),
+    view: () => sf35View({ baseRefName: liveBase }),
     onGh: async args => {
       if (args[1] === 'checks') {
-        const s = createFactoryStorage(fx.bb.storage, v => v);
-        const cur = await s.read('TEST');
-        cur.prs[0].baseBranch = 'desvio';
-        await s.write(cur);
+        // Change ONLY GitHub's live baseRefName during requiredChecks; stored baseBranch stays 'main'.
+        liveBase = 'release';
         return { code: 1, stdout: '', stderr: 'no required checks reported' };
       }
       return undefined;
@@ -17038,7 +17040,7 @@ test('SF-41: race where base branch changes while mergePr waits on required chec
   });
   const res = await fx.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
   assert.notEqual(res.exitCode, 0);
-  assert.match(res.stderr, /base branch changed/i);
+  assert.match(res.stderr, /base branch changed from main to release/i);
   assert.equal(fx.merges().length, 0);
 });
 
@@ -17065,4 +17067,279 @@ test('SF-41: watchPrs records baseBranch on newly tracked PR and backfills null 
   await runPasses(fresh.harness, 1);
   const tracked = (await fresh.readFactory()).prs[0];
   assert.equal(tracked.baseBranch, 'desvio');
+});
+
+test('SF-41: base-branch change clears all PR_BASE_CHANGE_POLICY clear fields, re-reports rounds, and drops old risk rating', async t => {
+  const { PR_BASE_CHANGE_POLICY } = await import('./server.ts');
+  const clearFields = Object.entries(PR_BASE_CHANGE_POLICY).filter(([, action]) => action === 'clear').map(([key]) => key);
+  const emptyRisk = {
+    sha: FULL_A,
+    facts: { files: 1, lines: 3, sensitive: 0, migrations: 0, dependencies: 0, config: 0, tests: 0, code: 3, deep: false, qa: 'pass', qaGate: true, ui: 0, proof: true },
+    threadId: null, startedAt: '2027-01-01T00:00:00.000Z', review: null, reviewedAt: null,
+    overall: 'low', source: 'facts', settledAt: '2027-01-01T00:00:00.000Z', commentedAt: '2027-01-01T00:00:00.000Z',
+    qaRefreshedAt: null, postedAt: '2027-01-01T00:00:00.000Z', updateReason: null,
+  };
+  let liveBase = 'main';
+  let liveAdditions = 3;
+  let liveFiles = [{ path: 'src/a.ts', additions: 3, deletions: 0 }];
+  const fx = await sf41Fixture(t, {
+    initial: {
+      riskSummaryEnabled: true,
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        approvedNotifiedSha: FULL_A,
+        leadMergeNotice: `${FULL_A}|ready`,
+        autoMergeFailures: { sha: FULL_A, count: 2, notified: true },
+        readySha: FULL_A,
+        qaHoldNotifiedSha: FULL_A,
+        qa: { verdict: 'pass', threadId: 'thr_qa_old', sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+        qaFailureNotifiedAt: '2027-01-01T00:01:00.000Z',
+        overlapNotified: [9],
+        mergeCardDismissedSha: FULL_A,
+        mergeCardHeldNotice: `${FULL_A}|held`,
+        mergeNotifiedSha: FULL_A,
+        roundNotifiedSha: `${FULL_A}|review1`,
+        risk: emptyRisk,
+        proofNoticeSha: FULL_A,
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'changes', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: liveBase, additions: liveAdditions }),
+    files: () => liveFiles,
+  });
+
+  liveBase = 'desvio';
+  liveAdditions = 901;
+  liveFiles = [{ path: 'src/auth/session.ts', additions: 901, deletions: 0 }];
+  await runPasses(fx.harness, 1);
+
+  const pr = (await fx.readFactory()).prs[0];
+  assert.equal(pr.deep, true);
+  assert.equal(pr.baseFollowUp, null);
+  for (const key of clearFields) {
+    if (key === 'overlapNotified') assert.deepEqual(pr[key], [], `${key} should be cleared`);
+    else assert.equal(pr[key], null, `${key} should be cleared`);
+  }
+
+  // A second REQUEST CHANGES round on the same head after the base change MUST reach the Lead.
+  const r2Thread = (await fx.readFactory()).agents.find(a => a.role === 'review2').threadId;
+  assert.equal((await fx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'review1', '--verdict', 'changes', '--sha', FULL_A], { threadId: 'thr_r1' })).exitCode, 0);
+  assert.equal((await fx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'review2', '--verdict', 'approve', '--sha', FULL_A, '--coverage', 'reviewed src/auth/session.ts'], { threadId: r2Thread })).exitCode, 0);
+  assert.equal((await fx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'approve', '--sha', FULL_A, '--coverage', 'reviewed src/auth/session.ts'], { threadId: 'thr_sec' })).exitCode, 0);
+  assert.ok(fx.messages.some(m => m.threadId === 'thr_lead' && /requested changes|round/i.test(m.input[0].text)), 'Lead must receive the new round-complete findings');
+});
+
+test('SF-41: undelivered Lead message does not hold merge or repeat the task comment', async t => {
+  let failLeadSend = true;
+  const fx = await sf41Fixture(t, {
+    initial: {
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        qa: null,
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+    onSend: async args => {
+      if (failLeadSend && args.threadId === 'thr_lead') throw new Error('Lead unreachable');
+      return {};
+    },
+  });
+
+  await runPasses(fx.harness, 4);
+  const mid = (await fx.readFactory()).prs[0];
+  assert.equal(fx.comments.filter(c => /base branch changed from `main` to `desvio`/.test(c)).length, 1, 'task comment posted once only');
+  assert.ok(mid.baseFollowUp != null);
+  assert.deepEqual(mid.baseFollowUp.roles, []);
+  assert.equal(mid.baseFollowUp.qa, false);
+  assert.equal(mid.baseFollowUp.commentDone, true);
+  assert.equal(mid.baseFollowUp.leadNotified, false);
+  assert.equal('sha' in mid.baseFollowUp, false, 'unused baseFollowUp.sha removed');
+
+  // Re-approve and skip QA; person merge succeeds even while Lead notification is still undelivered.
+  assert.equal((await fx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'review1', '--verdict', 'approve', '--sha', FULL_A, '--coverage', 'reviewed src/a.ts'], { threadId: 'thr_r1' })).exitCode, 0);
+  assert.equal((await fx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'approve', '--sha', FULL_A, '--coverage', 'reviewed src/a.ts'], { threadId: 'thr_sec' })).exitCode, 0);
+  assert.equal((await fx.harness.behavior.runCli(['qa-skip', 'TEST-1', '--reason', 'Reviewed the new base diff manually'])).exitCode, 0);
+  const merged = await fx.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.equal(merged.exitCode, 0, merged.stderr);
+  assert.equal(fx.merges().length, 1);
+
+  // When Lead becomes reachable, notification finishes and baseFollowUp clears without repeating comment.
+  failLeadSend = false;
+  await runPasses(fx.harness, 1);
+  assert.equal((await fx.readFactory()).prs[0].baseFollowUp, null);
+  assert.equal(fx.comments.filter(c => /base branch changed from `main` to `desvio`/.test(c)).length, 1);
+});
+
+test('SF-41: manual QA assignment and qa-skip clear baseFollowUp.qa so the next pass keeps the result', async t => {
+  // 1) Manual QA assignment after auto-restart failure keeps QA's pass.
+  let failAutoQa = true;
+  const fx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        qa: { verdict: 'pass', threadId: 'thr_qa_old', sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+    onSpawn: async args => {
+      if (failAutoQa && args.pluginMetadata?.role === 'qa') throw new Error('auto QA spawn failed');
+      return undefined;
+    },
+  });
+
+  await runPasses(fx.harness, 1);
+  assert.equal((await fx.readFactory()).prs[0].baseFollowUp.qa, true);
+  failAutoQa = false;
+  assert.equal((await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa'], { threadId: 'thr_lead' })).exitCode, 0);
+  const manualQaThread = (await fx.readFactory()).agents.filter(a => a.role === 'qa').at(-1).threadId;
+  assert.equal((await fx.readFactory()).prs[0].baseFollowUp.qa, false);
+  assert.equal((await fx.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', FULL_A], { threadId: manualQaThread })).exitCode, 0);
+  await runPasses(fx.harness, 1);
+  const after = await fx.readFactory();
+  assert.equal(after.prs[0].baseFollowUp, null);
+  assert.equal(after.prs[0].qa.verdict, 'pass');
+  assert.equal(after.agents.filter(a => a.role === 'qa').at(-1).threadId, manualQaThread);
+
+  // 2) Person qa-skip also clears baseFollowUp.qa.
+  let failAutoQaSkip = true;
+  const skipFx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        qa: { verdict: 'pass', threadId: 'thr_qa_old', sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+    onSpawn: async args => {
+      if (failAutoQaSkip && args.pluginMetadata?.role === 'qa') throw new Error('auto QA spawn failed');
+      return undefined;
+    },
+  });
+  await runPasses(skipFx.harness, 1);
+  assert.equal((await skipFx.readFactory()).prs[0].baseFollowUp.qa, true);
+  failAutoQaSkip = false;
+  assert.equal((await skipFx.harness.behavior.runCli(['qa-skip', 'TEST-1', '--reason', 'Person accepted the diff after checking'])).exitCode, 0);
+  await runPasses(skipFx.harness, 1);
+  assert.equal((await skipFx.readFactory()).prs[0].qa.verdict, 'skipped');
+  assert.equal((await skipFx.readFactory()).prs[0].baseFollowUp, null);
+});
+
+test('SF-41: verdicts recorded while PR points at another base are rejected before switching back', async t => {
+  let liveBase = 'small';
+  const fx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        qa: null,
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: liveBase }),
+    files: () => liveBase === 'small' ? [{ path: 'src/a.ts', additions: 1, deletions: 0 }] : [{ path: 'src/a.ts', additions: 1, deletions: 0 }, { path: 'src/unreviewed.ts', additions: 5, deletions: 0 }],
+  });
+
+  // Reviews paused — watcher never sees the temporary detour to `small`.
+  const r1 = await fx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'review1', '--verdict', 'approve', '--sha', FULL_A, '--coverage', 'reviewed src/a.ts'], { threadId: 'thr_r1' });
+  const sec = await fx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'approve', '--sha', FULL_A, '--coverage', 'reviewed src/a.ts'], { threadId: 'thr_sec' });
+  const qa = await fx.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', FULL_A], { threadId: 'thr_qa' });
+  assert.notEqual(r1.exitCode, 0);
+  assert.match(r1.stderr, /base branch is small, not main/i);
+  assert.notEqual(sec.exitCode, 0);
+  assert.match(sec.stderr, /base branch is small, not main/i);
+  assert.notEqual(qa.exitCode, 0);
+  assert.match(qa.stderr, /base branch is small, not main/i);
+
+  // Switch back to main without any watcher pass — none of those verdicts were saved.
+  liveBase = 'main';
+  const stored = (await fx.readFactory()).prs[0];
+  assert.equal(stored.qa, null);
+  assert.equal(stored.reviews.filter(r => r.verdict === 'approve').length, 0);
+  const merged = await fx.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.notEqual(merged.exitCode, 0);
+  assert.equal(fx.merges().length, 0);
+});
+
+test('SF-41: short QA hash recorded before PR is tracked expands to full commit hash on trackPr and migrateQaResults', async t => {
+  const shortA = FULL_A.slice(0, 7);
+  const fx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      prs: [],
+      qaResults: {},
+    },
+    list: [{ number: 7, url: 'https://example.org/7', title: 'New', headRefName: 'feat', headRefOid: FULL_A, baseRefName: 'main', isDraft: true, additions: 5, deletions: 1, isCrossRepository: false }],
+  });
+
+  assert.equal((await fx.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', shortA], { threadId: 'thr_qa' })).exitCode, 0);
+  assert.equal((await fx.readFactory()).qaResults['TEST-1'].sha, shortA);
+
+  await runPasses(fx.harness, 1);
+  const tracked = (await fx.readFactory()).prs[0];
+  assert.equal(tracked.qa.sha, FULL_A, 'expanded to full 40-char hash when PR tracking starts');
+
+  const migrated = migrateQaResults({
+    qaResults: { 'T-1': { verdict: 'pass', threadId: 'thr_qa', sha: shortA, at: '' } },
+    prs: [{ number: 7, taskKey: 'T-1', state: 'open', headSha: FULL_A, reviews: [], qa: null }],
+  });
+  assert.equal(migrated.prs[0].qa.sha, FULL_A);
+});
+
+test('SF-41: base-branch change that newly touches a shadow-sensitive path queues shadow start', async t => {
+  const fx = await sf41Fixture(t, {
+    initial: {
+      shadow: false,
+      prs: [fullDeepPr({
+        deep: false,
+        shadow: false,
+        baseBranch: 'main',
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+    files: () => [{ path: 'src/auth/token.ts', additions: 10, deletions: 0 }],
+  });
+  await fx.harness.behavior.setSettings({ shadowMode: 'sensitive', shadowBlocks: false });
+  await runPasses(fx.harness, 1);
+  const pr = (await fx.readFactory()).prs[0];
+  assert.equal(pr.shadow, true);
+  assert.ok(pr.reviews.some(r => r.role === 'shadow') || fx.spawns.some(s => s.pluginMetadata?.role === 'shadow'), 'shadow reviewer should start for newly sensitive base diff');
 });
