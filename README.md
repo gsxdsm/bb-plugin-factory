@@ -158,6 +158,29 @@ Providers can incur charges; this is not a spending limit.
   not duplicate attempts at the same task. QA, PR checks and continuing Builders
   stay on the worktree. Planning and coordination stay on the default host.
 
+### Platform rules (Mac-only builds)
+
+Projects and tasks can each require `mac`, `linux`, or `any` (`bb factory platform <PREFIX|TASK> [mac|linux|any|clear]`).
+The task's setting wins over the project's. When neither is set, a repository with no Xcode project defaults to `any`,
+and a repository with an Xcode project (`*.xcodeproj` or `*.xcworkspace`, ignoring `.swiftpm/`) is **undecided** until
+someone sets a platform. Assigning a Builder, Explorer, Designer, QA or PR reviewer on an undecided task fails with
+`platform_required` (planning still runs).
+
+A `mac` task starts only on a connected machine reporting macOS via `machine_check` with a registered checkout,
+matching GitHub remote, signed-in `gh`, ready Xcode, and a ready provider. If no machine qualifies, nothing starts and
+`no_machine` lists each machine considered with its reason; it never falls back to Linux or the project checkout.
+Reused worktrees are re-checked on assignment, quota handoff and supervisor retry (`wrong_machine`, `machine_offline`,
+or `xcode_not_ready`).
+
+If a PR changes Xcode files (or adds the first `*.xcodeproj`/`*.xcworkspace`) on a task not set to `mac` (unless the
+person set the task or the project is set to `linux`), the factory sets the task to `mac`. If the Builder's worktree
+isn't confirmed to be on a Mac, reviews and scans are held, QA is cleared when confirmed wrong, the PR returns to draft
+if the factory marked it ready (even with `evidenceContract` off), and merge is blocked until rebuilt on a Mac.
+
+Only the person, from a terminal outside an agent thread, can set a project's platform, change a task the person set,
+override a `mac`/`linux` project, or move a task off `mac`. The Lead can set other tasks' platforms. `bb factory status`
+shows `Mac only` (or `Linux only`) and each agent's recorded machine.
+
 ### Interrupted assignments
 
 Keep BB Provider Retry enabled with its `decision.get` RPC. A structured blocked

@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promis
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk";
-import { GH_ALLOWED, hostContract, isDisposableBranch, runListArgsAllowed, type RepoInspection } from "./host-contract";
+import { GH_ALLOWED, hostContract, isDisposableBranch, runListArgsAllowed, type MachineCheckProblem, type MachinePlatform, type RepoInspection } from "./host-contract";
 
 function git(cwd: string, args: string[], signal?: AbortSignal): Promise<{ code: number; stderr: string }> {
   return new Promise((resolvePromise) => {
@@ -184,6 +184,142 @@ async function listMarkdownDocs(root: string): Promise<string[]> {
   return found;
 }
 
+const SWIFTPM_PATH = /(^|\/)\.swiftpm(\/|$)/;
+const XCODE_BUNDLE_NAME = /\.(xcodeproj|xcworkspace)$/;
+const GITHUB_REPO_URL = /github\.com[/:]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i;
+
+function parseGithubRepo(url: string): string | null {
+  const match = GITHUB_REPO_URL.exec(url.trim());
+  return match === null ? null : `${match[1]}/${match[2]}`;
+}
+
+async function findXcodeDirs(root: string, isGitRepo: boolean, signal?: AbortSignal): Promise<string[] | null> {
+  const dirs = new Set<string>();
+  if (isGitRepo) {
+    const listed = await gitOut(root, ["ls-files", "-z"], signal, 15_000);
+    if (listed.code !== 0) return null;
+    for (const raw of listed.stdout.split("\0")) {
+      if (raw === "" || SWIFTPM_PATH.test(raw)) continue;
+      const parts = raw.split("/");
+      const index = parts.findIndex((part) => XCODE_BUNDLE_NAME.test(part));
+      if (index === -1) continue;
+      dirs.add(index === 0 ? "." : parts.slice(0, index).join("/"));
+    }
+    return [...dirs].sort();
+  }
+  let top;
+  try {
+    top = await readdir(root, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const entry of top) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name === ".git" || entry.name === ".swiftpm" || entry.name === "node_modules") continue;
+    if (XCODE_BUNDLE_NAME.test(entry.name)) {
+      dirs.add(".");
+      continue;
+    }
+    let children;
+    try {
+      children = await readdir(join(root, entry.name), { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    if (children.some((child) => child.isDirectory() && XCODE_BUNDLE_NAME.test(child.name))) {
+      dirs.add(entry.name);
+    }
+  }
+  return [...dirs].sort();
+}
+
+export type MachineCheckRunner = (
+  command: string,
+  args: string[],
+  signal?: AbortSignal,
+) => Promise<{ code: number; stdout: string }>;
+
+function defaultMachineCheckRunner(command: string, args: string[], signal?: AbortSignal): Promise<{ code: number; stdout: string }> {
+  return new Promise((resolvePromise) => {
+    execFile(
+      command,
+      args,
+      {
+        signal,
+        timeout: 15_000,
+        maxBuffer: 1024 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1", NO_COLOR: "1" },
+      },
+      (error, stdout) => {
+        resolvePromise({
+          code: error === null ? 0 : typeof error.code === "number" ? error.code : 1,
+          stdout: String(stdout),
+        });
+      },
+    );
+  });
+}
+
+function defaultExistsDir(path: string): boolean {
+  try {
+    return isAbsolute(path) && existsSync(path) && statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export async function runMachineCheck(
+  input: { projectPath: string | null; repo: string | null; xcode: boolean },
+  deps: {
+    platform?: NodeJS.Platform | string;
+    run?: MachineCheckRunner;
+    existsDir?: (path: string) => boolean;
+    ghPath?: string;
+    signal?: AbortSignal;
+  } = {},
+): Promise<{ platform: MachinePlatform; problems: MachineCheckProblem[] }> {
+  const rawPlatform = deps.platform ?? process.platform;
+  const platform: MachinePlatform = rawPlatform === "darwin" ? "mac" : rawPlatform === "linux" ? "linux" : "other";
+  const run = deps.run ?? defaultMachineCheckRunner;
+  const existsDir = deps.existsDir ?? defaultExistsDir;
+  const ghBin = deps.ghPath ?? findGh();
+  const problems: MachineCheckProblem[] = [];
+
+  if (input.projectPath !== null) {
+    if (!existsDir(input.projectPath)) {
+      problems.push("no_checkout");
+    } else {
+      const checked = await run("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", input.projectPath, "rev-parse", "--is-inside-work-tree"], deps.signal);
+      if (checked.code !== 0) {
+        problems.push("no_checkout");
+      } else if (input.repo !== null) {
+        const remote = await run("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", input.projectPath, "remote", "get-url", "origin"], deps.signal);
+        const parsed = remote.code === 0 ? parseGithubRepo(remote.stdout) : null;
+        if (parsed === null || parsed.toLowerCase() !== input.repo.toLowerCase()) {
+          problems.push("wrong_repo");
+        }
+      }
+    }
+  }
+
+  if (input.repo !== null) {
+    const auth = await run(ghBin, ["auth", "status", "--hostname", "github.com"], deps.signal);
+    if (auth.code !== 0) problems.push("gh_signed_out");
+  }
+
+  if (input.xcode && platform === "mac") {
+    const version = await run("xcodebuild", ["-version"], deps.signal);
+    if (version.code !== 0) {
+      problems.push("no_xcode");
+    } else {
+      const launch = await run("xcodebuild", ["-checkFirstLaunchStatus"], deps.signal);
+      if (launch.code !== 0) problems.push("no_xcode");
+    }
+  }
+
+  return { platform, problems };
+}
+
 async function inspectRepo(projectPath: string, signal?: AbortSignal): Promise<RepoInspection> {
   const normalized = resolve(projectPath);
   if (!isAbsolute(projectPath) || !existsSync(normalized)) {
@@ -195,6 +331,7 @@ async function inspectRepo(projectPath: string, signal?: AbortSignal): Promise<R
       detectedMode: "greenfield",
       files: { agentsMd: null, constitution: null, specs: null, roadmap: null },
       existingDocs: [],
+      xcodeDirs: null,
     };
   }
   let isDir = false;
@@ -212,9 +349,11 @@ async function inspectRepo(projectPath: string, signal?: AbortSignal): Promise<R
       detectedMode: "greenfield",
       files: { agentsMd: null, constitution: null, specs: null, roadmap: null },
       existingDocs: [],
+      xcodeDirs: null,
     };
   }
   const { isGitRepo, commitCount } = await countGitCommits(normalized, signal);
+  const xcodeDirs = await findXcodeDirs(normalized, isGitRepo, signal);
   const sourceDirs: string[] = [];
   try {
     const entries = await readdir(normalized, { withFileTypes: true });
@@ -256,6 +395,7 @@ async function inspectRepo(projectPath: string, signal?: AbortSignal): Promise<R
     detectedMode,
     files: { agentsMd, constitution, specs, roadmap },
     existingDocs,
+    xcodeDirs,
   };
 }
 
@@ -458,6 +598,9 @@ export default experimental_defineHostEntry({
     },
     inspect_repo: async ({ projectPath }, ctx) => {
       return inspectRepo(projectPath, ctx.signal);
+    },
+    machine_check: async (input, ctx) => {
+      return runMachineCheck(input, { signal: ctx.signal });
     },
     scaffold_specs: async ({ projectPath, factoryName, prefix, mode }, ctx) => {
       const normalized = resolve(projectPath);
