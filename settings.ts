@@ -1472,10 +1472,13 @@ export function computeConfirmToken(input: {
 
 /** Copy effective factory-owned scalar fields back onto the record so older readers agree where representable. */
 export function syncFactoryRecordFields(
-  factory: Pick<FactorySettingsInput, FactoryOwnedDefaultKey>,
+  factory: Pick<FactorySettingsInput, FactoryOwnedDefaultKey> & { mergeLarge?: boolean },
   scalars: Pick<InheritableScalars, FactoryOwnedDefaultKey>,
 ): void {
   for (const key of FACTORY_OWNED_DEFAULT_KEYS) {
     (factory as Record<string, unknown>)[key] = scalars[key];
+  }
+  if (scalars.mergePolicy === "person" && "mergeLarge" in factory) {
+    factory.mergeLarge = false;
   }
 }
