@@ -23,6 +23,7 @@ import {
   isSecretKey,
   isTrialKey,
   overlapWorsened,
+  promotePresetList,
   resolveEffectiveSettings,
   roleValueSchema,
   syncFactoryRecordFields,
@@ -617,17 +618,12 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         const nextExec: Exec = seat.proposed;
         let nextEntries: ChainEntry[] | null = currentRole.explicitEntries;
         if (currentRole.explicitEntries !== null) {
-          // Promote via applyChainWithRoster so bound models on retained entries are preserved and deduped.
-          // When the preset keeps the same provider with no specific model, keep the existing list order intact.
-          const promoted = seat.proposed.model !== null
-            ? { provider: seat.proposed.providerId, model: seat.proposed.model, ...(seat.proposed.reasoningLevel !== null ? { reasoningLevel: seat.proposed.reasoningLevel } : {}) }
-            : seat.proposed.providerId;
-          const keepOrder = seat.proposed.model === null && currentRole.explicitEntries.some((entry) => entry.provider === seat.proposed.providerId);
-          const wireExisting = toWireChainEntries(currentRole.explicitEntries);
-          const applied = applyChainWithRoster(key, currentRole.exec, currentRole.shadowCustomModel, currentRole.explicitEntries, keepOrder ? wireExisting : [promoted, ...wireExisting]);
-          if (!applied.ok) return { ok: false, errors: [{ field: key, code: "chain_too_long", message: `${AGENT_LABELS[key]}: ${applied.error}` }] };
-          nextEntries = applied.entries;
-          displacedChoices.push(...applied.displaced);
+          const promoted = promotePresetList(currentRole.explicitEntries, seat.proposed);
+          if (!promoted.ok) return { ok: false, errors: [{ field: key, code: "chain_too_long", message: `${AGENT_LABELS[key]}: ${promoted.error}` }] };
+          nextEntries = promoted.entries;
+          if (nextExec.providerId !== currentRole.exec.providerId && currentRole.exec.model !== null) {
+            displacedChoices.push(`${currentRole.exec.providerId}/${currentRole.exec.model}`);
+          }
         }
         if (scope.kind === "defaults") {
           nextRoster.roles[key] = nextExec;

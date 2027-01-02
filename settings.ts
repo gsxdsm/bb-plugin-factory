@@ -576,7 +576,7 @@ function buildRegistry(): Record<SettingKey, SettingRegistryEntry> {
         const parsed = parseProviderChains(native.providerChains);
         return {
           ...roster.roles[role],
-          entries: parsed.chains[role] ?? null,
+          entries: parsed.chains[role] ? toWireChainEntries(parsed.chains[role]!) as ChainEntry[] : null,
           ...(role === "shadow" ? { shadowCustomModel: roster.shadowCustomModel } : {}),
         };
       },
@@ -802,7 +802,7 @@ export function resolveEffectiveSettings(input: {
         quotaPolicy: scalars.quotaPolicy,
         rosterExec: { providerId: override.providerId, model: override.model, reasoningLevel: override.reasoningLevel },
         shadowCustomModel: role === "shadow" ? (override.shadowCustomModel ?? null) : null,
-        explicitEntries: override.entries === null ? null : override.entries.map((entry) => normalizeChainEntry(entry as Parameters<typeof normalizeChainEntry>[0])),
+        explicitEntries: override.entries === null ? null : dedupeChainEntries(override.entries.map((entry) => normalizeChainEntry(entry as Parameters<typeof normalizeChainEntry>[0]))),
         source: "project",
         explicitSource: override.entries === null ? "default" : "project",
         chainWarning: null,
@@ -912,10 +912,126 @@ export function builderReview1Overlap(resolved: Pick<ResolvedSettings, "scalars"
   };
 }
 
+function chainTupleKey(entry: ChainEntry): string {
+  return JSON.stringify([entry.provider, entry.model ?? null, entry.reasoningLevel ?? null, entry.quotaSource ?? null]);
+}
+
+export function formatChainTuple(entry: ChainEntry): string {
+  if (entry.model === undefined) return entry.provider;
+  return `${entry.provider}/${entry.model}${entry.reasoningLevel ? ` · ${entry.reasoningLevel}` : ""}${entry.quotaSource ? ` (quota: ${entry.quotaSource})` : ""}`;
+}
+
+export type ChainListOp =
+  | { kind: "edit"; nextEntriesRaw: unknown }
+  | { kind: "preset"; proposed: Exec };
+
+/**
+ * Shared pure list transform for explicit edits, preset promotion, and preset previews.
+ * Preserves full (provider, model, reasoningLevel, quotaSource) tuples and relative order
+ * except for the requested move.
+ */
+export function transformChainList(
+  currentEntries: ChainEntry[] | null,
+  op: ChainListOp,
+): { ok: true; entries: ChainEntry[] | null; unchanged: boolean; displaced: string[] } | { ok: false; error: string } {
+  const currentDeduped = currentEntries === null ? null : dedupeChainEntries(currentEntries);
+  if (op.kind === "preset") {
+    const { proposed } = op;
+    if (currentDeduped === null) return { ok: true, entries: null, unchanged: true, displaced: [] };
+    if (proposed.model === null && currentDeduped.some((entry) => entry.provider === proposed.providerId)) {
+      return { ok: true, entries: currentDeduped, unchanged: true, displaced: [] };
+    }
+    const matchingSource = proposed.model !== null
+      ? currentDeduped.find((entry) => entry.provider === proposed.providerId && entry.model === proposed.model)?.quotaSource
+      : undefined;
+    const promoted: ChainEntry = proposed.model !== null
+      ? {
+        provider: proposed.providerId,
+        model: proposed.model,
+        ...(proposed.reasoningLevel !== null ? { reasoningLevel: proposed.reasoningLevel } : {}),
+        ...(matchingSource !== undefined ? { quotaSource: matchingSource } : {}),
+      }
+      : { provider: proposed.providerId };
+    const deduped = dedupeChainEntries([promoted, ...currentDeduped]);
+    const validated = validateChainEntries(toWireChainEntries(deduped));
+    if (!validated.ok) return { ok: false, error: validated.error };
+    const unchanged = validated.entries.length === currentDeduped.length
+      && validated.entries.every((entry, idx) => chainTupleKey(entry) === chainTupleKey(currentDeduped[idx]!));
+    return { ok: true, entries: validated.entries, unchanged, displaced: [] };
+  }
+
+  const validated = validateChainEntries(op.nextEntriesRaw);
+  if (!validated.ok) return { ok: false, error: validated.error };
+  const nextEntries = validated.entries;
+
+  // Preserve a prior object for bare provider shorthand only when uniquely replacing it,
+  // never when the prior list already had a bare entry or when the submitted list keeps
+  // an explicit model entry for that provider. Reject ambiguous shorthand.
+  const previousModelsByProvider = new Map<string, ChainEntry[]>();
+  const hadBareProvider = new Set<string>();
+  for (const prev of currentDeduped ?? []) {
+    if (prev.model === undefined) {
+      hadBareProvider.add(prev.provider);
+      continue;
+    }
+    const list = previousModelsByProvider.get(prev.provider) ?? [];
+    if (!list.some((item) => chainTupleKey(item) === chainTupleKey(prev))) list.push(prev);
+    previousModelsByProvider.set(prev.provider, list);
+  }
+  const nextExplicitProviders = new Set<string>();
+  for (const entry of nextEntries) {
+    if (entry.model !== undefined) nextExplicitProviders.add(entry.provider);
+  }
+  const resolved: ChainEntry[] = [];
+  for (const entry of nextEntries) {
+    if (entry.model !== undefined || hadBareProvider.has(entry.provider) || nextExplicitProviders.has(entry.provider)) {
+      resolved.push(entry);
+      continue;
+    }
+    const priorModels = previousModelsByProvider.get(entry.provider) ?? [];
+    if (priorModels.length === 1) {
+      resolved.push({ ...priorModels[0]! });
+      continue;
+    }
+    if (priorModels.length > 1) {
+      return {
+        ok: false,
+        error: `Ambiguous provider "${entry.provider}": multiple saved model entries exist; specify the model explicitly.`,
+      };
+    }
+    resolved.push(entry);
+  }
+  const entries = dedupeChainEntries(resolved);
+  const unchanged = currentDeduped !== null
+    && entries.length === currentDeduped.length
+    && entries.every((entry, idx) => chainTupleKey(entry) === chainTupleKey(currentDeduped[idx]!));
+
+  const displaced: string[] = [];
+  if (!unchanged) {
+    const nextTupleKeys = new Set(entries.map(chainTupleKey));
+    for (const prev of currentDeduped ?? []) {
+      if (prev.model !== undefined && !nextTupleKeys.has(chainTupleKey(prev))) {
+        const label = formatChainTuple(prev);
+        if (!displaced.includes(label)) displaced.push(label);
+      }
+    }
+  }
+  return { ok: true, entries, unchanged, displaced };
+}
+
+export function promotePresetList(
+  currentEntries: ChainEntry[] | null,
+  proposed: Exec,
+): { ok: true; entries: ChainEntry[] | null } | { ok: false; error: string } {
+  const transformed = transformChainList(currentEntries, { kind: "preset", proposed });
+  if (!transformed.ok) return transformed;
+  return { ok: true, entries: transformed.entries };
+}
+
 /**
  * Derive a coupled roster + list update when replacing a role's ordered list deliberately.
  * Sets first roster execution to match entries[0], preserves provider-bound model choices on
- * retained entries, and discloses any displaced choices.
+ * uniquely replaced entries, and discloses any displaced choices.
  */
 export function applyChainWithRoster(
   role: AgentKey,
@@ -924,34 +1040,20 @@ export function applyChainWithRoster(
   currentEntries: ChainEntry[] | null,
   nextEntriesRaw: unknown,
 ): { ok: true; exec: Exec; shadowCustomModel: string | null; entries: ChainEntry[]; displaced: string[] } | { ok: false; error: string } {
-  const validated = validateChainEntries(nextEntriesRaw);
-  if (!validated.ok) return { ok: false, error: validated.error };
-  const nextEntries = validated.entries;
-  const displaced: string[] = [];
-
-  // Preserve provider-bound model/reasoning on retained bare entries when matching previous choices,
-  // unless the previous list already had a bare entry for that provider (keep distinct fallback entries!).
-  const previousByProvider = new Map<string, ChainEntry>();
-  const hadBareProvider = new Set<string>();
-  for (const prev of currentEntries ?? []) {
-    if (prev.model === undefined) hadBareProvider.add(prev.provider);
-    else if (!previousByProvider.has(prev.provider)) previousByProvider.set(prev.provider, prev);
+  const transformed = transformChainList(currentEntries, { kind: "edit", nextEntriesRaw });
+  if (!transformed.ok) return transformed;
+  const entries = transformed.entries!;
+  if (transformed.unchanged) {
+    return {
+      ok: true,
+      exec: { ...currentExec },
+      shadowCustomModel: role === "shadow" ? currentCustomModel : null,
+      entries,
+      displaced: [],
+    };
   }
-  const entries = dedupeChainEntries(nextEntries.map((entry) => {
-    if (entry.model !== undefined) return entry;
-    if (hadBareProvider.has(entry.provider)) return entry;
-    const retained = previousByProvider.get(entry.provider);
-    if (retained && retained.model !== undefined) {
-      return {
-        provider: entry.provider,
-        model: retained.model,
-        ...(retained.reasoningLevel === undefined ? {} : { reasoningLevel: retained.reasoningLevel }),
-        ...(entry.quotaSource !== undefined ? { quotaSource: entry.quotaSource } : retained.quotaSource !== undefined ? { quotaSource: retained.quotaSource } : {}),
-      };
-    }
-    return entry;
-  }));
 
+  const displaced: string[] = [];
   const first = entries[0]!;
   let exec: Exec;
   let shadowCustomModel = role === "shadow" ? currentCustomModel : null;
@@ -977,13 +1079,8 @@ export function applyChainWithRoster(
     };
   }
 
-  // Disclose retained-list models dropped when their provider was removed.
-  const nextProviders = new Set(entries.map((entry) => entry.provider));
-  for (const prev of currentEntries ?? []) {
-    if (prev.model !== undefined && !nextProviders.has(prev.provider)) {
-      const label = `${prev.provider}/${prev.model}`;
-      if (!displaced.includes(label)) displaced.push(label);
-    }
+  for (const label of transformed.displaced) {
+    if (!displaced.includes(label)) displaced.push(label);
   }
 
   return { ok: true, exec, shadowCustomModel, entries, displaced };

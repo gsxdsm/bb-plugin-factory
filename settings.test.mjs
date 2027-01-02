@@ -922,3 +922,365 @@ test('R4-2: preset apply accepts plain and mixed saved lists in both off and bal
     }
   }
 });
+
+// ----- PR #7 round 5: full tuple preservation & preset matrix -----
+
+test('R5-1: registry defaultReader output parses cleanly against its own codec', () => {
+  const native = baseNative({
+    quotaPolicy: 'balanced',
+    providerChains: JSON.stringify({
+      build: ['codex', { provider: 'claude-code', model: 'claude-opus-4' }],
+      qa: ['claude-code'],
+    }),
+  });
+  const roster = baseRoster();
+  for (const key of ['build', 'qa']) {
+    const val = SETTINGS_REGISTRY[key].defaultReader(native, INITIAL_FACTORY_DEFAULTS, roster);
+    const parsed = SETTINGS_REGISTRY[key].codec.safeParse(val);
+    assert.equal(parsed.success, true, `${key} defaultReader rejected by codec: ${JSON.stringify(parsed.error?.issues)}`);
+  }
+});
+
+test('R5-2: project reads dedupe exact duplicate chain entries', () => {
+  const resolved = resolveEffectiveSettings({
+    native: baseNative({ quotaPolicy: 'balanced' }),
+    factoryDefaults: INITIAL_FACTORY_DEFAULTS,
+    roster: baseRoster(),
+    factory: makeFactory('APP', {
+      settingsOverrides: {
+        initialized: true,
+        roles: {
+          plan: {
+            providerId: 'claude-code',
+            model: null,
+            reasoningLevel: null,
+            entries: [
+              'claude-code',
+              { provider: 'codex', model: 'gpt-5-codex' },
+              'claude-code',
+              { provider: 'codex', model: 'gpt-5-codex' },
+            ],
+          },
+        },
+      },
+    }),
+  });
+  assert.deepEqual(resolved.roles.plan.explicitEntries, [
+    { provider: 'claude-code' },
+    { provider: 'codex', model: 'gpt-5-codex' },
+  ]);
+});
+
+test('R5-3: applyChainWithRoster keeps plain entry beside model entry, rejects ambiguous shorthand, reports dropped tuples, and preserves roster on unchanged save', () => {
+  const piGlm = { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'acp-opencode' };
+  const piOther = { provider: 'pi', model: 'other', reasoningLevel: 'low' };
+  const codexGpt = { provider: 'codex', model: 'gpt-5-codex' };
+
+  // Plain entry added BEFORE model entry keeps both in order.
+  const before = applyChainWithRoster('security', { providerId: 'pi', model: 'glm', reasoningLevel: 'high' }, null, [piGlm], ['pi', piGlm]);
+  assert.equal(before.ok, true);
+  assert.deepEqual(before.entries, [{ provider: 'pi' }, piGlm]);
+
+  // Plain entry added AFTER model entry keeps both in order.
+  const after = applyChainWithRoster('security', { providerId: 'pi', model: 'glm', reasoningLevel: 'high' }, null, [piGlm], [piGlm, 'pi']);
+  assert.equal(after.ok, true);
+  assert.deepEqual(after.entries, [piGlm, { provider: 'pi' }]);
+
+  // Unique replacement carries over prior object fields.
+  const unique = applyChainWithRoster('security', { providerId: 'pi', model: 'glm', reasoningLevel: 'high' }, null, [piGlm, codexGpt], ['pi', codexGpt]);
+  assert.equal(unique.ok, true);
+  assert.deepEqual(unique.entries, [piGlm, codexGpt]);
+
+  // Ambiguous shorthand (replacing multiple models of same provider with lone bare provider) is rejected.
+  const ambig = applyChainWithRoster('security', { providerId: 'pi', model: 'glm', reasoningLevel: 'high' }, null, [piGlm, piOther], ['pi']);
+  assert.equal(ambig.ok, false);
+  assert.match(ambig.error, /ambiguous/i);
+
+  // Removing one model while its provider remains reports the dropped tuple.
+  const dropped = applyChainWithRoster('security', { providerId: 'pi', model: 'other', reasoningLevel: 'low' }, null, [piGlm, piOther], [piOther]);
+  assert.equal(dropped.ok, true);
+  assert.ok(dropped.displaced.some((d) => d.includes('pi/glm')), `expected pi/glm displaced, got ${JSON.stringify(dropped.displaced)}`);
+
+  // Saving the exact same list unchanged preserves roster exec even when roster differs from entries[0].
+  const unchanged = applyChainWithRoster('security', { providerId: 'pi', model: 'glm', reasoningLevel: 'high' }, null, [piOther, piGlm], [piOther, piGlm]);
+  assert.equal(unchanged.ok, true);
+  assert.deepEqual(unchanged.exec, { providerId: 'pi', model: 'glm', reasoningLevel: 'high' });
+});
+
+test('R5-4: full preset matrix across scope x off/exhausted preserves quotaSource, order, and 8-entry bounds', async () => {
+  const models = {
+    pi: [
+      { id: 'glm', model: 'glm', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }, { reasoningEffort: 'max' }] },
+      { id: 'other', model: 'other', isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+    ],
+    codex: [
+      { id: 'gpt', model: 'gpt', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+    ],
+    'claude-code': [
+      { id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+    ],
+  };
+  const providers = [
+    { id: 'pi', available: true },
+    { id: 'codex', available: true },
+    { id: 'claude-code', available: true },
+  ];
+
+  const eight = Array.from({ length: 8 }, (_, i) => ({
+    provider: 'pi', model: i === 7 ? 'glm' : `m${i}`, reasoningLevel: i === 7 ? 'max' : 'low', ...(i === 7 ? { quotaSource: 'src-7' } : {}),
+  }));
+
+  const matrixCases = [
+    {
+      name: 'spent source with high effort keeps quotaSource',
+      roleExec: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      saved: [{ provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'acp-opencode' }, { provider: 'codex', model: 'gpt' }],
+      proposed: { providerId: 'pi', model: 'glm', reasoningLevel: 'max' },
+      expectOk: true,
+      expectList: [
+        { provider: 'pi', model: 'glm', reasoningLevel: 'max', quotaSource: 'acp-opencode' },
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'acp-opencode' },
+        { provider: 'codex', model: 'gpt' },
+      ],
+    },
+    {
+      name: 'spent source with omitted effort keeps quotaSource',
+      roleExec: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      saved: [{ provider: 'pi', model: 'glm', quotaSource: 'acp-opencode' }, { provider: 'codex', model: 'gpt' }],
+      proposed: { providerId: 'pi', model: 'glm', reasoningLevel: 'max' },
+      expectOk: true,
+      expectList: [
+        { provider: 'pi', model: 'glm', reasoningLevel: 'max', quotaSource: 'acp-opencode' },
+        { provider: 'pi', model: 'glm', quotaSource: 'acp-opencode' },
+        { provider: 'codex', model: 'gpt' },
+      ],
+    },
+    {
+      name: 'two pi models copy source only from matching model',
+      roleExec: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      saved: [
+        { provider: 'pi', model: 'other', quotaSource: 'other-src' },
+        { provider: 'pi', model: 'glm', quotaSource: 'glm-src' },
+      ],
+      proposed: { providerId: 'pi', model: 'glm', reasoningLevel: 'max' },
+      expectOk: true,
+      expectList: [
+        { provider: 'pi', model: 'glm', reasoningLevel: 'max', quotaSource: 'glm-src' },
+        { provider: 'pi', model: 'other', quotaSource: 'other-src' },
+        { provider: 'pi', model: 'glm', quotaSource: 'glm-src' },
+      ],
+    },
+    {
+      name: 'two pi models where promoted model has no source never borrows another model source',
+      roleExec: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      saved: [
+        { provider: 'pi', model: 'other', quotaSource: 'other-src' },
+        { provider: 'pi', model: 'glm' },
+      ],
+      proposed: { providerId: 'pi', model: 'glm', reasoningLevel: 'max' },
+      expectOk: true,
+      expectList: [
+        { provider: 'pi', model: 'glm', reasoningLevel: 'max' },
+        { provider: 'pi', model: 'other', quotaSource: 'other-src' },
+        { provider: 'pi', model: 'glm' },
+      ],
+    },
+    {
+      name: 'same model with two sources copies first source and keeps second behind it',
+      roleExec: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      saved: [
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'spent-src' },
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'live-src' },
+      ],
+      proposed: { providerId: 'pi', model: 'glm', reasoningLevel: 'max' },
+      expectOk: true,
+      expectList: [
+        { provider: 'pi', model: 'glm', reasoningLevel: 'max', quotaSource: 'spent-src' },
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'spent-src' },
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'live-src' },
+      ],
+    },
+    {
+      name: 'same model with no source first never steals source from second entry',
+      roleExec: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      saved: [
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high' },
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'live-src' },
+      ],
+      proposed: { providerId: 'pi', model: 'glm', reasoningLevel: 'max' },
+      expectOk: true,
+      expectList: [
+        { provider: 'pi', model: 'glm', reasoningLevel: 'max' },
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high' },
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'live-src' },
+      ],
+    },
+    {
+      name: '8 entries allow exact promotion by deduping before length check',
+      roleExec: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      saved: eight,
+      proposed: { providerId: 'pi', model: 'glm', reasoningLevel: 'max' },
+      expectOk: true,
+      expectList: [eight[7], ...eight.slice(0, 7)],
+    },
+    {
+      name: '8 entries reject genuine 9th distinct tuple without writing',
+      roleExec: { providerId: 'pi', model: 'other', reasoningLevel: 'low' },
+      saved: eight,
+      proposed: { providerId: 'pi', model: 'other', reasoningLevel: 'high' },
+      expectOk: false,
+    },
+  ];
+
+  // Ensure models include m0..m6 for the 8-entry tests.
+  for (let i = 0; i < 7; i++) {
+    models.pi.push({ id: `m${i}`, model: `m${i}`, isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] });
+  }
+
+  for (const scopeKind of ['defaults', 'project']) {
+    for (const mode of ['off', 'exhausted']) {
+      for (const tc of matrixCases) {
+        const label = `${scopeKind}/${mode}: ${tc.name}`;
+        const factory = makeFactory('APP', scopeKind === 'project' ? {
+          settingsOverrides: {
+            initialized: true,
+            values: { quotaPolicy: mode },
+            roles: {
+              plan: { ...tc.roleExec, entries: tc.saved },
+              build: { providerId: 'codex', model: 'gpt', reasoningLevel: 'medium', entries: [{ provider: 'codex', model: 'gpt' }] },
+              review1: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'medium', entries: [{ provider: 'claude-code', model: 'sonnet' }] },
+            },
+          },
+        } : {});
+        const { service, nativeRaw, factories, getRoster } = makeMemoryService({
+          providers,
+          models,
+          native: {
+            quotaPolicy: mode,
+            providerChains: JSON.stringify({
+              build: [{ provider: 'codex', model: 'gpt' }],
+              review1: [{ provider: 'claude-code', model: 'sonnet' }],
+              ...(scopeKind === 'defaults' ? { plan: tc.saved } : {}),
+            }),
+          },
+          roster: baseRoster({
+            roles: {
+              build: { providerId: 'codex', model: 'gpt', reasoningLevel: 'medium' },
+              review1: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'medium' },
+              plan: tc.roleExec,
+            },
+          }),
+          factories: [factory],
+        });
+        await service.initializeExistingFactories();
+        const scope = scopeKind === 'defaults' ? { kind: 'defaults' } : { kind: 'project', prefix: 'APP' };
+        const beforeSnap = await service.read(scope);
+        const res = await service.apply(beforeSnap, {
+          kind: 'preset',
+          preset: 'max-depth',
+          seats: [{ key: 'plan', proposed: tc.proposed }],
+        }, { kind: 'page' });
+        if (!tc.expectOk) {
+          assert.equal(res.kind, 'invalid', `${label}: expected invalid, got ${res.kind}`);
+          // Nothing written.
+          const afterSnap = await service.read(scope);
+          assert.deepEqual(afterSnap.resolved.roles.plan.explicitEntries.length, 8, label);
+          continue;
+        }
+        assert.equal(res.kind, 'ok', `${label}: got ${JSON.stringify(res)}`);
+        const savedRole = scopeKind === 'defaults' ? getRoster().roles.plan : factories.get('APP').settingsOverrides.roles.plan;
+        assert.deepEqual(
+          { providerId: savedRole.providerId, model: savedRole.model, reasoningLevel: savedRole.reasoningLevel },
+          tc.proposed,
+          `${label}: exact proposed role`,
+        );
+        const savedList = scopeKind === 'defaults'
+          ? JSON.parse(nativeRaw.providerChains).plan
+          : factories.get('APP').settingsOverrides.roles.plan.entries;
+        assert.deepEqual(savedList, tc.expectList, `${label}: full stored tuple sequence`);
+      }
+    }
+  }
+});
+
+test('R5-5: mixed list round-trips, unchanged off preserves roster, and clear/reset work cleanly', async () => {
+  const mixed = ['codex', { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'acp-opencode' }];
+  const factory = makeFactory('APP', {
+    settingsOverrides: {
+      initialized: true,
+      values: { quotaPolicy: 'off' },
+      roles: {
+        security: { providerId: 'pi', model: 'glm', reasoningLevel: 'high', entries: mixed },
+      },
+    },
+  });
+  const { service, nativeRaw, factories, getRoster } = makeMemoryService({
+    providers: [{ id: 'codex', available: true }, { id: 'pi', available: true }, { id: 'claude-code', available: true }],
+    models: {
+      pi: [{ id: 'glm', model: 'glm', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+      codex: [{ id: 'gpt', model: 'gpt', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+      'claude-code': [{ id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+    },
+    native: { quotaPolicy: 'off', providerChains: JSON.stringify({ security: mixed }) },
+    roster: baseRoster({ roles: { security: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' } } }),
+    factories: [factory],
+  });
+  await service.initializeExistingFactories();
+
+  // Save mixed list unchanged with quota off: wire form & roster exec both stay intact.
+  for (const scope of [{ kind: 'defaults' }, { kind: 'project', prefix: 'APP' }]) {
+    const snap = await service.read(scope);
+    const saved = await service.apply(snap, {
+      kind: 'set',
+      key: 'security',
+      value: { providerId: 'pi', model: 'glm', reasoningLevel: 'high', entries: mixed },
+    }, { kind: 'page' });
+    assert.equal(saved.kind, 'ok', JSON.stringify(saved));
+    if (scope.kind === 'defaults') {
+      assert.deepEqual(JSON.parse(nativeRaw.providerChains).security, mixed);
+      assert.deepEqual(getRoster().roles.security, { providerId: 'pi', model: 'glm', reasoningLevel: 'high' });
+    } else {
+      assert.deepEqual(factories.get('APP').settingsOverrides.roles.security.entries, mixed);
+      assert.deepEqual(
+        {
+          providerId: factories.get('APP').settingsOverrides.roles.security.providerId,
+          model: factories.get('APP').settingsOverrides.roles.security.model,
+          reasoningLevel: factories.get('APP').settingsOverrides.roles.security.reasoningLevel,
+        },
+        { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      );
+    }
+  }
+
+  // Clear entries (entries: null) and reset project override to inherit defaults.
+  const projSnap = await service.read({ kind: 'project', prefix: 'APP' });
+  const withPlainAfter = await service.apply(projSnap, {
+    kind: 'set',
+    key: 'security',
+    value: {
+      providerId: 'pi',
+      model: 'glm',
+      reasoningLevel: 'high',
+      entries: [{ provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'acp-opencode' }, 'pi'],
+    },
+  }, { kind: 'page' });
+  assert.equal(withPlainAfter.kind, 'ok', JSON.stringify(withPlainAfter));
+  assert.deepEqual(factories.get('APP').settingsOverrides.roles.security.entries, [
+    { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'acp-opencode' },
+    'pi',
+  ]);
+
+  const clearedSnap = await service.read({ kind: 'project', prefix: 'APP' });
+  const cleared = await service.apply(clearedSnap, {
+    kind: 'set',
+    key: 'security',
+    value: { providerId: 'pi', model: 'glm', reasoningLevel: 'high', entries: null },
+  }, { kind: 'page' });
+  assert.equal(cleared.kind, 'ok', JSON.stringify(cleared));
+  assert.equal(factories.get('APP').settingsOverrides.roles.security.entries, null);
+
+  const resetSnap = await service.read({ kind: 'project', prefix: 'APP' });
+  const reset = await service.apply(resetSnap, { kind: 'reset', key: 'security' }, { kind: 'page' });
+  assert.equal(reset.kind, 'ok', JSON.stringify(reset));
+  assert.equal(factories.get('APP').settingsOverrides.roles?.security, undefined);
+});

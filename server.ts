@@ -12,6 +12,8 @@ import { chainEntryId, defaultChain, headroom, parseProviderChains, quotaOK, typ
 import {
   DEFAULT_PROVIDERS,
   factorySettingsOverridesSchema,
+  formatChainTuple,
+  promotePresetList,
   type ResolvedSettings,
   type SettingsCaller,
   type SettingsScope,
@@ -2789,10 +2791,17 @@ export default async function plugin(bb: BbPluginApi) {
       label: ROSTER_PRESET_LABELS[preset],
       seats: seats.map((seat) => {
         const key = seat.key as AgentKey;
-        const explicit = defaults.roles[key]?.explicitEntries ?? [];
-        const listChoices = explicit
-          .filter((entry) => entry.model !== undefined && entry.model !== seat.proposed.model)
-          .map((entry) => `${entry.provider}/${entry.model}${entry.reasoningLevel ? ` · ${entry.reasoningLevel}` : ""}${entry.quotaSource ? ` (quota: ${entry.quotaSource})` : ""}`);
+        const explicit = defaults.roles[key]?.explicitEntries ?? null;
+        const previewed = explicit !== null && seat.changed ? promotePresetList(explicit, seat.proposed) : null;
+        const listEntries = previewed ? (previewed.ok ? previewed.entries ?? [] : explicit ?? []) : (explicit ?? []);
+        const listChoices = listEntries
+          .filter((entry) => entry.model !== undefined && (
+            entry.provider !== seat.proposed.providerId
+            || entry.model !== seat.proposed.model
+            || (entry.reasoningLevel ?? null) !== seat.proposed.reasoningLevel
+            || entry.quotaSource !== undefined
+          ))
+          .map(formatChainTuple);
         return {
           ...seat,
           key,

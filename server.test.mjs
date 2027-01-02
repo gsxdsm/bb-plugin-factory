@@ -10089,3 +10089,197 @@ for (const mode of ['off', 'balanced']) {
     }
   });
 }
+
+// ----- PR #7 round 5: preset quotaSource preservation with spent quota -----
+
+for (const savedEffort of ['high', undefined]) {
+  test(`R5-spawn (${savedEffort ?? 'omitted effort'}): max-depth preset keeps quotaSource so exhausted quota still routes to codex/gpt`, async t => {
+    const securityEntry = {
+      provider: 'pi',
+      model: 'glm',
+      ...(savedEffort === undefined ? {} : { reasoningLevel: savedEffort }),
+      quotaSource: 'acp-opencode',
+    };
+    const codexEntry = { provider: 'codex', model: 'gpt' };
+    const base = routed({
+      settings: {
+        quotaPolicy: 'exhausted',
+        providerChains: JSON.stringify({
+          build: [{ provider: 'claude-code', model: 'sonnet' }],
+          review1: [codexEntry],
+          security: [securityEntry, codexEntry],
+        }),
+      },
+    });
+    const { bb, harness, spawns } = await fixture(t, false, {}, {
+      ...base,
+      providers: {
+        list: async () => [{ id: 'pi', available: true }, { id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi'
+            ? [{ id: 'glm', model: 'glm', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }, { reasoningEffort: 'max' }] }]
+            : providerId === 'codex'
+              ? [{ id: 'gpt', model: 'gpt', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }]
+              : [{ id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }],
+        }),
+      },
+      routingSdk: {
+        ...base.routingSdk,
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'pi', status: 'ready' }, { providerId: 'codex', status: 'ready' }, { providerId: 'claude-code', status: 'ready' }] }),
+          usageLimits: async () => ({
+            'acp-opencode': { status: 'ok', windows: [{ usedPercent: 100, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+            pi: { status: 'ok', windows: [{ usedPercent: 0, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+            codex: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+          }),
+        },
+      },
+    });
+    await bb.storage.kv.set('agents', {
+      roles: {
+        build: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'medium' },
+        review1: { providerId: 'codex', model: 'gpt', reasoningLevel: 'medium' },
+        security: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      },
+      shadowCustomModel: null,
+    });
+    const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+    const secSeat = preview.seats.find(s => s.key === 'security');
+    assert.deepEqual(secSeat.proposed, { providerId: 'pi', model: 'glm', reasoningLevel: 'max' });
+    assert.ok(secSeat.listChoices?.some(c => c.includes('acp-opencode')), `expected quotaSource in listChoices, got ${JSON.stringify(secSeat.listChoices)}`);
+
+    await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'security', proposed: secSeat.proposed }] });
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'security', instructions: null });
+    assert.equal(spawns.length, 1);
+    assert.equal(spawns[0].providerId, 'codex');
+    assert.equal(spawns[0].model, 'gpt');
+  });
+}
+
+test('R5-spawn (preview reasoningLevel): discloses list entry when model matches but effort differs', async t => {
+  const { bb, harness } = await fixture(t, false, {}, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      providerChains: JSON.stringify({
+        build: [{ provider: 'claude-code', model: 'sonnet' }],
+        review1: [{ provider: 'codex', model: 'gpt' }],
+        security: [{ provider: 'pi', model: 'glm', reasoningLevel: 'high' }],
+      }),
+    },
+    extra: {
+      providers: {
+        list: async () => [{ id: 'pi', available: true }, { id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi'
+            ? [{ id: 'glm', model: 'glm', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }, { reasoningEffort: 'max' }] }]
+            : providerId === 'codex'
+              ? [{ id: 'gpt', model: 'gpt', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+              : [{ id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+        }),
+      },
+    },
+  }));
+  await bb.storage.kv.set('agents', {
+    roles: {
+      build: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'medium' },
+      review1: { providerId: 'codex', model: 'gpt', reasoningLevel: 'medium' },
+      security: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+    },
+    shadowCustomModel: null,
+  });
+  const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+  const secSeat = preview.seats.find(s => s.key === 'security');
+  assert.deepEqual(secSeat.proposed, { providerId: 'pi', model: 'glm', reasoningLevel: 'max' });
+  assert.ok(secSeat.listChoices?.some(c => c.includes('pi/glm') && c.includes('high')), `expected effort diff in listChoices, got ${JSON.stringify(secSeat.listChoices)}`);
+});
+
+{
+  const mkMatrixFixture = async (t, chain) => {
+    const base = routed({
+      settings: {
+        quotaPolicy: 'exhausted',
+        providerChains: JSON.stringify({
+          build: [{ provider: 'claude-code', model: 'sonnet' }],
+          review1: [{ provider: 'codex', model: 'gpt' }],
+          security: chain,
+        }),
+      },
+    });
+    const f = await fixture(t, false, {}, {
+      ...base,
+      providers: {
+        list: async () => [{ id: 'pi', available: true }, { id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async ({ providerId }) => ({
+          models: providerId === 'pi'
+            ? [
+              { id: 'glm', model: 'glm', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }, { reasoningEffort: 'max' }] },
+              { id: 'other', model: 'other', isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+            ]
+            : providerId === 'codex'
+              ? [{ id: 'gpt', model: 'gpt', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+              : [{ id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+        }),
+      },
+      routingSdk: {
+        ...base.routingSdk,
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'pi', status: 'ready' }, { providerId: 'codex', status: 'ready' }, { providerId: 'claude-code', status: 'ready' }] }),
+          usageLimits: async () => ({
+            'spent-src': { status: 'ok', windows: [{ usedPercent: 100, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+            'live-src': { status: 'ok', windows: [{ usedPercent: 5, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+            pi: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+            codex: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+          }),
+        },
+      },
+    });
+    await f.bb.storage.kv.set('agents', {
+      roles: {
+        build: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'medium' },
+        review1: { providerId: 'codex', model: 'gpt', reasoningLevel: 'medium' },
+        security: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      },
+      shadowCustomModel: null,
+    });
+    return f;
+  };
+
+  test('R5-spawn (two pi models): promoted glm stays on spent-src and spawns eligible pi/other', async t => {
+    const { harness, spawns } = await mkMatrixFixture(t, [
+      { provider: 'pi', model: 'other', quotaSource: 'live-src' },
+      { provider: 'pi', model: 'glm', quotaSource: 'spent-src' },
+    ]);
+    const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+    const secSeat = preview.seats.find(s => s.key === 'security');
+    await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'security', proposed: secSeat.proposed }] });
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'security', instructions: null });
+    assert.equal(spawns[0].providerId, 'pi');
+    assert.equal(spawns[0].model, 'other');
+  });
+
+  test('R5-spawn (same model two sources): promoted copy gets spent-src and skips to live-src entry', async t => {
+    const { harness, spawns } = await mkMatrixFixture(t, [
+      { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'spent-src' },
+      { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'live-src' },
+    ]);
+    const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+    const secSeat = preview.seats.find(s => s.key === 'security');
+    await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'security', proposed: secSeat.proposed }] });
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'security', instructions: null });
+    assert.equal(spawns[0].providerId, 'pi');
+    assert.equal(spawns[0].model, 'glm');
+    assert.equal(spawns[0].reasoningLevel, 'high');
+  });
+
+  test('R5-spawn (plain fallback after spent object): starts plain pi without spent model quotaSource', async t => {
+    const { harness, spawns, logs } = await mkMatrixFixture(t, [
+      { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'spent-src' },
+      'pi',
+    ]);
+    await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'security', instructions: null });
+    assert.equal(spawns[0].providerId, 'pi');
+    assert.equal(spawns[0].model, 'glm');
+    assert.equal(spawns[0].reasoningLevel, 'high');
+    assert.equal(logs.some(line => line.includes('spent-src')), false, `should not route via spent-src: ${logs.join('\n')}`);
+  });
+}
