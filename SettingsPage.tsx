@@ -40,6 +40,7 @@ import {
   draftChoice,
   editRoleDraft,
   formatChainSummary,
+  formatPlainMessage,
   formatQuotaAge,
   formatResetTime,
   formatScalarValueForReset,
@@ -98,7 +99,14 @@ function scopeKey(scope: SettingsScopeInput): string {
 }
 
 function formatError(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause);
+  const raw = cause instanceof Error ? cause.message : String(cause);
+  if (/Failed to fetch|NetworkError|Load failed|ERR_CONNECTION/i.test(raw)) {
+    return "Couldn\u2019t reach the server. Check your connection and try again.";
+  }
+  if (/rpc "[^"]+" failed \(HTTP 5\d\d\)/i.test(raw)) {
+    return "The server hit an error while saving. Your draft is still here; try again in a moment.";
+  }
+  return raw;
 }
 
 function formatImpactNotice(impact: SettingsImpactDto, projectNames: Map<string, string>): string | null {
@@ -311,6 +319,9 @@ export function SettingsPage({
   const [nowError, setNowError] = useState<string | null>(null);
 
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
+  const challengeRef = useRef<HTMLDivElement | null>(null);
+  const lastActionRowRef = useRef<string | null>(null);
+  const prevBusyRef = useRef<string | null>(null);
   const readReqRef = useRef(0);
   const nowReqRef = useRef(0);
   const saveReqRef = useRef(0);
@@ -459,12 +470,41 @@ export function SettingsPage({
   }, [rpc, snapshot, scope, projectNames, activeSection, loadNow, nowHostId, focusError]);
 
   const handleScalarChange = useCallback(async (key: string, value: unknown, revision?: string) => {
+    lastActionRowRef.current = key;
     await applyChange({ kind: "set", key, value }, revision ? { revision } : undefined);
   }, [applyChange]);
 
   const handleResetKey = useCallback(async (key: string) => {
+    lastActionRowRef.current = key;
     await applyChange({ kind: "reset", key });
   }, [applyChange]);
+
+  useEffect(() => {
+    if (pendingChallenge !== null) {
+      challengeRef.current?.scrollIntoView?.({ block: "center" });
+      challengeRef.current?.focus();
+    }
+  }, [pendingChallenge]);
+
+  useEffect(() => {
+    const wasBusy = prevBusyRef.current !== null;
+    prevBusyRef.current = busyKey;
+    if (wasBusy && busyKey === null && lastActionRowRef.current !== null) {
+      const targetKey = lastActionRowRef.current;
+      lastActionRowRef.current = null;
+      if (pendingChallenge !== null || actionError !== null) return;
+      if (typeof document !== "undefined" && document.activeElement !== document.body && document.activeElement !== null) return;
+      const timer = setTimeout(() => {
+        if (typeof document === "undefined") return;
+        const container = document.querySelector(`[data-setting-row="${targetKey}"]`);
+        const focusable = container?.querySelector<HTMLElement>(
+          '[role="switch"]:not([disabled]), button:not([disabled]), select:not([disabled]), input:not([disabled])',
+        );
+        focusable?.focus();
+      }, 0);
+      return () => clearTimeout(timer);
+    }
+  }, [busyKey, pendingChallenge, actionError]);
 
   const projectDisplayName = scope.kind === "project"
     ? (snapshot?.projectName ?? projectNames.get(scope.prefix) ?? scope.prefix)
@@ -890,19 +930,28 @@ export function SettingsPage({
           tabIndex={-1}
           className="rounded-lg border border-destructive/40 bg-destructive/5 px-3.5 py-2.5 text-sm text-destructive focus:outline-none focus:ring-2 focus:ring-destructive"
         >
-          {actionError}
+          {formatPlainMessage(actionError, snapshot?.catalog.providers ?? [])}
         </div>
       )}
       {notice === null ? null : (
         <div role="status" className="rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-sm">
-          {notice}
+          {formatPlainMessage(notice, snapshot?.catalog.providers ?? [])}
         </div>
       )}
       {pendingChallenge === null ? null : (
-        <div role="alert" className="space-y-2 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3.5 text-sm">
-          <div className="font-medium">{pendingChallenge.challenge.reasons.join(" ")}</div>
+        <div
+          ref={challengeRef}
+          role="alert"
+          tabIndex={-1}
+          className="space-y-2 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
+        >
+          <div className="font-medium">
+            {pendingChallenge.challenge.reasons.map((r) => formatPlainMessage(r, snapshot?.catalog.providers ?? [])).join(" ")}
+          </div>
           {pendingChallenge.challenge.suggestions.length > 0 ? (
-            <p className="text-xs text-muted-foreground">{pendingChallenge.challenge.suggestions.join(" ")}</p>
+            <p className="text-xs text-muted-foreground">
+              {pendingChallenge.challenge.suggestions.map((s) => formatPlainMessage(s, snapshot?.catalog.providers ?? [])).join(" ")}
+            </p>
           ) : null}
           <div className="flex flex-wrap gap-2">
             <Button
@@ -1030,7 +1079,7 @@ function ProvidersSection({
     const hasSignedOutOnly = unusableNotes.length > 0 && unusableNotes.every((n) => n.kind === "signed_out");
 
     return (
-      <div key={role} className="border-b border-border p-4 last:border-b-0">
+      <div key={role} data-setting-row={role} className="border-b border-border p-4 last:border-b-0">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1 space-y-2">
             <div className="font-medium text-sm">{roleDisplayLabel(role)}</div>
@@ -1106,7 +1155,9 @@ function ProvidersSection({
             ) : null}
 
             {row.warning ? (
-              <p className="text-xs text-amber-700 dark:text-amber-400">{row.warning}</p>
+              <p className="text-xs text-amber-700 dark:text-amber-400">
+                {formatPlainMessage(row.warning, snapshot.catalog.providers)}
+              </p>
             ) : null}
 
             <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -1154,7 +1205,7 @@ function ProvidersSection({
               ? "A role picks the signed-in provider with the most quota left."
               : `A role gets the first provider in its list that is signed in${spare ? ` and has at least ${spare}% left` : ""}.`}
         </span>{" "}
-        <button type="button" className="underline underline-offset-4 hover:text-foreground" onClick={onGoQuota}>
+        <button type="button" className="inline-flex min-h-10 items-center underline underline-offset-4 hover:text-foreground" onClick={onGoQuota}>
           Change in Quota
         </button>
       </div>
@@ -1426,8 +1477,10 @@ function RoleEditDialog({
       ?? (entry.model === null && defaultModel ? defaultModel.efforts : []);
     const showReasoning = (entry.model !== null && efforts.length > 0) || entry.reasoningLevel !== null;
     const reasoningOptions = efforts.length > 0
-      ? efforts
-      : (entry.reasoningLevel ? [entry.reasoningLevel, ...REASONING_LEVELS.filter((l) => l !== entry.reasoningLevel)] : [...REASONING_LEVELS]);
+      ? (entry.reasoningLevel && !efforts.includes(entry.reasoningLevel) ? [entry.reasoningLevel, ...efforts] : efforts)
+      : (selectedModel
+        ? (entry.reasoningLevel ? [entry.reasoningLevel] : [])
+        : (entry.reasoningLevel ? [entry.reasoningLevel, ...REASONING_LEVELS.filter((l) => l !== entry.reasoningLevel)] : [...REASONING_LEVELS]));
     const showModelMismatch = entry.model !== null && models.length > 0 && !selectedModel;
 
     if (isUnknown) return null;
@@ -1473,9 +1526,14 @@ function RoleEditDialog({
             className="min-h-10 w-full rounded-md border border-input bg-background px-2 text-xs"
           >
             <option value="">Default reasoning</option>
-            {reasoningOptions.map((effort) => (
-              <option key={effort} value={effort}>{effort}</option>
-            ))}
+            {reasoningOptions.map((effort) => {
+              const unverified = selectedModel !== undefined && !efforts.includes(effort);
+              return (
+                <option key={effort} value={effort}>
+                  {unverified ? `${effort} (unverified)` : effort}
+                </option>
+              );
+            })}
           </select>
         ) : null}
       </div>
@@ -1484,7 +1542,7 @@ function RoleEditDialog({
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto bg-background text-foreground shadow-lg sm:max-w-lg max-sm:fixed max-sm:inset-x-0 max-sm:bottom-0 max-sm:top-auto max-sm:max-h-[85dvh] max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:rounded-t-2xl max-sm:border-t max-sm:border-border">
+      <DialogContent className="max-h-[90vh] overflow-y-auto bg-background text-foreground shadow-lg sm:max-w-lg max-sm:fixed max-sm:inset-x-0 max-sm:bottom-0 max-sm:top-auto max-sm:max-h-[85dvh] max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:rounded-t-2xl max-sm:border-t max-sm:border-border [&>button.absolute]:right-2 [&>button.absolute]:top-2 [&>button.absolute]:flex [&>button.absolute]:size-10 [&>button.absolute]:items-center [&>button.absolute]:justify-center">
         <DialogHeader>
           <DialogTitle>{scopeTitle}</DialogTitle>
           <DialogDescription>Tried from top to bottom. Nothing is saved until you click Save.</DialogDescription>
@@ -1685,7 +1743,7 @@ function RoleEditDialog({
               tabIndex={-1}
               className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive focus:outline-none focus:ring-2 focus:ring-destructive"
             >
-              {error}
+              {formatPlainMessage(error, snapshot.catalog.providers)}
             </div>
           )}
 
@@ -1709,7 +1767,9 @@ function RoleEditDialog({
                   setError(null);
                 }}
               >
-                Show the new default
+                {scope.kind === "project" && getRow(conflictLatest, role)?.source === "project"
+                  ? "Show the latest saved value"
+                  : "Show the new default"}
               </Button>
               <Button
                 type="button"
@@ -1865,7 +1925,7 @@ function PresetDialog({
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl [&>button.absolute]:right-2 [&>button.absolute]:top-2 [&>button.absolute]:flex [&>button.absolute]:size-10 [&>button.absolute]:items-center [&>button.absolute]:justify-center">
         <DialogHeader>
           <DialogTitle>Start from a preset{scope.kind === "project" ? ` in ${projectName ?? scope.prefix}` : ""}</DialogTitle>
           <DialogDescription>Choose a preset to preview every change before applying. Reviewer seats start unticked.</DialogDescription>
@@ -1892,41 +1952,76 @@ function PresetDialog({
             <>
               <p className="text-xs text-muted-foreground">{ROSTER_PRESET_NOTES[preview.preset]}</p>
               <ul className="divide-y divide-border rounded-lg border border-border text-xs">
-                {preview.seats.map((seat) => (
-                  <li key={seat.key} className="flex items-start gap-2.5 p-3">
-                    <Checkbox
-                      checked={ticked.has(seat.key)}
-                      disabled={!seat.changed || applying}
-                      aria-label={`Apply to ${seat.label}`}
-                      onCheckedChange={(checked) => {
-                        setChallenge(null);
-                        setTicked((curr) => {
-                          const next = new Set(curr);
-                          if (checked === true) next.add(seat.key);
-                          else next.delete(seat.key);
-                          return next;
-                        });
-                      }}
-                    />
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="font-medium">{seat.label}{seat.reviewer ? " (reviewer: your choice)" : ""}</div>
-                      <div className="text-muted-foreground">
-                        {seat.changed ? `${showExec(seat.current)} → ${showExec(seat.proposed)}` : `No change (${showExec(seat.current)})`}
+                {preview.seats.map((seat) => {
+                  const fmtExec = (ex: { providerId: string; model: string | null; reasoningLevel: string | null }) =>
+                    showExec({ ...ex, providerId: providerDisplayName(ex.providerId, snapshot.catalog.providers) });
+                  const fmtList = (list: NonNullable<typeof seat.listBefore>) =>
+                    list
+                      .map((entry) => {
+                        const provId = typeof entry === "string" ? entry : entry.provider;
+                        const name = providerDisplayName(provId, snapshot.catalog.providers);
+                        if (typeof entry === "string") return name;
+                        return `${name} (${entry.model}${entry.reasoningLevel ? `, ${entry.reasoningLevel}` : ""})`;
+                      })
+                      .join(", then ");
+                  const listChanged = Boolean(
+                    seat.listBefore
+                    && seat.listAfter
+                    && JSON.stringify(seat.listBefore) !== JSON.stringify(seat.listAfter),
+                  );
+                  return (
+                    <li key={seat.key} className="flex items-start gap-2.5 p-3">
+                      <Checkbox
+                        checked={ticked.has(seat.key)}
+                        disabled={!seat.changed || applying}
+                        aria-label={`Apply to ${seat.label}`}
+                        onCheckedChange={(checked) => {
+                          setChallenge(null);
+                          setTicked((curr) => {
+                            const next = new Set(curr);
+                            if (checked === true) next.add(seat.key);
+                            else next.delete(seat.key);
+                            return next;
+                          });
+                        }}
+                      />
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="font-medium">{seat.label}{seat.reviewer ? " (reviewer: your choice)" : ""}</div>
+                        <div className="text-muted-foreground">
+                          {seat.changed ? `${fmtExec(seat.current)} \u2192 ${fmtExec(seat.proposed)}` : `No change (${fmtExec(seat.current)})`}
+                        </div>
+                        {listChanged ? (
+                          <div className="text-amber-700 dark:text-amber-400">
+                            List: {fmtList(seat.listBefore!)} &rarr; {fmtList(seat.listAfter!)}
+                          </div>
+                        ) : null}
+                        {seat.why.length > 0 ? (
+                          <div className="text-muted-foreground">
+                            {seat.why.map((w) => formatPlainMessage(w, snapshot.catalog.providers)).join(". ")}.
+                          </div>
+                        ) : null}
                       </div>
-                      {seat.why.length > 0 ? <div className="text-muted-foreground">{seat.why.join(". ")}.</div> : null}
-                    </div>
-                  </li>
-                ))}
+                    </li>
+                  );
+                })}
               </ul>
             </>
           )}
           {error === null ? null : (
-            <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">{error}</div>
+            <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
+              {formatPlainMessage(error, snapshot.catalog.providers)}
+            </div>
           )}
           {challenge !== null ? (
             <div role="alert" className="space-y-2 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-xs">
-              <div className="font-medium">{challenge.reasons.join(" ")}</div>
-              {challenge.suggestions.length > 0 ? <p className="text-muted-foreground">{challenge.suggestions.join(" ")}</p> : null}
+              <div className="font-medium">
+                {challenge.reasons.map((r) => formatPlainMessage(r, snapshot.catalog.providers)).join(" ")}
+              </div>
+              {challenge.suggestions.length > 0 ? (
+                <p className="text-muted-foreground">
+                  {challenge.suggestions.map((s) => formatPlainMessage(s, snapshot.catalog.providers)).join(" ")}
+                </p>
+              ) : null}
               <div className="flex flex-wrap gap-2">
                 <Button type="button" size="sm" className="min-h-10" disabled={applying} onClick={() => void applyPreset(challenge.token)}>Save anyway</Button>
                 <Button type="button" size="sm" variant="outline" className="min-h-10" onClick={() => setChallenge(null)}>Dismiss</Button>
@@ -2433,7 +2528,7 @@ function GuardBoolRow({
   const val = row.effective === true;
   const cannotToggle = busy || terminalOnly === true || (val && turnOffHelp !== undefined);
   return (
-    <div className="space-y-2 p-4">
+    <div data-setting-row={rowKey} className="space-y-2 p-4">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium">{row.label}</div>
@@ -2537,13 +2632,13 @@ function NumberSettingRow({
   };
 
   return (
-    <div className="space-y-2 p-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+    <div data-setting-row={rowKey} className="space-y-2 p-4">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium">{row.label}</div>
           <div className="text-xs text-muted-foreground">{row.explanation}</div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <Input
             type="number"
             min={min}
@@ -2624,8 +2719,8 @@ function ReviewsSection(props: {
       <div className="space-y-2">
         <h2 className="text-base font-semibold">Merging</h2>
         <div className="divide-y divide-border rounded-lg border border-border bg-card">
-          <div className="space-y-2 p-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
+          <div data-setting-row="mergePolicy" className="space-y-2 p-4">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
               <div className="min-w-0 flex-1">
                 <div className="text-sm font-medium">Who merges</div>
                 <div className="text-xs text-muted-foreground">{mergeExplanation}</div>
@@ -2731,8 +2826,8 @@ function PlanningSection(props: {
           turnOffHelp={terminalHelpForSet("designFixChecksEnabled", false, scope)}
         />
         <GuardBoolRow {...props} rowKey="holdoutsEnabled" turnOffHelp={terminalHelpForSet("holdoutsEnabled", false, scope)} />
-        <div className="space-y-2 p-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
+        <div data-setting-row="projectMode" className="space-y-2 p-4">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
             <div className="min-w-0 flex-1">
               <div className="text-sm font-medium">{modeRow.label}</div>
               <div className="text-xs text-muted-foreground">{PROJECT_MODE_LABELS[modeVal] ?? modeVal}</div>
@@ -2826,8 +2921,8 @@ function TrialSection(props: {
         </p>
       </div>
       <div className="divide-y divide-border rounded-lg border border-border bg-card">
-        <div className="space-y-2 p-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
+        <div data-setting-row="shadowMode" className="space-y-2 p-4">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
             <div className="min-w-0 flex-1">
               <div className="text-sm font-medium">{modeRow.label}</div>
               <div className="text-xs text-muted-foreground">{modeRow.explanation}</div>

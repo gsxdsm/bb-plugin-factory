@@ -242,7 +242,7 @@ export const roleExecValueSchema = z.object({
 
 export const roleValueSchema = roleExecValueSchema.extend({
   entries: z.array(chainEntrySchema).min(1).max(8).nullable(),
-  shadowCustomModel: z.string().trim().min(1).max(200).nullable().optional(),
+  shadowCustomModel: z.string().trim().min(1).max(200, "Custom model ID must be 200 characters or fewer.").nullable().optional(),
 });
 export type RoleValue = {
   providerId: string;

@@ -31,6 +31,7 @@ import {
   isAgentKey,
   machinePoolSettingSchema,
   promotePresetList,
+  toWireChainEntries,
   safeProviderChainWarnings,
   type QuotaPolicy,
   type ResolvedRole,
@@ -2096,7 +2097,7 @@ export type AgentExec = z.infer<typeof agentExecSchema>;
 const agentsConfigSchema = z.object({
   roles: z.record(z.string(), agentExecSchema),
   /** A model id sent as-is for the shadow reviewer, for models the picker can't list (such as Codex's gpt-daybreak-blue-latest). */
-  shadowCustomModel: z.string().trim().min(1).max(200).nullable().default(null),
+  shadowCustomModel: z.string().trim().min(1).max(200, "Custom model ID must be 200 characters or fewer.").nullable().default(null),
 });
 export type AgentsConfig = { roles: Record<AgentKey, AgentExec>; shadowCustomModel: string | null };
 /** Published when an agent's provider, model or reasoning level changes. */
@@ -2397,7 +2398,7 @@ export const rpcContract = defineRpcContract({
   agent_set: {
     input: z.discriminatedUnion("kind", [
       z.object({ kind: z.literal("exec"), key: z.enum(AGENT_KEYS), exec: agentExecSchema, confirm: z.string().optional() }),
-      z.object({ kind: z.literal("shadowCustomModel"), model: z.string().trim().min(1).max(200).nullable(), confirm: z.string().optional() }),
+      z.object({ kind: z.literal("shadowCustomModel"), model: z.string().trim().min(1).max(200, "Custom model ID must be 200 characters or fewer.").nullable(), confirm: z.string().optional() }),
     ]),
     output: agentsViewSchema,
   },
@@ -12155,7 +12156,26 @@ ${findings}`;
       const key = seat.key as AgentKey;
       const effRole = snap.resolved.roles[key];
       const listChoices = effRole.routesViaChain ? effRole.effectiveChain.map(formatChainTuple) : undefined;
-      return { ...seat, key, label: AGENT_LABELS[key], ...(listChoices ? { listChoices } : {}) };
+      const listBefore = seat.changed ? toWireChainEntries(effRole.effectiveChain) : undefined;
+      let listAfter: ReturnType<typeof toWireChainEntries> | undefined;
+      if (seat.changed) {
+        if (effRole.explicitEntries !== null) {
+          const promoted = promotePresetList(effRole.explicitEntries, seat.proposed);
+          if (promoted.ok && promoted.entries !== null) listAfter = toWireChainEntries(promoted.entries);
+        } else {
+          listAfter = toWireChainEntries(
+            effRole.routesViaChain ? defaultChain(key, seat.proposed.providerId) : [{ provider: seat.proposed.providerId }],
+          );
+        }
+      }
+      return {
+        ...seat,
+        key,
+        label: AGENT_LABELS[key],
+        ...(listChoices ? { listChoices } : {}),
+        ...(listBefore ? { listBefore } : {}),
+        ...(listAfter ? { listAfter } : {}),
+      };
     });
     return {
       scope,
@@ -12240,6 +12260,7 @@ ${findings}`;
     const probeHostIds = [...new Set([...candidateHostIds, ...projectHostIds, ...(selectedHostId ? [selectedHostId] : [])])];
 
     const stateByHost = new Map<string, Map<string, { displayName: string; status: string }>>();
+    const failedStateHosts = new Set<string>();
     await Promise.all(probeHostIds.map(async (hid) => {
       try {
         const res = await bb.sdk.system.providerStates({ hostId: hid });
@@ -12247,7 +12268,7 @@ ${findings}`;
         for (const st of res.providers) map.set(st.providerId, { displayName: st.displayName, status: st.status });
         stateByHost.set(hid, map);
       } catch {
-        // Leave host missing in stateByHost.
+        failedStateHosts.add(hid);
       }
     }));
 
@@ -12665,9 +12686,40 @@ ${findings}`;
         };
       }
       const winner = pick.selected;
+      const dedupeSkippedNotes = (notes: readonly string[]): string[] => {
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const note of notes) {
+          // Deduplicate per provider/reason when the same provider fails on multiple machines.
+          const key = note.replace(/\s+on\s+[^;,.]+$/, "").trim();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(note);
+        }
+        return out;
+      };
       if (!winner) {
+        const stateFailedHosts = roleIds.filter((hid) => failedStateHosts.has(hid));
+        if (stateFailedHosts.length > 0 && stateFailedHosts.length === roleIds.length) {
+          const where = stateFailedHosts.map((hid) => hostNames.get(hid) ?? hid).join(", ");
+          return {
+            role,
+            label,
+            outcome: "cannot_start",
+            providerId: null,
+            providerName: null,
+            model: null,
+            reasoningLevel: null,
+            hostId: null,
+            hostName: null,
+            quotaSource: null,
+            reason: `Couldn't check provider status on ${where}.`,
+            remedy: "Try again in a moment.",
+            ageMs: null,
+          };
+        }
         const pausedNotes = pick.pausedReasons.map((m) => `${m.name}: ${m.reason}`);
-        const uniqueSkipped = [...new Set([...pausedNotes, ...evaluated.skippedNotes])];
+        const uniqueSkipped = dedupeSkippedNotes([...pausedNotes, ...evaluated.skippedNotes]);
         return {
           role,
           label,
@@ -12680,15 +12732,18 @@ ${findings}`;
           hostName: null,
           quotaSource: null,
           reason: uniqueSkipped.length > 0 ? uniqueSkipped.join("; ") + "." : "No eligible provider found.",
-          remedy: "Add a fallback provider, sign in, or wait for quota to reset.",
+          remedy: stateFailedHosts.length > 0
+            ? "Provider status check failed on one machine. Try again in a moment."
+            : "Add a fallback provider, sign in, or wait for quota to reset.",
           ageMs: null,
         };
       }
       const winName = safeProviderLabel(winner.entry.provider, stateByHost.get(winner.hostId)?.get(winner.entry.provider)?.displayName);
       const winAge = winner.observedAtMs !== null ? Math.max(0, nowMs - winner.observedAtMs) : null;
+      const uniqueWinnerSkipped = dedupeSkippedNotes(evaluated.skippedNotes);
       const baseWhy = winner.rank === 0
         ? (chain.length === 1 ? "Its only provider" : "First choice")
-        : evaluated.skippedNotes.slice(0, 2).join("; ") || "Fallback selected";
+        : uniqueWinnerSkipped.slice(0, 2).join("; ") || "Fallback selected";
       const quotaNote = winner.state === "unknown"
         ? (quotaPolicy === "most_quota" ? "unknown quota (comes last)" : "unknown quota (treated as having enough)")
         : (winner.remainingPercent !== null ? `${winner.remainingPercent}% left` : "");

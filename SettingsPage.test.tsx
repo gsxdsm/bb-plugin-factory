@@ -1138,6 +1138,162 @@ describe("SettingsPage UI", () => {
     });
   });
 
+  it("QA F4, F5, F6, F7, F9 & small fixes: preset lists, challenge focus, switch/reset focus, unverified reasoning menu, plain messages, 40px target, latest-value label", async () => {
+    const user = userEvent.setup();
+
+    // F7: Preset preview shows provider display names and List before -> after
+    const snapF7 = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    snapF7.catalog.providers = [
+      { id: "acp-alpha", name: "Alpha Agent", available: true, signedOut: false, status: "ready", modelsStatus: "ok", models: [{ id: "alpha-m1", model: "alpha-m1", isDefault: true, defaultReasoningEffort: "low", efforts: ["low", "high"] }], error: null },
+      { id: "acp-beta", name: "Beta Agent", available: true, signedOut: false, status: "ready", modelsStatus: "ok", models: [], error: null },
+      { id: "acp-gamma", name: "Gamma Agent", available: true, signedOut: false, status: "ready", modelsStatus: "ok", models: [], error: null },
+    ];
+    const planRow = snapF7.rows.find((r) => r.key === "plan")!;
+    planRow.warning = "Agent choice acp-alpha is inactive while quota policy is save_quota; list starts with acp-beta. acp-gamma is not_installed.";
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snapF7;
+      if (name === "settings_preset_preview") {
+        return {
+          scope: { kind: "project", prefix: "SHOP" },
+          revision: snapF7.revision,
+          preset: "max-depth",
+          shadowOn: false,
+          quotaPolicy: "save_quota",
+          providers: [{ id: "acp-alpha", available: true }],
+          seats: [{
+            key: "plan",
+            label: "Planner",
+            reviewer: false,
+            current: { providerId: "acp-alpha", model: "alpha-m1", reasoningLevel: "low" },
+            proposed: { providerId: "acp-alpha", model: "alpha-m1", reasoningLevel: "high" },
+            changed: true,
+            ticked: true,
+            why: ["Uses acp-alpha"],
+            listBefore: ["acp-beta", "acp-gamma"],
+            listAfter: [{ provider: "acp-alpha", model: "alpha-m1", reasoningLevel: "high" }, "acp-beta", "acp-gamma"],
+          }],
+        };
+      }
+      return { kind: "ok", snapshot: snapF7, impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+    });
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+
+    const { unmount } = render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+
+    // F6: plain labels in row.warning
+    const planCard = (await screen.findByText("Planner")).closest(".border-b") as HTMLElement;
+    expect(within(planCard).getByText(/Alpha Agent is inactive/)).toBeInTheDocument();
+    expect(within(planCard).queryByText(/acp-alpha|acp-beta|save_quota|not_installed/)).not.toBeInTheDocument();
+    expect(within(planCard).getByText(/not installed/i)).toBeInTheDocument();
+
+    // Small: "Change in Quota" meets 40px touch target
+    expect(screen.getByRole("button", { name: "Change in Quota" }).className).toContain("min-h-10");
+
+    // F7: open preset dialog and verify List before -> after with display names
+    await user.click(screen.getByRole("button", { name: "Choose" }));
+    await user.click(await screen.findByRole("button", { name: /Maximum depth/i }));
+    expect(await screen.findByText(/List: Beta Agent, then Gamma Agent → Alpha Agent \(alpha-m1, high\), then Beta Agent, then Gamma Agent/)).toBeInTheDocument();
+    expect(screen.queryByText(/acp-alpha/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    unmount();
+
+    // F4: "Use default" raising overlap scrolls and focuses the challenge box
+    const snapF4 = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    const bRow = snapF4.rows.find((r) => r.key === "build")!;
+    bRow.source = "project";
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snapF4;
+      return {
+        kind: "preview",
+        impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null },
+        challenge: { token: "tok", reasons: ["Builder and Reviewer 1 provider lists overlap on codex."], suggestions: ["Pick another provider."], impactHash: "h" },
+      };
+    });
+    const rF4 = render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const buildCard = (await screen.findByText("Builder")).closest(".border-b") as HTMLElement;
+    await user.click(within(buildCard).getByRole("button", { name: /Use default:/ }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/overlap on Codex/i);
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalled();
+      expect(document.activeElement).toBe(alert);
+    });
+    rF4.unmount();
+
+    // F5: model with efforts:[] shows only Default reasoning and existing saved "(unverified)" level
+    const snapF5 = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    snapF5.catalog.providers = [
+      { id: "acp-alpha", name: "Alpha Agent", available: true, signedOut: false, status: "ready", modelsStatus: "ok", models: [{ id: "alpha-m2", model: "alpha-m2", isDefault: true, defaultReasoningEffort: "", efforts: [] }], error: null },
+    ];
+    const bF5 = snapF5.rows.find((r) => r.key === "build")!;
+    bF5.effective = { providerId: "acp-alpha", model: "alpha-m2", reasoningLevel: "high", entries: [{ provider: "acp-alpha", model: "alpha-m2", reasoningLevel: "high" }] };
+    bF5.effectiveChain = [{ provider: "acp-alpha", model: "alpha-m2", reasoningLevel: "high" }];
+    rpcCallMock.mockResolvedValue(snapF5);
+    const rF5 = render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="providers"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const buildCard5 = (await screen.findByText("Builder")).closest(".border-b") as HTMLElement;
+    await user.click(within(buildCard5).getByRole("button", { name: "Edit" }));
+    const levelSelect = await screen.findByLabelText("Reasoning level for Alpha Agent");
+    const opts = within(levelSelect).getAllByRole("option").map((o) => o.textContent);
+    expect(opts).toEqual(["Default reasoning", "high (unverified)"]);
+    rF5.unmount();
+
+    // F9 + plain save error: flipping a switch keeps focus on the switch when save succeeds
+    const snapF9 = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return snapF9;
+      return { kind: "ok", snapshot: snapF9, impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+    });
+    const rF9 = render(
+      <SettingsPage
+        scope={{ kind: "project", prefix: "SHOP" }}
+        section="reviews"
+        onSelectScope={vi.fn()}
+        onSelectSection={vi.fn()}
+        onBackToBoard={vi.fn()}
+        onNewFactory={vi.fn()}
+      />,
+    );
+    const sw = await screen.findByRole("switch", { name: "Run pull request work automatically" });
+    sw.focus();
+    await user.keyboard(" ");
+    await waitFor(() => {
+      expect(document.activeElement).toBe(sw);
+    });
+    // Small: Failed to fetch translates to plain message
+    rpcCallMock.mockRejectedValueOnce(new Error("Failed to fetch"));
+    await user.keyboard(" ");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Couldn’t reach the server/i);
+    rF9.unmount();
+  });
+
   it("R2-5, R1 design notes & Security-1: Show the new default updates revision and list, Quota source is min-h-10, Custom model ID has maxLength=200", async () => {
     const user = userEvent.setup();
     const snap = makeSnapshot({ revision: "rev_old" });

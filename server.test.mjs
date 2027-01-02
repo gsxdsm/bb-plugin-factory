@@ -18060,6 +18060,123 @@ test('SF-13 QA F1 & F2: shared provider readiness and machine_check eligibility 
   }
 });
 
+test('SF-13 QA F5, F7 & small fixes: untouched unverified reasoning saves, preset preview lists before/after, providerStates failure & deduped skippedNotes, custom model error', async t => {
+  const { buildRoleDraftFromRow } = await import('./settings-page-helpers.ts');
+  const { editRoleDraft, buildDraftApplyPayload } = await import('./role-ownership.ts');
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  // F5: untouched row with unverified reasoning level saves when adding another provider; changing it refuses naming row and fix.
+  {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: {
+        quotaPolicy: 'balanced',
+        providerChains: JSON.stringify({ build: [{ provider: 'acp-alpha', model: 'alpha-m2', reasoningLevel: 'high' }] }),
+      },
+      providers: {
+        list: async () => [{ id: 'acp-alpha', available: true }, { id: 'acp-beta', available: true }],
+        models: async ({ providerId }) => ({
+          modelLoadError: null,
+          models: providerId === 'acp-alpha'
+            ? [{ id: 'alpha-m2', model: 'alpha-m2', isDefault: true, defaultReasoningEffort: '', supportedReasoningEfforts: [] }]
+            : [{ id: 'beta-m1', model: 'beta-m1', isDefault: true, defaultReasoningEffort: '', supportedReasoningEfforts: [] }],
+          selectedOnlyModels: [],
+        }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'acp-alpha', displayName: 'Alpha Agent', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null }, { providerId: 'acp-beta', displayName: 'Beta Agent', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null }] }),
+          usageLimits: async () => ({ 'acp-alpha': { status: 'ok', windows: [] }, 'acp-beta': { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    await fx.bb.storage.kv.set('agents', { roles: { build: { providerId: 'acp-alpha', model: 'alpha-m2', reasoningLevel: 'high' } }, shadowCustomModel: null });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const buildRow = snap.rows.find(r => r.key === 'build');
+    const added = editRoleDraft(buildRoleDraftFromRow('build', buildRow, 'balanced'), ['add', 1, 'acp-beta']);
+    const builtOk = buildDraftApplyPayload(added, { role: 'build' });
+    assert.equal(builtOk.ok, true);
+    const saved = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' }, revision: snap.revision, change: { kind: 'set', key: 'build', value: builtOk.payload },
+    }, caller);
+    assert.equal(saved.kind, 'ok', JSON.stringify(saved));
+    assert.equal(saved.snapshot.rows.find(r => r.key === 'build').effective.entries.length, 2);
+
+    // Changing the reasoning level on row 1 refuses clearly naming Row 1 and "Default reasoning".
+    const snap2 = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+    const bad = editRoleDraft(buildRoleDraftFromRow('build', snap2.rows.find(r => r.key === 'build'), 'balanced'), ['reasoningLevel', 0, 'low']);
+    const builtBad = buildDraftApplyPayload(bad, { role: 'build' });
+    assert.equal(builtBad.ok, true);
+    const refused = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' }, revision: snap2.revision, change: { kind: 'set', key: 'build', value: builtBad.payload },
+    }, caller);
+    assert.equal(refused.kind, 'invalid');
+    assert.match(refused.errors[0].message, /Row 1:.*Pick "Default reasoning"/);
+
+    // Small: over-long shadowCustomModel returns a plain message instead of raw zod text.
+    const longRes = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'defaults' }, revision: snap2.revision, change: { kind: 'set', key: 'shadow', value: { shadowCustomModel: 'x'.repeat(201) } },
+    }, caller);
+    assert.equal(longRes.kind, 'invalid');
+    assert.equal(longRes.errors[0].message, 'Custom model ID must be 200 characters or fewer.');
+  }
+
+  // F7: settings_preset_preview returns listBefore and listAfter when moving provider to front.
+  {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: {
+        quotaPolicy: 'save_quota',
+        providerChains: JSON.stringify({ plan: ['acp-beta', 'acp-gamma'] }),
+      },
+      providers: {
+        list: async () => [{ id: 'claude-code', available: true }, { id: 'acp-beta', available: true }, { id: 'acp-gamma', available: true }],
+        models: async () => ({
+          modelLoadError: null,
+          models: [{ id: 'claude-opus-4-6', model: 'claude-opus-4-6', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] }],
+          selectedOnlyModels: [],
+        }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'One', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'claude-code', displayName: 'Claude Code', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null }] }),
+        },
+      },
+    });
+    await fx.bb.storage.kv.set('agents', { roles: { plan: { providerId: 'claude-code', model: 'claude-opus-4-6', reasoningLevel: 'low' } }, shadowCustomModel: null });
+    const preview = await fx.harness.behavior.callRpc('settings_preset_preview', { scope: { kind: 'defaults' }, preset: 'max-depth' });
+    const planSeat = preview.seats.find(s => s.key === 'plan');
+    assert.equal(planSeat.changed, true);
+    assert.deepEqual(planSeat.listBefore, ['acp-beta', 'acp-gamma']);
+    assert.equal(typeof planSeat.listAfter[0], 'object');
+    assert.equal(planSeat.listAfter[0].provider, 'claude-code');
+    assert.equal(planSeat.listAfter[0].reasoningLevel, 'high');
+    assert.deepEqual(planSeat.listAfter.slice(1), ['acp-beta', 'acp-gamma']);
+  }
+
+  // Small: providerStates failure prints plain status-check error (not "sign in, or wait for quota to reset").
+  {
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy: 'balanced', providerChains: JSON.stringify({ build: ['codex'] }) },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => { throw new Error('boom'); },
+          usageLimits: async () => ({ codex: { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    const now = await fx.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const build = now.roles.find(r => r.role === 'build');
+    assert.equal(build.outcome, 'cannot_start');
+    assert.match(build.reason, /Couldn't check provider status on Build box/);
+    assert.doesNotMatch(build.remedy, /sign in|quota/i);
+  }
+});
+
 test('SF-13 PR 2 round 3 (R1-3): settings_now placement parity matrix across pool/platform/fresh/policy/load', async t => {
   // Exact R1-3 failing case: platform linux, no pool, both hosts paused -> both off and balanced say cannot_start
   for (const policy of ['off', 'balanced']) {

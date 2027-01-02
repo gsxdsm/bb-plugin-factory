@@ -189,6 +189,8 @@ export const settingsPresetSeatSchema = z.object({
   ticked: z.boolean(),
   why: z.array(z.string()),
   listChoices: z.array(z.string()).optional(),
+  listBefore: z.array(settingsWireChainEntrySchema).optional(),
+  listAfter: z.array(settingsWireChainEntrySchema).optional(),
 });
 export type SettingsPresetSeatDto = z.infer<typeof settingsPresetSeatSchema>;
 

@@ -242,7 +242,7 @@ const draftRowInputSchema = z.object({
   model: z.string().trim().min(1).max(200).nullable(),
   reasoningLevel: z.string().trim().min(1).max(100).nullable(),
   quotaSource: z.string().trim().min(1).max(100).nullable(),
-  custom: z.string().trim().min(1).max(200).nullable(),
+  custom: z.string().trim().min(1).max(200, "Custom model ID must be 200 characters or fewer.").nullable(),
   preferObject: z.boolean().optional(),
 });
 
@@ -565,7 +565,12 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     return buildSnapshotFromState(scope, await loadState());
   }
 
-  async function validateRoleAgainstCatalog(role: AgentKey, exec: Exec, entries: ChainEntry[] | null): Promise<{ errors: SettingsError[]; warnings: string[] }> {
+  async function validateRoleAgainstCatalog(
+    role: AgentKey,
+    exec: Exec,
+    entries: ChainEntry[] | null,
+    currentRole?: ResolvedRole,
+  ): Promise<{ errors: SettingsError[]; warnings: string[] }> {
     const errors: SettingsError[] = [];
     const warnings: string[] = [];
     if (!deps.listProviders) return { errors, warnings };
@@ -573,14 +578,21 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     if (providers === null) {
       return { errors: [{ field: role, code: "catalog_unavailable", message: "Couldn't read the provider list; cannot validate provider changes right now." }], warnings };
     }
+    const existingTuples = new Set<string>();
+    if (currentRole) {
+      existingTuples.add(JSON.stringify([currentRole.exec.providerId, currentRole.exec.model, currentRole.exec.reasoningLevel]));
+      for (const prev of currentRole.explicitEntries ?? []) {
+        existingTuples.add(JSON.stringify([prev.provider, prev.model ?? null, prev.reasoningLevel ?? null]));
+      }
+    }
     const toCheck = [
-      { provider: exec.providerId, model: exec.model, reasoningLevel: exec.reasoningLevel, label: role },
-      ...(entries ?? []).map((e) => ({ provider: e.provider, model: e.model ?? null, reasoningLevel: e.reasoningLevel ?? null, label: `${role} list entry ${e.provider}${e.model ? `/${e.model}` : ""}` })),
+      ...(entries ?? []).map((e, i) => ({ provider: e.provider, model: e.model ?? null, reasoningLevel: e.reasoningLevel ?? null, label: `${role} list entry ${e.provider}${e.model ? `/${e.model}` : ""}`, rowNum: i + 1 })),
+      { provider: exec.providerId, model: exec.model, reasoningLevel: exec.reasoningLevel, label: role, rowNum: entries && entries.length > 0 ? 1 : null as number | null },
     ];
     const modelCache = new Map<string, Awaited<ReturnType<NonNullable<SettingsServiceDeps["providerModels"]>>>>();
     for (const item of toCheck) {
       if (!providers.some((p) => p.id === item.provider)) {
-        errors.push({ field: role, code: "unknown_provider", message: `Unknown provider "${item.provider}" for ${item.label}.` });
+        errors.push({ field: role, code: "unknown_provider", message: `${item.rowNum !== null ? `Row ${item.rowNum}: ` : ""}Unknown provider "${item.provider}" for ${item.label}.` });
         continue;
       }
       if (!providers.some((p) => p.id === item.provider && p.available)) {
@@ -591,14 +603,24 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
       if (!modelCache.has(item.provider)) modelCache.set(item.provider, await deps.providerModels(item.provider).catch(() => null));
       const models = modelCache.get(item.provider);
       if (models == null) {
-        errors.push({ field: role, code: "catalog_unavailable", message: `Couldn't read models for ${item.provider}; cannot validate ${item.label} right now.` });
+        errors.push({ field: role, code: "catalog_unavailable", message: `${item.rowNum !== null ? `Row ${item.rowNum}: ` : ""}Couldn't read models for ${item.provider}; cannot validate ${item.label} right now.` });
         continue;
       }
       const entry = item.model === null ? models.find((m) => m.isDefault) : models.find((m) => m.id === item.model || m.model === item.model);
       if (entry === undefined && item.model !== null) {
-        errors.push({ field: role, code: "unknown_model", message: `${item.provider} has no model "${item.model}".` });
+        errors.push({ field: role, code: "unknown_model", message: `${item.rowNum !== null ? `Row ${item.rowNum}: ` : ""}${item.provider} has no model "${item.model}".` });
       } else if (entry !== undefined && item.reasoningLevel !== null && !entry.supportedReasoningEfforts.some((e) => e.reasoningEffort === item.reasoningLevel)) {
-        errors.push({ field: role, code: "unsupported_reasoning", message: `${item.provider}/${entry.id} doesn't offer reasoning level ${item.reasoningLevel}.` });
+        const isUntouched = existingTuples.has(JSON.stringify([item.provider, item.model, item.reasoningLevel]));
+        const prefix = item.rowNum !== null ? `Row ${item.rowNum}: ` : "";
+        if (isUntouched) {
+          warnings.push(`${prefix}${item.provider}/${entry.id} doesn't advertise reasoning level ${item.reasoningLevel}; kept because this row was unchanged.`);
+        } else {
+          errors.push({
+            field: role,
+            code: "unsupported_reasoning",
+            message: `${prefix}${item.provider}/${entry.id} doesn't offer reasoning level ${item.reasoningLevel}. Pick "Default reasoning" to save.`,
+          });
+        }
       }
     }
     return { errors, warnings };
@@ -933,7 +955,12 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         entriesChanged = derived.entriesChanged;
         displacedChoices.push(...derived.displaced);
         // Only validate the saved list when the caller actually changed it.
-        const catalogCheck = await validateRoleAgainstCatalog(role, derived.exec, entriesChanged ? derived.entries : null);
+        const catalogCheck = await validateRoleAgainstCatalog(
+          role,
+          derived.exec,
+          entriesChanged ? derived.entries : null,
+          currentSnapshot.resolved.roles[role],
+        );
         if (catalogCheck.errors.length > 0) return { ok: false, errors: catalogCheck.errors };
         warnings.push(...catalogCheck.warnings);
 

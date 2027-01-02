@@ -154,6 +154,37 @@ export function unknownQuotaRuleText(policy: QuotaPolicy): string {
   return policy === "most_quota" ? "Comes last" : "Treated as having enough";
 }
 
+const RAW_STATUS_LABELS: ReadonlyArray<[RegExp, string]> = [
+  [/\bnot_installed\b/g, "not installed"],
+  [/\bunsupported_version\b/g, "outdated"],
+  [/\bunauthenticated\b/g, "signed out"],
+  [/\bexpired\b/g, "signed out"],
+];
+
+/** Replace internal provider IDs, quota policy codes, and status codes with plain labels for display. */
+export function formatPlainMessage(
+  text: string,
+  providers: ReadonlyArray<Pick<SettingsCatalogProvider, "id" | "name">>,
+): string {
+  let out = text;
+  // Longest provider IDs first so substrings never clobber longer IDs.
+  const sortedProviders = [...providers].sort((a, b) => b.id.length - a.id.length);
+  for (const p of sortedProviders) {
+    if (!p.id || !p.name || p.id === p.name) continue;
+    const escaped = p.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(`(^|[^a-zA-Z0-9_-])${escaped}(?=$|[^a-zA-Z0-9_-])`, "g"), `$1${p.name}`);
+  }
+  const policyCodes: QuotaPolicy[] = ["most_quota", "exhausted", "save_quota", "balanced", "critical_ops"];
+  for (const code of policyCodes) {
+    const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(`\\b${escaped}\\b`, "g"), describeQuotaPolicy(code));
+  }
+  for (const [pattern, label] of RAW_STATUS_LABELS) {
+    out = out.replace(pattern, label);
+  }
+  return out;
+}
+
 export function formatQuotaAge(ageMs: number | null | undefined): { text: string; stale: boolean } {
   if (ageMs === null || ageMs === undefined || !Number.isFinite(ageMs) || ageMs < 0) {
     return { text: "Age unknown", stale: true };
