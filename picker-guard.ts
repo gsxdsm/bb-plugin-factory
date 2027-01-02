@@ -32,6 +32,10 @@ export function armPickerFromKeyDown(guard: PickerGuard, insideTriggerWrapper: b
     guard.armed = false;
     return;
   }
+  if (key === "ArrowLeft" || key === "ArrowRight") {
+    guard.armed = true;
+    return;
+  }
   if (!insideTriggerWrapper && (key === "Enter" || key === " ")) {
     guard.armed = true;
   }

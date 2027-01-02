@@ -23,10 +23,11 @@ import {
 } from "./quota";
 import {
   DEFAULT_PROVIDERS,
+  createProviderChainsSettingSchema,
   factorySettingsOverridesSchema,
   formatChainTuple,
+  machinePoolSettingSchema,
   promotePresetList,
-  providerChainsSettingSchema,
   type ResolvedSettings,
   type SettingsCaller,
   type SettingsScope,
@@ -2280,6 +2281,7 @@ const LEGACY_AGENT_SETTINGS = {
 
 export default async function plugin(bb: BbPluginApi) {
   const agentsMigrated = (await bb.storage.kv.get(AGENTS_MIGRATED_KV)) === true;
+  let currentProviderChainsRaw = "{}";
   const settings = bb.settings.define({
     // Declared only until the old values are copied; see LEGACY_AGENT_SETTINGS.
     ...((agentsMigrated ? {} : LEGACY_AGENT_SETTINGS) as Record<never, never>),
@@ -2304,11 +2306,12 @@ export default async function plugin(bb: BbPluginApi) {
     providerChains: {
       type: "string", label: "Provider chains by role (JSON)", default: "{}",
       description: 'Override ordered provider IDs or {provider, model, reasoningLevel?, quotaSource?} objects by role. See README for an example.',
-      experimental_schema: providerChainsSettingSchema,
+      experimental_schema: createProviderChainsSettingSchema(() => currentProviderChainsRaw),
     },
     machinePool: {
       type: "string", label: "Fresh worktree machine IDs", default: "",
       description: "Comma-separated allowlist of connected project machines for new Builder, Explorer and Designer worktrees. Blank keeps the default.",
+      experimental_schema: machinePoolSettingSchema,
     },
     agentPermissions: {
       type: "select",
@@ -2799,12 +2802,29 @@ export default async function plugin(bb: BbPluginApi) {
     const skipQuotaSources = new Set(options?.skip?.quotaSources ?? []);
     const skipProviders = new Set(options?.skip?.providers ?? []);
     let ids: string[];
+    const unknownMachines: string[] = [];
     if (sharded) {
       const [project, hosts] = await Promise.all([bb.sdk.projects.get({ projectId: factory.bbProjectId }), bb.sdk.hosts.list()]);
+      for (const id of pool) {
+        if (!hosts.some(h => h.id === id) && !unknownMachines.includes(id)) unknownMachines.push(id);
+      }
+      if (unknownMachines.length > 0) {
+        bb.log.warn(`Unknown machine(s) in machinePool for ${factory.prefix}: ${unknownMachines.join(", ")}; fresh worktrees will not use them.`);
+      }
       ids = pool.filter(id => project.sources.some(s => s.hostId === id) &&
         hosts.some(h => h.id === id && h.status === "connected" && h.lifecycle.phase === "active"));
     } else ids = [pinnedHost ?? (await projectHost(factory)).hostId];
     ids = [...new Set(ids)];
+    const unknownProviders = new Set<string>();
+    const unknownNote = () => {
+      const parts: string[] = [];
+      if (unknownMachines.length > 0) parts.push(`unknown machine(s): ${unknownMachines.join(", ")}`);
+      if (unknownProviders.size > 0) parts.push(`unknown provider(s): ${[...unknownProviders].join(", ")}`);
+      return parts.length > 0 ? ` (${parts.join("; ")})` : "";
+    };
+    if (sharded && ids.length === 0) {
+      throw new Error(`No eligible machine/provider for ${role}${unknownNote()}; check the pool, logins, models and quota policy.`);
+    }
 
     // Sharded off branch: readiness only, zero usage calls, zero batch catalog probes.
     if (quotaPolicy === "off") {
@@ -2812,6 +2832,10 @@ export default async function plugin(bb: BbPluginApi) {
         try {
           const { providers } = await bb.sdk.system.providerStates({ hostId });
           const entry = chain[0];
+          if (entry && !providers.some(p => p.providerId === entry.provider)) {
+            unknownProviders.add(entry.provider);
+            bb.log.warn(`Unknown provider "${entry.provider}" in ${role}'s provider list on ${hostId}; skipping it.`);
+          }
           if (
             !entry ||
             skipEntries.has(chainEntryId(entry.provider, entry.model)) ||
@@ -2835,7 +2859,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (!options?.deferLog) log();
         return { execution, hostId: selectedHost, quotaSource: undefined as string | undefined, log };
       }
-      throw new Error(`No eligible machine/provider for ${role}; check the pool, logins, models and quota policy.`);
+      throw new Error(`No eligible machine/provider for ${role}${unknownNote()}; check the pool, logins, models and quota policy.`);
     }
 
     // Phase 1: check readiness on every eligible distinct host before starting usage freshness clocks.
@@ -2843,6 +2867,13 @@ export default async function plugin(bb: BbPluginApi) {
     const readinessResults = await Promise.all(ids.map(async (hostId): Promise<ReadyHost | null> => {
       try {
         const { providers } = await bb.sdk.system.providerStates({ hostId });
+        const knownProviders = new Set<string>(providers.map(p => p.providerId));
+        for (const entry of chain) {
+          if (!knownProviders.has(entry.provider)) {
+            unknownProviders.add(entry.provider);
+            bb.log.warn(`Unknown provider "${entry.provider}" in ${role}'s provider list on ${hostId}; skipping it.`);
+          }
+        }
         const readyProviders = new Set<string>(
           providers.filter(p => p.status === "ready").map(p => p.providerId),
         );
@@ -3070,7 +3101,7 @@ export default async function plugin(bb: BbPluginApi) {
     const excludedNote = excluded.size > 0
       ? ` (excluded ${[...excluded].join(", ")}${options?.excludeReason ? `: ${options.excludeReason}` : ""})`
       : "";
-    throw new Error(`No eligible machine/provider for ${role}${excludedNote}; check the pool, logins, models and quota policy.`);
+    throw new Error(`No eligible machine/provider for ${role}${excludedNote}${unknownNote()}; check the pool, logins, models and quota policy.`);
   }
 
   async function auxiliaryExecution(
@@ -3178,8 +3209,44 @@ export default async function plugin(bb: BbPluginApi) {
   }
   /** What the Agents settings section shows: the saved choice and, for unset fields, the provider's defaults. */
   async function agentsView() {
-    const agents = await readAgents();
+    const [agents, defaults, providers] = await Promise.all([
+      readAgents(),
+      settingsService.effectiveDefaults(),
+      listProviders(),
+    ]);
+    const hosts = defaults.scalars.machinePool.length === 0
+      ? null
+      : await Promise.resolve().then(() => bb.sdk.hosts.list()).catch(() => null);
     const warnings = await rosterCheck(agents);
+    if (hosts !== null) {
+      const hostIds = new Set(hosts.map((h) => h.id));
+      for (const id of defaults.scalars.machinePool) {
+        if (!hostIds.has(id)) {
+          warnings.push({
+            id: `unknown-machine:${id}`,
+            title: `Unknown machine "${id}" in pool`,
+            detail: `Machine "${id}" in machinePool does not match any enrolled machine. Fresh worktrees will not use it.`,
+          });
+        }
+      }
+    }
+    if (providers !== null) {
+      const providerIds = new Set(providers.map((p) => p.id));
+      const seen = new Set<string>();
+      for (const key of AGENT_KEYS) {
+        for (const entry of defaults.roles[key]?.explicitEntries ?? []) {
+          if (providerIds.has(entry.provider)) continue;
+          const warnId = `unknown-provider:${key}:${entry.provider}`;
+          if (seen.has(warnId)) continue;
+          seen.add(warnId);
+          warnings.push({
+            id: warnId,
+            title: `Unknown provider "${entry.provider}" for ${AGENT_LABELS[key]}`,
+            detail: `Provider "${entry.provider}" is not available on this server. ${AGENT_LABELS[key]} will not start on it.`,
+          });
+        }
+      }
+    }
     const rows = await Promise.all(
       AGENT_KEYS.map(async (key) => {
         const exec = agents.roles[key];
@@ -3496,8 +3563,16 @@ export default async function plugin(bb: BbPluginApi) {
   }
   settingsService = createSettingsService<Factory>({
     pluginId: bb.pluginId,
-    readNativeRaw: async () => (await settings.get()) as unknown as Record<string, unknown>,
-    writeNative: async (patch) => (await settings.experimental_set(patch as never)) as unknown as Record<string, unknown>,
+    readNativeRaw: async () => {
+      const raw = (await settings.get()) as unknown as Record<string, unknown>;
+      if (typeof raw.providerChains === "string") currentProviderChainsRaw = raw.providerChains;
+      return raw;
+    },
+    writeNative: async (patch) => {
+      const next = (await settings.experimental_set(patch as never)) as unknown as Record<string, unknown>;
+      if (typeof next.providerChains === "string") currentProviderChainsRaw = next.providerChains;
+      return next;
+    },
     readRoster: async () => readAgents(),
     writeRoster: async (next) => {
       const checked = await writeAgents((current) => {
@@ -3548,9 +3623,11 @@ export default async function plugin(bb: BbPluginApi) {
     logWarn: (message) => bb.log.warn(message),
   });
   await settingsService.initializeExistingFactories();
+  currentProviderChainsRaw = (await settings.get()).providerChains;
   settingsServiceReady = true;
   for (const factory of await listFactories()) indexFactory(factory.prefix, factory);
   settings.onChange((next, prev) => {
+    currentProviderChainsRaw = next.providerChains;
     settingsService.handleNativeSettingsChange(
       next as unknown as Record<string, unknown>,
       prev as unknown as Record<string, unknown>,

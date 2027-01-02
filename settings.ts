@@ -105,36 +105,86 @@ export type SettingsCaller =
 export const machinePoolSchema = z.array(z.string().trim().min(1).max(200)).transform((ids) => [...new Set(ids)]);
 
 /**
- * Synchronous schema for the native `providerChains` string setting so `bb plugin config`
- * refuses broken JSON, unknown roles, empty lists, and malformed entries before saving.
- * Does not transform the value (required by StandardSchemaV1 in bb's settings API).
+ * Synchronous schema for the native `machinePool` string setting.
+ * Blank keeps the default; rejects empty items (extra commas) and duplicates without transforming.
  */
-export const providerChainsSettingSchema: z.ZodType<string, string> = z.string().superRefine((raw, ctx) => {
+export const machinePoolSettingSchema: z.ZodType<string, string> = z.string().superRefine((raw, ctx) => {
   const trimmed = raw.trim();
   if (!trimmed) return;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch (error) {
-    ctx.addIssue({ code: "custom", message: `providerChains must be valid JSON (${String(error)}).` });
-    return;
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    ctx.addIssue({ code: "custom", message: "providerChains must be a JSON object mapping role names to lists of 1 to 8 entries." });
-    return;
-  }
-  for (const [role, value] of Object.entries(parsed)) {
-    if (!AGENT_KEYS.some((key) => key === role)) {
-      ctx.addIssue({ code: "custom", message: `Unknown provider chain role "${role}".` });
+  const seen = new Set<string>();
+  for (const part of raw.split(",")) {
+    const id = part.trim();
+    if (!id) {
+      ctx.addIssue({ code: "custom", message: "machinePool contains an empty machine ID; remove extra commas." });
       return;
     }
-    const validated = validateChainEntries(value);
-    if (!validated.ok) {
-      ctx.addIssue({ code: "custom", message: `Invalid provider chain for "${role}" ${validated.error}.` });
+    if (seen.has(id)) {
+      ctx.addIssue({ code: "custom", message: `Duplicate machine ID "${id}" in machinePool.` });
       return;
     }
+    seen.add(id);
   }
 });
+
+function parseSavedProviderChainsObject(raw: string | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Synchronous schema for the native `providerChains` string setting so `bb plugin config`
+ * refuses broken JSON, unknown roles, empty lists, duplicate entries, wrong types, and >8 entries
+ * before saving, without transforming values (required by StandardSchemaV1).
+ * When `getCurrentRaw` is supplied, unchanged legacy entries for other roles are preserved so
+ * a preset or single-role editor is not blocked by an older mistake in another role.
+ */
+export function createProviderChainsSettingSchema(getCurrentRaw?: () => string | undefined): z.ZodType<string, string> {
+  return z.string().superRefine((raw, ctx) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      ctx.addIssue({ code: "custom", message: `providerChains must be valid JSON (${String(error)}).` });
+      return;
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      ctx.addIssue({ code: "custom", message: "providerChains must be a JSON object mapping role names to lists of 1 to 8 entries." });
+      return;
+    }
+    const saved = parseSavedProviderChainsObject(getCurrentRaw?.());
+    for (const [role, value] of Object.entries(parsed)) {
+      if (saved !== null && Object.prototype.hasOwnProperty.call(saved, role) && canonicalJson(value) === canonicalJson(saved[role])) {
+        continue;
+      }
+      if (!AGENT_KEYS.some((key) => key === role)) {
+        ctx.addIssue({ code: "custom", message: `Unknown provider chain role "${role}".` });
+        return;
+      }
+      const validated = validateChainEntries(value);
+      if (!validated.ok) {
+        ctx.addIssue({ code: "custom", message: `Invalid provider chain for "${role}" ${validated.error}.` });
+        return;
+      }
+      if (Array.isArray(value) && validated.entries.length < value.length) {
+        ctx.addIssue({ code: "custom", message: `Duplicate entry in provider chain for "${role}".` });
+        return;
+      }
+    }
+  });
+}
+
+export const providerChainsSettingSchema: z.ZodType<string, string> = createProviderChainsSettingSchema();
 
 export const roleExecValueSchema = z.object({
   providerId: z.string().trim().min(1).max(100),

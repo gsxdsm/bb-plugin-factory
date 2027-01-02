@@ -18,6 +18,8 @@ const {
   builderReview1Overlap,
   checkTransitionAuthority,
   computeSettingsRevision,
+  createProviderChainsSettingSchema,
+  machinePoolSettingSchema,
   providerChainsSettingSchema,
   resolveChainEntryDefaults,
   resolveEffectiveSettings,
@@ -1426,6 +1428,23 @@ test('QA-2a: picker guard drops catalog-load auto-emits and only allows delibera
     { providerId: 'codex', model: 'gpt-6.3-astra', reasoningLevel: 'medium' },
   );
 
+  // ArrowLeft and ArrowRight change reasoning level directly on both the closed trigger button and inside the open popover.
+  for (const insideTrigger of [true, false]) {
+    for (const key of ['ArrowLeft', 'ArrowRight']) {
+      armPickerFromKeyDown(guard, insideTrigger, key);
+      assert.deepEqual(
+        acceptPickerChange(guard, {
+          exec: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+          defaultModel: 'claude-opus-4',
+          defaultReasoning: 'medium',
+          next: { providerId: 'claude-code', model: 'claude-opus-4', reasoningLevel: key === 'ArrowRight' ? 'high' : 'low' },
+        }),
+        { providerId: 'claude-code', model: null, reasoningLevel: key === 'ArrowRight' ? 'high' : 'low' },
+        `expected ${key} (insideTrigger=${insideTrigger}) to save`,
+      );
+    }
+  }
+
   // External exec update resets any armed flag.
   armPickerFromPointerDown(guard, false);
   resetPickerGuard(guard);
@@ -1451,6 +1470,8 @@ test('QA-2b: providerChainsSettingSchema rejects broken JSON, unknown roles, emp
     '"codex"',
     '{"unknownRole":["codex"]}',
     '{"build":[]}',
+    '{"build":["codex","codex"]}',
+    '{"build":[{"provider":"pi","model":"glm"},{"provider":"pi","model":"glm"}]}',
     '{"build":["a","b","c","d","e","f","g","h","i"]}',
     '{"build":[123]}',
     '{"build":[{"provider":"pi"}]}',
@@ -1459,5 +1480,27 @@ test('QA-2b: providerChainsSettingSchema rejects broken JSON, unknown roles, emp
     const res = providerChainsSettingSchema['~standard'].validate(input);
     assert.equal(res instanceof Promise, false);
     assert.ok(Array.isArray(res.issues) && res.issues.length > 0, `expected rejection for ${input}`);
+  }
+
+  // Unchanged legacy entries on other roles pass while new mistakes are refused.
+  for (const legacyBad of ['{"security":["codex"],"reviewer1":["codex"]}', '{"security":["codex"],"qa":[]}', '{"security":["codex"],"qa":[{"provider":"codex"}]}']) {
+    const schema = createProviderChainsSettingSchema(() => legacyBad);
+    const updatedSecurity = JSON.stringify({ ...JSON.parse(legacyBad), security: ['claude-code'] });
+    const allowed = schema['~standard'].validate(updatedSecurity);
+    assert.equal(allowed.issues, undefined, `expected unchanged legacy role to pass for ${legacyBad}`);
+    const newBad = JSON.stringify({ ...JSON.parse(legacyBad), bogus: ['codex'] });
+    const refused = schema['~standard'].validate(newBad);
+    assert.ok(Array.isArray(refused.issues) && refused.issues.length > 0, `expected new bad role refused for ${legacyBad}`);
+  }
+
+  // machinePoolSettingSchema rejects empty items and duplicates without transforming.
+  for (const ok of ['', '  ', 'a', 'a, b']) {
+    const res = machinePoolSettingSchema['~standard'].validate(ok);
+    assert.equal(res.issues, undefined, `expected valid machinePool for ${JSON.stringify(ok)}`);
+    assert.equal(res.value, ok);
+  }
+  for (const bad of ['a,,b', ',a', 'a,', 'a,a', 'a, b, a']) {
+    const res = machinePoolSettingSchema['~standard'].validate(bad);
+    assert.ok(Array.isArray(res.issues) && res.issues.length > 0, `expected rejection for machinePool ${JSON.stringify(bad)}`);
   }
 });

@@ -10960,7 +10960,7 @@ test('QA-2c: opening Agents with a loaded catalog performs zero writes and keeps
   assert.deepEqual(persisted, initialAgents);
 });
 
-test('QA-3: native providerChains setting refuses broken JSON and empty list before saving', async t => {
+test('QA-3: native providerChains and machinePool settings refuse broken JSON, empty lists, duplicates, and malformed items before saving', async t => {
   const { harness } = await fixture(t);
   await assert.rejects(
     harness.behavior.setSettings({ providerChains: '{not json' }),
@@ -10971,9 +10971,102 @@ test('QA-3: native providerChains setting refuses broken JSON and empty list bef
     /1 to 8/i,
   );
   await assert.rejects(
+    harness.behavior.setSettings({ providerChains: '{"build":["codex","codex"]}' }),
+    /Duplicate entry/i,
+  );
+  await assert.rejects(
     harness.behavior.setSettings({ providerChains: '{"bogus":["codex"]}' }),
     /Unknown provider chain role/i,
   );
+  await assert.rejects(
+    harness.behavior.setSettings({ machinePool: 'a,,b' }),
+    /empty machine ID/i,
+  );
+  await assert.rejects(
+    harness.behavior.setSettings({ machinePool: 'a,a' }),
+    /Duplicate machine ID/i,
+  );
+});
+
+test('QA-4a: applying a preset over stored legacy invalid entries in another role succeeds', async t => {
+  for (const legacyRaw of [
+    '{"security":["codex","claude-code"],"reviewer1":["codex"]}',
+    '{"security":["codex","claude-code"],"qa":[]}',
+    '{"security":["codex","claude-code"],"qa":[{"provider":"codex"}]}',
+  ]) {
+    const { bb, harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'balanced', providerChains: legacyRaw },
+      providers: {
+        list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async ({ providerId }) => ({
+          models: providerId === 'codex'
+            ? [{ id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }]
+            : [{ id: 'claude-opus-4', model: 'claude-opus-4', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] }],
+        }),
+      },
+    });
+    await bb.storage.kv.set('agents', {
+      roles: {
+        build: { providerId: 'codex', model: null, reasoningLevel: 'medium' },
+        review1: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+        security: { providerId: 'codex', model: null, reasoningLevel: 'medium' },
+      },
+      shadowCustomModel: null,
+    });
+    const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+    const secSeat = preview.seats.find(s => s.key === 'security');
+    await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'security', proposed: secSeat.proposed }] });
+    const agents = await bb.storage.kv.get('agents');
+    assert.deepEqual(agents.roles.security, secSeat.proposed, `failed for legacy=${legacyRaw}`);
+  }
+});
+
+test('QA-4b: unknown machine and unknown provider show visible warnings and never start work or fall back', async t => {
+  // Unknown machine in machinePool (quota off & sharded): warns and refuses to spawn.
+  {
+    const base = routed({ settings: { quotaPolicy: 'off', machinePool: 'host_doesnotexist', providerChains: '{}' } });
+    const { harness, spawns, logs } = await fixture(t, false, {}, {
+      ...base,
+      providers: {
+        list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async () => ({ models: [] }),
+      },
+    });
+    const view = await harness.behavior.callRpc('agents_get', null);
+    assert.ok(view.warnings.some(w => w.detail.includes('host_doesnotexist')), `expected unknown machine warning, got ${JSON.stringify(view.warnings)}`);
+    await assert.rejects(
+      harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null }),
+      /host_doesnotexist/,
+    );
+    assert.equal(spawns.length, 0);
+    assert.ok(logs.some(line => line.includes('host_doesnotexist')), `expected log mentioning host_doesnotexist, got ${logs.join('\n')}`);
+  }
+
+  // Unknown provider in providerChains: warns and refuses to spawn or fall back.
+  {
+    const base = routed({
+      settings: {
+        quotaPolicy: 'exhausted',
+        machinePool: 'a',
+        providerChains: JSON.stringify({ build: ['no-such-provider'] }),
+      },
+    });
+    const { harness, spawns, logs } = await fixture(t, false, {}, {
+      ...base,
+      providers: {
+        list: async () => [{ id: 'codex', available: true }, { id: 'claude-code', available: true }],
+        models: async () => ({ models: [] }),
+      },
+    });
+    const view = await harness.behavior.callRpc('agents_get', null);
+    assert.ok(view.warnings.some(w => w.detail.includes('no-such-provider')), `expected unknown provider warning, got ${JSON.stringify(view.warnings)}`);
+    await assert.rejects(
+      harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'build', instructions: null }),
+      /no-such-provider/,
+    );
+    assert.equal(spawns.length, 0);
+    assert.ok(logs.some(line => line.includes('no-such-provider')), `expected log mentioning no-such-provider, got ${logs.join('\n')}`);
+  }
 });
 
 test('R7-spawn: exact provider/model/effort match without quotaSource moves as-is and starts on pi/glm/max even when high-effort source is spent', async t => {
