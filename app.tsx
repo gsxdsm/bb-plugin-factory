@@ -42,6 +42,7 @@ import { holdoutCounts, holdoutPassRate } from "./holdout-text";
 import { SettingsPage } from "./SettingsPage";
 import { buildSettingsSubPath, parseFactorySubPath } from "./settings-page-helpers";
 import { CLICKABLE_METRICS, MetricDialog, buildMetricViews, type MetricKey, type MetricView } from "./MetricDialog";
+import { LeadAgentsRow, type LeadAgentsRowProps } from "./AgentsBar";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -3190,4 +3191,17 @@ export default definePluginApp((app) => {
     path: PANEL_PATH,
     component: FactoryPage,
   });
+  // shortcut: @get-bb/plugin-sdk is pinned at 0.6.79 which predates experimental_threadHeaderRow (added in 0.6.141); remove once the SDK pin moves to >=0.6.141.
+  const headerRowSlot = (
+    app.slots as unknown as {
+      experimental_threadHeaderRow?: (entry: {
+        id: string;
+        order?: number;
+        component: (props: LeadAgentsRowProps) => ReactNode;
+      }) => void;
+    }
+  ).experimental_threadHeaderRow;
+  if (typeof headerRowSlot === "function") {
+    headerRowSlot({ id: "lead-agents", order: 10, component: LeadAgentsRow });
+  }
 });

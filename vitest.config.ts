@@ -9,6 +9,6 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
-    include: ["SettingsPage.test.tsx", "MetricDialog.test.tsx"],
+    include: ["SettingsPage.test.tsx", "MetricDialog.test.tsx", "AgentsBar.test.tsx"],
   },
 });
