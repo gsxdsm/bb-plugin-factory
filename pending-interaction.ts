@@ -2,12 +2,15 @@
 // Commands and questions can contain private text or secrets: never log, comment, or forward this text.
 
 const PROMPT_LIMIT = 140;
+const MAX_MASK_INPUT = 2_000;
 const REDACTED = "[redacted]";
 
 const AUTH_HEADER_RE =
-  /((?:--header|-H)\s+)(["']?)((?:proxy-)?authorization|x-api-key|x-auth-token|cookie)(\s*:\s*)((?:(?!\2).)*)\2/gi;
+  /((?:--header|-H)\s+)(["']?)((?:proxy-)?authorization|private-token|x-api-key|x-auth-token|cookie)(\s*:\s*)((?:(?!\2).)*)\2/gi;
 const BARE_AUTH_HEADER_RE =
-  /\b((?:proxy-)?authorization|x-api-key|x-auth-token)(\s*:\s*)((?:Bearer|Basic|Token|Digest)\s+[^\s"']+|[^\s"']+)/gi;
+  /\b((?:proxy-)?authorization|private-token|x-api-key|x-auth-token)(\s*:\s*)((?:Bearer|Basic|Token|Digest)\s+[^\s"']+|[^\s"']+)/gi;
+const CURL_USER_RE =
+  /(\b(?:curl)\b[^\n]*?(?:--user|-u)(?:=|\s+))(["']?)([^:\s"']+):([^\s"']+)\2/gi;
 const CLI_FLAG_SECRET_RE =
   /(--(?:[\w-]*?(?:token|password|passwd|pass|secret|api[-_]?key|apikey|private[-_]?key|auth|cookie|bearer)))(?:(=|\s+))(?:"[^"]*"|'[^']*'|[^\s]+)/gi;
 const KV_SECRET_RE =
@@ -20,7 +23,7 @@ const KNOWN_TOKEN_RE =
 
 function cleanText(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const trimmed = value.replace(/\s+/g, " ").trim();
+  const trimmed = value.slice(0, MAX_MASK_INPUT).replace(/\s+/g, " ").trim();
   return trimmed === "" ? null : trimmed;
 }
 
@@ -31,8 +34,10 @@ function shorten(value: string, max = PROMPT_LIMIT): string {
 /** Mask common credential forms in a command before it is shortened or shown. */
 export function maskCommandSecrets(command: string): string {
   return command
+    .slice(0, MAX_MASK_INPUT)
     .replace(AUTH_HEADER_RE, (_, flag: string, quote: string, name: string, sep: string) => `${flag}${quote}${name}${sep}${REDACTED}${quote}`)
     .replace(BARE_AUTH_HEADER_RE, (_, name: string, sep: string) => `${name}${sep}${REDACTED}`)
+    .replace(CURL_USER_RE, (_, prefix: string, quote: string, user: string) => `${prefix}${quote}${user}:${REDACTED}${quote}`)
     .replace(URL_PASSWORD_RE, `$1${REDACTED}$2`)
     .replace(URL_QUERY_SECRET_RE, `$1${REDACTED}`)
     .replace(CLI_FLAG_SECRET_RE, (_, flag: string, sep: string) => `${flag}${sep}${REDACTED}`)

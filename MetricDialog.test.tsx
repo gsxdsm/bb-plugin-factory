@@ -310,6 +310,38 @@ describe("describePendingInteraction", () => {
       "curl https://api.example.invalid/items?token=[redacted]&ok=1",
     );
     expect(maskCommandSecrets("echo ghp_1234567890abcdefghij")).toBe("echo [redacted]");
+    expect(maskCommandSecrets("curl -u admin:hunter2 https://api.example.invalid")).toBe(
+      "curl -u admin:[redacted] https://api.example.invalid",
+    );
+    expect(maskCommandSecrets('curl --user "admin:hunter2" https://api.example.invalid')).toBe(
+      'curl --user "admin:[redacted]" https://api.example.invalid',
+    );
+    expect(maskCommandSecrets('curl -H "PRIVATE-TOKEN: secret-glpat" https://gitlab.example.invalid')).toBe(
+      'curl -H "PRIVATE-TOKEN: [redacted]" https://gitlab.example.invalid',
+    );
+    expect(maskCommandSecrets("PRIVATE-TOKEN: secret-glpat")).toBe("PRIVATE-TOKEN: [redacted]");
+  });
+
+  it("caps very long unbroken commands, reasons, and questions before masking so it returns quickly", () => {
+    const hugeCommand = `echo ${"a".repeat(500_000)} | xxd -r -p > a.bin`;
+    const start = performance.now();
+    const result = describePendingInteraction({
+      kind: "approval",
+      subject: { kind: "command", itemId: "i", command: hugeCommand, cwd: null, actions: [], sessionGrant: null },
+      reason: `r${"b".repeat(500_000)}`,
+      availableDecisions: ["allow_once", "deny"],
+    });
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(result).toBe(`Needs your approval to run a command: echo ${"a".repeat(94)}…`);
+
+    const qStart = performance.now();
+    const qResult = describePendingInteraction({
+      kind: "user_question",
+      questions: [{ id: "q1", prompt: `Why ${"c".repeat(500_000)}?`, multiSelect: false, allowFreeText: true, required: true }],
+    });
+    expect(performance.now() - qStart).toBeLessThan(1_000);
+    expect(qResult).toBe(`Why ${"c".repeat(135)}…`);
   });
 });
 
