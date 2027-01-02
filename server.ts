@@ -406,6 +406,7 @@ const prSchema = z.object({
     to: z.string(),
     roles: z.array(z.enum(PR_REVIEW_ROLES)),
     qa: z.boolean(),
+    qaRestarted: z.boolean().default(false),
     raisedDeep: z.boolean().default(false),
     commentDone: z.boolean().default(false),
     leadNotified: z.boolean().default(false),
@@ -6934,7 +6935,10 @@ export default async function plugin(bb: BbPluginApi) {
           if (candidate.taskKey !== task.key || candidate.state !== "open") continue;
           candidate.qaHoldNotifiedSha = null;
           candidate.qa = null;
-          if (candidate.baseFollowUp != null) candidate.baseFollowUp.qa = false;
+          if (candidate.baseFollowUp != null) {
+            if (candidate.baseFollowUp.qa) candidate.baseFollowUp.qaRestarted = true;
+            candidate.baseFollowUp.qa = false;
+          }
           // Otherwise a PR marked ready by hand isn't announced again when QA passes.
           if (current.evidenceContract) clearReadyAnnouncement(current.prefix, candidate);
         }
@@ -7844,7 +7848,7 @@ ${sections.join("\n\n---\n\n")}`;
       const shadowReview = latestReview(target, "shadow");
       if (shadowReview !== null && shadowReview.verdict !== "dismissed" && shadowContinues(target, shadowMode)) roles.add("shadow");
       target.baseFollowUp = roles.size > 0 || restartQa
-        ? { from: previousBase, to: nextBase, roles: [...roles], qa: restartQa, raisedDeep: raisedDeep || (target.baseFollowUp?.raisedDeep ?? false), commentDone: false, leadNotified: false }
+        ? { from: previousBase, to: nextBase, roles: [...roles], qa: restartQa, qaRestarted: false, raisedDeep: raisedDeep || (target.baseFollowUp?.raisedDeep ?? false), commentDone: false, leadNotified: false }
         : null;
     });
     if (platformUpdate.cleared) wakePrWatch();
@@ -7931,7 +7935,7 @@ ${sections.join("\n\n---\n\n")}`;
     if (after === undefined || remaining === null || !matchesCurrent(after)) return;
     const qaNote = remaining.qa
       ? " QA could not restart automatically; assign QA again once ready."
-      : followUp.qa
+      : remaining.qaRestarted
         ? " QA was restarted for the new diff."
         : " Previous QA was cleared.";
     const depthNote = remaining.raisedDeep ? " The new diff is large or sensitive, so Reviewer 2 is required too." : "";
@@ -8124,9 +8128,13 @@ ${sections.join("\n\n---\n\n")}`;
       });
     }
     if (cleanCheckName(live) !== expected) {
+      const paused = !(await effectiveSettings(factory)).scalars.prReviews;
+      const hint = paused
+        ? `PR reviews are paused, so the factory won't notice this change until they're resumed with \`bb factory reviews resume ${factory.prefix}\`. Resume reviews and wait for them to restart for the new diff, or change the base branch back.`
+        : "Wait for the factory to notice the new base branch and restart reviews for the new diff, or change the base branch back.";
       throw new PluginCliError(`PR #${pr.number}'s base branch is ${cleanCheckName(live)}, not ${expected}, so this verdict wasn't saved.`, {
         code,
-        hint: "Wait for the factory to notice the new base branch and restart reviews for the new diff, or change the base branch back.",
+        hint,
       });
     }
     return pr.baseBranch;
@@ -10124,11 +10132,13 @@ ${sections.join("\n\n---\n\n")}`;
     const account = contract ? readCoverage(args.coverage ?? null) : null;
     let unlisted = 0;
     let checkedBase: string | null = null;
-    if (contract && args.verdict === "approve") {
-      unlisted = await checkCoverage(factory, pr, args.role, args.threadId, account!.covered);
-      checkedBase = pr.state === "open" ? pr.baseBranch : null;
-    } else if (pr.state === "open") {
-      checkedBase = await checkLiveBase(factory, pr, "verdict_base_changed");
+    if (args.verdict === "approve") {
+      if (contract) {
+        unlisted = await checkCoverage(factory, pr, args.role, args.threadId, account!.covered);
+        checkedBase = pr.state === "open" ? pr.baseBranch : null;
+      } else if (pr.state === "open") {
+        checkedBase = await checkLiveBase(factory, pr, "verdict_base_changed");
+      }
     }
     let stillOpenSameSha = 0;
     let newerOpenSha: string | null = null;
@@ -12208,6 +12218,7 @@ ${findings}`;
             const closedOwner = input.options.pr === undefined && !onOpenPr ? taskPrs.filter((pr) => pr.state !== "open" && prKnowsCommit(pr, sha)).at(-1) ?? null : null;
             const open = closedOwner === null ? qaTargetPr(factory, task.key, input.options.pr, sha) : null;
             // Only a commit no PR has seen can wait for the next one.
+            const verdict = input.options.verdict as "pass" | "fail";
             const owner = closedOwner ?? open;
             let resolvedSha = sha;
             let checkedBase: string | null = null;
@@ -12222,7 +12233,7 @@ ${findings}`;
               }
               if (matches.length === 1) {
                 resolvedSha = matches[0]!;
-                if (owner.state === "open") checkedBase = await checkLiveBase(factory, owner, "qa_base_changed");
+                if (verdict === "pass" && owner.state === "open") checkedBase = await checkLiveBase(factory, owner, "qa_base_changed");
               } else {
                 const live = open === null ? null : await liveHeadMatch(factory, open, sha);
                 if (live === null) {
@@ -12231,11 +12242,10 @@ ${findings}`;
                     hint: "Pass git rev-parse HEAD from the builder's worktree. If a push just landed, try again in a few minutes. If it's on a branch whose PR isn't open yet, record the verdict once it is.",
                   });
                 }
-                if (open !== null) checkedBase = await checkLiveBase(factory, open, "qa_base_changed", live.baseRefName);
+                if (verdict === "pass" && open !== null) checkedBase = await checkLiveBase(factory, open, "qa_base_changed", live.baseRefName);
                 resolvedSha = live.oid;
               }
             }
-            const verdict = input.options.verdict as "pass" | "fail";
             const holdouts = factory.holdoutsEnabled ? factory.holdouts.find((entry) => entry.taskKey === task.key) : undefined;
             const writerRunning = verdict === "pass" ? await holdoutWriterRunning(holdouts) : false;
             await mutateFactory(factory.prefix, (target) => {

@@ -17343,3 +17343,120 @@ test('SF-41: base-branch change that newly touches a shadow-sensitive path queue
   assert.equal(pr.shadow, true);
   assert.ok(pr.reviews.some(r => r.role === 'shadow') || fx.spawns.some(s => s.pluginMetadata?.role === 'shadow'), 'shadow reviewer should start for newly sensitive base diff');
 });
+
+test('SF-41: blocking verdicts save during a base change or lookup failure and still hold merge after switching back', async t => {
+  // 1) REQUEST CHANGES during a brief base change overrides an earlier approval.
+  let liveBase = 'main';
+  let failBaseLookup = false;
+  const revFx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        qa: { verdict: 'pass', threadId: 'thr_qa', sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: liveBase }),
+    onGh: args => {
+      if (failBaseLookup && args[1] === 'view' && args.at(-1) === 'baseRefName') {
+        return { code: 1, stderr: 'gh unavailable', stdout: '' };
+      }
+      return undefined;
+    },
+  });
+  liveBase = 'small';
+  const ch = await revFx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'review1', '--verdict', 'changes', '--sha', FULL_A], { threadId: 'thr_r1' });
+  assert.equal(ch.exitCode, 0, ch.stderr);
+  liveBase = 'main';
+  const revBlocked = await revFx.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.notEqual(revBlocked.exitCode, 0);
+  assert.equal(revFx.merges().length, 0);
+
+  // 2) QA fail during a brief base change or lookup failure overrides an earlier pass.
+  const qaFx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        qa: { verdict: 'pass', threadId: 'thr_qa', sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+        reviews: [approved('review1', FULL_A), approved('security', FULL_A)],
+      })],
+    },
+    view: () => sf35View({ baseRefName: liveBase }),
+    onGh: args => {
+      if (failBaseLookup && args[1] === 'view' && args.at(-1) === 'baseRefName') {
+        return { code: 1, stderr: 'gh unavailable', stdout: '' };
+      }
+      return undefined;
+    },
+  });
+  liveBase = 'small';
+  const qf = await qaFx.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'fail', '--sha', FULL_A], { threadId: 'thr_qa' });
+  assert.equal(qf.exitCode, 0, qf.stderr);
+  failBaseLookup = true;
+  const qf2 = await qaFx.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'fail', '--sha', FULL_A], { threadId: 'thr_qa' });
+  assert.equal(qf2.exitCode, 0, qf2.stderr);
+  failBaseLookup = false;
+  liveBase = 'main';
+  const qaBlocked = await qaFx.harness.behavior.runCli(['merge', 'TEST-1']);
+  assert.notEqual(qaBlocked.exitCode, 0);
+  assert.equal(qaFx.merges().length, 0);
+});
+
+test('SF-41: retried Lead message says QA was restarted and paused-reviews hint says to resume first', async t => {
+  // 1) Retried Lead message preserves "QA was restarted".
+  let failLeadSend = true;
+  const fx = await sf41Fixture(t, {
+    initial: {
+      agents: [{ threadId: 'thr_qa_old', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        qa: { verdict: 'pass', threadId: 'thr_qa_old', sha: FULL_A, at: '2027-01-01T00:02:00.000Z' },
+        reviews: [
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' },
+          { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: ['src/a.ts'], at: '2027-01-01T00:01:00.000Z' },
+        ],
+      })],
+    },
+    view: () => sf35View({ baseRefName: 'desvio' }),
+    onSend: async args => {
+      if (failLeadSend && args.threadId === 'thr_lead') throw new Error('Lead unreachable');
+      return {};
+    },
+  });
+  await runPasses(fx.harness, 1);
+  assert.equal((await fx.readFactory()).prs[0].baseFollowUp.qaRestarted, true);
+  failLeadSend = false;
+  await runPasses(fx.harness, 1);
+  const leadMsg = fx.messages.filter(m => m.threadId === 'thr_lead' && /changed its base branch/i.test(m.input[0].text)).at(-1);
+  assert.ok(leadMsg, 'expected retried Lead message');
+  assert.match(leadMsg.input[0].text, /QA was restarted for the new diff/i);
+  assert.doesNotMatch(leadMsg.input[0].text, /Previous QA was cleared/i);
+
+  // 2) Paused reviews hint says reviews must be resumed first.
+  const pausedFx = await sf41Fixture(t, {
+    initial: {
+      prs: [fullDeepPr({
+        deep: false,
+        baseBranch: 'main',
+        reviews: [{ role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '2027-01-01T00:00:00.000Z' }],
+      })],
+    },
+    view: () => sf35View({ baseRefName: 'small' }),
+  });
+  await pausedFx.harness.behavior.setSettings({ prReviews: false });
+  const pausedVerdict = await pausedFx.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'review1', '--verdict', 'approve', '--sha', FULL_A, '--coverage', 'reviewed src/a.ts'], { threadId: 'thr_r1' });
+  assert.notEqual(pausedVerdict.exitCode, 0);
+  assert.match(pausedVerdict.stderr, /paused.*resumed/i);
+});
