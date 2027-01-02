@@ -9665,7 +9665,7 @@ ${findings}`;
     if (record.escalatedAt !== null) return;
     await suppressRoleStallSignals(factory, agent);
     const told = (latest: StartupRetryRecord) => saveStartupRetry({ ...latest, escalatedAt: new Date().toISOString() });
-    const failure = `hit a provider startup/connection error (${record.attempts} automatic ${record.attempts === 1 ? "retry" : "retries"} ${record.noWork ? "sent, but the resent turn did no work" : "failed"}${record.note ? `; ${record.note}` : ""}): ${record.errorText}`;
+    const failure = `hit a provider startup/connection error (${record.attempts} automatic ${record.attempts === 1 ? "retry" : "retries"} ${record.noWork ? "sent, but the resent turn did no work" : "failed"}${record.note ? `; ${record.note.replace(/[.!?]+$/, "")}` : ""}): ${record.errorText}`;
     if (agent.role === "scenarios" && agent.taskKey !== null) {
       await markScenarioWriterEnded(factory.prefix, agent.taskKey, agent.threadId);
       await reportEmptyWriter(factory.prefix, agent.taskKey, failure);
@@ -9949,7 +9949,7 @@ ${findings}`;
           note: quick === null ? null : "retry ended in an error after work or a mid-turn message",
         };
         await saveStartupRetry(failed);
-        await stepStartupRetry(failed);
+        // Leave escalation to the next board-watch pass so a message bb just popped off the queue isn't missed.
         // Without a listed error the role's own steps still run, such as passing QA's reply through the holdout filter.
         return quick === null ? "normal" : "escalated";
       };
@@ -9992,10 +9992,7 @@ ${findings}`;
       if (existing !== null && existing.requestId === requestId) {
         if (existing.status === "waiting") return "retry-pending";
         if (existing.status === "handed-off") return "handed-off";
-        if (existing.status === "escalated") {
-          if (existing.escalatedAt === null) await stepStartupRetry(existing);
-          return "escalated";
-        }
+        if (existing.status === "escalated") return "escalated";
         if (existing.status === "sent") {
           await saveStartupRetry({ ...existing, sendAt: Date.now() });
           return "retry-pending";
@@ -10041,7 +10038,7 @@ ${findings}`;
         }
       }
       await saveStartupRetry(exhausted);
-      await stepStartupRetry(exhausted);
+      // Leave escalation to the next board-watch pass so a message bb just popped off the queue isn't missed.
       return "escalated";
     });
   }
@@ -10102,7 +10099,8 @@ ${findings}`;
     }
     const { agent } = entry;
     if (agent.role === "scenarios" && agent.taskKey !== null) {
-      if (outcome !== "retry-pending") {
+      const pendingEscalation = startupRetryCache.get(thread.id);
+      if (outcome !== "retry-pending" && outcome !== "escalated" && !(pendingEscalation?.status === "escalated" && pendingEscalation.escalatedAt === null)) {
         await markScenarioWriterEnded(entry.factory.prefix, agent.taskKey, thread.id);
         await reportEmptyWriter(entry.factory.prefix, agent.taskKey);
       }
