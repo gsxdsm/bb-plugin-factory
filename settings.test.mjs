@@ -1191,6 +1191,36 @@ test('R5-4: full preset matrix across scope x off/exhausted preserves quotaSourc
       expectOk: true,
       expectList: ['claude-code', { provider: 'codex', model: 'gpt' }],
     },
+    {
+      name: 'exact provider/model/effort match without quotaSource moves as-is instead of borrowing from different effort',
+      roleExec: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      saved: [
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'spent-src' },
+        { provider: 'pi', model: 'glm', reasoningLevel: 'max' },
+      ],
+      proposed: { providerId: 'pi', model: 'glm', reasoningLevel: 'max' },
+      expectOk: true,
+      expectList: [
+        { provider: 'pi', model: 'glm', reasoningLevel: 'max' },
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'spent-src' },
+      ],
+    },
+    {
+      name: '8 entries move exact provider/model/effort match without quotaSource to front without rejecting',
+      roleExec: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+      saved: [
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'spent-src' },
+        ...eight.slice(1, 7),
+        { provider: 'pi', model: 'glm', reasoningLevel: 'max' },
+      ],
+      proposed: { providerId: 'pi', model: 'glm', reasoningLevel: 'max' },
+      expectOk: true,
+      expectList: [
+        { provider: 'pi', model: 'glm', reasoningLevel: 'max' },
+        { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'spent-src' },
+        ...eight.slice(1, 7),
+      ],
+    },
   ];
 
   // Ensure models include m0..m6 for the 8-entry tests.

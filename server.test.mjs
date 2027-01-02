@@ -10976,6 +10976,85 @@ test('QA-3: native providerChains setting refuses broken JSON and empty list bef
   );
 });
 
+test('R7-spawn: exact provider/model/effort match without quotaSource moves as-is and starts on pi/glm/max even when high-effort source is spent', async t => {
+  const mkEight = [
+    { provider: 'pi', model: 'glm', reasoningLevel: 'high', quotaSource: 'spent-src' },
+    { provider: 'pi', model: 'm1', reasoningLevel: 'low' },
+    { provider: 'pi', model: 'm2', reasoningLevel: 'low' },
+    { provider: 'pi', model: 'm3', reasoningLevel: 'low' },
+    { provider: 'pi', model: 'm4', reasoningLevel: 'low' },
+    { provider: 'pi', model: 'm5', reasoningLevel: 'low' },
+    { provider: 'codex', model: 'gpt' },
+    { provider: 'pi', model: 'glm', reasoningLevel: 'max' },
+  ];
+  const base = routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      providerChains: JSON.stringify({
+        build: [{ provider: 'claude-code', model: 'sonnet' }],
+        review1: [{ provider: 'codex', model: 'gpt' }],
+        security: mkEight,
+      }),
+    },
+  });
+  const { bb, harness, spawns, logs } = await fixture(t, false, {}, {
+    ...base,
+    providers: {
+      list: async () => [{ id: 'pi', available: true }, { id: 'codex', available: true }, { id: 'claude-code', available: true }],
+      models: async ({ providerId }) => ({
+        models: providerId === 'pi'
+          ? [
+            { id: 'glm', model: 'glm', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }, { reasoningEffort: 'max' }] },
+            ...[1, 2, 3, 4, 5].map(i => ({ id: `m${i}`, model: `m${i}`, isDefault: false, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] })),
+          ]
+          : providerId === 'codex'
+            ? [{ id: 'gpt', model: 'gpt', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]
+            : [{ id: 'sonnet', model: 'sonnet', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }],
+      }),
+    },
+    routingSdk: {
+      ...base.routingSdk,
+      system: {
+        providerStates: async () => ({ providers: [{ providerId: 'pi', status: 'ready' }, { providerId: 'codex', status: 'ready' }, { providerId: 'claude-code', status: 'ready' }] }),
+        usageLimits: async () => ({
+          'spent-src': { status: 'ok', windows: [{ usedPercent: 100, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+          pi: { status: 'ok', windows: [{ usedPercent: 5, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+          codex: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), label: '5h' }] },
+        }),
+      },
+    },
+  });
+  await bb.storage.kv.set('agents', {
+    roles: {
+      build: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'medium' },
+      review1: { providerId: 'codex', model: 'gpt', reasoningLevel: 'medium' },
+      security: { providerId: 'pi', model: 'glm', reasoningLevel: 'high' },
+    },
+    shadowCustomModel: null,
+  });
+
+  const preview = await harness.behavior.callRpc('agents_preset_preview', { preset: 'max-depth' });
+  const secSeat = preview.seats.find(s => s.key === 'security');
+  assert.deepEqual(secSeat.proposed, { providerId: 'pi', model: 'glm', reasoningLevel: 'max' });
+  assert.deepEqual(secSeat.listChoices, [
+    'pi/glm · high (quota: spent-src)',
+    'pi/m1 · low',
+    'pi/m2 · low',
+    'pi/m3 · low',
+    'pi/m4 · low',
+    'pi/m5 · low',
+    'codex/gpt',
+  ]);
+
+  await harness.behavior.callRpc('agents_preset_apply', { preset: 'max-depth', seats: [{ key: 'security', proposed: secSeat.proposed }] });
+  await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'security', instructions: null });
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].providerId, 'pi');
+  assert.equal(spawns[0].model, 'glm');
+  assert.equal(spawns[0].reasoningLevel, 'max');
+  assert.equal(logs.some(line => line.includes('spent-src')), false, `should not route via spent-src: ${logs.join('\n')}`);
+});
+
 // ----- Verdict commit binding (SF-18) -----
 
 async function verdictFixture(t, {

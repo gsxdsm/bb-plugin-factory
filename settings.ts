@@ -982,6 +982,22 @@ export function transformChainList(
         return { ok: true, entries: reordered, unchanged: false, displaced: [] };
       }
     }
+    if (proposed.model !== null) {
+      const exactIdx = currentDeduped.findIndex((entry) =>
+        entry.provider === proposed.providerId
+        && entry.model === proposed.model
+        && (entry.reasoningLevel ?? null) === proposed.reasoningLevel,
+      );
+      if (exactIdx === 0) return { ok: true, entries: currentDeduped, unchanged: true, displaced: [] };
+      if (exactIdx > 0) {
+        const reordered = [
+          currentDeduped[exactIdx]!,
+          ...currentDeduped.slice(0, exactIdx),
+          ...currentDeduped.slice(exactIdx + 1),
+        ];
+        return { ok: true, entries: reordered, unchanged: false, displaced: [] };
+      }
+    }
     const matchingSource = proposed.model !== null
       ? currentDeduped.find((entry) => entry.provider === proposed.providerId && entry.model === proposed.model)?.quotaSource
       : undefined;
