@@ -14295,6 +14295,8 @@ ${findings}`;
             caller: { kind: "page" },
             source: "on the Factory settings page",
             uncertain: meta.uncertain,
+            changed: meta.changed,
+            changedPresetKeys: meta.changedPresetKeys,
           }),
         });
         if (outcome.kind === "ok") {
@@ -14535,13 +14537,18 @@ ${findings}`;
     caller: SettingsCaller;
     source: string;
     uncertain: boolean;
+    changed: boolean;
+    changedPresetKeys?: string[];
   }): Promise<void> {
-    const { scope, change, committedSnapshot, caller, source, uncertain } = args;
+    const { scope, change, committedSnapshot, caller, source, uncertain, changed, changedPresetKeys } = args;
+    if (!changed) return;
     const scopeLabel = scope.kind === "defaults" ? "Defaults" : scope.prefix;
     const suffix = uncertain ? " (save verification failed; this change may still be stored)" : "";
     let notice: PageNotice | null = null;
     if (change.kind === "preset") {
-      const affected = change.seats.map((seat) => roleName(seat.key)).join(", ");
+      const affectedKeys = changedPresetKeys ?? change.seats.map((seat) => seat.key);
+      if (affectedKeys.length === 0) return;
+      const affected = affectedKeys.map((key) => roleName(key)).join(", ");
       notice = {
         title: "Factory agents changed",
         body: `The ${ROSTER_PRESET_LABELS[change.preset]} preset was applied to ${affected} on ${scopeLabel}, ${source}.${suffix}`,
@@ -14599,6 +14606,7 @@ ${findings}`;
     const outcome = await settingsService.apply(snap, change, caller, confirm, {
       catalog: options?.catalog,
       onCommitted: async (committedSnapshot, meta) => {
+        if (!meta.changed) return;
         if (options?.formatNotice) {
           const custom = options.formatNotice(committedSnapshot, meta.uncertain, meta.changedPresetKeys);
           if (custom !== null) await notifyPageAction(custom, caller.kind === "page");
@@ -14611,6 +14619,8 @@ ${findings}`;
           caller,
           source,
           uncertain: meta.uncertain,
+          changed: meta.changed,
+          changedPresetKeys: meta.changedPresetKeys,
         });
       },
     });

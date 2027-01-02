@@ -1833,5 +1833,5 @@ test('SF-50 round 1: coupled roster + providerChains rollback sends 0 notices wh
     }, { kind: 'page' }, undefined, { onCommitted: (_s, meta) => { badRollback.events.push(meta); } }),
     /roster rollback failed/,
   );
-  assert.deepEqual(badRollback.events, [{ uncertain: true }]);
+  assert.deepEqual(badRollback.events, [{ uncertain: true, changed: true }]);
 });

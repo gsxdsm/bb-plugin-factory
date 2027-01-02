@@ -22313,8 +22313,8 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
       rolesPatch: { build: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
       value: { providerId: 'codex', model: 'm2', reasoningLevel: 'high', entries: ['codex'] },
       expectByPolicy: {
-        off: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
-        balanced: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' } },
+        off: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' }, noop: true },
+        balanced: { text: 'codex · m2 · high', spawn: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' }, noop: true },
       },
     },
     {
@@ -22324,8 +22324,8 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
       value: { providerId: 'claude-code', model: null, reasoningLevel: null, entries: ['claude-code'] },
       expectByPolicy: {
         // Legacy shorthand preserves current role exec (codex/m1/low) when fallback is off; balanced runs list entry (claude-code).
-        off: { text: 'codex · m1 · low', spawn: { providerId: 'codex', model: 'm1', reasoningLevel: 'low' } },
-        balanced: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' } },
+        off: { text: 'codex · m1 · low', spawn: { providerId: 'codex', model: 'm1', reasoningLevel: 'low' }, noop: true },
+        balanced: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' }, noop: true },
       },
     },
     {
@@ -22347,7 +22347,8 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
       },
       expectByPolicy: {
         off: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' } },
-        balanced: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' } },
+        // With quota routing on, keepDormantRole preserves role exec (codex/m2/high) and bare list ['claude-code', 'codex'], so nothing changes.
+        balanced: { text: 'claude-code · default model · default reasoning', spawn: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'medium' }, noop: true },
       },
     },
     {
@@ -22388,8 +22389,8 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
       shadowCustomModel: 'custom-sec-v1',
       value: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', entries: ['claude-code'], shadowCustomModel: 'custom-sec-v1' },
       expectByPolicy: {
-        off: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null },
-        balanced: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null },
+        off: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null, noop: true },
+        balanced: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null, noop: true },
       },
     },
     {
@@ -22399,8 +22400,8 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
       shadowCustomModel: 'custom-sec-v1',
       value: { providerId: 'claude-code', model: 'opus', reasoningLevel: 'high', entries: ['codex'], shadowCustomModel: 'custom-sec-v1' },
       expectByPolicy: {
-        off: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null },
-        balanced: { text: 'codex · default model · default reasoning', spawn: null },
+        off: { text: 'claude-code · opus · high (custom model custom-sec-v1)', spawn: null, noop: true },
+        balanced: { text: 'codex · default model · default reasoning', spawn: null, noop: true },
       },
     },
     {
@@ -22434,13 +22435,17 @@ test('SF-13 PR 2 round 10: Factory agents changed notice matches real start acro
         }, caller);
       }
       assert.equal(applied.kind, 'ok', `${c.name} (${quotaPolicy}): ${JSON.stringify(applied)}`);
-      const notice = notices.find((n) => n.title === 'Factory agents changed');
-      assert.ok(notice, `${c.name} (${quotaPolicy}): missing notice`);
       const exp = c.expectByPolicy[quotaPolicy];
-      assert.ok(
-        notice.body.includes(`now runs on ${exp.text}, set on the Factory settings page.`),
-        `${c.name} (${quotaPolicy}): expected "${exp.text}" in "${notice.body}"`,
-      );
+      const notice = notices.find((n) => n.title === 'Factory agents changed');
+      if (exp.noop) {
+        assert.equal(notice, undefined, `${c.name} (${quotaPolicy}): expected no notice when nothing changed`);
+      } else {
+        assert.ok(notice, `${c.name} (${quotaPolicy}): missing notice`);
+        assert.ok(
+          notice.body.includes(`now runs on ${exp.text}, set on the Factory settings page.`),
+          `${c.name} (${quotaPolicy}): expected "${exp.text}" in "${notice.body}"`,
+        );
+      }
       if (exp.spawn) {
         await assignBuild(fx.harness);
         assert.equal(fx.spawns[0].providerId, exp.spawn.providerId, `${c.name} (${quotaPolicy}) spawn provider`);
@@ -26696,4 +26701,135 @@ test('SF-50 #6: lead_start carries submitted revision into startLead settings ap
   await assert.rejects(startCall, /Settings changed/);
   const after = await harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
   assert.equal(after.rows.find((r) => r.key === 'projectMode').effective, 'brownfield');
+});
+
+test('SF-50 QA recheck: preset, role, permissions, and reset notices name only changed roles and stay silent when nothing changed', async t => {
+  const notices = [];
+  const { bb, harness } = await fixture(t, false, { agents: [] }, {
+    settings: { quotaPolicy: 'off', agentPermissions: 'full' },
+    providers: presetProviders(),
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: { hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] } },
+    tasksRpc: async ({ method, input }) => {
+      if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+      return undefined;
+    },
+  });
+  await bb.storage.kv.set('agents', { roles: liveRoster(), shadowCustomModel: null });
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  // 1. CLI preset with nothing changed -> "Nothing changed", 0 notices.
+  // Apply balanced once first so every ticked seat already matches balanced.
+  const firstBalanced = await harness.behavior.runCli(['agents', 'preset', 'balanced', '--apply']);
+  assert.equal(firstBalanced.exitCode, 0, firstBalanced.stderr);
+  const balancedPreview = await harness.behavior.callRpc('settings_preset_preview', { scope: { kind: 'defaults' }, preset: 'balanced' });
+  const balancedSeats = balancedPreview.seats.map((s) => ({ key: s.key, proposed: s.proposed }));
+  const beforeNoopCli = notices.length;
+  const noopRes = await harness.behavior.runCli(['agents', 'preset', 'balanced', '--apply']);
+  assert.equal(noopRes.exitCode, 0, noopRes.stderr);
+  assert.match(noopRes.stdout, /Nothing changed/);
+  assert.equal(notices.length, beforeNoopCli, `expected 0 notices for no-op CLI preset, got: ${JSON.stringify(notices.slice(beforeNoopCli))}`);
+
+  // 2. settings_apply preset with nothing changed -> 0 notices.
+  let snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const beforeNoopRpc = notices.length;
+  const noopApply = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: snap.revision,
+    change: { kind: 'preset', preset: 'balanced', seats: balancedSeats },
+  }, caller);
+  assert.equal(noopApply.kind, 'ok');
+  assert.equal(notices.length, beforeNoopRpc, 'expected 0 notices for no-op settings_apply preset');
+
+  // 3. CLI preset with qa (changed) and build (unchanged) -> notice names ONLY QA, never Builder.
+  const lowerPreview = await harness.behavior.callRpc('settings_preset_preview', { scope: { kind: 'defaults' }, preset: 'lower-cost' });
+  assert.equal(lowerPreview.seats.find((s) => s.key === 'qa').changed, true);
+  assert.equal(lowerPreview.seats.find((s) => s.key === 'build').changed, false);
+  const beforePartialCli = notices.length;
+  const partialRes = await harness.behavior.runCli(['agents', 'preset', 'lower-cost', '--apply', '--seats', 'qa,build']);
+  assert.equal(partialRes.exitCode, 0, partialRes.stderr);
+  assert.match(partialRes.stdout, /Applied the Lower cost preset to QA\./);
+  assert.equal(notices.length, beforePartialCli + 1);
+  assert.match(notices.at(-1).body, /applied to QA on Defaults, from the terminal\./);
+  assert.doesNotMatch(notices.at(-1).body, /Builder/);
+
+  // 4. settings_apply partial preset -> notice names ONLY the changed role.
+  await bb.storage.kv.set('agents', { roles: liveRoster(), shadowCustomModel: null });
+  snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const qaLower = lowerPreview.seats.find((s) => s.key === 'qa');
+  const buildSame = lowerPreview.seats.find((s) => s.key === 'build');
+  const beforePartialRpc = notices.length;
+  const partialApply = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: snap.revision,
+    change: {
+      kind: 'preset',
+      preset: 'lower-cost',
+      seats: [
+        { key: 'qa', proposed: qaLower.proposed },
+        { key: 'build', proposed: buildSame.proposed },
+      ],
+    },
+  }, caller);
+  assert.equal(partialApply.kind, 'ok');
+  assert.equal(notices.length, beforePartialRpc + 1);
+  assert.match(notices.at(-1).body, /applied to QA on Defaults, on the Factory settings page\./);
+  assert.doesNotMatch(notices.at(-1).body, /Builder/);
+
+  // 5. Role set to its already-saved value (settings_apply and agent_set) -> 0 notices.
+  snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const qaCurrent = snap.rows.find((r) => r.key === 'qa').effective;
+  const beforeSameRole = notices.length;
+  const sameRoleApply = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: snap.revision,
+    change: { kind: 'set', key: 'qa', value: { providerId: qaCurrent.providerId, model: qaCurrent.model, reasoningLevel: qaCurrent.reasoningLevel } },
+  }, caller);
+  assert.equal(sameRoleApply.kind, 'ok');
+  await harness.behavior.callRpc('agent_set', {
+    kind: 'exec',
+    key: 'qa',
+    exec: { providerId: qaCurrent.providerId, model: qaCurrent.model, reasoningLevel: qaCurrent.reasoningLevel },
+  }, caller);
+  assert.equal(notices.length, beforeSameRole, 'setting a role to its already-saved value must send 0 notices');
+
+  // 6. Permissions set to its already-saved value -> 0 notices.
+  snap = await harness.behavior.callRpc('settings_read', { scope: { kind: 'defaults' } });
+  const beforeSamePerm = notices.length;
+  const samePermApply = await harness.behavior.callRpc('settings_apply', {
+    scope: { kind: 'defaults' },
+    revision: snap.revision,
+    change: { kind: 'set', key: 'agentPermissions', value: 'full' },
+  }, caller);
+  assert.equal(samePermApply.kind, 'ok');
+  assert.equal(notices.length, beforeSamePerm, 'setting agentPermissions to its already-saved value must send 0 notices');
+
+  // 7. Resetting a project role with no override sends 0 notices; resetting a real override sends 1 notice.
+  const projScope = { kind: 'project', prefix: 'TEST' };
+  let projSnap = await harness.behavior.callRpc('settings_read', { scope: projScope });
+  assert.equal(projSnap.rows.find((r) => r.key === 'qa').source, 'default');
+  const beforeNoopReset = notices.length;
+  const noopReset = await harness.behavior.callRpc('settings_apply', {
+    scope: projScope,
+    revision: projSnap.revision,
+    change: { kind: 'reset', key: 'qa' },
+  }, caller);
+  assert.equal(noopReset.kind, 'ok');
+  assert.equal(notices.length, beforeNoopReset, 'resetting an already-default project role must send 0 notices');
+
+  projSnap = await harness.behavior.callRpc('settings_read', { scope: projScope });
+  const setOverride = await harness.behavior.callRpc('settings_apply', {
+    scope: projScope,
+    revision: projSnap.revision,
+    change: { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null } },
+  }, caller);
+  assert.equal(setOverride.kind, 'ok');
+  const beforeRealReset = notices.length;
+  const realReset = await harness.behavior.callRpc('settings_apply', {
+    scope: projScope,
+    revision: setOverride.snapshot.revision,
+    change: { kind: 'reset', key: 'qa' },
+  }, caller);
+  assert.equal(realReset.kind, 'ok');
+  assert.equal(notices.length, beforeRealReset + 1, 'resetting a real project role override must send 1 notice');
 });

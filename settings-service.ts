@@ -1335,10 +1335,10 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     confirm?: string,
     options?: {
       catalog?: RosterCatalog;
-      onCommitted?: (committed: SettingsSnapshot, meta: { uncertain: boolean; changedPresetKeys?: string[] }) => void | Promise<void>;
+      onCommitted?: (committed: SettingsSnapshot, meta: { uncertain: boolean; changed: boolean; changedPresetKeys?: string[] }) => void | Promise<void>;
     },
   ): Promise<SettingsOutcome> {
-    let pendingNotice: { state: "committed" | "uncertain"; snapshot: SettingsSnapshot; changedPresetKeys?: string[] } | null = null;
+    let pendingNotice: { state: "committed" | "uncertain"; snapshot: SettingsSnapshot; changed: boolean; changedPresetKeys?: string[] } | null = null;
     try {
       return await withWriteLock(async () => {
         const state = await loadState();
@@ -1368,8 +1368,17 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
         const changedPresetKeys = evaluated.impact.presetProposals
           ? evaluated.impact.presetProposals.filter((seat) => seat.changed).map((seat) => seat.key)
           : undefined;
+        const targetChanged = change.kind === "preset"
+          ? (changedPresetKeys?.length ?? 0) > 0
+          : (() => {
+            const beforeRow = fresh.rows.find((row) => row.key === change.key);
+            const afterRow = plannedSnapshot.rows.find((row) => row.key === change.key);
+            return stableJson(beforeRow?.effective) !== stableJson(afterRow?.effective)
+              || beforeRow?.source !== afterRow?.source
+              || stableJson(beforeRow?.effectiveChain) !== stableJson(afterRow?.effectiveChain);
+          })();
         const setCommitState = (next: "none" | "committed" | "uncertain") => {
-          pendingNotice = next === "none" ? null : { state: next, snapshot: plannedSnapshot, changedPresetKeys };
+          pendingNotice = next === "none" ? null : { state: next, snapshot: plannedSnapshot, changed: targetChanged, changedPresetKeys };
         };
 
         if (plan.rosterPatch !== undefined && plan.nativePatch?.providerChains !== undefined) {
@@ -1543,9 +1552,10 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     } finally {
       // Send after the write lock is released so a slow notification service never blocks other saves.
       if (pendingNotice !== null && options?.onCommitted !== undefined) {
-        const noticeToSend = pendingNotice as { state: "committed" | "uncertain"; snapshot: SettingsSnapshot; changedPresetKeys?: string[] };
+        const noticeToSend = pendingNotice as { state: "committed" | "uncertain"; snapshot: SettingsSnapshot; changed: boolean; changedPresetKeys?: string[] };
         await options.onCommitted(noticeToSend.snapshot, {
           uncertain: noticeToSend.state === "uncertain",
+          changed: noticeToSend.changed,
           ...(noticeToSend.changedPresetKeys !== undefined ? { changedPresetKeys: noticeToSend.changedPresetKeys } : {}),
         });
       }
