@@ -17792,3 +17792,72 @@ test('SF-34 QA3: setting task to mac while machine check is pending holds PR in 
   const setRes = await setting;
   assert.equal(setRes.exitCode, 0, setRes.stderr);
 });
+
+async function runCleanupTaskCheckRace(t, change) {
+  const taskCheckStarted = deferred();
+  const releaseTaskCheck = deferred();
+  let listTasksCalls = 0;
+  const hostCalls = [];
+  let threadStatus = 'idle';
+  const { harness } = await fixture(t, false, {
+    taskCleanupEnabled: true,
+    agents: [{ threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+  }, {
+    projectPath: '/repo/test',
+    hostRpc: async ({ method, input }) => {
+      if (method === 'clear_worktree_caches') {
+        hostCalls.push(input.worktreePath);
+        return { teardown: 0, cleaned: true, error: null };
+      }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+    tasksRpc: async ({ method }) => {
+      if (method === 'listTasks') {
+        listTasksCalls += 1;
+        if (listTasksCalls === 2) {
+          taskCheckStarted.resolve();
+          await releaseTaskCheck.promise;
+        }
+        return {
+          tasks: [{ id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: '1', description: '', status: 'done', priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' }],
+        };
+      }
+      return undefined;
+    },
+    threads: {
+      list: async () => [{ id: 'thr_b1', environmentId: 'env_b1', environmentPath: '/wt/env_b1', archivedAt: null, deletedAt: null, environmentIsWorktree: true, environmentWorkspaceDisplayKind: 'managed-worktree', environmentHostId: 'host_test', status: threadStatus }],
+      archive: async () => ({}),
+    },
+  });
+  const service = harness.behavior.runService('cleanup-watch');
+  await taskCheckStarted.promise;
+  try {
+    await change(harness, () => { threadStatus = 'active'; });
+  } finally {
+    releaseTaskCheck.resolve();
+  }
+  await new Promise(resolve => setTimeout(resolve, 80));
+  service.controller.abort();
+  await service.done;
+  assert.deepEqual(hostCalls, [], 'caches must not be cleared after change during task check');
+}
+
+test('SF-34 Security: turning cleanup off during task check stops cache clear', async t => {
+  await runCleanupTaskCheckRace(t, async harness => {
+    const res = await harness.behavior.runCli(['cleanup', 'TEST', 'off']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  });
+});
+
+test('SF-34 Security: archiving during task check stops cache clear', async t => {
+  await runCleanupTaskCheckRace(t, async harness => {
+    const res = await harness.behavior.runCli(['archive', 'TEST']);
+    assert.equal(res.exitCode, 0, res.stderr);
+  });
+});
+
+test('SF-34 Security: an agent starting during task check stops cache clear', async t => {
+  await runCleanupTaskCheckRace(t, async (_harness, startAgent) => {
+    startAgent();
+  });
+});

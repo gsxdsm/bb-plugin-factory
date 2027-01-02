@@ -10313,6 +10313,20 @@ ${findings}`;
       let allCleared = true;
       let allArchived = true;
       for (const [environmentId, sample] of environments) {
+        if (record.cachesClearedAt === null) {
+          let tasksBeforeClear: Task[];
+          try {
+            tasksBeforeClear = await listTasks(factory);
+          } catch (error) {
+            warnCleanupOnce(`tasks:${prefix}:${taskKey}`, `cleanup of ${taskKey}: could not re-check task status: ${String(error)}`);
+            allCleared = allArchived = false;
+            continue;
+          }
+          if (!tasksBeforeClear.some((task) => task.key === taskKey && (task.status === "done" || task.status === "canceled"))) {
+            allCleared = allArchived = false;
+            continue;
+          }
+        }
         let onEnvironment: ListedThread[];
         try {
           onEnvironment = (await bb.sdk.threads.list({ projectId: factory.bbProjectId, environmentId, includeHidden: true, limit: 500 })) as ListedThread[];
@@ -10335,18 +10349,6 @@ ${findings}`;
         if (record.cachesClearedAt === null) {
           const fresh = await findFactory(prefix);
           if (!fresh.taskCleanupEnabled || fresh.archivedAt !== null) return;
-          let tasksBeforeClear: Task[];
-          try {
-            tasksBeforeClear = await listTasks(fresh);
-          } catch (error) {
-            warnCleanupOnce(`tasks:${prefix}:${taskKey}`, `cleanup of ${taskKey}: could not re-check task status: ${String(error)}`);
-            allCleared = allArchived = false;
-            continue;
-          }
-          if (!tasksBeforeClear.some((task) => task.key === taskKey && (task.status === "done" || task.status === "canceled"))) {
-            allCleared = allArchived = false;
-            continue;
-          }
           if (projectPath === null || (sample.environmentHostId !== null && sample.environmentHostId !== hostId)) {
             warnCleanupOnce(`host:${environmentId}`, `cleanup of ${taskKey}: ${sample.environmentPath} isn't on the project's machine; its caches are left to its teardown`);
           } else {
