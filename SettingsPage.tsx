@@ -945,11 +945,29 @@ export function SettingsPage({
           {formatPlainMessage(notice, snapshot?.catalog.providers ?? [])}
         </div>
       )}
-      {snapshot !== null && snapshot.warnings.length > 0 ? (
-        <div role="note" className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
-          {[...new Set(snapshot.warnings)].map((w) => formatPlainMessage(w, snapshot.catalog.providers)).join(" ")}
-        </div>
-      ) : null}
+      {snapshot !== null && snapshot.warnings.length > 0 ? (() => {
+        const uniqueWarnings = [...new Set(snapshot.warnings)].map((w) => formatPlainMessage(w, snapshot.catalog.providers));
+        const permWarnings = uniqueWarnings.filter((w) => /does not support "|permission support unknown/i.test(w));
+        const leadWarning = permWarnings[0] ?? uniqueWarnings[0]!;
+        return (
+          <div role="note" className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+            {uniqueWarnings.length <= 2 ? (
+              <ul className="space-y-1">
+                {uniqueWarnings.map((w, i) => <li key={i}>{w}</li>)}
+              </ul>
+            ) : (
+              <details>
+                <summary className="cursor-pointer font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                  {uniqueWarnings.length} warnings — {leadWarning}
+                </summary>
+                <ul className="mt-2 list-disc space-y-1 pl-4">
+                  {uniqueWarnings.map((w, i) => <li key={i}>{w}</li>)}
+                </ul>
+              </details>
+            )}
+          </div>
+        );
+      })() : null}
       {pendingChallenge === null ? null : (
         <div
           ref={challengeRef}
