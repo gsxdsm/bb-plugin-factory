@@ -20,6 +20,7 @@ const { leadCharter, leadPrompt, reReviewMessage, workerPrompt, workerReminder, 
 const { holdoutCounts, holdoutPassRate } = await import('./holdout-text.ts');
 const { createFactoryStorage } = await import('./factory-storage.ts');
 const { QUOTA_POLICIES } = await import('./settings.ts');
+const { AGENT_KEYS } = await import('./roster.ts');
 
 const failure = (category, httpStatusCode = null, attemptNumber = 1) =>
   makeTurnFailedEvent({ attemptNumber, errorInfo: { category, httpStatusCode } });
@@ -2262,10 +2263,12 @@ test('a shadow that cannot start holds only its own gate: Reviewer 2 still start
     hostRpc: ghFor([{ headRefOid: SHA_B }], JSON.stringify({ files: [{ path: 'src/auth/redact-logs.ts' }], changedFiles: 1 })),
   });
   await harness.behavior.setSettings({ prReviews: true, shadowMode: 'sensitive', shadowBlocks: true });
-  await runPasses(harness, 3);
+  await runPasses(harness, 4);
   const [pr] = await readPrs(bb);
   assert.ok(started.includes('review2'));
   assert.equal(pr.readyRequested, false);
+  assert.equal(messages.filter(message => /shadow reviewer can't start/.test(message.input[0].text)).length, 0);
+  await runPasses(harness, 2);
   assert.equal(messages.filter(message => /shadow reviewer can't start/.test(message.input[0].text)).length, 1);
   assert.match(mergeBlockers({ ...pr, scans: [] }, liveView({ headRefOid: SHA_B }), true, 'sensitive').join('; '), /shadow/);
   assert.doesNotMatch(mergeBlockers({ ...pr, scans: [] }, liveView(), true, 'off').join('; '), /shadow/);
@@ -2409,8 +2412,10 @@ const missingShadowFixture = async (t, settings, { spawnFails = true } = {}) => 
 
 test('a required shadow that never started holds the gate, is retried, and the Lead hears once', async t => {
   const { bb, harness, messages, state } = await missingShadowFixture(t, { shadowMode: 'sensitive', shadowBlocks: true });
-  await runPasses(harness, 3);
+  await runPasses(harness, 4);
   assert.ok(!state.ghCalls.some(args => args[1] === 'ready'), 'not marked ready');
+  assert.equal(messages.filter(message => /shadow reviewer can't start/.test(message.input[0].text)).length, 0);
+  await runPasses(harness, 2);
   assert.equal(messages.filter(message => /shadow reviewer can't start/.test(message.input[0].text)).length, 1);
   state.spawnFails = false;
   await runPasses(harness);
@@ -21931,4 +21936,550 @@ test('SF-34 Security: an agent starting during task check stops cache clear', as
   await runCleanupTaskCheckRace(t, async (_harness, startAgent) => {
     startAgent();
   });
+});
+
+// ----- SF-30: A step that feeds a gate must not fail to start silently -----
+
+// Corrected rule:
+// When a step that feeds a gate can't start, tell the Lead once, and say what the gate does without it.
+// If the factory retries the step by itself, tell them only after five failed passes.
+// Whether the gate holds is decided per gate; a failed start never opens a gate that was closed.
+// A step that can't affect a gate may only be logged.
+
+const runAssignFailCase = (role, initial = {}) => async (t) => {
+  const { harness, messages } = await fixture(t, false, initial, {
+    threads: {
+      list: threadList,
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+      spawn: async () => { throw new Error('provider down'); },
+    },
+  });
+  const res = await harness.behavior.runCli(['assign', 'TEST-1', '--role', role]);
+  assert.notEqual(res.exitCode, 0);
+  assert.match(res.stderr, /provider down/);
+  assert.equal(messages.length, 0);
+};
+
+const runRequiredReviewerFailCase = (role, deep = false) => async (t) => {
+  const reviews = [approved('review1', SHA_A), approved('security', SHA_A)].filter(r => r.role !== role);
+  const { bb, harness, messages } = await fixture(t, false, {
+    repo: 'owner/repo',
+    prs: [prRecord({ deep, reviews })],
+  }, {
+    threads: {
+      list: threadList,
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+      spawn: async args => {
+        if (args.pluginMetadata?.role === role) throw new Error('provider down');
+        return makeThreadResponse({ id: `thr_${args.pluginMetadata?.role ?? 'x'}_new` });
+      },
+    },
+    hostRpc: ghFor([{ headRefOid: SHA_A }]),
+  });
+  await harness.behavior.setSettings({ prReviews: true });
+  await runPasses(harness, 4);
+  assert.equal(messages.filter(m => /failed \d+ passes in a row/.test(m.input[0].text)).length, 0, 'no alert before pass 5');
+  await runPasses(harness, 2);
+  assert.equal(messages.filter(m => /failed \d+ passes in a row/.test(m.input[0].text)).length, 1, 'one alert after pass 6');
+  const [pr] = await readPrs(bb);
+  assert.equal(pr.readyRequested, false);
+  assert.ok(mergeBlockers({ ...pr, scans: [] }, liveView({ headRefOid: SHA_A }), false, 'off').length > 0, 'merge remains blocked');
+};
+
+const routedScenariosFixture = async (t, { taskLookupFails = false, settings = {}, initial = {}, sendHook, spawnHook } = {}) => {
+  const posted = [];
+  const leadMessages = [];
+  const providers = ['codex', 'claude-code', 'pi'].map(providerId => ({ providerId, status: 'ready' }));
+  let getTaskCalls = 0;
+  const r = await fixture(t, false, {
+    holdoutsEnabled: true,
+    agents: [leadAgent, { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+    holdouts: [],
+    prs: [prRecord({ headSha: 'abc1234' })],
+    ...initial,
+  }, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({ scenarios: [{ provider: 'pi', model: 'does-not-exist' }], qa: ['claude-code'] }),
+      ...settings,
+    },
+    extra: {
+      providers: { models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: { providerStates: async () => ({ providers }), usageLimits: async () => ({}) },
+      },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'getTaskByKey' && taskLookupFails) {
+          getTaskCalls += 1;
+          // Call 1 is task_assign itself; call 2 is inside startHoldoutWriter.
+          if (getTaskCalls === 2) throw new Error('tasks service down');
+        }
+        if (method === 'createComment') {
+          posted.push(input.body);
+          return { comment: { id: `c_${posted.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } };
+        }
+        return undefined;
+      },
+      threads: {
+        get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder', environmentHostId: 'b' }),
+        send: async args => {
+          if (sendHook) return sendHook(args);
+          leadMessages.push(args);
+          return {};
+        },
+        ...(spawnHook ? { spawn: spawnHook } : {}),
+      },
+    },
+  }));
+  return { ...r, posted, leadMessages };
+};
+
+const CANT_START_CASES = {
+  lead: [{
+    name: 'bb factory start fails with the reason',
+    run: async t => {
+      const { harness, messages } = await fixture(t, false, { leadThreadId: null, agents: [] }, {
+        threads: { spawn: async () => { throw new Error('provider down'); } },
+      });
+      const res = await harness.behavior.runCli(['start', 'TEST']);
+      assert.notEqual(res.exitCode, 0);
+      assert.match(res.stderr, /provider down/);
+      assert.equal(messages.length, 0);
+    },
+  }],
+  plan: [{ name: 'bb factory assign fails with the reason', run: runAssignFailCase('plan') }],
+  explore: [{ name: 'bb factory assign fails with the reason', run: runAssignFailCase('explore', { tracksEnabled: true }) }],
+  build: [{ name: 'bb factory assign fails with the reason', run: runAssignFailCase('build') }],
+  design: [{ name: 'bb factory assign fails with the reason', run: runAssignFailCase('design') }],
+  qa: [{ name: 'bb factory assign fails with the reason', run: runAssignFailCase('qa') }],
+  review1: [{ name: 'retried by watcher: none after 4 passes, one after 6, merge blocked', run: runRequiredReviewerFailCase('review1') }],
+  review2: [{ name: 'retried by watcher: none after 4 passes, one after 6, merge blocked', run: runRequiredReviewerFailCase('review2', true) }],
+  security: [{ name: 'retried by watcher: none after 4 passes, one after 6, merge blocked', run: runRequiredReviewerFailCase('security') }],
+  shadow: [
+    {
+      name: 'sensitive with blocking: none after 4 passes, one after 6, merge blocked',
+      run: async t => {
+        const { bb, harness, messages } = await missingShadowFixture(t, { shadowMode: 'sensitive', shadowBlocks: true });
+        await runPasses(harness, 4);
+        assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 0, 'no alert before pass 5');
+        await runPasses(harness, 2);
+        assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 1, 'one alert after pass 6');
+        const [pr] = await readPrs(bb);
+        assert.equal(pr.readyRequested, false);
+        assert.match(mergeBlockers({ ...pr, scans: [] }, liveView({ headRefOid: SHA_A }), true, 'sensitive').join('; '), /shadow/);
+      },
+    },
+    {
+      name: 'next with blocking: Lead told once, PR continues without shadow',
+      run: async t => {
+        const { bb, harness, messages } = await fixture(t, false, {
+          repo: 'owner/repo',
+          prs: [prRecord({ shadow: false, reviews: [approved('review1', SHA_A)] })],
+        }, {
+          threads: {
+            list: threadList,
+            get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+            spawn: async args => {
+              if (args.pluginMetadata?.role === 'shadow') throw new Error('provider down');
+              return makeThreadResponse({ id: `thr_${args.pluginMetadata?.role}_new` });
+            },
+          },
+          hostRpc: ghFor([{ headRefOid: SHA_A }]),
+        });
+        await harness.behavior.setSettings({ prReviews: true, shadowMode: 'next', shadowPrs: 1, shadowBlocks: true });
+        await runPasses(harness, 2);
+        const alerts = messages.filter(m => /shadow reviewer couldn't start/.test(m.input[0].text));
+        assert.equal(alerts.length, 1);
+        assert.match(alerts[0].input[0].text, /bb factory shadow backfill TEST-1/);
+        const [pr] = await readPrs(bb);
+        assert.equal(mergeBlockers({ ...pr, scans: [] }, liveView({ headRefOid: SHA_A }), true, 'next').filter(b => /shadow/.test(b)).length, 0);
+      },
+    },
+    {
+      name: 'blocking off: no Lead message, only logged',
+      run: async t => {
+        const { harness, messages, logs } = await fixture(t, false, {
+          repo: 'owner/repo',
+          prs: [prRecord({ shadow: false, reviews: [approved('review1', SHA_A)] })],
+        }, {
+          threads: {
+            list: threadList,
+            get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+            spawn: async args => {
+              if (args.pluginMetadata?.role === 'shadow') throw new Error('provider down');
+              return makeThreadResponse({ id: `thr_${args.pluginMetadata?.role}_new` });
+            },
+          },
+          hostRpc: ghFor([{ headRefOid: SHA_A }]),
+        });
+        await harness.behavior.setSettings({ prReviews: true, shadowMode: 'next', shadowPrs: 1, shadowBlocks: false });
+        await runPasses(harness, 1);
+        assert.equal(messages.filter(m => /shadow reviewer/.test(m.input[0].text)).length, 0);
+        assert.ok(logs.some(line => /could not start the shadow reviewer/.test(line)));
+      },
+    },
+  ],
+  scenarios: [
+    {
+      name: 'with a list: one Lead message and one task comment, QA pass refused',
+      run: async t => {
+        const r = await routedScenariosFixture(t);
+        await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+        await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+        const qaSpawn = r.spawns.filter(s => s.pluginMetadata?.role === 'qa').at(-1);
+        const qaId = `thr_spawned_${r.spawns.indexOf(qaSpawn) + 1}`;
+        assert.equal(r.leadMessages.filter(m => /Scenario writer couldn't start/.test(m.input[0].text)).length, 1);
+        assert.equal(r.posted.filter(c => /Scenario writer couldn't start/.test(c)).length, 1);
+        const blocked = await r.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', 'abc1234'], { threadId: qaId });
+        assert.notEqual(blocked.exitCode, 0);
+        assert.match(blocked.stderr, /holdouts-waive/);
+      },
+    },
+    {
+      name: 'without a list: one Lead message and one task comment, QA can still pass',
+      run: async t => {
+        const r = await holdoutFixture(t, {
+          initial: { agents: [builderAgent, leadAgent], holdouts: [], prs: [prRecord({ headSha: SHA_A })] },
+          threads: {
+            spawn: async args => {
+              if (args.pluginMetadata?.role === 'scenarios') throw new Error('provider down');
+              return makeThreadResponse({ id: `thr_${args.pluginMetadata?.role}_new` });
+            },
+          },
+        });
+        await r.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+        await r.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'qa']);
+        const leadAlerts = r.messages.filter(m => m.threadId === 'thr_lead' && /Scenario writer couldn't start/.test(m.input[0].text));
+        assert.equal(leadAlerts.length, 1);
+        assert.match(leadAlerts[0].input[0].text, /QA can still pass without holdout scenarios/);
+        assert.equal(r.posted.filter(c => /Scenario writer couldn't start/.test(c)).length, 1);
+        const pass = await r.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', SHA_A], { threadId: 'thr_qa_new' });
+        assert.equal(pass.exitCode, 0, pass.stderr);
+        const waive = await r.harness.behavior.runCli(['holdouts-waive', 'TEST-1', '--reason', 'nothing to waive']);
+        assert.notEqual(waive.exitCode, 0);
+        assert.match(waive.stderr, /no missing holdout scenarios to waive/);
+      },
+    },
+    {
+      name: 'with a list when task lookup fails: one Lead message and QA pass refused',
+      run: async t => {
+        const r = await routedScenariosFixture(t, { taskLookupFails: true });
+        await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+        const qaSpawn = r.spawns.filter(s => s.pluginMetadata?.role === 'qa').at(-1);
+        const qaId = `thr_spawned_${r.spawns.indexOf(qaSpawn) + 1}`;
+        assert.equal(r.leadMessages.filter(m => /Scenario writer couldn't start/.test(m.input[0].text)).length, 1);
+        assert.equal(r.posted.filter(c => /Scenario writer couldn't start/.test(c)).length, 1);
+        const blocked = await r.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', 'abc1234'], { threadId: qaId });
+        assert.notEqual(blocked.exitCode, 0);
+        assert.match(blocked.stderr, /holdouts-waive/);
+      },
+    },
+  ],
+  designreview: [{
+    name: 'one Lead message and Builder refused',
+    run: async t => {
+      const fx = await designFixture(t, {}, { threads: { spawn: async () => { throw new Error('provider down'); } } });
+      await fx.markReady();
+      assert.equal(fx.say('thr_lead', /couldn't start/).length, 1);
+      const gate = await fx.harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build']);
+      assert.notEqual(gate.exitCode, 0);
+      assert.match(gate.stderr, /its design reviewers couldn't start/);
+    },
+  }],
+  risk: [{
+    name: 'no Lead message, only logged',
+    run: async t => {
+      const { harness, messages, logs } = await fixture(t, false, {
+        repo: 'owner/repo',
+        riskSummaryEnabled: true,
+        prs: [prRecord({ isDraft: false, readyRequested: true, reviews: [approved('review1', SHA_A), approved('security', SHA_A)] })],
+      }, {
+        threads: {
+          list: threadList,
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+          spawn: async args => {
+            if (args.pluginMetadata?.role === 'risk') throw new Error('provider down');
+            return makeThreadResponse({ id: `thr_${args.pluginMetadata?.role}_new` });
+          },
+        },
+        hostRpc: async ({ input }) => {
+          if (input.args[1] === 'list') return { code: 0, stderr: '', stdout: ghList([{ headRefOid: SHA_A, isDraft: false }]) };
+          if (input.args[1] === 'view') return { code: 0, stderr: '', stdout: JSON.stringify({ headRefOid: SHA_A, files: [{ path: 'src/auth/login.ts', additions: 50, deletions: 10 }] }) };
+          return { code: 0, stderr: '', stdout: '' };
+        },
+      });
+      await harness.behavior.setSettings({ prReviews: true });
+      await runPasses(harness, 1);
+      assert.equal(messages.filter(m => /Risk reviewer/i.test(m.input[0].text)).length, 0);
+      assert.ok(logs.some(line => /could not start the Risk reviewer/.test(line)));
+    },
+  }],
+  comparison: [{
+    name: 'no Lead message, only logged',
+    run: async t => {
+      const { bb, harness, messages, logs } = await fixture(t, false, {
+        repo: 'owner/repo',
+        prs: [],
+      }, {
+        threads: {
+          list: threadList,
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder', status: 'idle' }),
+          output: async () => ({ output: 'APPROVE' }),
+          spawn: async () => { throw new Error('provider down'); },
+        },
+        hostRpc: ghFor([]),
+      });
+      const storage = createFactoryStorage(bb.storage, value => value);
+      await storage.writeTrial({
+        runs: [{ prefix: 'TEST', pr: 7, url: 'https://example.org/7', taskKey: 'TEST-1', securityThreadId: 'thr_sec', shadowThreadId: 'thr_sh', shadowModel: 'm', startedAt: '' }],
+        comparedRuns: 0,
+        comparisonThreadId: null,
+      }, null, 0);
+      await harness.behavior.setSettings({ prReviews: true, shadowMode: 'next', shadowPrs: 0 });
+      await runPasses(harness, 1);
+      assert.equal(messages.filter(m => /comparison/i.test(m.input[0].text)).length, 0);
+      assert.ok(logs.some(line => /trial comparison failed/.test(line)));
+    },
+  }],
+  scan: [
+    {
+      name: 'final scan marked ready by the factory: Lead told with error, PR comment without error',
+      run: async t => {
+        t.mock.method(globalThis, 'fetch', async () => new Response('rafter secret quota error', { status: 429 }));
+        const stdin = [];
+        const { messages } = await watchOnceWithStdin(t, {
+          number: 7, headSha: SHA_A, isDraft: true, deep: false, shadow: false,
+          reviews: [approved('review1', SHA_A), approved('security', SHA_A)],
+        }, { rafterApiKey: 'k' }, stdin);
+        const leadAlerts = messages.filter(m => /final Rafter scan couldn't start/.test(m.input[0].text));
+        assert.equal(leadAlerts.length, 1);
+        assert.match(leadAlerts[0].input[0].text, /Rafter scan quota is used up/);
+        assert.match(leadAlerts[0].input[0].text, /bb factory rafter scan TEST-1/);
+        assert.ok(stdin.some(body => /the final Rafter scan failed/.test(body)));
+        assert.ok(stdin.every(body => !body.includes('Rafter scan quota is used up') && !body.includes('rafter secret quota error')), 'PR comment must not leak Rafter error text');
+      },
+    },
+    {
+      name: 'final scan marked ready by hand: Lead told with error, PR comment without error',
+      run: async t => {
+        t.mock.method(globalThis, 'fetch', async () => new Response('rafter secret quota error', { status: 429 }));
+        const stdin = [];
+        const { harness, messages } = await fixture(t, false, {
+          repo: 'owner/repo',
+          prs: [prRecord({ number: 7, headSha: SHA_A, isDraft: true, reviews: [approved('review1', SHA_A), approved('security', SHA_A)] })],
+        }, {
+          threads: { list: threadList, get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }) },
+          hostRpc: async ({ input }) => {
+            if (input.args[1] === 'comment') stdin.push(input.stdin ?? '');
+            if (input.args[1] === 'list') return { code: 0, stderr: '', stdout: ghList([{ headRefOid: SHA_A, isDraft: false }]) };
+            return { code: 0, stderr: '', stdout: '' };
+          },
+        });
+        await harness.behavior.setSettings({ prReviews: true, rafterApiKey: 'k' });
+        await runPasses(harness, 2);
+        const leadAlerts = messages.filter(m => /final Rafter scan couldn't start/.test(m.input[0].text));
+        assert.equal(leadAlerts.length, 1);
+        assert.match(leadAlerts[0].input[0].text, /Rafter scan quota is used up/);
+        assert.match(leadAlerts[0].input[0].text, /bb factory rafter scan TEST-1/);
+        assert.equal(stdin.filter(body => /final Rafter scan couldn't start/.test(body)).length, 1);
+        assert.ok(stdin.every(body => !body.includes('Rafter scan quota is used up') && !body.includes('rafter secret quota error')), 'PR comment must not leak Rafter error text');
+      },
+    },
+  ],
+};
+
+test("steps that feed a gate don't fail silently when they can't start", async t => {
+  assert.deepEqual(Object.keys(CANT_START_CASES).sort(), [...AGENT_KEYS, 'scan'].sort());
+  for (const [key, cases] of Object.entries(CANT_START_CASES)) {
+    assert.ok(cases.length > 0, `${key} must list at least one case`);
+    for (const c of cases) {
+      await t.test(`${key}: ${c.name}`, c.run);
+    }
+  }
+});
+
+test("SF-30: shadow block says when Security can't be reached (can't start suite)", async t => {
+  const sent = [];
+  const { harness } = await verdictFixture(t, {
+    headSha: FULL_A,
+    liveHead: FULL_A,
+    shadow: true,
+    settings: { shadowMode: 'sensitive', shadowBlocks: true },
+    reviews: [
+      { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+      { role: 'shadow', threadId: 'thr_shadow', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+    ],
+    sendFails: args => {
+      if (args.threadId === 'thr_sec') return true;
+      sent.push(args);
+      return false;
+    },
+  });
+  const res = await harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'shadow', '--verdict', 'changes', '--pr', '7', '--sha', FULL_A], { threadId: 'thr_shadow' });
+  assert.equal(res.exitCode, 0, res.stderr);
+  const leadMsg = sent.find(m => m.threadId === 'thr_lead' && /shadow Security reviewer requested changes/.test(m.input[0].text));
+  assert.ok(leadMsg);
+  assert.doesNotMatch(leadMsg.input[0].text, /The incumbent Security reviewer is checking them/);
+  assert.match(leadMsg.input[0].text, /couldn't be reached to check them/);
+  assert.match(leadMsg.input[0].text, /bb factory assign TEST-1 --role security --pr 7/);
+});
+
+test("SF-30: Lead unreachable on pass 5 retries next pass when required reviewer can't start", async t => {
+  let pass = 0;
+  let reachLead = true;
+  const { harness, messages } = await fixture(t, false, {
+    repo: 'owner/repo',
+    prs: [prRecord({ reviews: [approved('security', SHA_A)] })],
+  }, {
+    threads: {
+      list: threadList,
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+      spawn: async args => {
+        if (args.pluginMetadata?.role === 'review1') throw new Error('provider down');
+        return makeThreadResponse({ id: `thr_${args.pluginMetadata?.role}_new` });
+      },
+      send: async args => {
+        if (!reachLead) throw new Error('lead unreachable');
+        messages.push(args);
+        return {};
+      },
+    },
+    hostRpc: ghFor([{ headRefOid: SHA_A }]),
+  });
+  await harness.behavior.setSettings({ prReviews: true });
+  for (pass = 1; pass <= 10; pass++) {
+    reachLead = pass !== 5;
+    await runPasses(harness, 1);
+    if (pass <= 5) assert.equal(messages.filter(m => /failed \d+ passes in a row/.test(m.input[0].text)).length, 0, `pass ${pass}`);
+  }
+  assert.equal(messages.filter(m => /failed \d+ passes in a row/.test(m.input[0].text)).length, 1, 'sent once Lead returned');
+});
+
+test("SF-30: writer holdsQa changing while Lead unreachable alerts once Lead returns (can't start suite)", async t => {
+  let reachLead = true;
+  let spawnCount = 0;
+  const r = await routedScenariosFixture(t, {
+    settings: { quotaPolicy: 'off' },
+    sendHook: async args => {
+      if (!reachLead) throw new Error('lead unreachable');
+      r.leadMessages.push(args);
+      return {};
+    },
+    spawnHook: async args => {
+      if (args.pluginMetadata?.role === 'scenarios') throw new Error('provider down');
+      spawnCount += 1;
+      const id = `thr_qa_${spawnCount}`;
+      return makeThreadResponse({ id });
+    },
+  });
+  // Fail without a list: Lead told QA can still pass.
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  assert.equal(r.leadMessages.filter(m => /QA can still pass/.test(m.input[0].text)).length, 1);
+  // Turn routing on with a scenarios list, Lead unreachable.
+  reachLead = false;
+  await r.harness.behavior.setSettings({ quotaPolicy: 'exhausted' });
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  assert.equal(r.leadMessages.filter(m => /QA can't pass/.test(m.input[0].text)).length, 0);
+  // Lead back, fails again: told once that QA can't pass, with matching task comment.
+  reachLead = true;
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  assert.equal(r.leadMessages.filter(m => /QA can't pass/.test(m.input[0].text)).length, 1);
+  assert.equal(r.posted.filter(c => /QA can't pass/.test(c)).length, 1);
+});
+
+test("SF-30: writer hold persists if quotaPolicy turns off, and waiver stays intact (can't start suite)", async t => {
+  let spawnCount = 0;
+  let lastQaId = null;
+  const r = await routedScenariosFixture(t, {
+    settings: { quotaPolicy: 'exhausted' },
+    spawnHook: async args => {
+      if (args.pluginMetadata?.role === 'scenarios') throw new Error('provider down');
+      spawnCount += 1;
+      lastQaId = `thr_qa_${spawnCount}`;
+      return makeThreadResponse({ id: lastQaId });
+    },
+  });
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  await r.harness.behavior.setSettings({ quotaPolicy: 'off' });
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  const blocked = await r.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', 'abc1234'], { threadId: lastQaId });
+  assert.notEqual(blocked.exitCode, 0);
+  assert.match(blocked.stderr, /holdouts-waive/);
+  const waive = await r.harness.behavior.runCli(['holdouts-waive', 'TEST-1', '--reason', 'person approved']);
+  assert.equal(waive.exitCode, 0, waive.stderr);
+  await r.harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'qa', instructions: null });
+  const passed = await r.harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'pass', '--sha', 'abc1234'], { threadId: lastQaId });
+  assert.equal(passed.exitCode, 0, passed.stderr);
+});
+
+test("SF-30: sensitive shadow streak resets when a shadow starts (can't start suite)", async t => {
+  const { bb, harness, messages, state } = await missingShadowFixture(t, { shadowMode: 'sensitive', shadowBlocks: true });
+  await runPasses(harness, 4);
+  assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 0);
+  state.spawnFails = false;
+  await runPasses(harness, 1);
+  // Push a new head where the previous shadow thread is gone so a new shadow fails to start.
+  state.spawnFails = true;
+  const storage = createFactoryStorage(bb.storage, value => value);
+  const factory = await storage.read('TEST');
+  factory.prs[0].reviews = [approved('review1', SHA_A), approved('security', SHA_A)];
+  await storage.write(factory);
+  await runPasses(harness, 4);
+  assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 0, 'count restarted from 1');
+  await runPasses(harness, 1);
+  assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 1, 'alert on 5th consecutive failure');
+});
+
+test("SF-30: shadowStartFailed is cleared even when PR handling fails on the same pass (can't start suite)", async t => {
+  let failUndo = false;
+  let spawnFails = true;
+  const { bb, harness, messages } = await fixture(t, false, {
+    repo: 'owner/repo',
+    evidenceContract: true,
+    prs: [prRecord({
+      shadow: true,
+      headSha: SHA_A,
+      isDraft: false,
+      readyRequested: true,
+      readySha: SHA_A,
+      reviews: [approved('review1', SHA_A), approved('security', SHA_A)],
+    })],
+  }, {
+    threads: {
+      list: threadList,
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: 'env_builder' }),
+      spawn: async args => {
+        if (spawnFails && args.pluginMetadata?.role === 'shadow') throw new Error('provider down');
+        return makeThreadResponse({ id: `thr_${args.pluginMetadata?.role}_new` });
+      },
+    },
+    hostRpc: async ({ input }) => {
+      if (input.args[1] === 'list') return { code: 0, stderr: '', stdout: ghList([{ headRefOid: SHA_A, isDraft: false }]) };
+      if (failUndo && input.args[1] === 'ready' && input.args.includes('--undo')) return { code: 1, stderr: 'gh undo failed', stdout: '' };
+      return { code: 0, stderr: '', stdout: '' };
+    },
+  });
+  await harness.behavior.setSettings({ prReviews: true, shadowMode: 'sensitive', shadowBlocks: true });
+  // Pass 1-4: shadow fails to start (streak = 4). Note: maybeReturnToDraft puts PR back to draft on pass 1.
+  await runPasses(harness, 4);
+  assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 0);
+  // Set PR back to ready so pass 5 triggers BOTH reportShadowCantStart AND a throw in maybeReturnToDraft.
+  const storage = createFactoryStorage(bb.storage, value => value);
+  const beforePass5 = await storage.read('TEST');
+  beforePass5.prs[0].isDraft = false;
+  beforePass5.prs[0].readyRequested = true;
+  beforePass5.prs[0].readySha = SHA_A;
+  await storage.write(beforePass5);
+  failUndo = true;
+  await runPasses(harness, 1);
+  assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 0, 'failed PR pass leaves shadow streak untouched');
+  // Pass 6: undo succeeds AND shadow starts; leftover mark from pass 5 must NOT fire an alert.
+  failUndo = false;
+  spawnFails = false;
+  await runPasses(harness, 1);
+  assert.equal(messages.filter(m => /shadow reviewer can't start/.test(m.input[0].text)).length, 0, 'shadowStartFailed was cleared on pass 5');
 });

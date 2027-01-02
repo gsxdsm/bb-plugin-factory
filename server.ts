@@ -997,7 +997,7 @@ export function holdoutWriterLost(set: Pick<HoldoutSet, "startedAt" | "writerEnd
 export function holdoutGate(set: HoldoutSet | undefined, taskKey: string, sha: string, writerRunning: boolean | null): string | null {
   if (set === undefined) return null;
   if (set.version === 0) {
-    const missing = set.writerStartFailed ? `could not start (${set.writerStartFailed.reason})` : set.writerEmpty?.blocks ? set.writerEmpty.reason : null;
+    const missing = set.writerStartFailed && set.writerStartFailed.holdsQa !== false ? `could not start (${set.writerStartFailed.reason})` : set.writerEmpty?.blocks ? set.writerEmpty.reason : null;
     if (missing !== null && !set.waived) {
       return `${taskKey}'s Scenario writer ${missing}, so QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`;
     }
@@ -1760,10 +1760,11 @@ const holdoutSetSchema = z.object({
   savedBy: z.enum(["writer", "person", "page"]).nullable().default(null),
   savedAt: z.string().nullable().default(null),
   results: z.array(holdoutResultSchema).default([]),
-  /** Set when starting the Scenario writer failed; blocks QA pass until a writer runs or the person waives it. */
+  /** Set when starting the Scenario writer failed; blocks QA pass when `holdsQa` is true (default for older records). */
   writerStartFailed: z.object({
     reason: z.string(),
     at: z.string(),
+    holdsQa: z.boolean().default(true),
     notifiedAt: z.string().nullable().default(null),
   }).nullable().default(null),
   /** Set when a writer ended with nothing saved. `blocks` follows the rule for a writer that couldn't start. */
@@ -5898,7 +5899,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   /**
    * Starts a Scenario writer for a task with holdouts on, no scenarios saved and no writer at work. Never
-   * throws: without scenarios, QA passes as it did before holdouts, and the task's comment and status say so.
+   * throws: on a failed start it records the failure, tells the Lead once and comments on the task. QA
+   * passes without scenarios unless routing is on and a `scenarios` list is set (or an earlier hold stands).
    */
   async function startHoldoutWriter(prefix: string, taskKey: string): Promise<void> {
     let hasScenariosList = false;
@@ -5907,6 +5909,7 @@ export default async function plugin(bb: BbPluginApi) {
       await withTaskLock(`holdouts:${taskKey}`, async () => {
         const factory = await findFactory(prefix);
         if (!factory.holdoutsEnabled || factory.archivedAt !== null) return;
+        hasScenariosList = await missingScenariosBlock(factory);
         const existing = factory.holdouts.find((entry) => entry.taskKey === taskKey);
         if (existing !== undefined && existing.version > 0) return;
         if ((await holdoutWriterRunning(existing)) !== false) return;
@@ -5917,7 +5920,6 @@ export default async function plugin(bb: BbPluginApi) {
           question: question.text,
           answer: question.answer.choice === "keep" ? `As assumed: ${question.assumed ?? "the plan's assumption"}` : question.answer.text ?? "A different answer, with no text recorded",
         }]);
-        hasScenariosList = await missingScenariosBlock(factory);
         // A seat on a provider this machine doesn't have falls back to QA's, as design review falls back to the Planner's.
         const { execution, fellBack, quotaSource } = await auxiliaryExecution(factory, "scenarios", "qa");
         const latest = await findFactory(prefix);
@@ -5980,27 +5982,51 @@ export default async function plugin(bb: BbPluginApi) {
         return;
       }
       bb.log.warn(`could not start a Scenario writer for ${taskKey}: ${reason}`);
-      if (!hasScenariosList) return;
       try {
         const factory = await findFactory(prefix);
         const existing = factory.holdouts.find((entry) => entry.taskKey === taskKey);
         if (!factory.holdoutsEnabled || factory.archivedAt !== null || (existing?.version ?? 0) > 0) return;
-        const alreadyTold = existing?.writerStartFailed?.notifiedAt != null;
+        let holdsQa = false;
+        let alreadyTold = false;
+        let saved = false;
         const now = new Date().toISOString();
         await mutateFactory(prefix, (current) => {
           const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
           if (set !== undefined && set.version > 0) return;
-          const record = { reason, at: now, notifiedAt: alreadyTold ? set!.writerStartFailed!.notifiedAt : now };
+          const previous = set?.writerStartFailed ?? null;
+          holdsQa = hasScenariosList || previous?.holdsQa === true;
+          alreadyTold = previous?.notifiedAt != null && (previous.holdsQa ?? true) === holdsQa;
+          const record = { reason, at: now, holdsQa, notifiedAt: alreadyTold ? previous!.notifiedAt : null };
           if (set === undefined) {
             current.holdouts.push({ taskKey, writerThreadId: null, startedAt: now, writerEndedAt: now, version: 0, scenarios: [], savedBy: null, savedAt: null, results: [], writerStartFailed: record, writerEmpty: null, waived: null });
           } else {
             set.writerStartFailed = record;
           }
+          saved = true;
         });
+        if (!saved) return;
         if (!alreadyTold) {
-          const task = await getTaskByKey(taskKey);
-          await comment(task.id, `**Holdout scenarios:** a Scenario writer couldn't start (${reason}). QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`);
-          await tellLead(factory, `[factory] ${taskKey}'s Scenario writer couldn't start: ${reason}. QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`);
+          const leadMessage = holdsQa
+            ? `[factory] ${taskKey}'s Scenario writer couldn't start: ${reason}. QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`
+            : `[factory] ${taskKey}'s Scenario writer couldn't start: ${reason}. QA can still pass without holdout scenarios. Assigning QA again tries a new writer.`;
+          if (await tellLead(factory, leadMessage)) {
+            const notifiedAt = new Date().toISOString();
+            await mutateFactory(prefix, (current) => {
+              const set = current.holdouts.find((entry) => entry.taskKey === taskKey);
+              if (set !== undefined && set.version === 0 && set.writerStartFailed !== null && set.writerStartFailed.holdsQa === holdsQa) {
+                set.writerStartFailed.notifiedAt ??= notifiedAt;
+              }
+            });
+            try {
+              const task = await getTaskByKey(taskKey);
+              const taskComment = holdsQa
+                ? `**Holdout scenarios:** a Scenario writer couldn't start (${reason}). QA can't pass until a writer runs or the person waives it with \`bb factory holdouts-waive ${taskKey} --reason "<why>"\`.`
+                : `**Holdout scenarios:** a Scenario writer couldn't start (${reason}). QA can still pass without them. Assigning QA again tries a new writer.`;
+              await comment(task.id, taskComment);
+            } catch (commentError) {
+              bb.log.warn(`could not comment Scenario writer start failure on ${taskKey}: ${String(commentError)}`);
+            }
+          }
         }
         bb.realtime.publish(BOARD_CHANGED, { prefix });
       } catch (recordError) {
@@ -7575,7 +7601,12 @@ export default async function plugin(bb: BbPluginApi) {
       }, trialId);
     } catch (error) {
       bb.log.warn(`could not start the shadow reviewer for PR #${pr.number}: ${String(error)}`);
-      if (shadowMode === "next") await settingsService.refundShadowSlot(prefix, trialId);
+      if (shadowMode === "next") {
+        await settingsService.refundShadowSlot(prefix, trialId);
+        if (eff.scalars.shadowBlocks) {
+          await tellLead(factory, `[factory] The shadow reviewer couldn't start on PR #${pr.number} (${pr.taskKey}): ${String(error).slice(0, 300)}. This PR continues without it. To add it later: bb factory shadow backfill ${pr.taskKey}.`);
+        }
+      }
     }
   }
 
@@ -7914,12 +7945,9 @@ ${sections.join("\n\n---\n\n")}`;
     await finishPush(factory.prefix, pr.number);
   }
 
-  /** Holding a PR for a shadow that can't start must not be silent. Once per stall. */
-  async function reportShadowCantStart(factory: Factory, pr: Pr): Promise<void> {
-    if (pr.shadowStallNotifiedAt !== null) return;
-    await deliverThenMark(factory, pr.number, `[factory] The shadow reviewer can't start on PR #${pr.number} (${pr.taskKey}), and its review is required before this PR can be ready. The factory keeps retrying. Tell the person: fix the shadow's provider, or turn off shadow blocking in the plugin settings.`, (target) => {
-      target.shadowStallNotifiedAt = new Date().toISOString();
-    });
+  /** Holding a PR for a shadow that can't start must not be silent. Counted once per pass in watchPrs. */
+  function reportShadowCantStart(factory: Factory, pr: Pr): void {
+    shadowStartFailed.add(`${factory.prefix}#${pr.number}`);
   }
 
   /** A required shadow review that hasn't started, whichever start failed: retried here, and its gate stays closed meanwhile. */
@@ -9548,8 +9576,9 @@ ${sections.join("\n\n---\n\n")}`;
         target.isDraft = false;
       }
     });
+    let finalScanError: string | null = null;
     if ((await rafterEnabled(factory)) && !finalScanSpent(pr)) {
-      await startScan(factory.prefix, repo, pr.number, "ready");
+      finalScanError = await startScan(factory.prefix, repo, pr.number, "ready");
     }
     const labels = roles.map((role) => `${ROLES[role].label} ✓`).join(", ");
     // From what happened, not from having a key: a scan can fail to start, for one when the quota runs out.
@@ -9601,10 +9630,11 @@ ${sections.join("\n\n---\n\n")}`;
       || shadowHolds(latestPr, latestEff.shadowBlocks, latestEff.shadowMode)
       || qaHold(latestFactory, latestPr) !== null
     ) return;
+    const finalScanErrorNote = finalScanError === null ? "" : `The final Rafter scan couldn't start (${finalScanError}), so this commit has no final scan. To try again: bb factory rafter scan ${latestPr.taskKey}.`;
     await deliverThenMark(
       latestFactory,
       latestPr.number,
-      [`[factory] PR #${latestPr.number} (${latestPr.taskKey}) has every approval and is marked ready for review.`, readyOverlapNote, qaNote, scanning ? "A final security scan is running; you'll hear again when the PR can merge." : mergeInstruction(latestFactory, latestPr)].filter((part) => part !== "").join(" "),
+      [`[factory] PR #${latestPr.number} (${latestPr.taskKey}) has every approval and is marked ready for review.`, finalScanErrorNote, readyOverlapNote, qaNote, scanning ? "A final security scan is running; you'll hear again when the PR can merge." : mergeInstruction(latestFactory, latestPr)].filter((part) => part !== "").join(" "),
       (target) => {
         if (!scanning) target.approvedNotifiedSha = latestPr.headSha;
         markOverlapsNotified(target, overlaps);
@@ -9825,7 +9855,22 @@ ${sections.join("\n\n---\n\n")}`;
   }
 
   const PR_FAILURE_ALERT_PASSES = 5;
-  const prFailureStreaks = new Map<string, number>();
+  type FailureStreak = { passes: number; told: boolean };
+  const prFailureStreaks = new Map<string, FailureStreak>();
+  const shadowStartFailed = new Set<string>();
+  async function recordFailureStreak(key: string, failedThisPass: boolean, send: (passes: number) => Promise<boolean>): Promise<void> {
+    if (!failedThisPass) {
+      prFailureStreaks.delete(key);
+      return;
+    }
+    const previous = prFailureStreaks.get(key) ?? { passes: 0, told: false };
+    const next: FailureStreak = { passes: previous.passes + 1, told: previous.told };
+    prFailureStreaks.set(key, next);
+    if (next.passes >= PR_FAILURE_ALERT_PASSES && !next.told) {
+      const sent = await send(next.passes);
+      if (prFailureStreaks.get(key) === next) next.told = sent;
+    }
+  }
   const AUTO_MERGE_COMMIT_WAIT_MS = 10 * 60_000;
   const AUTO_MERGE_OPEN_STALE_MS = 5 * 60_000;
   const AUTO_MERGE_REPORT_WINDOW_MS = 5 * 60_000;
@@ -10213,7 +10258,12 @@ ${sections.join("\n\n---\n\n")}`;
             if (target !== undefined) target.isDraft = gp.isDraft;
           });
           if (!gp.isDraft && (await rafterEnabled(factory)) && !finalScanSpent(freshPr ?? known)) {
-            await startScan(prefix, repo, gp.number, "ready");
+            const error = await startScan(prefix, repo, gp.number, "ready");
+            if (error !== null) {
+              const taskKey = (freshPr ?? known).taskKey;
+              await prComment(hostId, repo, gp.number, `**Factory:** the final Rafter scan couldn't start, so this commit has no final scan. To try again: \`bb factory rafter scan ${taskKey}\`.`);
+              await tellLead(factory, `[factory] PR #${gp.number} (${taskKey}) became ready, and the final Rafter scan couldn't start (${error}), so this commit has no final scan. To try again: bb factory rafter scan ${taskKey}.`);
+            }
           }
         }
       });
@@ -10324,16 +10374,31 @@ ${sections.join("\n\n---\n\n")}`;
     const tracked = new Set([...sameRepo.map((gp) => gp.number), ...factory.prs.map((pr) => pr.number)]);
     for (const number of tracked) {
       const key = `${prefix}#${number}`;
-      if (!failed.has(number)) {
-        prFailureStreaks.delete(key);
-        continue;
-      }
-      const streak = (prFailureStreaks.get(key) ?? 0) + 1;
-      prFailureStreaks.set(key, streak);
+      const prFailed = failed.has(number);
+      const shadowFailed = shadowStartFailed.delete(key);
       // The error text isn't included: it can quote PR content, and the plugin log has it.
-      if (streak === PR_FAILURE_ALERT_PASSES) {
-        await tellLead(factory, `[factory] Automatic handling of PR #${number} has failed ${streak} passes in a row, so its reviews and gates aren't moving. The factory keeps retrying. Tell the person: \`bb plugin logs desvio-factory\` has the error.`);
+      await recordFailureStreak(key, prFailed, (passes) =>
+        tellLead(factory, `[factory] Automatic handling of PR #${number} has failed ${passes} passes in a row, so its reviews and gates aren't moving. The factory keeps retrying. Tell the person: \`bb plugin logs desvio-factory\` has the error.`),
+      );
+      // If handling the PR itself failed, the shadow may not have been tried: keep its streak as it is.
+      if (!prFailed) {
+        await recordFailureStreak(`${key}:shadow`, shadowFailed, async () => {
+          const latestFactory = await findFactory(prefix);
+          const latestPr = latestFactory.prs.find((candidate) => candidate.number === number);
+          if (latestPr === undefined || latestPr.state !== "open" || latestPr.shadowStallNotifiedAt !== null) return true;
+          return deliverThenMark(
+            latestFactory,
+            latestPr.number,
+            `[factory] The shadow reviewer can't start on PR #${latestPr.number} (${latestPr.taskKey}), and its review is required before this PR can be ready. The factory keeps retrying. Tell the person: fix the shadow's provider, or turn off shadow blocking in the plugin settings.`,
+            (target) => {
+              target.shadowStallNotifiedAt = new Date().toISOString();
+            },
+          );
+        });
       }
+    }
+    for (const key of [...shadowStartFailed]) {
+      if (key.startsWith(`${prefix}#`)) shadowStartFailed.delete(key);
     }
   }
 
@@ -10666,10 +10731,6 @@ ${sections.join("\n\n---\n\n")}`;
         `**Factory:** the shadow Security reviewer requested changes. This PR stays in draft until a new commit fixes the findings, or the Security reviewer or the owner dismisses them with a reason. The findings are on task ${pr.taskKey}.`,
       );
     }
-    await tellLead(
-      factory,
-      `[factory] The shadow Security reviewer requested changes on PR #${pr.number} (${pr.taskKey}), which now blocks the ready gate. Its findings are in its task comment and thread \`${shadowThreadId}\` (\`bb thread output ${shadowThreadId}\`). The incumbent Security reviewer is checking them. Send the real ones to the builder; dismissals are for the Security reviewer or the person, not you.`,
-    );
     const security = latestReview(pr, "security");
     const securitySha = security?.sha ?? pr.headSha;
     const shaNote = securitySha === shadowSha ? "" : ` (your current review request is for \`${securitySha}\`)`;
@@ -10684,9 +10745,17 @@ ${dismissLine}
 The shadow's review:
 
 ${findings}`;
-    if (security === null || security.threadId === null || !(await tellThread(security.threadId, message))) {
+    const securityReached = security !== null && security.threadId !== null && (await tellThread(security.threadId, message));
+    if (!securityReached) {
       bb.log.warn(`could not ask the Security reviewer about the shadow block on PR #${pr.number}`);
     }
+    const securityNote = securityReached
+      ? "The incumbent Security reviewer is checking them."
+      : `The Security reviewer couldn't be reached to check them. Replace it with bb factory assign ${pr.taskKey} --role security --pr ${pr.number}, or ask the person to decide.`;
+    await tellLead(
+      factory,
+      `[factory] The shadow Security reviewer requested changes on PR #${pr.number} (${pr.taskKey}), which now blocks the ready gate. Its findings are in its task comment and thread \`${shadowThreadId}\` (\`bb thread output ${shadowThreadId}\`). ${securityNote} Send the real ones to the builder; dismissals are for the Security reviewer or the person, not you.`,
+    );
   }
 
   /** Clears a shadow block. Only the incumbent Security reviewer's thread, or the person from the Factory page, may do this. */
@@ -13733,7 +13802,7 @@ ${findings}`;
             const now = new Date().toISOString();
             await mutateFactory(factory.prefix, (current) => {
               const set = current.holdouts.find((entry) => entry.taskKey === task.key);
-              if (set === undefined || (set.writerStartFailed === null && set.writerEmpty === null)) {
+              if (set === undefined || ((set.writerStartFailed === null || set.writerStartFailed.holdsQa === false) && set.writerEmpty === null)) {
                 throw new PluginCliError(`${task.key} has no missing holdout scenarios to waive.`, { code: "holdouts_not_failed" });
               }
               set.waived = { reason, at: now };

@@ -86,7 +86,9 @@ needed. Do not paste full plans or logs into the Lead thread, or poll active wor
    checks or scans still running after 30 minutes, and the factory reports each merge itself). The factory then moves
    the task to Done. A ready PR that gets new commits or a blocking verdict and is
    approved again is announced again. If handling one PR keeps failing, the others
-   carry on and the Lead is told after five passes.
+   carry on and the Lead is told after five passes. A required shadow that can't
+   start is reported the same way, and the Lead is told when a final scan can't
+   start.
 
 ## Evidence contract
 
