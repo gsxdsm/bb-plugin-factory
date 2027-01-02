@@ -7971,6 +7971,83 @@ test('SF-38: released agents (parentThreadId null) and failed child of replaced 
   assert.deepEqual(fx.notices, []);
 });
 
+test('SF-38: with a live new Lead, replaced and pre-Lead failures stay/go hidden while post-Lead unreplaced failures under another parent surface', async t => {
+  const leadStartMs = Date.parse('2027-01-02T00:00:00Z');
+  const beforeLeadMs = Date.parse('2027-01-01T12:00:00Z');
+  const afterLeadMs = Date.parse('2027-01-02T01:00:00Z');
+  const updates = [];
+  const threads = {
+    thr_new_lead: makeThreadResponse({ id: 'thr_new_lead', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', pinnedAt: 100, createdAt: leadStartMs }),
+    // Replaced failures (Reviewer 2's probe): hidden and visible, released or under old Lead.
+    thr_old_build: makeThreadResponse({ id: 'thr_old_build', originPluginId: 'desvio', parentThreadId: 'thr_old_lead', visibility: 'hidden', status: 'error', updatedAt: afterLeadMs }),
+    thr_old_qa: makeThreadResponse({ id: 'thr_old_qa', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error', updatedAt: afterLeadMs }),
+    thr_old_review_visible: makeThreadResponse({ id: 'thr_old_review_visible', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', status: 'error', updatedAt: afterLeadMs }),
+    // Unreplaced failure that happened BEFORE the current Lead started (both hidden and visible).
+    thr_pre_lead_hidden: makeThreadResponse({ id: 'thr_pre_lead_hidden', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error', updatedAt: beforeLeadMs }),
+    thr_pre_lead_visible: makeThreadResponse({ id: 'thr_pre_lead_visible', originPluginId: 'desvio', parentThreadId: 'thr_old_lead', visibility: 'visible', status: 'error', updatedAt: beforeLeadMs }),
+    // Unreplaced failure AFTER the current Lead started whose parent is NOT that Lead -> MUST surface!
+    thr_post_lead_old_parent: makeThreadResponse({ id: 'thr_post_lead_old_parent', originPluginId: 'desvio', parentThreadId: 'thr_old_lead', visibility: 'hidden', status: 'error', updatedAt: afterLeadMs }),
+    thr_post_lead_cleared: makeThreadResponse({ id: 'thr_post_lead_cleared', originPluginId: 'desvio', parentThreadId: null, visibility: 'hidden', status: 'error', updatedAt: afterLeadMs }),
+    // Unreplaced failure whose parent IS the current live Lead -> stays hidden.
+    thr_post_lead_current_parent: makeThreadResponse({ id: 'thr_post_lead_current_parent', originPluginId: 'desvio', parentThreadId: 'thr_new_lead', visibility: 'hidden', status: 'error', updatedAt: afterLeadMs }),
+    // Newer replacements (still active/idle, hidden).
+    thr_new_build: makeThreadResponse({ id: 'thr_new_build', originPluginId: 'desvio', parentThreadId: 'thr_new_lead', visibility: 'hidden', status: 'active', updatedAt: afterLeadMs }),
+    thr_new_qa: makeThreadResponse({ id: 'thr_new_qa', originPluginId: 'desvio', parentThreadId: 'thr_new_lead', visibility: 'hidden', status: 'idle', updatedAt: afterLeadMs }),
+    thr_new_review: makeThreadResponse({ id: 'thr_new_review', originPluginId: 'desvio', parentThreadId: 'thr_new_lead', visibility: 'hidden', status: 'idle', updatedAt: afterLeadMs }),
+  };
+  const fx = await holdoutFixture(t, {
+    initial: {
+      leadThreadId: 'thr_new_lead',
+      agents: [
+        { threadId: 'thr_old_build', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '2027-01-01T10:00:00Z', pr: null },
+        { threadId: 'thr_old_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '2027-01-01T11:00:00Z', pr: null },
+        { threadId: 'thr_old_review_visible', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '2027-01-01T11:30:00Z', pr: 7 },
+        { threadId: 'thr_pre_lead_hidden', role: 'design', taskKey: 'TEST-2', providerId: 'codex', createdAt: '2027-01-01T11:45:00Z', pr: null },
+        { threadId: 'thr_pre_lead_visible', role: 'plan', taskKey: 'TEST-3', providerId: 'codex', createdAt: '2027-01-01T11:50:00Z', pr: null },
+        { threadId: 'thr_new_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '2027-01-02T00:00:00Z', pr: null },
+        { threadId: 'thr_new_build', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '2027-01-02T00:10:00Z', pr: null },
+        { threadId: 'thr_new_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '2027-01-02T00:15:00Z', pr: null },
+        { threadId: 'thr_new_review', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '2027-01-02T00:20:00Z', pr: 7 },
+        { threadId: 'thr_post_lead_old_parent', role: 'build', taskKey: 'TEST-4', providerId: 'codex', createdAt: '2027-01-01T23:00:00Z', pr: null },
+        { threadId: 'thr_post_lead_cleared', role: 'qa', taskKey: 'TEST-5', providerId: 'codex', createdAt: '2027-01-01T23:05:00Z', pr: null },
+        { threadId: 'thr_post_lead_current_parent', role: 'build', taskKey: 'TEST-6', providerId: 'codex', createdAt: '2027-01-02T00:30:00Z', pr: null },
+      ],
+    },
+    threads: {
+      get: async ({ threadId }) => threads[threadId] ?? makeThreadResponse({ id: threadId }),
+      list: async () => Object.values(threads),
+      queuedMessages: { list: async () => [] },
+      update: async ({ threadId, visibility }) => {
+        updates.push({ threadId, visibility });
+        threads[threadId] = { ...threads[threadId], visibility };
+        return {};
+      },
+    },
+  });
+  const pass = async () => {
+    const service = fx.harness.behavior.runService('helper-visibility-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    service.controller.abort();
+    await service.done;
+  };
+  await pass();
+  assert.deepEqual(
+    updates.map(u => `${u.threadId}:${u.visibility}`).sort(),
+    [
+      'thr_old_review_visible:hidden',
+      'thr_post_lead_cleared:visible',
+      'thr_post_lead_old_parent:visible',
+      'thr_pre_lead_visible:hidden',
+    ],
+    'replaced and pre-Lead failures stay/go hidden; post-Lead unreplaced failures under another/cleared parent surface',
+  );
+  assert.deepEqual(
+    fx.notices.map(n => n.threadId).sort(),
+    ['thr_post_lead_cleared', 'thr_post_lead_old_parent'],
+    'only unreplaced post-Lead failures nobody heard about notify',
+  );
+});
+
 test('SF-38: board-changed is published on agent lifecycle events and watch visibility changes (never for scenarios)', async t => {
   const threads = {
     thr_lead: makeThreadResponse({ id: 'thr_lead', originPluginId: 'desvio', parentThreadId: null, visibility: 'visible', pinnedAt: 100 }),
@@ -8004,6 +8081,15 @@ test('SF-38: board-changed is published on agent lifecycle events and watch visi
   await fx.harness.behavior.emitThreadEvent('interaction.pending', { thread: threads.thr_builder, interaction: { id: 'ask_1' } });
   const afterBuilderEvents = signals().length - before;
   assert.equal(afterBuilderEvents, 5, 'each listed agent lifecycle event publishes board-changed');
+
+  const beforeLead = signals().length;
+  await fx.harness.behavior.emitThreadEvent('thread.active', { thread: threads.thr_lead });
+  await fx.harness.behavior.emitThreadEvent('thread.idle', { thread: threads.thr_lead, lastAssistantText: 'ok' });
+  assert.equal(signals().length - beforeLead, 0, 'routine Lead turns do not publish board-changed');
+  await fx.harness.behavior.emitThreadEvent('thread.archived', { thread: threads.thr_lead });
+  await fx.harness.behavior.emitThreadEvent('thread.unarchived', { thread: threads.thr_lead });
+  await fx.harness.behavior.emitThreadEvent('thread.deleted', { thread: threads.thr_lead });
+  assert.equal(signals().length - beforeLead, 3, 'Lead archive, unarchive and delete publish board-changed');
 
   const beforeScenarios = signals().length;
   await fx.harness.behavior.emitThreadEvent('thread.active', { thread: threads.thr_secret_writer });

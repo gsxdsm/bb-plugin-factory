@@ -5133,12 +5133,28 @@ export default async function plugin(bb: BbPluginApi) {
     }
     return thread.queuedWork === "waiting";
   }
+  type HelperLeadState = { live: boolean; startedAtMs: number | null };
+  function isReplacedAgent(factory: Factory, threadId: string): boolean {
+    const agentIndex = factory.agents.findIndex((candidate) => candidate.threadId === threadId);
+    if (agentIndex < 0) return false;
+    const agent = factory.agents[agentIndex]!;
+    const agentCreatedAtMs = Date.parse(agent.createdAt);
+    return factory.agents.some((candidate, index) => {
+      if (candidate.threadId === threadId) return false;
+      if (candidate.role !== agent.role || candidate.taskKey !== agent.taskKey || candidate.pr !== agent.pr) return false;
+      const candidateCreatedAtMs = Date.parse(candidate.createdAt);
+      if (Number.isFinite(agentCreatedAtMs) && Number.isFinite(candidateCreatedAtMs) && candidateCreatedAtMs !== agentCreatedAtMs) {
+        return candidateCreatedAtMs > agentCreatedAtMs;
+      }
+      return index > agentIndex;
+    });
+  }
   async function reconcileHelperThread(
     factory: Factory,
-    thread: { id: string; status: string; visibility: string; pinnedAt: number | null; parentThreadId: string | null; hasPendingInteraction: boolean; queuedWork?: string },
+    thread: { id: string; status: string; visibility: string; pinnedAt: number | null; parentThreadId: string | null; updatedAt?: number; hasPendingInteraction: boolean; queuedWork?: string },
     role: string,
     taskKey: string | null,
-    options?: { isAgent?: boolean; leadCanBeTold?: () => Promise<boolean | null> },
+    options?: { isAgent?: boolean; leadState?: () => Promise<HelperLeadState | null> },
   ): Promise<void> {
     const isAgent = options?.isAgent === true;
     const label = helperLabel(role, taskKey, factory.prefix);
@@ -5177,16 +5193,25 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return;
     }
-    // Error: an agent stays hidden only when its current parent is the factory's live Lead (bb reports to it).
-    // Released (parentThreadId null) or replaced-Lead agents and parentless helpers follow the SF-36 failed-helper rule.
+    // Error: with a live Lead, keep a failed agent hidden when its parent is that Lead (bb reports to it),
+    // when a newer agent replaced it (same role, task and PR), or when it failed before the current Lead started.
+    // Unreplaced post-Lead failures with another/cleared parent, no-Lead failures, and parentless helpers follow SF-36.
     if (thread.status === "error") {
-      if (isAgent && factory.leadThreadId !== null && thread.parentThreadId === factory.leadThreadId) {
-        const reachable = options?.leadCanBeTold === undefined ? true : await options.leadCanBeTold();
-        if (reachable === null) return;
-        if (reachable) {
-          if (state.notified !== null || state.surfaced) await saveHelperState(thread.id, { notified: null, surfaced: false });
-          await hideIfNeeded();
-          return;
+      if (isAgent) {
+        const leadStatus = options?.leadState === undefined ? null : await options.leadState();
+        if (leadStatus === null && options?.leadState !== undefined) return;
+        if (leadStatus?.live === true) {
+          const parentIsCurrentLead = factory.leadThreadId !== null && thread.parentThreadId === factory.leadThreadId;
+          const replaced = isReplacedAgent(factory, thread.id);
+          const failedBeforeCurrentLead = leadStatus.startedAtMs !== null
+            && typeof thread.updatedAt === "number"
+            && Number.isFinite(thread.updatedAt)
+            && thread.updatedAt < leadStatus.startedAtMs;
+          if (parentIsCurrentLead || replaced || failedBeforeCurrentLead) {
+            if (state.notified !== null || state.surfaced) await saveHelperState(thread.id, { notified: null, surfaced: false });
+            await hideIfNeeded();
+            return;
+          }
         }
       }
       const retrying = await hasQueuedRetry(thread);
@@ -5235,20 +5260,27 @@ export default async function plugin(bb: BbPluginApi) {
   async function maintainHiddenHelpers(factory: Factory): Promise<void> {
     if (hiddenUnsupported) return;
     const trial = await readTrial();
-    let leadCanBeTold: boolean | null | undefined;
-    const checkLeadCanBeTold = async (): Promise<boolean | null> => {
-      if (leadCanBeTold !== undefined) return leadCanBeTold;
+    let leadStateCached: HelperLeadState | null | undefined;
+    const checkLeadState = async (): Promise<HelperLeadState | null> => {
+      if (leadStateCached !== undefined) return leadStateCached;
       if (factory.leadThreadId === null) {
-        leadCanBeTold = false;
-        return leadCanBeTold;
+        leadStateCached = { live: false, startedAtMs: null };
+        return leadStateCached;
       }
       try {
         const leadThread = await bb.sdk.threads.get({ threadId: factory.leadThreadId });
-        leadCanBeTold = leadThread != null && leadThread.archivedAt === null && leadThread.deletedAt === null;
+        if (leadThread == null || leadThread.archivedAt !== null || leadThread.deletedAt !== null) {
+          leadStateCached = { live: false, startedAtMs: null };
+        } else {
+          const leadAgent = factory.agents.find((agent) => agent.threadId === factory.leadThreadId);
+          const recordedMs = leadAgent === undefined ? NaN : Date.parse(leadAgent.createdAt);
+          const threadMs = typeof leadThread.createdAt === "number" && Number.isFinite(leadThread.createdAt) ? leadThread.createdAt : null;
+          leadStateCached = { live: true, startedAtMs: Number.isFinite(recordedMs) ? recordedMs : threadMs };
+        }
       } catch (error) {
-        leadCanBeTold = isThreadNotFoundError(error) ? false : null;
+        leadStateCached = isThreadNotFoundError(error) ? { live: false, startedAtMs: null } : null;
       }
-      return leadCanBeTold;
+      return leadStateCached;
     };
     const origins = imported ? [bb.pluginId, factory.prefix === "SF" ? "desvio" : "factory"] : [bb.pluginId];
     for (const origin of origins) {
@@ -5304,7 +5336,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (!(ROLE_IDS as readonly string[]).includes(role)) continue;
             if (thread.pinnedAt !== null) continue;
           }
-          await reconcileHelperThread(factory, thread, role, taskKey, { isAgent: !isHelper, leadCanBeTold: checkLeadCanBeTold });
+          await reconcileHelperThread(factory, thread, role, taskKey, { isAgent: !isHelper, leadState: checkLeadState });
           if (hiddenUnsupported) return;
         }
         if (page.length < QUIET_THREAD_PAGE || added === 0) break;
@@ -9219,18 +9251,19 @@ ${findings}`;
       leadCompacting.delete(threadId);
     }
   }
-  // Refresh the Factory page when a listed hidden agent changes live state.
-  const publishAgentBoardChanged = (threadId: string) => {
+  // Refresh the Factory page when a listed agent changes live state (and when the Lead is archived, unarchived or deleted).
+  const publishAgentBoardChanged = (threadId: string, includeLead = false) => {
     const entry = agentsByThread.get(threadId);
-    if (entry === undefined || entry.factory.archivedAt !== null || entry.agent.role === "scenarios" || entry.agent.role === "lead") return;
+    if (entry === undefined || entry.factory.archivedAt !== null || entry.agent.role === "scenarios") return;
+    if (entry.agent.role === "lead" && !includeLead) return;
     bb.realtime.publish(BOARD_CHANGED, { prefix: entry.factory.prefix });
   };
   bb.events.on("thread.active", ({ thread }) => { publishAgentBoardChanged(thread.id); });
   bb.events.on("thread.idle", ({ thread }) => { publishAgentBoardChanged(thread.id); });
   bb.events.on("thread.failed", ({ thread }) => { publishAgentBoardChanged(thread.id); });
-  bb.events.on("thread.archived", ({ thread }) => { publishAgentBoardChanged(thread.id); });
-  bb.events.on("thread.unarchived", ({ thread }) => { publishAgentBoardChanged(thread.id); });
-  bb.events.on("thread.deleted", ({ thread }) => { publishAgentBoardChanged(thread.id); });
+  bb.events.on("thread.archived", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
+  bb.events.on("thread.unarchived", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
+  bb.events.on("thread.deleted", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
   bb.events.on("interaction.pending", ({ thread }) => { publishAgentBoardChanged(thread.id); });
   bb.events.on("turn.failed", (event) => { publishAgentBoardChanged(event.threadId); });
 
