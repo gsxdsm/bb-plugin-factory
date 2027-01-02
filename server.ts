@@ -2406,6 +2406,7 @@ export default async function plugin(bb: BbPluginApi) {
       secret: true,
     },
   });
+  currentProviderChainsRaw = (await settings.get()).providerChains;
   const imported = (await bb.storage.kv.get("desvio-live-v1")) === true;
   const held = async (prefix:string) => (await settings.get()).migrationHold?.trim().toUpperCase() === prefix;
   const startupDb = bb.storage.database();

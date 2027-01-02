@@ -14,12 +14,14 @@ export type PickerGuard = {
   armed: boolean;
 };
 
+const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "NumLock", "ScrollLock"]);
+
 export function createPickerGuard(): PickerGuard {
   return { armed: false };
 }
 
 /**
- * Only arm on pointer input inside the popover portal (outside the trigger wrapper).
+ * Only arm on pointer/touch input inside the popover portal (outside the trigger wrapper).
  * Clicking the trigger button merely opens the picker and must not authorize an
  * auto-emitted provider switch when the catalog finishes loading.
  */
@@ -27,18 +29,28 @@ export function armPickerFromPointerDown(guard: PickerGuard, insideTriggerWrappe
   if (!insideTriggerWrapper) guard.armed = true;
 }
 
-export function armPickerFromKeyDown(guard: PickerGuard, insideTriggerWrapper: boolean, key: string): void {
+export function armPickerFromTouchStart(guard: PickerGuard, insideTriggerWrapper: boolean): void {
+  if (!insideTriggerWrapper) guard.armed = true;
+}
+
+/**
+ * Arm on any non-modifier, non-navigation key that can change the picker selection,
+ * including ArrowLeft/ArrowRight on both the closed trigger button and inside the popover.
+ * Enter/Space on the closed trigger only opens/closes the popover, and Escape disarms.
+ */
+export function armPickerFromKeyDown(
+  guard: PickerGuard,
+  insideTriggerWrapper: boolean,
+  key: string,
+  hasModifier = false,
+): void {
   if (key === "Escape") {
     guard.armed = false;
     return;
   }
-  if (key === "ArrowLeft" || key === "ArrowRight") {
-    guard.armed = true;
-    return;
-  }
-  if (!insideTriggerWrapper && (key === "Enter" || key === " ")) {
-    guard.armed = true;
-  }
+  if (hasModifier || key === "Tab" || MODIFIER_KEYS.has(key)) return;
+  if (insideTriggerWrapper && (key === "Enter" || key === " ")) return;
+  guard.armed = true;
 }
 
 export function armPickerFromNativeChange(guard: PickerGuard): void {

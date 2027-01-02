@@ -48,6 +48,7 @@ import {
   armPickerFromKeyDown,
   armPickerFromNativeChange,
   armPickerFromPointerDown,
+  armPickerFromTouchStart,
   createPickerGuard,
   resetPickerGuard,
   type PickerGuard,
@@ -3109,9 +3110,51 @@ function AgentSettingRow({
   };
   const guardRef = useRef<PickerGuard | null>(null);
   if (guardRef.current === null) guardRef.current = createPickerGuard();
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     resetPickerGuard(guardRef.current!);
   }, [exec.providerId, exec.model, exec.reasoningLevel]);
+  useEffect(() => {
+    const wrapper = wrapperRef.current;
+    if (wrapper === null) return;
+    let closeTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearCloseTimer = () => {
+      if (closeTimer !== null) {
+        clearTimeout(closeTimer);
+        closeTimer = null;
+      }
+    };
+    // Disarm when the popover closes (after a short tick so React's effect-based model selection commits first).
+    const observer = new MutationObserver(() => {
+      const trigger = wrapper.querySelector("[aria-expanded],[data-state]");
+      const expanded = trigger?.getAttribute("aria-expanded");
+      const state = trigger?.getAttribute("data-state");
+      if (expanded === "false" || state === "closed") {
+        clearCloseTimer();
+        closeTimer = setTimeout(() => {
+          closeTimer = null;
+          resetPickerGuard(guardRef.current!);
+        }, 100);
+      } else {
+        clearCloseTimer();
+      }
+    });
+    observer.observe(wrapper, { attributes: true, subtree: true, attributeFilter: ["aria-expanded", "data-state"] });
+    const onOutsidePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (wrapper.contains(target)) return;
+      if (target instanceof Element && target.closest("[data-radix-popper-content-wrapper],[role='dialog'],[role='listbox'],[role='menu']")) return;
+      clearCloseTimer();
+      resetPickerGuard(guardRef.current!);
+    };
+    window.addEventListener("pointerdown", onOutsidePointerDown, true);
+    return () => {
+      clearCloseTimer();
+      observer.disconnect();
+      window.removeEventListener("pointerdown", onOutsidePointerDown, true);
+    };
+  }, []);
   const onChange = (next: ExperimentalProviderModelPickerValue) => {
     const changed = acceptPickerChange(guardRef.current!, { exec, defaultModel, defaultReasoning, next });
     if (changed !== null) onExec(changed as AgentExec);
@@ -3127,8 +3170,10 @@ function AgentSettingRow({
         </div>
         <div className="flex shrink-0 items-center gap-1">
           <div
+            ref={wrapperRef}
             onPointerDownCapture={(event) => armPickerFromPointerDown(guardRef.current!, event.currentTarget.contains(event.target as Node))}
-            onKeyDownCapture={(event) => armPickerFromKeyDown(guardRef.current!, event.currentTarget.contains(event.target as Node), event.key)}
+            onTouchStartCapture={(event) => armPickerFromTouchStart(guardRef.current!, event.currentTarget.contains(event.target as Node))}
+            onKeyDownCapture={(event) => armPickerFromKeyDown(guardRef.current!, event.currentTarget.contains(event.target as Node), event.key, event.metaKey || event.ctrlKey || event.altKey)}
             onChangeCapture={(event) => {
               if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) {
                 armPickerFromNativeChange(guardRef.current!);

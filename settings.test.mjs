@@ -27,6 +27,7 @@ const {
 const {
   createPickerGuard,
   armPickerFromPointerDown,
+  armPickerFromTouchStart,
   armPickerFromKeyDown,
   armPickerFromNativeChange,
   resetPickerGuard,
@@ -1426,6 +1427,33 @@ test('QA-2a: picker guard drops catalog-load auto-emits and only allows delibera
   assert.deepEqual(
     acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }),
     { providerId: 'codex', model: 'gpt-6.3-astra', reasoningLevel: 'medium' },
+  );
+
+  // Touch inside popover portal arms; touch on trigger only does not.
+  armPickerFromTouchStart(guard, true);
+  assert.equal(acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }), null);
+  armPickerFromTouchStart(guard, false);
+  assert.deepEqual(
+    acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }),
+    { providerId: 'codex', model: 'gpt-6.3-astra', reasoningLevel: 'medium' },
+  );
+
+  // Any non-modifier, non-Tab/Escape key (including ArrowUp/ArrowDown/Home/End) arms; modifiers and Tab do not.
+  for (const ignored of ['Tab', 'Shift', 'Control', 'Alt', 'Meta']) {
+    armPickerFromKeyDown(guard, true, ignored);
+    assert.equal(acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }), null);
+  }
+  armPickerFromKeyDown(guard, true, 'r', true);
+  assert.equal(acceptPickerChange(guard, { exec: shadow, defaultModel: null, defaultReasoning: null, next: autoEmit }), null);
+  armPickerFromKeyDown(guard, true, 'ArrowDown');
+  assert.deepEqual(
+    acceptPickerChange(guard, {
+      exec: { providerId: 'claude-code', model: null, reasoningLevel: 'medium' },
+      defaultModel: 'claude-opus-4',
+      defaultReasoning: 'medium',
+      next: { providerId: 'claude-code', model: 'claude-opus-4', reasoningLevel: 'high' },
+    }),
+    { providerId: 'claude-code', model: null, reasoningLevel: 'high' },
   );
 
   // ArrowLeft and ArrowRight change reasoning level directly on both the closed trigger button and inside the open popover.
