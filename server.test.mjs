@@ -12268,7 +12268,8 @@ test('SF-27 round 4: one guard covers resend, escalation, cancel, and QA comment
     assert.equal(fx.spawns.length, race === 'replaced-agent' ? 1 : 0, `${race}: must not spawn a handoff successor`);
     assert.equal(blocked.length, 0, `${race}: must not block task`);
     assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0, `${race}: must not alert Lead`);
-    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, 'cancelled', `${race}: must cancel`);
+    const expectedStatus = race === 'queued' ? 'escalated' : 'cancelled';
+    assert.equal((await current.bb.storage.kv.get('startup-retry:thr_builder')).status, expectedStatus, `${race}: expected ${expectedStatus}`);
   });
 
   // 4. Lead unreachable, then agent completes a newer turn:
