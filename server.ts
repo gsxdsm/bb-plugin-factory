@@ -2157,35 +2157,39 @@ export type CompletedErrorClassification =
 const ERROR_REPLY_PREFIX = "(?:(?:error|provider error|api error|internal error|executor error|request failed|upstream error):\\s*)?";
 const STARTUP_WRAPPER_PREFIX = "(?:failed to (?:construct executor|initialize (?:session|executor|client|agent|provider)|start (?:session|executor|agent|provider)|resume session):\\s*)?";
 const PERMANENT_HTTP_PREFIX = "(?:(?:http\\s+)?(?:401|402|403)(?::|\\s+)\\s*)?";
-const PERMANENT_REPLY_TAIL = "(?:\\.\\s*please (?:run \\/login|check [\\w .-]+)|:\\s*[\\w ./:@-]+)?\\.?$";
+const PERMANENT_CLAUSES: Record<PermanentReplyCategory, string> = {
+  billing: "insufficient quota|quota exceeded|(?:you )?exceeded your current quota|billing (?:hard limit|limit|error|issue|required|disabled|inactive|not active)(?: reached)?|payment required|(?:your )?credit balance (?:is )?too low(?: to access [\\w .-]+)?|out of credits|insufficient (?:credits|funds|balance)|account (?:has )?no credits|(?:http\\s+)?402",
+  auth: "unauthorized|unauthenticated|authentication (?:failed|required|error)|(?:(?:access|auth(?:entication)?) )?token (?:expired|invalid|revoked|missing)|invalid (?:api[_ ]?key|x[- ]api[- ]key|credentials|token|auth(?:entication)?)|api[_ ]?key (?:invalid|expired|revoked|missing|not found|required)|(?:not|no longer) (?:logged in(?:\\s*[·:-]\\s*please run \\/login)?|signed in|authenticated)|(?:login|sign[- ]?in|re-?authenticate|re-?auth) required|oauth (?:error|failed|token expired|invalid)|(?:http\\s+)?401",
+  permission: "permission (?:denied|error)|forbidden|access denied|insufficient permissions?|not authorized(?: to (?:access|use|call|run) [\\w./:-]+)?|(?:http\\s+)?403",
+  policy: "policy violation|(?:content|safety|usage) policy(?: violation)?|blocked by (?:content |safety |usage |organization )?policy|violat(?:es|ed) (?:our |the )?(?:content |safety |usage )?policy|terms of service violation|account (?:suspended|banned|disabled|deactivated)|request blocked(?: by (?:policy|safety|content filter))?",
+};
+const ALL_PERMANENT_BODY = Object.values(PERMANENT_CLAUSES).join("|");
+const PERMANENT_REPLY_TAIL = `(?:\\.\\s*please (?:run \\/login|check [\\w .-]+)|:\\s*(?:(?:${ALL_PERMANENT_BODY})(?:,\\s*please check your plan and billing details)?|please (?:sign|log) in(?: again)?|(?=\\S*\\d)\\S+))?\\.?$`;
 const permanentReplyRe = (body: string) =>
   new RegExp(`^${ERROR_REPLY_PREFIX}${STARTUP_WRAPPER_PREFIX}(${PERMANENT_HTTP_PREFIX}(?:${body}))${PERMANENT_REPLY_TAIL}`, "i");
 
-const PERMANENT_REPLY_PATTERNS: readonly [PermanentReplyCategory, RegExp][] = [
-  ["billing", permanentReplyRe("insufficient quota|quota exceeded|exceeded your current quota|billing (?:hard limit|limit|error|issue|required|disabled|inactive|not active)(?: reached)?|payment required|(?:your )?credit balance (?:is )?too low(?: to access [\\w .-]+)?|out of credits|insufficient (?:credits|funds|balance)|account (?:has )?no credits|(?:http\\s+)?402")],
-  ["auth", permanentReplyRe("unauthorized|unauthenticated|authentication (?:failed|required|error)|auth(?:entication)? token (?:expired|invalid|revoked|missing)|invalid (?:api[_ ]?key|credentials|token|auth)|api[_ ]?key (?:invalid|expired|revoked|missing|not found|required)|(?:not|no longer) (?:logged in(?:\\s*[·:-]\\s*please run \\/login)?|signed in|authenticated)|(?:login|sign[- ]?in|re-?authenticate|re-?auth) required|oauth (?:error|failed|token expired|invalid)|(?:http\\s+)?401")],
-  ["permission", permanentReplyRe("permission denied|forbidden|access denied|insufficient permissions?|not authorized(?: to (?:access|use|call|run) [\\w./:-]+)?|(?:http\\s+)?403")],
-  ["policy", permanentReplyRe("policy violation|(?:content|safety|usage) policy(?: violation)?|blocked by (?:content |safety |usage |organization )?policy|violat(?:es|ed) (?:our |the )?(?:content |safety |usage )?policy|terms of service violation|account (?:suspended|banned|disabled)|request blocked(?: by (?:policy|safety|content filter))?")],
-];
+const PERMANENT_REPLY_PATTERNS: readonly [PermanentReplyCategory, RegExp][] = (Object.entries(PERMANENT_CLAUSES) as [PermanentReplyCategory, string][])
+  .map(([category, body]) => [category, permanentReplyRe(body)]);
 
 const TRANSPORT_ERROR_CLAUSE = [
   "(?:net/http:\\s*)?tls handshake timeout|tls:\\s*handshake failure|ssl handshake (?:failed|timeout|timed out)",
-  "connection (?:refused|reset(?: by peer)?|closed(?: unexpectedly)?|aborted|timed out)|connect(?:ion)? error",
+  "connection (?:refused|reset(?: by peer)?|closed(?: unexpectedly)?|aborted|timed out|timeout)|connect(?:ion)? error|connect timeout",
   "upstream connect error(?: or disconnect/reset before headers)?|server closed the connection(?: unexpectedly)?|stream disconnected(?: before completion)?",
   "unexpected eof|socket hang up|(?:write:\\s*)?broken pipe|read:\\s*connection reset by peer",
-  "i/o timeout|context deadline exceeded|request timed out|timeout awaiting response headers",
+  "i/o timeout|(?:context )?deadline exceeded|request (?:timed out|timeout)|timeout (?:error|awaiting response headers)",
   "no such host|temporary failure in name resolution|network (?:is )?unreachable|network error|fetch failed",
-  "econnrefused|econnreset|etimedout|enotfound|epipe|ehostunreach|enetunreach",
+  "econnrefused|econnreset|econnaborted|etimedout|enotfound|eai_again|epipe|ehostunreach|enetunreach|und_err_connect_timeout|und_err_headers_timeout|und_err_socket",
   "http\\s+502(?:\\s+bad gateway)?|502\\s+bad gateway|http\\s+503(?:\\s+service unavailable)?|503\\s+service unavailable|http\\s+504(?:\\s+gateway timeout)?|504\\s+gateway timeout|bad gateway|service unavailable|gateway timeout",
   "failed to connect(?: to [A-Za-z0-9._:/-]+)?|model list (?:request )?(?:failed|timed out)",
 ].join("|");
+const TRANSPORT_TAIL = `(?::\\s*(?:${TRANSPORT_ERROR_CLAUSE}))?\\.?$`;
 const GO_NET_PREFIX = `(?:(?:Get|Post|Put|Delete)\\s+"https?://[^\\s"]+":\\s+)?(?:dial tcp\\s+[^\\s:]+(?::\\d+)?:\\s+)?`;
 
 const RETRYABLE_REPLY_PATTERNS: readonly RegExp[] = [
   new RegExp(`^${ERROR_REPLY_PREFIX}failed to construct executor:\\s+unknown model key\\s+[A-Za-z0-9._:/-]+:\\s+model not found\\.?$`, "i"),
-  new RegExp(`^${ERROR_REPLY_PREFIX}failed to (?:construct executor|initialize (?:session|executor|client|agent|provider)|start (?:session|executor|agent|provider)|resume session):\\s+${GO_NET_PREFIX}(?:${TRANSPORT_ERROR_CLAUSE})\\.?$`, "i"),
-  new RegExp(`^${ERROR_REPLY_PREFIX}failed to (?:fetch|load|list|get) models?(?::\\s+${GO_NET_PREFIX}(?:${TRANSPORT_ERROR_CLAUSE}))?\\.?$`, "i"),
-  new RegExp(`^${ERROR_REPLY_PREFIX}${GO_NET_PREFIX}(?:${TRANSPORT_ERROR_CLAUSE})\\.?$`, "i"),
+  new RegExp(`^${ERROR_REPLY_PREFIX}failed to (?:construct executor|initialize (?:session|executor|client|agent|provider)|start (?:session|executor|agent|provider)|resume session):\\s+${GO_NET_PREFIX}(?:${TRANSPORT_ERROR_CLAUSE})${TRANSPORT_TAIL}`, "i"),
+  new RegExp(`^${ERROR_REPLY_PREFIX}failed to (?:fetch|load|list|get) models?(?::\\s+${GO_NET_PREFIX}(?:${TRANSPORT_ERROR_CLAUSE}))?${TRANSPORT_TAIL}`, "i"),
+  new RegExp(`^${ERROR_REPLY_PREFIX}${GO_NET_PREFIX}(?:${TRANSPORT_ERROR_CLAUSE})${TRANSPORT_TAIL}`, "i"),
 ];
 
 function redactErrorUrls(text: string): string {
@@ -2199,6 +2203,23 @@ function redactErrorUrls(text: string): string {
   });
 }
 
+function normalizeErrorCodeWords(text: string): string {
+  return text.replace(/[^\s:;,.?!"'()[\]`]+/g, (word) =>
+    /\d/.test(word) ? word : word.replace(/(?<=[A-Za-z])[_-](?=[A-Za-z])/g, " "),
+  );
+}
+
+function matchCompletedErrorReply(candidate: string): CompletedErrorClassification | null {
+  for (const [category, pattern] of PERMANENT_REPLY_PATTERNS) {
+    const match = pattern.exec(candidate);
+    if (match !== null) return { kind: "permanent", category, errorText: redactErrorUrls(match[1]) };
+  }
+  for (const pattern of RETRYABLE_REPLY_PATTERNS) {
+    if (pattern.test(candidate)) return { kind: "retryable", errorText: redactErrorUrls(candidate) };
+  }
+  return null;
+}
+
 /**
  * Classifies a completed turn's entire reply narrowly and returns redacted diagnostic text.
  * Permanent errors drop any free-form tail; retryable errors reduce URLs to scheme and host.
@@ -2208,14 +2229,10 @@ export function classifyCompletedErrorReply(text: string | null | undefined): Co
   const trimmed = text.trim();
   if (trimmed === "" || trimmed.length > STARTUP_RETRY_MAX_TEXT || /[\r\n]/.test(trimmed)) return null;
   if (/^[>#`*_\[]|^-\s/.test(trimmed)) return null;
-  for (const [category, pattern] of PERMANENT_REPLY_PATTERNS) {
-    const match = pattern.exec(trimmed);
-    if (match !== null) return { kind: "permanent", category, errorText: redactErrorUrls(match[1]) };
-  }
-  for (const pattern of RETRYABLE_REPLY_PATTERNS) {
-    if (pattern.test(trimmed)) return { kind: "retryable", errorText: redactErrorUrls(trimmed) };
-  }
-  return null;
+  const direct = matchCompletedErrorReply(trimmed);
+  if (direct !== null) return direct;
+  const normalized = normalizeErrorCodeWords(trimmed);
+  return normalized === trimmed ? null : matchCompletedErrorReply(normalized);
 }
 
 const startupRetryRecordSchema = z.object({
@@ -8428,7 +8445,7 @@ ${findings}`;
   }
 
   type StartupStanding =
-    | { kind: "ready"; factory: Factory; agent: Agent; input: Record<string, unknown>[] | null }
+    | { kind: "ready"; factory: Factory; agent: Agent; input: Record<string, unknown>[] | null; stuck: boolean }
     | { kind: "busy" }
     | { kind: "newer"; factory: Factory }
     | { kind: "gone"; factory: Factory | null }
@@ -8445,17 +8462,21 @@ ${findings}`;
     const [thread, queue, latestEvents] = await Promise.all([
       bb.sdk.threads.get({ threadId: record.threadId }).catch(() => null),
       bb.sdk.threads.queuedMessages.list({ threadId: record.threadId }).catch(() => null),
-      bb.sdk.threads.events.list({ threadId: record.threadId, types: ["client/turn/requested"], order: "desc", limit: "1" }).catch(() => null),
+      bb.sdk.threads.events.list({ threadId: record.threadId, types: ["client/turn/requested", "turn/started"], order: "desc", limit: "3" }).catch(() => null),
     ]);
     if (thread === null || queue === null || latestEvents === null) return null;
     if (thread.archivedAt !== null || thread.deletedAt !== null) return { kind: "gone", factory };
-    const parsed = idleTurnRequestSchema.safeParse(latestEvents[0]?.data);
-    if (!parsed.success || parsed.data.requestId !== record.requestId) return { kind: "newer", factory };
+    const reqIndex = latestEvents.findIndex((event) => event.type === "client/turn/requested");
+    const startedAboveRequest = (reqIndex === -1 ? latestEvents : latestEvents.slice(0, reqIndex)).filter((event) => event.type === "turn/started").length;
+    const parsed = idleTurnRequestSchema.safeParse(reqIndex === -1 ? undefined : latestEvents[reqIndex]?.data);
+    if (!parsed.success || parsed.data.requestId !== record.requestId || startedAboveRequest > 1) return { kind: "newer", factory };
     if (!isRetryableAssignment(factory, agent)) return { kind: "gone", factory };
-    if (thread.status !== "idle" || Boolean(thread.activeBackgroundAgentCount) || queue.length > 0 || await hasProviderRetryDecision(record.threadId, record.requestId)) {
+    const stuck = queue.length > 0 && queue.every((row) => row.state === "failed_exhausted");
+    const hasLiveQueue = queue.length > 0 && !stuck;
+    if (thread.status !== "idle" || Boolean(thread.activeBackgroundAgentCount) || hasLiveQueue || await hasProviderRetryDecision(record.threadId, record.requestId)) {
       return { kind: "busy" };
     }
-    return { kind: "ready", factory, agent, input: parsed.data.input ?? null };
+    return { kind: "ready", factory, agent, input: parsed.data.input ?? null, stuck };
   }
 
   async function tellLeadAlreadyBlocked(factory: Factory, record: StartupRetryRecord, why: "newer" | "gone"): Promise<void> {
@@ -8492,7 +8513,7 @@ ${findings}`;
     }
     if (record.status === "sent") {
       if (standing.kind === "ready") {
-        const failed: StartupRetryRecord = { ...record, status: "escalated", sendAt: null, escalatedAt: null, note: record.note ?? "resend did not land" };
+        const failed: StartupRetryRecord = { ...record, status: "escalated", sendAt: null, escalatedAt: null, note: record.note ?? (standing.stuck ? "a queued message on the thread could not be sent" : "resend did not land") };
         await saveStartupRetry(failed);
         await deliverStartupEscalation(standing.factory, standing.agent, failed);
       } else if (standing.kind === "newer") {
@@ -8500,6 +8521,13 @@ ${findings}`;
       } else if (standing.kind === "gone") {
         await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
       }
+      return;
+    }
+    if (standing.kind === "busy") return;
+    if (standing.kind === "ready" && standing.stuck) {
+      const failed: StartupRetryRecord = { ...record, attempts: Math.max(0, record.attempts - 1), status: "escalated", sendAt: null, escalatedAt: null, note: "a queued message on the thread could not be sent" };
+      await saveStartupRetry(failed);
+      await deliverStartupEscalation(standing.factory, standing.agent, failed);
       return;
     }
     if (standing.kind !== "ready" || !standing.input || standing.input.length === 0) {
@@ -8631,7 +8659,7 @@ ${findings}`;
         await stepStartupRetry(record);
         return "escalated";
       }
-      if (standing !== null && standing.kind !== "ready") {
+      if (standing?.kind === "newer" || standing?.kind === "gone") {
         await cancelPending();
         return standing.kind === "gone" ? "normal" : "retry-pending";
       }

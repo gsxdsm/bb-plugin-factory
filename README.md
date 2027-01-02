@@ -170,11 +170,17 @@ turn, bb can still mark the turn **completed** with no retry queued (for example
 `thread.idle`, the factory inspects the latest turn narrowly: it only matches
 single-line standalone startup/connection errors with zero work items in that
 turn (`commandExecution`, `fileChange`, `toolCall`, `fileRead`, `reasoning`,
-etc.), no mid-turn messages, and at most one `agentMessage`. Multi-line replies,
-markdown quotes, backticks, or prose quoting an error are never treated as
-failed, and a turn that did any work is never repeated. Error text is redacted
-once when classified: URLs are reduced to scheme and host, and permanent errors
-drop any free-form tail.
+etc.), no mid-turn messages, and at most one `agentMessage`. Error codes are
+matched either as written or with `_`/`-` between letters read as spaces
+(leaving words with digits such as keys or model IDs untouched, and keeping
+exact-form-only Node/Undici codes like `EAI_AGAIN` and `UND_ERR_*` as written);
+permanent errors allow only another permanent phrase (optionally `, please check
+your plan and billing details`), `please sign/log in`, or a single digit-bearing
+token after a colon (dropped from saved text), and transient errors allow only
+another transient phrase. Multi-line replies, markdown quotes, backticks, or
+prose quoting an error are never treated as failed, and a turn that did any work
+is never repeated. Error text is redacted once when classified: URLs are reduced
+to scheme and host, and permanent errors drop any free-form tail.
 
 For a retryable error, the factory persists a small `startup-retry:<threadId>`
 record in plugin KV (re-reading the original prompt from `client/turn/requested`
@@ -182,16 +188,21 @@ on dispatch) and uses the existing `board-watch` service to resend the same
 message after a short wait (15 s, then 30 s; at most twice). One shared guard
 (`startupStanding`) covers every resend, escalation, and cancellation: it
 checks that the factory, agent, and thread are still active, the latest request
-still matches (checked before assignment so a fast Scenario writer keeps its
-recovery note), the assignment is still current, and the thread is idle with no
-background agents, queued messages, or pending BB Provider Retry decision.
-State is persisted as `sent` before dispatch so a restart or ambiguous error
-never sends twice; `board-watch` re-checks `sent` records (treating failed
-reads as unknown and retrying next pass) and escalates if the resend never
-landed. If a resend had thrown and a newer turn later completes, the record is
-cancelled with no `Automatic recovery` note. When a retry succeeds (including
-long turns over 50 item events), the factory posts one `Automatic recovery` note
-on the task and stays silent to the Lead.
+still matches with at most one `turn/started` above it (so a turn bb started
+itself without a new request also counts as `newer`, checked before assignment
+so a fast Scenario writer keeps its recovery note), the assignment is still
+current, and the thread is idle with no background agents, live queued messages,
+or pending BB Provider Retry decision. A `busy` thread waits and is checked again
+rather than dropping the record; if every queued row is `failed_exhausted`, the
+factory escalates instead of sending (decrementing the unsent attempt count on
+`waiting` records) with a note that a queued message could not be sent. State is
+persisted as `sent` before dispatch so a restart or ambiguous error never sends
+twice; `board-watch` re-checks `sent` records (treating failed reads as unknown
+and retrying next pass) and escalates if the resend never landed. If a resend
+had thrown and a newer turn later completes, the record is cancelled with no
+`Automatic recovery` note. When a retry succeeds (including long turns over 50
+item events), the factory posts one `Automatic recovery` note on the task and
+stays silent to the Lead.
 
 If both retries fail, the factory reuses the existing handoff path (same entry
 and quota-source skipping) for roles that allow handoff when quota routing is
