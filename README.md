@@ -83,7 +83,21 @@ Providers can incur charges; this is not a spending limit.
   remaining percentage wins; ties use chain order, then machine rotation.
   Expired windows are ignored. Ready providers with unknown quota rank last.
   BB reports percentages, not comparable absolute token counts. Accounts shared
-  across machines do not add capacity. Re-evaluation happens at assignment time.
+  across machines do not add capacity: fresh reports (including identified errors)
+  with the same trimmed, case-folded `accountEmail` on the same provider are
+  pooled per assignment, so exhaustion on one host blocks every matching host
+  while stale, future, or unauthenticated observations discard their identity.
+  Model-scoped windows (including Claude Opus/Sonnet/Haiku families, legacy
+  `Weekly Opus limit`/`Weekly Sonnet limit` labels on `claude-code`, and catalog
+  aliases across `models` and `selectedOnlyModels`) exclude a model only when
+  provably disjoint; missing, failed, or ambiguous catalogs retain constraints
+  conservatively. Usage refreshes have a 5s deadline and 30s local freshness
+  window from refresh start; provider catalog lookups run concurrently with a
+  2s deadline and require `modelLoadError === null` before using either list
+  (and only `models` supplies execution defaults). Raw account identifiers,
+  plan labels, window labels, provider messages, and exceptions are never logged
+  or persisted; diagnostics report fixed reason codes and numeric summaries.
+  Re-evaluation happens at assignment time. See [docs/PRD.md](docs/PRD.md).
 - **exhausted** uses the first ready provider not at 100% usage.
   **balanced**, **save_quota** and **critical_ops** also require 20%, 30% or
   5% left respectively and cap usage pace at 1.2×, 1.05× or 1.5× for explicitly

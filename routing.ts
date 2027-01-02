@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { AGENT_KEYS, type AgentKey } from "./roster";
+import { normalizeLegacyWindows, quotaPolicyAllowsWindows, type NormalizedQuotaWindow } from "./quota";
 
 export type ChainEntry = {
   provider: string;
@@ -126,22 +127,28 @@ export function chainFor(role: AgentKey, json: string, roster: string): ChainEnt
 }
 
 type Window = { usedPercent: number; resetsAt: string | null; label: string };
-export function quotaOK(policy: string, windows: Window[], now = Date.now()): boolean {
-  const [floor, pace] = policy === "balanced" ? [20, 1.2] : policy === "save_quota" ? [30, 1.05]
-    : policy === "critical_ops" ? [5, 1.5] : [0, Infinity];
-  return windows.every(w => {
-    const remaining = Date.parse(w.resetsAt ?? "") - now;
-    if (remaining <= 0) return true;
-    if (w.usedPercent >= 100 || 100 - w.usedPercent < floor) return false;
-    // BB does not expose the start of arbitrary windows. Don't guess their pace.
-    const hours = /\b5\s*h(?:ours?)?\b/i.test(w.label) ? 5 : /\b(weekly|week|7\s*d(?:ays?)?)\b/i.test(w.label) ? 168 : 0;
-    if (!hours || !Number.isFinite(remaining) || remaining > hours * 3600000) return true;
-    return w.usedPercent / 100 <= pace * Math.max(0.1, 1 - remaining / (hours * 3600000));
-  });
+export function quotaOK(policy: string, windows: readonly Window[] | readonly NormalizedQuotaWindow[], now = Date.now()): boolean {
+  if (windows.length === 0) return true;
+  if (isNormalizedWindowList(windows)) return quotaPolicyAllowsWindows(policy, windows, now);
+  const { valid } = normalizeLegacyWindows(windows, now);
+  return quotaPolicyAllowsWindows(policy, valid, now);
 }
 
 // Percentages are comparable across plans; raw token budgets are not reported by BB.
-export function headroom(windows: Window[], now = Date.now()): number {
-  const live = windows.filter(w => !(Date.parse(w.resetsAt ?? "") <= now));
-  return live.length ? 100 - Math.max(...live.map(w => w.usedPercent)) : -1;
+export function headroom(windows: readonly Window[] | readonly NormalizedQuotaWindow[], now = Date.now()): number {
+  if (windows.length === 0) return -1;
+  if (isNormalizedWindowList(windows)) {
+    const live = windows.filter(w => w.resetsAtMs === null || w.resetsAtMs > now);
+    return live.length ? Math.max(0, 100 - Math.max(...live.map(w => w.usedPercent))) : -1;
+  }
+  const { valid, incomplete } = normalizeLegacyWindows(windows, now);
+  if (valid.some(w => w.usedPercent >= 100)) return 0;
+  if (incomplete || valid.length === 0) return -1;
+  return Math.max(0, 100 - Math.max(...valid.map(w => w.usedPercent)));
+}
+
+function isNormalizedWindowList(
+  windows: readonly Window[] | readonly NormalizedQuotaWindow[],
+): windows is readonly NormalizedQuotaWindow[] {
+  return windows.length > 0 && "resetsAtMs" in windows[0]!;
 }
