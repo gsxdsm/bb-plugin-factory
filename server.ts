@@ -2956,7 +2956,149 @@ export default async function plugin(bb: BbPluginApi) {
     deferLog?: boolean;
     platform?: Platform;
   };
+  const concurrencyLimitConfigSchema = z.object({
+    hosts: z.array(z.object({
+      id: z.string(),
+      effectiveLimit: z.number().nullable().optional(),
+    })),
+  });
+  type MachineReservation = { hostId: string; threadId: string | null; at: number };
+  type ReservationHandle = { bind(threadId: string): void; release(): void };
+  type MachineLoadSnapshot = {
+    runningKnown: boolean;
+    runningIds: Set<string>;
+    runningByHost: Map<string, number>;
+    limitsByHost: Map<string, number | null>;
+    warnings: string[];
+  };
+  type HostLoadStats = {
+    hostId: string;
+    limit: number | null;
+    running: number | null;
+    reserved: number;
+    used: number;
+    free: number | null;
+  };
+  type LoadReasonMode = "most_free" | "all_full" | "unknown_limit" | "unknown_running";
+  const RESERVATION_TTL_MS = 2 * 60 * 1000;
+  const RUNNING_THREAD_STATUSES = new Set(["active", "starting", "pending", "stopping"]);
   const cursors = new Map<string, number>();
+  const reservations: MachineReservation[] = [];
+
+  function countReservations(runningIds: Set<string>, now = Date.now()): Map<string, number> {
+    const reservedByHost = new Map<string, number>();
+    for (let i = reservations.length - 1; i >= 0; i--) {
+      const entry = reservations[i]!;
+      // Delete only on release or TTL expiry; skip entries already seen in this caller's snapshot
+      // so concurrent callers holding an older listRunning() snapshot still count the reservation.
+      if (now - entry.at >= RESERVATION_TTL_MS) {
+        reservations.splice(i, 1);
+        continue;
+      }
+      if (entry.threadId !== null && runningIds.has(entry.threadId)) continue;
+      reservedByHost.set(entry.hostId, (reservedByHost.get(entry.hostId) ?? 0) + 1);
+    }
+    return reservedByHost;
+  }
+  function releaseReservationForThread(threadId: string): void {
+    for (let i = reservations.length - 1; i >= 0; i--) {
+      if (reservations[i]!.threadId === threadId) reservations.splice(i, 1);
+    }
+  }
+  function reserveHost(hostId: string): ReservationHandle {
+    const entry: MachineReservation = { hostId, threadId: null, at: Date.now() };
+    reservations.push(entry);
+    let settled = false;
+    return {
+      bind(threadId: string) {
+        if (settled) return;
+        entry.threadId = threadId;
+      },
+      release() {
+        if (settled) return;
+        settled = true;
+        const idx = reservations.indexOf(entry);
+        if (idx !== -1) reservations.splice(idx, 1);
+      },
+    };
+  }
+  async function machineLoad(hostIds: string[]): Promise<MachineLoadSnapshot> {
+    const warnings: string[] = [];
+    const runningIds = new Set<string>();
+    const runningByHost = new Map<string, number>();
+    const limitsByHost = new Map<string, number | null>(hostIds.map(id => [id, null]));
+    const [runningResult, limitsResult] = await Promise.all([
+      bb.sdk.threads.listRunning().then(
+        value => ({ ok: true as const, value }),
+        error => ({ ok: false as const, error }),
+      ),
+      bb.sdk.plugins.callRpc({
+        pluginId: "concurrency-limit",
+        method: "getConfiguration",
+        outputSchema: concurrencyLimitConfigSchema,
+      }).then(
+        value => ({ ok: true as const, value }),
+        error => ({ ok: false as const, error }),
+      ),
+    ]);
+    const runningKnown = runningResult.ok;
+    if (runningResult.ok) {
+      for (const thread of runningResult.value) {
+        // Keep reservations active for running threads whose hostId is not yet assigned.
+        if (thread.hostId !== null) {
+          runningIds.add(thread.id);
+          runningByHost.set(thread.hostId, (runningByHost.get(thread.hostId) ?? 0) + 1);
+        }
+      }
+    } else {
+      warnings.push(`Factory could not read running threads; treating load as unknown (${String(runningResult.error)}).`);
+    }
+    if (limitsResult.ok) {
+      const configured = new Map<string, number | null>();
+      for (const hostEntry of limitsResult.value.hosts) {
+        const raw = hostEntry.effectiveLimit;
+        configured.set(hostEntry.id, typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null);
+      }
+      const missing: string[] = [];
+      for (const hostId of hostIds) {
+        const limit = configured.get(hostId) ?? null;
+        limitsByHost.set(hostId, limit);
+        if (limit === null) missing.push(hostId);
+      }
+      if (missing.length > 0) {
+        warnings.push(`Factory thread limit is unknown for ${missing.join(", ")}; comparing by busy thread count.`);
+      }
+    } else {
+      warnings.push(`Factory could not read machine thread limits; comparing by busy thread count (${String(limitsResult.error)}).`);
+    }
+    return { runningKnown, runningIds, runningByHost, limitsByHost, warnings };
+  }
+  function computeHostLoadStats(hostIds: string[], snapshot: MachineLoadSnapshot): Map<string, HostLoadStats> {
+    const reservedByHost = countReservations(snapshot.runningIds);
+    const stats = new Map<string, HostLoadStats>();
+    for (const hostId of hostIds) {
+      const limit = snapshot.limitsByHost.get(hostId) ?? null;
+      const running = snapshot.runningKnown ? (snapshot.runningByHost.get(hostId) ?? 0) : null;
+      const reserved = reservedByHost.get(hostId) ?? 0;
+      const used = (running ?? 0) + reserved;
+      const free = running === null || limit === null ? null : limit - used;
+      stats.set(hostId, { hostId, limit, running, reserved, used, free });
+    }
+    return stats;
+  }
+  function compareHostLoad(a: HostLoadStats, b: HostLoadStats, loadUnknown: boolean): number {
+    if (loadUnknown) return a.used - b.used;
+    const shareDiff = (b.free! * a.limit!) - (a.free! * b.limit!);
+    if (shareDiff !== 0) return shareDiff;
+    return b.free! - a.free!;
+  }
+  function formatLoadReason(stats: HostLoadStats, mode: LoadReasonMode): string {
+    if (mode === "unknown_running") return `running threads unavailable; ${stats.reserved} reserved`;
+    if (mode === "unknown_limit") return `fewest busy: ${stats.used} busy`;
+    if (mode === "all_full") return `all full: ${stats.used} of ${stats.limit} slots`;
+    return `most free: ${stats.free} of ${stats.limit} slots`;
+  }
+
   async function route(
     factory: Factory,
     role: AgentKey,
@@ -2975,7 +3117,7 @@ export default async function plugin(bb: BbPluginApi) {
       const execution = await executionFor(role, undefined, factory);
       const log = () => logStart(factory.prefix, role, execution, "quotaPolicy=off");
       if (!options?.deferLog) log();
-      return { execution, hostId: undefined, hostName: undefined as string | undefined, hostPlatform: null as MachinePlatform | null, why: "quotaPolicy=off", quotaSource: undefined as string | undefined, log };
+      return { execution, hostId: undefined, hostName: undefined as string | undefined, hostPlatform: null as MachinePlatform | null, why: "quotaPolicy=off", quotaSource: undefined as string | undefined, reservation: null as ReservationHandle | null, log };
     }
     for (const warning of eff.warnings) bb.log.warn(warning);
     const rawChain: ChainEntry[] = effRole.effectiveChain;
@@ -2994,9 +3136,9 @@ export default async function plugin(bb: BbPluginApi) {
     const checkedPlatforms = new Map<string, MachinePlatform>();
     const machineReasons: { hostId: string; name: string; reason: string }[] = [];
     const nameOf = (hostId: string) => hostNames.get(hostId) ?? hostId;
-    if (requiredPlatform !== null) {
+    if (multiHost) {
       const [project, hosts] = await Promise.all([bb.sdk.projects.get({ projectId: factory.bbProjectId }), bb.sdk.hosts.list()]);
-      for (const entry of hosts) hostNames.set(entry.id, entry.name);
+      for (const entry of hosts) hostNames.set(entry.id, entry.name ?? entry.id);
       if (sharded) {
         for (const id of pool) {
           if (!hosts.some(h => h.id === id) && !unknownMachines.includes(id)) {
@@ -3038,7 +3180,7 @@ export default async function plugin(bb: BbPluginApi) {
           machineReasons.push({ hostId, name: nameOf(hostId), reason: "machine did not answer" });
           return null;
         }
-        if (result.platform !== requiredPlatform) {
+        if (requiredPlatform !== null && result.platform !== requiredPlatform) {
           machineReasons.push({ hostId, name: nameOf(hostId), reason: `runs ${result.platform}, needs ${requiredPlatform}` });
           return null;
         }
@@ -3050,17 +3192,6 @@ export default async function plugin(bb: BbPluginApi) {
         return hostId;
       }));
       ids = checked.filter((id): id is string => id !== null);
-    } else if (sharded) {
-      const [project, hosts] = await Promise.all([bb.sdk.projects.get({ projectId: factory.bbProjectId }), bb.sdk.hosts.list()]);
-      for (const entry of hosts) hostNames.set(entry.id, entry.name);
-      for (const id of pool) {
-        if (!hosts.some(h => h.id === id) && !unknownMachines.includes(id)) unknownMachines.push(id);
-      }
-      if (unknownMachines.length > 0) {
-        bb.log.warn(`Unknown machine(s) in machinePool for ${factory.prefix}: ${unknownMachines.join(", ")}; fresh worktrees will not use them.`);
-      }
-      ids = pool.filter(id => project.sources.some(s => s.hostId === id) &&
-        hosts.some(h => h.id === id && h.status === "connected" && h.lifecycle.phase === "active"));
     } else ids = [pinnedHost ?? (await projectHost(factory)).hostId];
     ids = [...new Set(ids)];
     const unknownProviders = new Set<string>();
@@ -3070,9 +3201,18 @@ export default async function plugin(bb: BbPluginApi) {
       if (unknownProviders.size > 0) parts.push(`unknown provider(s): ${[...unknownProviders].join(", ")}`);
       return parts.length > 0 ? ` (${parts.join("; ")})` : "";
     };
-    if (sharded && requiredPlatform === null && ids.length === 0) {
-      throw new Error(`No eligible machine/provider for ${role}${unknownNote()}; check the pool, logins, models and quota policy.`);
-    }
+
+    const throwNoMachine = (): never => {
+      const details = machineReasons.length === 0
+        ? "no machines configured"
+        : machineReasons.map((m) => `${m.name}: ${m.reason}`).join("; ");
+      const label = requiredPlatform === null ? "" : `${requiredPlatform} `;
+      throw new PluginCliError(
+        `No eligible ${label}machine for ${roleName(role)} (${details})${unknownNote()}.`,
+        { code: "no_machine" },
+      );
+    };
+    if (multiHost && ids.length === 0) throwNoMachine();
 
     // Sharded / platform-checked off branch: readiness only, zero usage calls, zero batch catalog probes.
     if (quotaPolicy === "off") {
@@ -3091,7 +3231,7 @@ export default async function plugin(bb: BbPluginApi) {
             skipProviders.has(entry.provider) ||
             !providers.some(p => p.providerId === entry.provider && p.status === "ready")
           ) {
-            if (requiredPlatform !== null) {
+            if (multiHost) {
               machineReasons.push({ hostId, name: nameOf(hostId), reason: "chosen provider is not ready or signed in" });
             }
             return null;
@@ -3099,19 +3239,64 @@ export default async function plugin(bb: BbPluginApi) {
           return hostId;
         } catch {
           bb.log.warn("Factory could not check providers on " + hostId);
-          if (requiredPlatform !== null) {
+          if (multiHost) {
             machineReasons.push({ hostId, name: nameOf(hostId), reason: "could not check providers" });
           }
           return null;
         }
       }));
-      const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-      const ordered = readyHosts.slice(start).concat(readyHosts.slice(0, start)).filter((id): id is string => id !== null);
-      const selectedHost = ordered[0];
+      const execution = await executionFor(role, chain[0]!.provider, factory);
+      const loadSnapshot = multiHost ? await machineLoad(ids) : null;
+      if (loadSnapshot !== null) {
+        for (const warning of loadSnapshot.warnings) bb.log.warn(warning);
+      }
+      let selectedHost: string | undefined;
+      let loadStats: HostLoadStats | null = null;
+      let loadMode: LoadReasonMode = "most_free";
+      let reservation: ReservationHandle | null = null;
+      if (loadSnapshot !== null) {
+        const statsByHost = computeHostLoadStats(ids, loadSnapshot);
+        const activeIds = ids.filter(id => {
+          if (statsByHost.get(id)!.limit === 0) {
+            machineReasons.push({ hostId: id, name: nameOf(id), reason: "paused: its thread limit is 0" });
+            return false;
+          }
+          return true;
+        });
+        if (activeIds.length === 0) throwNoMachine();
+        const readySet = new Set(readyHosts.filter((id): id is string => id !== null));
+        let poolHosts = activeIds.filter(id => readySet.has(id));
+        const allLimitsKnown = loadSnapshot.runningKnown && poolHosts.every(id => statsByHost.get(id)!.limit !== null);
+        if (allLimitsKnown && poolHosts.some(id => statsByHost.get(id)!.free! > 0)) {
+          poolHosts = poolHosts.filter(id => statsByHost.get(id)!.free! > 0);
+        }
+        const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
+        const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+        const rotatedSet = new Set(poolHosts);
+        const ordered = rotatedIds.filter(id => rotatedSet.has(id));
+        const hasUnknownLimit = ordered.some(id => statsByHost.get(id)!.limit === null);
+        const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
+        selectedHost = ordered.sort((a, b) => compareHostLoad(statsByHost.get(a)!, statsByHost.get(b)!, loadUnknown))[0];
+        if (selectedHost !== undefined) {
+          loadStats = statsByHost.get(selectedHost)!;
+          loadMode = !loadSnapshot.runningKnown
+            ? "unknown_running"
+            : hasUnknownLimit
+              ? "unknown_limit"
+              : loadStats.free! <= 0
+                ? "all_full"
+                : "most_free";
+          cursors.set(factory.bbProjectId, ids.indexOf(selectedHost) + 1);
+          reservation = reserveHost(selectedHost);
+        }
+      } else {
+        const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
+        const ordered = readyHosts.slice(start).concat(readyHosts.slice(0, start)).filter((id): id is string => id !== null);
+        selectedHost = ordered[0];
+      }
       if (selectedHost !== undefined) {
-        if (multiHost) cursors.set(factory.bbProjectId, ids.indexOf(selectedHost) + 1);
-        const execution = await executionFor(role, chain[0]!.provider, factory);
-        const reason = `quotaPolicy=off; ${requiredPlatform !== null ? `matched ${requiredPlatform}` : "sharded"}`;
+        const baseReason = `quotaPolicy=off; ${requiredPlatform !== null ? `matched ${requiredPlatform}` : "sharded"}`;
+        const reason = loadStats === null ? baseReason : `${baseReason}; ${formatLoadReason(loadStats, loadMode)}`;
         const log = () => logStart(factory.prefix, role, execution, reason, selectedHost);
         if (!options?.deferLog) log();
         return {
@@ -3121,18 +3306,11 @@ export default async function plugin(bb: BbPluginApi) {
           hostPlatform: checkedPlatforms.get(selectedHost) ?? null,
           why: reason,
           quotaSource: undefined as string | undefined,
+          reservation,
           log,
         };
       }
-      if (requiredPlatform !== null) {
-        const details = machineReasons.length === 0
-          ? "no machines configured"
-          : machineReasons.map((m) => `${m.name}: ${m.reason}`).join("; ");
-        throw new PluginCliError(
-          `No eligible ${requiredPlatform} machine for ${roleName(role)} (${details}).`,
-          { code: "no_machine" },
-        );
-      }
+      if (multiHost) throwNoMachine();
       throw new Error(`No eligible machine/provider for ${role}${unknownNote()}; check the pool, logins, models and quota policy.`);
     }
 
@@ -3154,7 +3332,7 @@ export default async function plugin(bb: BbPluginApi) {
         return { hostId, readyProviders };
       } catch {
         bb.log.warn("Factory could not check providers on " + hostId);
-        if (requiredPlatform !== null) {
+        if (multiHost) {
           machineReasons.push({ hostId, name: nameOf(hostId), reason: "could not check providers" });
         }
         return null;
@@ -3171,7 +3349,7 @@ export default async function plugin(bb: BbPluginApi) {
           !skipProviders.has(entry.provider) &&
           h.readyProviders.has(entry.provider);
       });
-      if (!hasReady && requiredPlatform !== null) {
+      if (!hasReady && multiHost) {
         machineReasons.push({ hostId: h.hostId, name: nameOf(h.hostId), reason: "chosen provider is not ready or signed in" });
       }
       return hasReady;
@@ -3358,23 +3536,82 @@ export default async function plugin(bb: BbPluginApi) {
       eligibleByHost.set(candidate.hostId, list);
     }
 
-    // Stable sort preserves machine rotation on ties. Advance cursor synchronously after probing.
-    const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
-    const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
-    const ordered = rotatedIds.flatMap(hostId => eligibleByHost.get(hostId) ?? []);
-    const selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+    const loadSnapshot = multiHost ? await machineLoad(ids) : null;
+    if (loadSnapshot !== null) {
+      for (const warning of loadSnapshot.warnings) bb.log.warn(warning);
+    }
+
+    // Synchronous load-filtering, provider/machine selection, and reservation (no await below).
+    let selected: EligibleCandidate | undefined;
+    let selectedLoad: HostLoadStats | null = null;
+    let loadMode: LoadReasonMode = "most_free";
+    let reservation: ReservationHandle | null = null;
+    if (loadSnapshot !== null) {
+      const statsByHost = computeHostLoadStats(ids, loadSnapshot);
+      const activeIds = ids.filter(id => {
+        if (statsByHost.get(id)!.limit === 0) {
+          machineReasons.push({ hostId: id, name: nameOf(id), reason: "paused: its thread limit is 0" });
+          return false;
+        }
+        return true;
+      });
+      if (activeIds.length === 0) throwNoMachine();
+      let candidateIds = activeIds.filter(id => (eligibleByHost.get(id) ?? []).length > 0);
+      const allLimitsKnown = loadSnapshot.runningKnown && candidateIds.every(id => statsByHost.get(id)!.limit !== null);
+      if (allLimitsKnown && candidateIds.some(id => statsByHost.get(id)!.free! > 0)) {
+        candidateIds = candidateIds.filter(id => statsByHost.get(id)!.free! > 0);
+      }
+      const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
+      const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+      const allowedSet = new Set(candidateIds);
+      const ordered = rotatedIds.filter(id => allowedSet.has(id)).flatMap(hostId => eligibleByHost.get(hostId) ?? []);
+      const winner = ordered.slice().sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+      if (winner) {
+        // Apply the known/unknown split and 10-point tolerance only for most_quota; other policies tie on rank alone.
+        const tied = quotaPolicy === "most_quota"
+          ? ordered.filter(c =>
+              c.rank === winner.rank &&
+              (winner.remainingPercent === null
+                ? c.remainingPercent === null
+                // shortcut: 10-point quota tolerance stops small differences between readings of one shared account from deciding the machine, remove once shared-account pooling covers every provider without accountEmail.
+                : c.remainingPercent !== null && c.score >= winner.score - 10),
+            )
+          : ordered.filter(c => c.rank === winner.rank);
+        const hasUnknownLimit = tied.some(c => statsByHost.get(c.hostId)!.limit === null);
+        const loadUnknown = !loadSnapshot.runningKnown || hasUnknownLimit;
+        selected = tied.sort((a, b) => compareHostLoad(statsByHost.get(a.hostId)!, statsByHost.get(b.hostId)!, loadUnknown))[0];
+        if (selected) {
+          selectedLoad = statsByHost.get(selected.hostId)!;
+          loadMode = !loadSnapshot.runningKnown
+            ? "unknown_running"
+            : hasUnknownLimit
+              ? "unknown_limit"
+              : selectedLoad.free! <= 0
+                ? "all_full"
+                : "most_free";
+          cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
+          reservation = reserveHost(selected.hostId);
+        }
+      }
+    } else {
+      // Stable sort preserves machine rotation on ties.
+      const start = (cursors.get(factory.bbProjectId) ?? 0) % (ids.length || 1);
+      const rotatedIds = ids.slice(start).concat(ids.slice(0, start));
+      const ordered = rotatedIds.flatMap(hostId => eligibleByHost.get(hostId) ?? []);
+      selected = ordered.sort((a, b) => b.score - a.score || a.rank - b.rank)[0];
+    }
     if (selected) {
       if (selected.reasoningWarning !== undefined) bb.log.warn(selected.reasoningWarning);
-      if (multiHost) cursors.set(factory.bbProjectId, ids.indexOf(selected.hostId) + 1);
       const sourceNote = selected.entry.quotaSource ? ` via ${selected.quotaSource}` : "";
       const unknownCodes = selected.state === "unknown" && selected.reasons.length > 0
         ? selected.reasons.join(",")
         : "";
-      const reason = quotaPolicy === "most_quota"
+      const baseReason = quotaPolicy === "most_quota"
         ? (selected.remainingPercent !== null
           ? `${quotaPolicy}: ${selected.remainingPercent}% remaining${sourceNote}`
           : `${quotaPolicy}: unknown fallback (${unknownCodes || "unknown"})${sourceNote}`)
         : `${quotaPolicy}${unknownCodes ? ` (unknown: ${unknownCodes})` : ""}${selected.quotaSource !== selected.entry.provider ? ` (quota: ${selected.quotaSource})` : ""}`;
+      const reason = selectedLoad === null ? baseReason : `${baseReason}; ${formatLoadReason(selectedLoad, loadMode)}`;
       const log = () => logStart(factory.prefix, role, selected.execution, reason, selected.hostId);
       if (!options?.deferLog) log();
       return {
@@ -3384,10 +3621,11 @@ export default async function plugin(bb: BbPluginApi) {
         hostPlatform: checkedPlatforms.get(selected.hostId) ?? null,
         why: reason,
         quotaSource: selected.entry.quotaSource,
+        reservation,
         log,
       };
     }
-    if (requiredPlatform !== null) {
+    if (multiHost) {
       for (const ready of readyHosts) {
         if ((eligibleByHost.get(ready.hostId) ?? []).length === 0) {
           machineReasons.push({
@@ -3397,13 +3635,7 @@ export default async function plugin(bb: BbPluginApi) {
           });
         }
       }
-      const details = machineReasons.length === 0
-        ? "no machines configured"
-        : machineReasons.map((m) => `${m.name}: ${m.reason}`).join("; ");
-      throw new PluginCliError(
-        `No eligible ${requiredPlatform} machine for ${roleName(role)} (${details}).`,
-        { code: "no_machine" },
-      );
+      throwNoMachine();
     }
     const excludedNote = excluded.size > 0
       ? ` (excluded ${[...excluded].join(", ")}${options?.excludeReason ? `: ${options.excludeReason}` : ""})`
@@ -3605,26 +3837,89 @@ export default async function plugin(bb: BbPluginApi) {
       return hostId;
     }
   }
-  /** Reads xcodeDirs directly from the host worker; fails closed with platform_unknown if unchecked. */
+  /** Reads xcodeDirs directly from the host worker; when machinePool is set, tries healthy allowed machines before failing closed with platform_unknown. */
   async function readXcodeDirs(factory: Factory): Promise<string[]> {
-    const { hostId, projectPath } = await projectHost(factory);
-    if (projectPath === null) return [];
-    let inspected: RepoInspection;
-    try {
-      inspected = await host.call("inspect_repo", { projectPath }, { hostId, timeoutMs: 30_000 });
-    } catch (error) {
-      throw new PluginCliError(`Could not inspect ${factory.prefix} to check for an Xcode project: ${String(error)}`, {
-        code: "platform_unknown",
-        hint: "Retry once the machine answers, or set the platform explicitly with `bb factory platform <TASK|PREFIX> mac|linux|any`.",
-      });
+    const pool = (await effectiveSettings(factory)).scalars.machinePool;
+    if (pool.length === 0) {
+      const { hostId, projectPath } = await projectHost(factory);
+      if (projectPath === null) return [];
+      let inspected: RepoInspection;
+      try {
+        inspected = await host.call("inspect_repo", { projectPath }, { hostId, timeoutMs: 30_000 });
+      } catch (error) {
+        throw new PluginCliError(`Could not inspect ${factory.prefix} to check for an Xcode project: ${String(error)}`, {
+          code: "platform_unknown",
+          hint: "Retry once the machine answers, or set the platform explicitly with `bb factory platform <TASK|PREFIX> mac|linux|any`.",
+        });
+      }
+      if (!Array.isArray(inspected.xcodeDirs)) {
+        throw new PluginCliError(`Could not check whether ${factory.prefix} has an Xcode project (repository inspection returned no xcodeDirs).`, {
+          code: "platform_unknown",
+          hint: "Retry once git can inspect the repository, or set the platform explicitly with `bb factory platform <TASK|PREFIX> mac|linux|any`.",
+        });
+      }
+      return inspected.xcodeDirs;
     }
-    if (!Array.isArray(inspected.xcodeDirs)) {
-      throw new PluginCliError(`Could not check whether ${factory.prefix} has an Xcode project (repository inspection returned no xcodeDirs).`, {
-        code: "platform_unknown",
-        hint: "Retry once git can inspect the repository, or set the platform explicitly with `bb factory platform <TASK|PREFIX> mac|linux|any`.",
-      });
+    const project = (await bb.sdk.projects.get({ projectId: factory.bbProjectId })) as {
+      gitRemoteUrl?: string | null;
+      sources?: { hostId: string; path?: string | null; isDefault?: boolean }[];
+    };
+    const sources = project.sources ?? [];
+    if (!sources.some(source => typeof source.path === "string" && source.path.trim() !== "")) return [];
+    const repo = parseGithubRepoFromRemote(project.gitRemoteUrl ?? null);
+    const hosts = await bb.sdk.hosts.list();
+    const hostNames = new Map(hosts.map(entry => [entry.id, entry.name ?? entry.id]));
+    const defaultSource = sources.find(source => source.isDefault) ?? sources[0];
+    const orderedPool = defaultSource && pool.includes(defaultSource.hostId)
+      ? [defaultSource.hostId, ...pool.filter(id => id !== defaultSource.hostId)]
+      : pool;
+    const reasons: string[] = [];
+    for (const hostId of orderedPool) {
+      const name = hostNames.get(hostId) ?? hostId;
+      const hostEntry = hosts.find(entry => entry.id === hostId);
+      if (!hostEntry) {
+        bb.log.warn(`Unknown machine in machinePool for ${factory.prefix}: ${hostId}; fresh worktrees will not use it.`);
+        reasons.push(`${name}: unknown machine`);
+        continue;
+      }
+      const source = sources.find(candidate => candidate.hostId === hostId);
+      const projectPath = typeof source?.path === "string" && source.path.trim() !== "" ? source.path.trim() : null;
+      if (projectPath === null) {
+        reasons.push(`${name}: no checkout of this project is registered`);
+        continue;
+      }
+      if (hostEntry.status !== "connected" || hostEntry.lifecycle.phase !== "active") {
+        reasons.push(`${name}: disconnected`);
+        continue;
+      }
+      let checked: { platform: MachinePlatform; problems: MachineCheckProblem[] };
+      try {
+        checked = await host.call("machine_check", { projectPath, repo, xcode: false }, { hostId, timeoutMs: 30_000 });
+      } catch {
+        reasons.push(`${name}: machine did not answer`);
+        continue;
+      }
+      // Signed-out gh does not affect local repository files.
+      const blockingProblems = checked.problems.filter(problem => problem !== "gh_signed_out");
+      if (blockingProblems.length > 0) {
+        reasons.push(`${name}: ${blockingProblems.map(describeMachineProblem).join(", ")}`);
+        continue;
+      }
+      try {
+        const inspected = await host.call("inspect_repo", { projectPath }, { hostId, timeoutMs: 30_000 });
+        if (Array.isArray(inspected.xcodeDirs)) return inspected.xcodeDirs;
+        reasons.push(`${name}: repository inspection returned no xcodeDirs`);
+      } catch (error) {
+        reasons.push(`${name}: ${String(error)}`);
+      }
     }
-    return inspected.xcodeDirs;
+    throw new PluginCliError(
+      `Could not inspect ${factory.prefix} to check for an Xcode project (${reasons.join("; ") || "no eligible machines"}).`,
+      {
+        code: "platform_unknown",
+        hint: "Retry once a machine in the list answers, or set the platform explicitly with `bb factory platform <TASK|PREFIX> mac|linux|any`.",
+      },
+    );
   }
   /** Re-checks a reused worktree's machine against the task's required platform. */
   async function assertWorktreeMachine(
@@ -3799,6 +4094,25 @@ export default async function plugin(bb: BbPluginApi) {
     const answer = await checkPrBuilderMachine(factory, taskKey, branch);
     const { next, clearQa, cleared } = nextWrongMachineState(existingWrongMachine, answer);
     return { snapshot, nextTaskPlatform, wrongMachine: next, clearQa, cleared };
+  }
+  function seedWrongMachineHold(current: Factory, taskKey: string | null, prevEffectiveByPr: Map<number, Platform>): void {
+    for (const pr of current.prs) {
+      if (pr.state !== "open") continue;
+      if (taskKey === null ? current.taskPlatforms[pr.taskKey] !== undefined : pr.taskKey !== taskKey) continue;
+      const effective = current.taskPlatforms[pr.taskKey]?.platform ?? current.platform ?? "any";
+      if (effective === "mac" && prevEffectiveByPr.get(pr.number) !== "mac" && pr.wrongMachine === null) {
+        pr.wrongMachine = { confirmed: false, notifiedAt: null };
+      }
+    }
+  }
+  function snapshotEffectivePlatforms(current: Factory, taskKey: string | null): Map<number, Platform> {
+    const out = new Map<number, Platform>();
+    for (const pr of current.prs) {
+      if (pr.state !== "open") continue;
+      if (taskKey === null ? current.taskPlatforms[pr.taskKey] !== undefined : pr.taskKey !== taskKey) continue;
+      out.set(pr.number, current.taskPlatforms[pr.taskKey]?.platform ?? current.platform ?? "any");
+    }
+    return out;
   }
   async function refreshOpenPrWrongMachine(prefix: string, taskKey: string | null): Promise<void> {
     const factory = await findFactory(prefix);
@@ -6320,6 +6634,34 @@ export default async function plugin(bb: BbPluginApi) {
     // That's how a stuck Builder gets a fresh session: a new worktree would be on another branch.
     const openPr = args.role === "build" ? factory.prs.find((candidate) => candidate.taskKey === task.key && candidate.state === "open") : undefined;
     const continuing = openPr === undefined ? null : await continuingEnvironment(factory, task.key, openPr);
+    if (args.role === "build" || args.role === "design") {
+      const latest = factory.agents.filter((agent) => agent.role === args.role && agent.taskKey === task.key).at(-1);
+      if (latest !== undefined) {
+        let existingThread: Awaited<ReturnType<typeof bb.sdk.threads.get>> | null = null;
+        try {
+          existingThread = await bb.sdk.threads.get({ threadId: latest.threadId });
+        } catch (error) {
+          if (!isThreadNotFoundError(error)) {
+            throw new PluginCliError(
+              `Could not check whether the latest ${role.label} for ${task.key} (thread ${latest.threadId}) is still running: ${String(error)}`,
+              {
+                code: "agent_status_unknown",
+                hint: `Retry once bb answers, or inspect thread \`${latest.threadId}\`.`,
+              },
+            );
+          }
+        }
+        if (existingThread !== null && existingThread.deletedAt === null && RUNNING_THREAD_STATUSES.has(existingThread.status)) {
+          throw new PluginCliError(
+            `A ${role.label} is already running for ${task.key} (thread ${latest.threadId}).`,
+            {
+              code: "agent_running",
+              hint: `Wait for it to finish, or stop it with \`bb thread stop ${latest.threadId}\`, then assign a ${role.label} again.`,
+            },
+          );
+        }
+      }
+    }
     const affinity = builder ?? continuing;
     let requiredPlatform: Platform | null = null;
     if (role.environment !== "project") {
@@ -6366,81 +6708,87 @@ export default async function plugin(bb: BbPluginApi) {
       },
     );
     const { execution, hostId: shard, quotaSource } = routed;
+    let thread;
+    let ownWorktree = false;
+    let chosenHostId: string | null = null;
     const { providerId } = execution;
     const pr = args.pr ?? null;
     const prSha = pr === null ? null : pr.sha ?? factory.prs.find((candidate) => candidate.number === pr.number)?.headSha ?? null;
     // The shadow and the Risk reviewer report to nobody: the shadow's findings must not reach the Lead or
     // the gate, and the risk goes to the person on the card and the PR.
     const isShadow = args.role === "shadow" || args.role === "risk";
-    const base = {
-      projectId: factory.bbProjectId,
-      ...execution,
-      permissionMode: await permissionModeFor(providerId, factory),
-      // The shadow reports to nobody: its findings must not reach the Lead or the gate.
-      ...(isShadow ? { parentNotifications: "off" as const } : {
-        parentThreadId: factory.leadThreadId,
-        // QA under holdouts reports through the factory, which holds back a final message that quotes a scenario.
-        parentNotifications: (pr !== null && (PR_REVIEW_ROLES as readonly string[]).includes(args.role)) || (args.role === "qa" && assignEff.scalars.holdoutsEnabled) ? "stuck" as const : "auto" as const,
-      }),
-      title: `${task.key} · ${role.label}${pr === null ? "" : ` · PR #${pr.number}`}: ${task.title}`.slice(0, 200),
-      prompt: workerPrompt({
-        role: args.role,
-        evidenceContract: assignEff.scalars.evidenceContract,
-        mergeChoice: mergeChoice({ mergePolicy: assignEff.scalars.mergePolicy, mergeLarge: factory.mergeLarge }),
-        factoryName: factory.name,
-        prefix: factory.prefix,
-        task,
-        tracks: assignEff.scalars.tracksEnabled,
-        designReview: assignEff.scalars.designReviewEnabled,
-        fixChecks: assignEff.scalars.designFixChecksEnabled,
-        holdouts: assignEff.scalars.holdoutsEnabled,
-        visualProof: assignEff.scalars.visualProofEnabled,
-        instructions: [
-          args.instructions,
-          args.candidate === undefined ? null : exploreAssignment(args.candidate, EXPLORE_TIMEBOX_MINUTES),
-          openPr === undefined || continuing === null ? null : `PR #${openPr.number} is already open for ${task.key}, on this worktree's branch (\`${openPr.branch}\`). You're continuing it: stay on this branch, commit and push to it, and don't open another PR.`,
-          plan?.commentId == null ? null : `Canonical plan for ${task.key}: task comment ${plan.commentId}. ${(PR_REVIEW_ROLES as readonly string[]).includes(args.role) || args.role === "risk" ? `Read it with bb factory plan ${task.key}, which leaves out other reviewers' verdicts` : `Read it directly with bb tasks show ${task.key} (including comments)`}; preserve its acceptance criteria.`,
-          args.role === "plan" || planCarried(plan).length === 0 ? null : `The plan passed design review with ${planCarried(plan).length} Major${planCarried(plan).length === 1 ? "" : "s"} open, which the plan comment doesn't show. Run bb factory plan ${task.key}: it prints them after the plan, with what your role does about them.`,
-        ].filter((part) => part != null).join("\n\n") || null,
-        builderThreadId: builder?.threadId ?? null,
-        pr: pr === null ? null : { number: pr.number, url: pr.url, ...(prSha === null ? {} : { sha: prSha }) },
-        findings: args.findings ?? null,
-        findingsSha: args.findingsSha ?? null,
-      }),
-      pluginMetadata: { factory: factory.prefix, role: args.role, taskKey: task.key, ...(pr === null ? {} : { pr: pr.number }) },
-    };
-    const spawn = spawnHidden;
-    let thread;
-    let ownWorktree = false;
-    let chosenHostId: string | null = null;
-    if (role.environment === "project") {
-      thread = await spawn({ ...base, environment: { type: "project-default" } });
-    } else if (builder !== null || continuing !== null) {
-      chosenHostId = affinityHostId ?? null;
-      thread = await spawn({
-        ...base,
-        environment: { type: "reuse", environmentId: (builder ?? continuing)!.environmentId },
-      });
-    } else {
-      const targetHostId = shard ?? (await projectHost(factory)).hostId;
-      try {
+    try {
+      const base = {
+        projectId: factory.bbProjectId,
+        ...execution,
+        permissionMode: await permissionModeFor(providerId, factory),
+        // The shadow reports to nobody: its findings must not reach the Lead or the gate.
+        ...(isShadow ? { parentNotifications: "off" as const } : {
+          parentThreadId: factory.leadThreadId,
+          // QA under holdouts reports through the factory, which holds back a final message that quotes a scenario.
+          parentNotifications: (pr !== null && (PR_REVIEW_ROLES as readonly string[]).includes(args.role)) || (args.role === "qa" && assignEff.scalars.holdoutsEnabled) ? "stuck" as const : "auto" as const,
+        }),
+        title: `${task.key} · ${role.label}${pr === null ? "" : ` · PR #${pr.number}`}: ${task.title}`.slice(0, 200),
+        prompt: workerPrompt({
+          role: args.role,
+          evidenceContract: assignEff.scalars.evidenceContract,
+          mergeChoice: mergeChoice({ mergePolicy: assignEff.scalars.mergePolicy, mergeLarge: factory.mergeLarge }),
+          factoryName: factory.name,
+          prefix: factory.prefix,
+          task,
+          tracks: assignEff.scalars.tracksEnabled,
+          designReview: assignEff.scalars.designReviewEnabled,
+          fixChecks: assignEff.scalars.designFixChecksEnabled,
+          holdouts: assignEff.scalars.holdoutsEnabled,
+          visualProof: assignEff.scalars.visualProofEnabled,
+          instructions: [
+            args.instructions,
+            args.candidate === undefined ? null : exploreAssignment(args.candidate, EXPLORE_TIMEBOX_MINUTES),
+            openPr === undefined || continuing === null ? null : `PR #${openPr.number} is already open for ${task.key}, on this worktree's branch (\`${openPr.branch}\`). You're continuing it: stay on this branch, commit and push to it, and don't open another PR.`,
+            plan?.commentId == null ? null : `Canonical plan for ${task.key}: task comment ${plan.commentId}. ${(PR_REVIEW_ROLES as readonly string[]).includes(args.role) || args.role === "risk" ? `Read it with bb factory plan ${task.key}, which leaves out other reviewers' verdicts` : `Read it directly with bb tasks show ${task.key} (including comments)`}; preserve its acceptance criteria.`,
+            args.role === "plan" || planCarried(plan).length === 0 ? null : `The plan passed design review with ${planCarried(plan).length} Major${planCarried(plan).length === 1 ? "" : "s"} open, which the plan comment doesn't show. Run bb factory plan ${task.key}: it prints them after the plan, with what your role does about them.`,
+          ].filter((part) => part != null).join("\n\n") || null,
+          builderThreadId: builder?.threadId ?? null,
+          pr: pr === null ? null : { number: pr.number, url: pr.url, ...(prSha === null ? {} : { sha: prSha }) },
+          findings: args.findings ?? null,
+          findingsSha: args.findingsSha ?? null,
+        }),
+        pluginMetadata: { factory: factory.prefix, role: args.role, taskKey: task.key, ...(pr === null ? {} : { pr: pr.number }) },
+      };
+      const spawn = spawnHidden;
+      if (role.environment === "project") {
+        thread = await spawn({ ...base, environment: { type: "project-default" } });
+      } else if (builder !== null || continuing !== null) {
+        chosenHostId = affinityHostId ?? null;
         thread = await spawn({
           ...base,
-          environment: {
-            type: "host",
-            hostId: targetHostId,
-            workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
-          },
+          environment: { type: "reuse", environmentId: (builder ?? continuing)!.environmentId },
         });
-        ownWorktree = true;
-        chosenHostId = targetHostId;
-      } catch (error) {
-        if (shard || (requiredPlatform !== null && requiredPlatform !== "any")) throw error;
-        // Not a Git project (or no commits yet): work in the project checkout.
-        bb.log.warn(`worktree spawn failed; using the project checkout: ${String(error)}`);
-        thread = await spawn({ ...base, environment: { type: "project-default" } });
-        chosenHostId = targetHostId;
+      } else {
+        const targetHostId = shard ?? (await projectHost(factory)).hostId;
+        try {
+          thread = await spawn({
+            ...base,
+            environment: {
+              type: "host",
+              hostId: targetHostId,
+              workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
+            },
+          });
+          ownWorktree = true;
+          chosenHostId = targetHostId;
+        } catch (error) {
+          if (shard || (requiredPlatform !== null && requiredPlatform !== "any")) throw error;
+          // Not a Git project (or no commits yet): work in the project checkout.
+          bb.log.warn(`worktree spawn failed; using the project checkout: ${String(error)}`);
+          thread = await spawn({ ...base, environment: { type: "project-default" } });
+          chosenHostId = targetHostId;
+        }
       }
+      routed.reservation?.bind(thread.id);
+    } catch (error) {
+      routed.reservation?.release();
+      throw error;
     }
     const recordedMachineId = role.environment === "project"
       ? (await projectHost(factory).catch(() => null))?.hostId ?? null
@@ -10008,13 +10356,13 @@ ${findings}`;
     bb.realtime.publish(BOARD_CHANGED, { prefix: entry.factory.prefix });
   };
   bb.events.on("thread.active", ({ thread }) => { publishAgentBoardChanged(thread.id); });
-  bb.events.on("thread.idle", ({ thread }) => { publishAgentBoardChanged(thread.id); });
-  bb.events.on("thread.failed", ({ thread }) => { publishAgentBoardChanged(thread.id); });
-  bb.events.on("thread.archived", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
+  bb.events.on("thread.idle", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id); });
+  bb.events.on("thread.failed", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id); });
+  bb.events.on("thread.archived", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id, true); });
   bb.events.on("thread.unarchived", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
-  bb.events.on("thread.deleted", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
+  bb.events.on("thread.deleted", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id, true); });
   bb.events.on("interaction.pending", ({ thread }) => { publishAgentBoardChanged(thread.id); });
-  bb.events.on("turn.failed", (event) => { publishAgentBoardChanged(event.threadId); });
+  bb.events.on("turn.failed", (event) => { releaseReservationForThread(event.threadId); publishAgentBoardChanged(event.threadId); });
 
   bb.events.on("thread.idle", async ({ thread }) => {
     const entry = agentsByThread.get(thread.id);
@@ -12135,7 +12483,11 @@ ${findings}`;
                 });
               }
               const to: Platform | null = requested === "clear" ? null : (requested as Platform);
-              await mutateFactory(factory.prefix, (current) => { current.platform = to; });
+              await mutateFactory(factory.prefix, (current) => {
+                const prev = snapshotEffectivePlatforms(current, null);
+                current.platform = to;
+                seedWrongMachineHold(current, null, prev);
+              });
               await refreshOpenPrWrongMachine(factory.prefix, null);
               bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
               return { exitCode: 0, stdout: `${factory.prefix}: ${to ?? "cleared"}` };
@@ -12177,8 +12529,10 @@ ${findings}`;
                   hint: `Only the person can make this change, from outside an agent thread: \`bb factory platform ${task.key} ${requested}\`.`,
                 });
               }
+              const prev = snapshotEffectivePlatforms(current, task.key);
               if (to === null) delete current.taskPlatforms[task.key];
               else current.taskPlatforms[task.key] = { platform: to, by: who, at: new Date().toISOString() };
+              seedWrongMachineHold(current, task.key, prev);
             });
             await refreshOpenPrWrongMachine(factory.prefix, task.key);
             await comment(task.id, `Platform: **${to ?? "cleared"}**, set by ${who === "person" ? "the person" : "the Lead"}.`);
