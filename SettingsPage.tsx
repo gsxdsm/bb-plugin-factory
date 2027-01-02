@@ -33,6 +33,7 @@ import {
   auxiliaryFallbackHint,
   buildDraftApplyPayload,
   buildRoleDraftFromRow,
+  checkProviderPermissionMode,
   countSectionOverrides,
   decomposeQuotaPolicy,
   describeProviderReadiness,
@@ -54,6 +55,7 @@ import {
   quotaSparePercent,
   roleDisplayLabel,
   safeReasoningForModel,
+  type PermissionMode,
   sectionSummaryText,
   terminalCommandForReset,
   terminalHelpForSet,
@@ -123,6 +125,10 @@ function formatImpactNotice(impact: SettingsImpactDto, projectNames: Map<string,
     parts.push(`Cleared previous choice${impact.displacedChoices.length === 1 ? "" : "s"}: ${impact.displacedChoices.join(", ")}.`);
   }
   if (impact.trialChange) parts.push(impact.trialChange);
+  if (impact.warnings.length > 0) {
+    const unique = [...new Set(impact.warnings)];
+    parts.push(`Warning: ${unique.join(" ")}`);
+  }
   return parts.length > 0 ? parts.join(" ") : null;
 }
 
@@ -939,6 +945,11 @@ export function SettingsPage({
           {formatPlainMessage(notice, snapshot?.catalog.providers ?? [])}
         </div>
       )}
+      {snapshot !== null && snapshot.warnings.length > 0 ? (
+        <div role="note" className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+          {[...new Set(snapshot.warnings)].map((w) => formatPlainMessage(w, snapshot.catalog.providers)).join(" ")}
+        </div>
+      ) : null}
       {pendingChallenge === null ? null : (
         <div
           ref={challengeRef}
@@ -1041,6 +1052,7 @@ function ProvidersSection({
   onGoQuota: () => void;
 }) {
   const quotaPolicy = (getRow(snapshot, "quotaPolicy")?.effective as QuotaPolicy | undefined) ?? "off";
+  const agentPermissions = (getRow(snapshot, "agentPermissions")?.effective as PermissionMode | undefined) ?? "auto";
   const spare = quotaSparePercent(quotaPolicy);
   const catalogDown = snapshot.catalog.status === "unavailable";
   const [editingRole, setEditingRole] = useState<AgentKey | null>(null);
@@ -1078,6 +1090,18 @@ function ProvidersSection({
       })
       .filter((x): x is { kind: "signed_out" | "not_installed" | "unsupported_version" | "unavailable"; text: string } => x !== null);
     const hasSignedOutOnly = unusableNotes.length > 0 && unusableNotes.every((n) => n.kind === "signed_out");
+    const permissionNotes = entries
+      .map((e) => {
+        const prov = snapshot.catalog.providers.find((p) => p.id === e.provider);
+        if (!prov) return null;
+        const name = providerDisplayName(e.provider, snapshot.catalog.providers);
+        const compat = checkProviderPermissionMode(e.provider, agentPermissions, prov.permissionModes, name);
+        if (compat.state === "incompatible") return `${compat.message} ${compat.remedy}`;
+        if (compat.state === "unknown") return compat.message;
+        return null;
+      })
+      .filter((x): x is string => x !== null)
+      .filter((v, i, arr) => arr.indexOf(v) === i);
 
     return (
       <div key={role} data-setting-row={role} className="border-b border-border p-4 last:border-b-0">
@@ -1090,6 +1114,8 @@ function ProvidersSection({
                 const prov = snapshot.catalog.providers.find((p) => p.id === entry.provider);
                 const isUnknown = !catalogDown && snapshot.catalog.providers.length > 0 && !prov;
                 const readinessIssue = prov ? describeProviderReadiness(prov, hostName) : null;
+                const permCompat = prov ? checkProviderPermissionMode(entry.provider, agentPermissions, prov.permissionModes, pName) : null;
+                const permIncompatible = permCompat?.state === "incompatible";
                 const modelText = entry.model
                   ? `${entry.model}${entry.reasoningLevel ? `, ${entry.reasoningLevel}` : ""}`
                   : idx === 0 && value.providerId === entry.provider && value.model
@@ -1103,7 +1129,7 @@ function ProvidersSection({
                         "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs",
                         isUnknown
                           ? "border-destructive/60 bg-destructive/5 text-destructive"
-                          : readinessIssue
+                          : readinessIssue || permIncompatible
                             ? "border-dashed border-amber-500/70 bg-amber-500/5"
                             : "border-border bg-muted/30",
                       )}
@@ -1116,6 +1142,8 @@ function ProvidersSection({
                         <span className="text-destructive">unknown</span>
                       ) : readinessIssue ? (
                         <span className="text-amber-700 dark:text-amber-400">{readinessIssue.shortLabel}</span>
+                      ) : permIncompatible && permCompat ? (
+                        <span className="text-amber-700 dark:text-amber-400">no &ldquo;{PERMISSION_LABELS[permCompat.requiredMode]}&rdquo;</span>
                       ) : (
                         <span className="text-muted-foreground">{modelText}</span>
                       )}
@@ -1140,6 +1168,12 @@ function ProvidersSection({
                 {hasSignedOutOnly
                   ? `Signed-out providers are skipped until you sign in on ${hostName} (Settings \u2192 Providers).`
                   : unusableNotes.map((n) => n.text).filter((v, i, arr) => arr.indexOf(v) === i).join(" ")}
+              </p>
+            ) : null}
+
+            {permissionNotes.length > 0 ? (
+              <p className="text-xs text-amber-700 dark:text-amber-400">
+                {permissionNotes.join(" ")}
               </p>
             ) : null}
 
@@ -1311,6 +1345,7 @@ function RoleEditDialog({
 }) {
   const row = getRow(snapshot, role)!;
   const quotaPolicy = (getRow(snapshot, "quotaPolicy")?.effective as QuotaPolicy | undefined) ?? "off";
+  const agentPermissions = (getRow(snapshot, "agentPermissions")?.effective as PermissionMode | undefined) ?? "auto";
   const initialValue = row.effective as SettingsPageRoleValue;
   const openedRevisionRef = useRef(snapshot.revision);
   const initialDraft = useMemo(
@@ -1555,14 +1590,30 @@ function RoleEditDialog({
                     >
                       {snapshot.catalog.providers.map((p) => {
                         const issue = describeProviderReadiness(p);
+                        const pCompat = checkProviderPermissionMode(p.id, agentPermissions, p.permissionModes, p.name);
+                        const tags = [
+                          issue?.shortLabel ?? null,
+                          pCompat.state === "incompatible" ? `no "${PERMISSION_LABELS[pCompat.requiredMode]}"` : null,
+                        ].filter((x): x is string => x !== null);
                         return (
                           <option key={p.id} value={p.id}>
-                            {p.name}{issue ? ` (${issue.shortLabel})` : ""}
+                            {p.name}{tags.length > 0 ? ` (${tags.join(", ")})` : ""}
                           </option>
                         );
                       })}
                     </select>
                   )}
+                  {(() => {
+                    if (!prov) return null;
+                    const pCompat = checkProviderPermissionMode(active.provider, agentPermissions, prov.permissionModes, pName);
+                    if (pCompat.state === "incompatible") {
+                      return <p className="text-[11px] text-amber-700 dark:text-amber-400">{pCompat.message} {pCompat.remedy}</p>;
+                    }
+                    if (pCompat.state === "unknown") {
+                      return <p className="text-[11px] text-muted-foreground">{pCompat.message}</p>;
+                    }
+                    return null;
+                  })()}
                   {renderModelAndReasoning(active, -1, pName, prov?.models ?? [], prov?.modelsStatus, isUnknown, " (active)")}
                   <p className="text-[11px] text-muted-foreground">The saved list below is inactive while fallback is off.</p>
                 </div>
@@ -1601,14 +1652,30 @@ function RoleEditDialog({
                             >
                               {snapshot.catalog.providers.map((p) => {
                                 const issue = describeProviderReadiness(p);
+                                const pCompat = checkProviderPermissionMode(p.id, agentPermissions, p.permissionModes, p.name);
+                                const tags = [
+                                  issue?.shortLabel ?? null,
+                                  pCompat.state === "incompatible" ? `no "${PERMISSION_LABELS[pCompat.requiredMode]}"` : null,
+                                ].filter((x): x is string => x !== null);
                                 return (
                                   <option key={p.id} value={p.id}>
-                                    {p.name}{issue ? ` (${issue.shortLabel})` : ""}
+                                    {p.name}{tags.length > 0 ? ` (${tags.join(", ")})` : ""}
                                   </option>
                                 );
                               })}
                             </select>
                           )}
+                          {(() => {
+                            if (!prov) return null;
+                            const pCompat = checkProviderPermissionMode(entry.provider, agentPermissions, prov.permissionModes, pName);
+                            if (pCompat.state === "incompatible") {
+                              return <p className="text-[11px] text-amber-700 dark:text-amber-400">{pCompat.message} {pCompat.remedy}</p>;
+                            }
+                            if (pCompat.state === "unknown") {
+                              return <p className="text-[11px] text-muted-foreground">{pCompat.message}</p>;
+                            }
+                            return null;
+                          })()}
                           {isInactive ? (
                             <p className="text-[11px] text-muted-foreground">Inactive while fallback is off</p>
                           ) : null}
@@ -2616,7 +2683,10 @@ function NumberSettingRow({
       return;
     }
     setDraftError(null);
-    if (num === current) {
+    if (!dirty) {
+      return;
+    }
+    if (num === current && row.source === "project") {
       setDirty(false);
       draftRevisionRef.current = null;
       return;
@@ -2659,7 +2729,16 @@ function NumberSettingRow({
               setBlockedHelp(null);
             }}
             onBlur={commit}
-            onKeyDown={(e) => { if (e.key === "Enter") commit(); }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                commit();
+              } else if (/^[0-9]$/.test(e.key) || e.key === "Backspace" || e.key === "Delete") {
+                if (draftRevisionRef.current === null) draftRevisionRef.current = snapshot.revision;
+                setDirty(true);
+                setDraftError(null);
+                setBlockedHelp(null);
+              }
+            }}
             className="min-h-10 w-24 text-right text-sm"
           />
           <span className="text-xs text-muted-foreground">{unit}</span>

@@ -1459,4 +1459,129 @@ describe("SettingsPage UI", () => {
     expect(b1.change.value.shadowCustomModel).toBeNull();
     expect(b1.change.value.entries).toEqual(["codex", "claude-code"]);
   });
+
+  it("QA F8 UI: marks unsupported permission modes on role cards, editor dropdowns, impact notice, and snapshot warnings, and shows unknown support", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    snap.catalog.providers = [
+      { id: "acp-gamma", name: "Gamma Agent", available: true, signedOut: false, status: "ready", permissionModes: ["accept-edits", "full"], modelsStatus: "ok", models: [], error: null },
+      { id: "codex", name: "Codex", available: true, signedOut: false, status: "ready", permissionModes: ["auto", "accept-edits", "full"], modelsStatus: "ok", models: [], error: null },
+      { id: "acp-unknown", name: "Mystery Agent", available: true, signedOut: false, status: "ready", permissionModes: null, modelsStatus: "ok", models: [], error: null },
+    ];
+    const buildRow = snap.rows.find((r) => r.key === "build")!;
+    buildRow.effective = { providerId: "acp-gamma", model: null, reasoningLevel: null, entries: ["acp-gamma", "codex"] };
+    buildRow.effectiveChain = ["acp-gamma", "codex"];
+    const qaRow = snap.rows.find((r) => r.key === "qa")!;
+    qaRow.effective = { providerId: "acp-unknown", model: null, reasoningLevel: null, entries: ["acp-unknown"] };
+    qaRow.effectiveChain = ["acp-unknown"];
+    snap.warnings = ['Builder: Gamma Agent does not support "Ask first" (supports: Accept edits, Full access).'];
+    rpcCallMock.mockResolvedValue(snap);
+    render(
+      <SettingsPage scope={{ kind: "project", prefix: "SHOP" }} section="providers" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    // Snapshot warning banner rendered on screen.
+    expect(await screen.findByRole("note")).toHaveTextContent(/Gamma Agent does not support "Ask first"/);
+    // Role card marks incompatible provider chip and shows remedy.
+    const buildCard = screen.getByText("Builder").closest(".border-b") as HTMLElement;
+    expect(within(buildCard).getByText(/no .Ask first./i)).toBeInTheDocument();
+    expect(within(buildCard).getByText(/Pick a different provider, or change permissions in Machines and permissions\./)).toBeInTheDocument();
+    // Role card shows unknown permission support explicitly.
+    const qaCard = screen.getByText("QA").closest(".border-b") as HTMLElement;
+    expect(within(qaCard).getByText(/Mystery Agent: permission support unknown\. Start may fail\./)).toBeInTheDocument();
+    // Editor dropdown marks unsupported provider and shows note under the select.
+    await user.click(within(buildCard).getByRole("button", { name: "Edit" }));
+    const prov1 = await screen.findByLabelText("Provider 1 for Builder");
+    expect(within(prov1).getByRole("option", { name: /Gamma Agent.*no "Ask first"/ })).toBeInTheDocument();
+    expect(within(screen.getByRole("dialog")).getByText(/Gamma Agent does not support "Ask first"/)).toBeInTheDocument();
+
+    // Tightening notice includes impact.warnings immediately after save.
+    cleanup();
+    const tightSnap = makeSnapshot({ scope: { kind: "defaults" } });
+    const permRow = tightSnap.rows.find((r) => r.key === "agentPermissions")!;
+    permRow.effective = "full";
+    const afterTight = makeSnapshot({ scope: { kind: "defaults" } });
+    afterTight.rows.find((r) => r.key === "agentPermissions")!.effective = "auto";
+    afterTight.warnings = ['Defaults · Builder: Gamma Agent does not support "Ask first" (supports: Accept edits, Full access).'];
+    rpcCallMock.mockImplementation(async (name: string) => {
+      if (name === "settings_read") return tightSnap;
+      return {
+        kind: "ok",
+        snapshot: afterTight,
+        impact: {
+          affectedProjects: ["SHOP"],
+          unchangedProjects: [],
+          displacedChoices: [],
+          warnings: ['Defaults · Builder: Gamma Agent does not support "Ask first" (supports: Accept edits, Full access).'],
+          overlaps: [],
+          trialChange: null,
+        },
+      };
+    });
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="machines" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const permSelect = await screen.findByLabelText("Agent permissions");
+    await user.selectOptions(permSelect, "auto");
+    expect(await screen.findByRole("status")).toHaveTextContent(/Gamma Agent does not support "Ask first"/);
+  });
+
+  it("QA F3 UI: typing inherited 3 on Pull requests left pins 3 for the project without changing shared 3, while tabbing without typing saves nothing", async () => {
+    const user = userEvent.setup();
+    let snap = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    snap.trialSummary = { scope: "shared", trialId: 0, runs: 1, comparedRuns: 0 };
+    snap.rows.find((r) => r.key === "shadowMode")!.effective = "next";
+    const prsRow = snap.rows.find((r) => r.key === "shadowPrs")!;
+    prsRow.effective = 3;
+    prsRow.default = 3;
+    prsRow.source = "shared";
+    const applies: Array<{ change: Record<string, unknown> }> = [];
+    rpcCallMock.mockImplementation(async (name: string, payload: { change: Record<string, unknown> }) => {
+      if (name === "settings_read") return snap;
+      if (name === "settings_apply") {
+        applies.push(payload);
+        if (payload.change.key === "shadowPrs" && payload.change.value === 3) {
+          const next = structuredClone(snap);
+          next.trialSummary = { scope: "private", trialId: 1, runs: 0, comparedRuns: 0 };
+          const r = next.rows.find((x) => x.key === "shadowPrs")!;
+          r.effective = 3;
+          r.source = "project";
+          snap = next;
+          return { kind: "ok", snapshot: next, impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: "SHOP switches from the shared trial to its own private trial with 3 pull request(s) left." } };
+        }
+        if (payload.change.key === "shadowBlocks" && payload.change.value === true) {
+          const next = structuredClone(snap);
+          const b = next.rows.find((x) => x.key === "shadowBlocks")!;
+          b.effective = true;
+          b.source = "project";
+          snap = next;
+          return { kind: "ok", snapshot: next, impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+        }
+      }
+      return snap;
+    });
+
+    render(
+      <SettingsPage scope={{ kind: "project", prefix: "SHOP" }} section="trial" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const input = await screen.findByLabelText("Pull requests left");
+    expect(input).toHaveValue(3);
+    // Focus and leave without typing -> saves nothing.
+    await user.click(input);
+    await user.tab();
+    expect(applies).toHaveLength(0);
+    // Type 3 over existing 3 and press Enter -> explicitly pins 3 for SHOP!
+    await user.click(input);
+    await user.clear(input);
+    await user.type(input, "3{Enter}");
+    await waitFor(() => expect(applies).toHaveLength(1));
+    expect(applies[0]!.change).toEqual({ kind: "set", key: "shadowPrs", value: 3 });
+    expect(await screen.findByText(/uses its own private trial/i)).toBeInTheDocument();
+    const prsRowEl = input.closest("[data-setting-row='shadowPrs']") as HTMLElement;
+    expect(within(prsRowEl).getByText("Set for Storefront")).toBeInTheDocument();
+    // Now enabling shadowBlocks succeeds cleanly.
+    const sw = screen.getByRole("switch", { name: "Its changes hold the pull request" });
+    await user.click(sw);
+    await waitFor(() => expect(applies).toHaveLength(2));
+    expect(applies[1]!.change).toEqual({ kind: "set", key: "shadowBlocks", value: true });
+  });
 });

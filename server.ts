@@ -4363,11 +4363,14 @@ export default async function plugin(bb: BbPluginApi) {
         remedy: primary.issue.remedy(primary.name),
       };
     }
-    const reason = args.role === "designreview"
+    const baseReason = args.role === "designreview"
       ? "Uses its direct seat (falls back to Planner if unavailable)."
       : args.role === "scenarios"
         ? "Uses its direct seat (falls back to QA if unavailable)."
         : "Uses its direct seat.";
+    const reason = primary.perm.state === "unknown"
+      ? `${baseWhyTrimDot(baseReason)} ${primary.perm.message}`
+      : baseReason;
     return {
       outcome: "direct",
       providerId: args.exec.providerId,
@@ -4377,6 +4380,7 @@ export default async function plugin(bb: BbPluginApi) {
       reason,
     };
   }
+  const baseWhyTrimDot = (s: string) => s.replace(/\.+$/, "") + ".";
 
   async function auxiliaryExecution(
     factory: Factory,
@@ -13631,6 +13635,8 @@ ${findings}`;
           };
         }
         const offLoadNote = offPick.loadStats !== null ? `; ${formatLoadReason(offPick.loadStats, offPick.loadMode)}` : "";
+        const offStartPerm = checkProviderPermissionMode(entry.provider, activePermissionMode, permissionModesByHost.get(offPick.selectedHost)?.get(entry.provider), pName);
+        const offUnknownNote = offStartPerm.state === "unknown" ? ` ${offStartPerm.message}` : "";
         return {
           role,
           label,
@@ -13642,7 +13648,7 @@ ${findings}`;
           hostId: offPick.selectedHost,
           hostName: hostNames.get(offPick.selectedHost) ?? offPick.selectedHost,
           quotaSource: null,
-          reason: appendNotes(`First choice (fallback is off)${offLoadNote}.`),
+          reason: appendNotes(`First choice (fallback is off)${offLoadNote}.${offUnknownNote}`),
           remedy: null,
           ageMs: null,
         };
@@ -13727,7 +13733,10 @@ ${findings}`;
           };
         }
         const pausedNotes = pick.pausedReasons.map((m) => `${m.name}: ${m.reason}`);
-        const uniqueSkipped = dedupeSkippedNotes([...pausedNotes, ...evaluated.skippedNotes]);
+        const uniqueSkipped = dedupeSkippedNotes([...pausedNotes, ...evaluated.skippedNotes]).map((s) => s.replace(/\.+$/, ""));
+        const allPermIncompatible = pausedNotes.length === 0
+          && evaluated.skippedNotes.length > 0
+          && evaluated.skippedNotes.every((note) => /does not support "/.test(note));
         return {
           role,
           label,
@@ -13739,15 +13748,19 @@ ${findings}`;
           hostId: null,
           hostName: null,
           quotaSource: null,
-          reason: uniqueSkipped.length > 0 ? uniqueSkipped.join("; ") + "." : "No eligible provider found.",
+          reason: uniqueSkipped.length > 0 ? `${uniqueSkipped.join("; ")}.` : "No eligible provider found.",
           remedy: stateFailedHosts.length > 0
             ? "Provider status check failed on one machine. Try again in a moment."
-            : "Add a fallback provider, sign in, or wait for quota to reset.",
+            : allPermIncompatible
+              ? "Pick a different provider, or change permissions in Machines and permissions."
+              : "Add a fallback provider, sign in, or wait for quota to reset.",
           ageMs: null,
         };
       }
       const winName = safeProviderLabel(winner.entry.provider, stateByHost.get(winner.hostId)?.get(winner.entry.provider)?.displayName);
       const winAge = winner.observedAtMs !== null ? Math.max(0, nowMs - winner.observedAtMs) : null;
+      const winPerm = checkProviderPermissionMode(winner.entry.provider, activePermissionMode, permissionModesByHost.get(winner.hostId)?.get(winner.entry.provider), winName);
+      const winUnknownNote = winPerm.state === "unknown" ? ` ${winPerm.message}` : "";
       const uniqueWinnerSkipped = dedupeSkippedNotes(evaluated.skippedNotes);
       const baseWhy = winner.rank === 0
         ? (chain.length === 1 ? "Its only provider" : "First choice")
@@ -13768,7 +13781,7 @@ ${findings}`;
         hostId: winner.hostId,
         hostName: hostNames.get(winner.hostId) ?? winner.hostId,
         quotaSource: winner.quotaSource !== winner.entry.provider ? winner.quotaSource : null,
-        reason: appendNotes(detailParts ? `${baseWhy}; ${detailParts}.` : `${baseWhy}.`),
+        reason: appendNotes(`${detailParts ? `${baseWhy}; ${detailParts}.` : `${baseWhy}.`}${winUnknownNote}`),
         remedy: null,
         ageMs: winAge,
       };

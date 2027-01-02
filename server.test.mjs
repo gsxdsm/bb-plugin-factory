@@ -22063,6 +22063,30 @@ test('SF-13 PR 2 round 8: permission-mode parity across direct aux seats, unchan
     assert.equal(resetRes.kind, 'ok', JSON.stringify(resetRes));
     assert.ok(resetRes.impact.warnings.some((w) => /acp-gamma|Gamma/i.test(w) && /Ask first/.test(w)));
   }
+
+  // QA F8 preview fixes: all-unsupported enabled list gives permission remedy with no double period; unknown metadata states it.
+  {
+    const fxAllBad = await mkFx({
+      quotaPolicy: 'balanced',
+      agentPermissions: 'auto',
+      providerChains: { build: ['acp-gamma'] },
+      rolesPatch: { build: { providerId: 'acp-gamma', model: null, reasoningLevel: null } },
+    });
+    const nowBad = await fxAllBad.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    const bBad = nowBad.roles.find((r) => r.role === 'build');
+    assert.equal(bBad.outcome, 'cannot_start');
+    assert.ok(!bBad.reason.includes('..'), `double period in reason: ${bBad.reason}`);
+    assert.equal(bBad.remedy, 'Pick a different provider, or change permissions in Machines and permissions.');
+
+    const fxUnknown = await mkFx({
+      quotaPolicy: 'off',
+      agentPermissions: 'auto',
+      hostModes: { h1: { 'acp-gamma': undefined, codex: undefined, 'claude-code': undefined, 'acp-cursor': undefined } },
+      rolesPatch: { build: { providerId: 'acp-gamma', model: null, reasoningLevel: null } },
+    });
+    const nowUnk = await fxUnknown.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+    assert.match(nowUnk.roles.find((r) => r.role === 'build').reason, /permission support unknown\. Start may fail\./i);
+  }
 });
 
 test('SF-13 PR 2 round 3 (R1-3): settings_now placement parity matrix across pool/platform/fresh/policy/load', async t => {
