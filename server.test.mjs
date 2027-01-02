@@ -14126,6 +14126,73 @@ test('SF-27 round 5: busy waits instead of dropping, self-started turns count as
     assert.equal(await bb.storage.kv.get('review-stall:thr_review1'), FULL_A);
   });
 
+  // 8c-5. Overlapping cancelStartupRetry and thread.idle stall checks send once, and release the guard on failure.
+  await t.test('8c-5: overlapping cancel and idle stall checks send once and release on failure', async () => {
+    for (const failFirst of [false, true]) {
+      const sent = [];
+      let leadCalls = 0;
+      let releaseFirst = null;
+      let enteredFirst = null;
+      const firstInFlight = new Promise(resolve => { enteredFirst = resolve; });
+      const gateFirst = new Promise(resolve => { releaseFirst = resolve; });
+      const eventsByThread = new Map();
+      const { bb, harness } = await fixture(t, false, {
+        agents: [leadAgent, { threadId: 'thr_review1', role: 'review1', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 }],
+        prs: [prRecord({ number: 7, headSha: FULL_A, reviews: [{ role: 'review1', threadId: 'thr_review1', sha: FULL_A, verdict: 'pending', covered: [], at: '' }] })],
+      }, {
+        tasksRpc: async ({ method }) => {
+          if (method === 'decision.get') return null;
+          if (method === 'listTasks') return { tasks: [] };
+          return undefined;
+        },
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+          events: { list: mockEventsList(id => eventsByThread.get(id)) },
+          queuedMessages: { list: async () => [] },
+          send: async args => {
+            if (args.threadId === 'thr_lead') {
+              leadCalls++;
+              if (leadCalls === 1) {
+                enteredFirst();
+                await gateFirst;
+                if (failFirst) throw new Error('Lead offline');
+              }
+            }
+            sent.push(args);
+            return { delivery: 'sent', ok: true };
+          },
+        },
+      });
+      await bb.storage.kv.set('startup-retry:thr_review1', {
+        threadId: 'thr_review1', prefix: 'TEST', taskKey: 'TEST-1', role: 'review1', pr: 7,
+        requestId: 'req_prev', attempts: 1, errorText: 'connection refused',
+        sendAt: Date.now() - 1, status: 'escalated', blocked: false, escalatedAt: null, note: null,
+      });
+      eventsByThread.set('thr_review1', idleTurnEvents('req_newer', 'Done without verdict.'));
+      const current = await harness.lifecycle.reload(plugin);
+      const watchRun = runBoardWatchOnce(current.harness);
+      await firstInFlight;
+      // While cancelStartupRetry's tellLead is still in flight, thread.idle fires for the same reviewer.
+      await current.harness.behavior.emitThreadEvent('thread.idle', {
+        thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+        lastAssistantText: 'Done without verdict.',
+      });
+      releaseFirst();
+      await watchRun;
+      if (failFirst) {
+        assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 0);
+        assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), undefined);
+        // Guard was released after failure, so a follow-up idle sends exactly one alert.
+        await current.harness.behavior.emitThreadEvent('thread.idle', {
+          thread: makeThreadResponse({ id: 'thr_review1', status: 'idle', providerId: 'codex' }),
+          lastAssistantText: 'Done without verdict.',
+        });
+      }
+      assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1, `failFirst=${failFirst}: expected 1 Lead message`);
+      assert.equal(await current.bb.storage.kv.get('review-stall:thr_review1'), FULL_A);
+    }
+  });
+
   // 8d. A queued message held past the first 60 s restarts sendAt, so popping into the gap causes no handoff, block or report.
   await t.test('8d: message held past first 60s wait resets sendAt and cancels when taken', async () => {
     const sent = [];

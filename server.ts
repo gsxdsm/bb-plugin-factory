@@ -11036,6 +11036,7 @@ ${findings}`;
     return { kind: "ready", factory, agent, input: parsed.data.input ?? null, stuck };
   }
 
+  const reviewStallInFlight = new Set<string>();
   async function checkPrReviewerStall(factory: Factory, agent: Agent): Promise<void> {
     if (factory.archivedAt !== null || agent.pr === null || agent.role === "shadow") return;
     if (!(PR_REVIEW_ROLES as readonly string[]).includes(agent.role)) return;
@@ -11045,9 +11046,16 @@ ${findings}`;
     const review = latestReview(pr, agent.role as PrReviewRole);
     if (review?.threadId !== agent.threadId || review.verdict !== "pending") return;
     const key = `review-stall:${agent.threadId}`;
-    if ((await bb.storage.kv.get(key)) === pr.headSha) return;
-    if (await tellLead(factory, `[factory] ${ROLES[agent.role].label} for ${pr.taskKey} stopped without recording a verdict on PR #${pr.number}. The review gate remains closed. Ask thread ${agent.threadId} to finish its review and record its verdict, or replace it if it cannot continue.`)) {
-      await bb.storage.kv.set(key, pr.headSha);
+    const inFlightKey = `${agent.threadId}:${pr.headSha}`;
+    if (reviewStallInFlight.has(inFlightKey)) return;
+    reviewStallInFlight.add(inFlightKey);
+    try {
+      if ((await bb.storage.kv.get(key)) === pr.headSha) return;
+      if (await tellLead(factory, `[factory] ${ROLES[agent.role].label} for ${pr.taskKey} stopped without recording a verdict on PR #${pr.number}. The review gate remains closed. Ask thread ${agent.threadId} to finish its review and record its verdict, or replace it if it cannot continue.`)) {
+        await bb.storage.kv.set(key, pr.headSha);
+      }
+    } finally {
+      reviewStallInFlight.delete(inFlightKey);
     }
   }
 
