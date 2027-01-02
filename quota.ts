@@ -106,6 +106,7 @@ export function catalogKey(hostId: string, providerId: string): string {
 }
 
 export type ClaudeFamily = "opus" | "sonnet" | "haiku" | "fable";
+type AntigravityGroup = "gemini" | "claude_gpt";
 
 const CLAUDE_FAMILIES: readonly ClaudeFamily[] = ["opus", "sonnet", "haiku", "fable"];
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -113,6 +114,8 @@ const TZ_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+)
 const FIVE_HOUR_RE = /\b5\s*h(?:ours?)?\b/i;
 const WEEKLY_RE = /\b(weekly|week|7\s*d(?:ays?)?)\b/i;
 const FAMILY_VERSION_RE = /^(opus|sonnet|haiku|fable)(?:[\s._-]v?\d+(?:[\s._-]\d+)*)?$/;
+const ANTIGRAVITY_GEMINI_LABEL_RE = /^gemini models\s*:/i;
+const ANTIGRAVITY_CLAUDE_GPT_LABEL_RE = /^claude and gpt models\s*:/i;
 
 /** Strictly parse a timezone-qualified ISO 8601 instant, rejecting calendar rollovers. */
 export function parseResetMs(value: unknown): { ok: true; ms: number | null } | { ok: false } {
@@ -206,9 +209,34 @@ function legacyClaudeLabelFamily(label: unknown): ClaudeFamily | null {
   return null;
 }
 
+/**
+ * Extract Antigravity quota group evidence from a model ID or group name.
+ * Returns null if no recognized group applies, or "ambiguous" if both groups appear.
+ */
+function extractAntigravityGroup(raw: string): AntigravityGroup | "ambiguous" | null {
+  const norm = raw.trim().toLowerCase();
+  if (!norm) return null;
+  const tokens = norm.split(/[^a-z0-9]+/).filter(Boolean);
+  const hasGemini = tokens.includes("gemini");
+  const hasClaudeOrGpt = tokens.includes("claude") || tokens.includes("gpt") || extractClaudeFamily(norm) !== null;
+  if (hasGemini && hasClaudeOrGpt) return "ambiguous";
+  if (hasGemini) return "gemini";
+  if (hasClaudeOrGpt) return "claude_gpt";
+  return null;
+}
+
+function antigravityLabelGroup(label: unknown): AntigravityGroup | null {
+  if (typeof label !== "string") return null;
+  const norm = label.trim();
+  if (ANTIGRAVITY_GEMINI_LABEL_RE.test(norm)) return "gemini";
+  if (ANTIGRAVITY_CLAUDE_GPT_LABEL_RE.test(norm)) return "claude_gpt";
+  return null;
+}
+
 function parseWindowScope(providerId: string, win: Record<string, unknown>): QuotaWindowScope {
   const hasModelProp = Object.prototype.hasOwnProperty.call(win, "model") && win.model !== undefined && win.model !== null;
   const legacyFamily = providerId === "claude-code" ? legacyClaudeLabelFamily(win.label) : null;
+  const agLabelGroup = providerId === "acp-antigravity" ? antigravityLabelGroup(win.label) : null;
   if (hasModelProp) {
     if (typeof win.model !== "string") return { kind: "global" };
     const normModel = win.model.trim().toLowerCase();
@@ -219,9 +247,15 @@ function parseWindowScope(providerId: string, win: Record<string, unknown>): Quo
         return { kind: "global" };
       }
     }
+    if (agLabelGroup !== null) {
+      if (extractAntigravityGroup(normModel) !== agLabelGroup) {
+        return { kind: "global" };
+      }
+    }
     return { kind: "model", value: normModel };
   }
   if (legacyFamily !== null) return { kind: "model", value: legacyFamily };
+  if (agLabelGroup !== null) return { kind: "model", value: agLabelGroup === "gemini" ? "gemini" : "claude and gpt" };
   return { kind: "global" };
 }
 
@@ -256,24 +290,28 @@ function lookupInCatalog(queryNorm: string, entry: CatalogProjectionEntry | unde
   };
 }
 
-function collectFamilies(queryNorm: string, lookups: readonly (CatalogLookup | null)[]): { families: Set<ClaudeFamily>; ambiguous: boolean } {
-  const families = new Set<ClaudeFamily>();
+function collectGroups<T extends string>(
+  queryNorm: string,
+  lookups: readonly (CatalogLookup | null)[],
+  extract: (raw: string) => T | "ambiguous" | null,
+): { groups: Set<T>; ambiguous: boolean } {
+  const groups = new Set<T>();
   let ambiguous = false;
-  const direct = extractClaudeFamily(queryNorm);
+  const direct = extract(queryNorm);
   if (direct === "ambiguous") ambiguous = true;
-  else if (direct !== null) families.add(direct);
+  else if (direct !== null) groups.add(direct);
   for (const lookup of lookups) {
     if (!lookup) continue;
     for (const pair of lookup.matches) {
       for (const field of [pair.id, pair.model]) {
-        const fam = extractClaudeFamily(field);
-        if (fam === "ambiguous") ambiguous = true;
-        else if (fam !== null) families.add(fam);
+        const group = extract(field);
+        if (group === "ambiguous") ambiguous = true;
+        else if (group !== null) groups.add(group);
       }
     }
   }
-  if (families.size > 1) ambiguous = true;
-  return { families, ambiguous };
+  if (groups.size > 1) ambiguous = true;
+  return { groups, ambiguous };
 }
 
 /**
@@ -281,6 +319,7 @@ function collectFamilies(queryNorm: string, lookups: readonly (CatalogLookup | n
  * Conservative: returns true (retain constraint) unless the scope is provably disjoint.
  */
 function scopeAppliesToTarget(
+  providerId: string,
   scope: QuotaWindowScope,
   targetModel: string | null,
   reportingCatalog: CatalogProjectionEntry | undefined,
@@ -294,19 +333,20 @@ function scopeAppliesToTarget(
   const normScope = scope.value;
   if (normScope === normTarget) return true;
 
-  const directScopeFam = extractClaudeFamily(normScope);
-  const directTargetFam = extractClaudeFamily(normTarget);
-  if (directScopeFam === "ambiguous" || directTargetFam === "ambiguous") return true;
+  const extractGroup = providerId === "acp-antigravity" ? extractAntigravityGroup : extractClaudeFamily;
+  const directScopeGroup = extractGroup(normScope);
+  const directTargetGroup = extractGroup(normTarget);
+  if (directScopeGroup === "ambiguous" || directTargetGroup === "ambiguous") return true;
 
   const repScope = lookupInCatalog(normScope, reportingCatalog);
   const candScope = sameHost ? repScope : lookupInCatalog(normScope, candidateCatalog);
   const repTarget = lookupInCatalog(normTarget, reportingCatalog);
   const candTarget = sameHost ? repTarget : lookupInCatalog(normTarget, candidateCatalog);
 
-  const scopeFam = collectFamilies(normScope, [repScope, candScope]);
-  const targetFam = collectFamilies(normTarget, [repTarget, candTarget]);
+  const scopeGroup = collectGroups<string>(normScope, [repScope, candScope], extractGroup);
+  const targetGroup = collectGroups<string>(normTarget, [repTarget, candTarget], extractGroup);
 
-  if (scopeFam.ambiguous || targetFam.ambiguous) return true;
+  if (scopeGroup.ambiguous || targetGroup.ambiguous) return true;
 
   // If any matched catalog pair links scope and target to the same normalized id or model, retain.
   const scopeMatchIds = new Set<string>();
@@ -329,19 +369,19 @@ function scopeAppliesToTarget(
   const catalogsAgreeOn = (rep: CatalogLookup | null, cand: CatalogLookup | null): boolean =>
     rep !== null && cand !== null && rep.uniqueId !== null && cand.uniqueId !== null && rep.uniqueId === cand.uniqueId;
 
-  // Unambiguous different Claude families exclude unless catalog-derived evidence is missing, non-unique, or conflicting.
-  if (scopeFam.families.size === 1 && targetFam.families.size === 1) {
-    const f1 = [...scopeFam.families][0]!;
-    const f2 = [...targetFam.families][0]!;
-    if (f1 === f2) return true;
-    if (directScopeFam === null && !catalogsAgreeOn(repScope, candScope)) return true;
-    if (directTargetFam === null && !catalogsAgreeOn(repTarget, candTarget)) return true;
+  // Unambiguous different families/groups exclude unless catalog-derived evidence is missing, non-unique, or conflicting.
+  if (scopeGroup.groups.size === 1 && targetGroup.groups.size === 1) {
+    const g1 = [...scopeGroup.groups][0]!;
+    const g2 = [...targetGroup.groups][0]!;
+    if (g1 === g2) return true;
+    if (directScopeGroup === null && !catalogsAgreeOn(repScope, candScope)) return true;
+    if (directTargetGroup === null && !catalogsAgreeOn(repTarget, candTarget)) return true;
     return false;
   }
 
-  // Use the catalog-ID exclusion rule only when the scope has no Claude family.
+  // Use the catalog-ID exclusion rule only when the scope has no recognized family/group.
   if (
-    scopeFam.families.size === 0 &&
+    scopeGroup.groups.size === 0 &&
     catalogsAgreeOn(repScope, candScope) &&
     catalogsAgreeOn(repTarget, candTarget) &&
     repScope!.uniqueId !== repTarget!.uniqueId
@@ -662,7 +702,7 @@ export function normalizeQuotaBatch(input: QuotaBatchInput): QuotaBatchResult {
 
       // Evaluate applicability per source window BEFORE collapsing identical normalized constraints.
       for (const sw of report.validWindows) {
-        if (!scopeAppliesToTarget(sw.window.scope, candidate.model, reportingCatalog, candidateCatalog, sameHost)) {
+        if (!scopeAppliesToTarget(candidate.providerId, sw.window.scope, candidate.model, reportingCatalog, candidateCatalog, sameHost)) {
           continue;
         }
         if (isOwn) ownHasUsableWindow = true;
@@ -678,7 +718,7 @@ export function normalizeQuotaBatch(input: QuotaBatchInput): QuotaBatchResult {
       }
 
       for (const inc of report.incompleteWindows) {
-        if (!scopeAppliesToTarget(inc.scope, candidate.model, reportingCatalog, candidateCatalog, sameHost)) {
+        if (!scopeAppliesToTarget(candidate.providerId, inc.scope, candidate.model, reportingCatalog, candidateCatalog, sameHost)) {
           continue;
         }
         hasAnyIncomplete = true;
