@@ -1769,3 +1769,69 @@ test('SF-50 #8: settings service rejects draftActive when quota routing is now o
   assert.equal(res.kind, 'invalid');
   assert.match(res.errors[0].message, /Quota routing is now on/i);
 });
+
+test('SF-50 round 1: coupled roster + providerChains rollback sends 0 notices when confirmed restored and 1 uncertain notice when rollback fails', async () => {
+  const { createSettingsService } = await import('./settings-service.ts');
+  const makeSvc = ({ failRosterRollback }) => {
+    const events = [];
+    let native = { quotaPolicy: 'balanced', providerChains: JSON.stringify({ build: ['claude-code'], review1: ['codex'] }) };
+    let roster = { roles: Object.fromEntries(AGENT_KEYS.map(k => [k, { providerId: 'claude-code', model: null, reasoningLevel: null }])), shadowCustomModel: null };
+    const factory = makeFactory('SHOP', { settingsOverrides: { initialized: true } });
+    let failNativeReadback = false;
+    const service = createSettingsService({
+      pluginId: 'desvio-factory',
+      readNativeRaw: async () => {
+        if (failNativeReadback) { failNativeReadback = false; throw new Error('native readback boom'); }
+        return { ...native };
+      },
+      writeNative: async (patch) => {
+        const isForward = patch.providerChains === JSON.stringify({ build: ['acp-antigravity'], review1: ['codex'] });
+        native = { ...native, ...patch };
+        if (isForward) failNativeReadback = true;
+        return { ...native };
+      },
+      readRoster: async () => structuredClone(roster),
+      writeRoster: async (next) => {
+        if (failRosterRollback && next.roles.build.providerId === 'claude-code') throw new Error('roster rollback boom');
+        roster = structuredClone(next);
+        return structuredClone(roster);
+      },
+      readKv: async () => undefined,
+      writeKv: async () => {},
+      deleteKv: async () => {},
+      listFactories: async () => [factory],
+      findFactory: async () => factory,
+      mutateFactory: async (_p, fn) => { fn(factory); return factory; },
+      onFactoriesChanged: () => {},
+    });
+    return { service, events };
+  };
+
+  // Case A: rollback succeeds and is confirmed -> 0 notices.
+  const okRollback = makeSvc({ failRosterRollback: false });
+  await okRollback.service.initializeExistingFactories();
+  const snapA = await okRollback.service.read({ kind: 'defaults' });
+  await assert.rejects(
+    okRollback.service.apply(snapA, {
+      kind: 'set',
+      key: 'build',
+      value: { providerId: 'acp-antigravity', model: null, reasoningLevel: null, entries: ['acp-antigravity'] },
+    }, { kind: 'page' }, undefined, { onCommitted: (_s, meta) => { okRollback.events.push(meta); } }),
+    /roster and providerChains was restored/,
+  );
+  assert.equal(okRollback.events.length, 0);
+
+  // Case B: roster rollback fails -> 1 uncertain notice.
+  const badRollback = makeSvc({ failRosterRollback: true });
+  await badRollback.service.initializeExistingFactories();
+  const snapB = await badRollback.service.read({ kind: 'defaults' });
+  await assert.rejects(
+    badRollback.service.apply(snapB, {
+      kind: 'set',
+      key: 'build',
+      value: { providerId: 'acp-antigravity', model: null, reasoningLevel: null, entries: ['acp-antigravity'] },
+    }, { kind: 'page' }, undefined, { onCommitted: (_s, meta) => { badRollback.events.push(meta); } }),
+    /roster rollback failed/,
+  );
+  assert.deepEqual(badRollback.events, [{ uncertain: true }]);
+});

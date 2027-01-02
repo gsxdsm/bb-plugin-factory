@@ -101,6 +101,9 @@ function scopeKey(scope: SettingsScopeInput): string {
   return scope.kind === "defaults" ? "defaults" : `project:${scope.prefix}`;
 }
 
+// Preserved across key={scopeKey} remounts in app.tsx so keyboard tab navigation keeps focus.
+let pendingScopeTabFocusKey: string | null = null;
+
 function formatError(cause: unknown): string {
   const raw = cause instanceof Error ? cause.message : String(cause);
   if (/Failed to fetch|NetworkError|Load failed|ERR_CONNECTION/i.test(raw)) {
@@ -597,9 +600,21 @@ export function SettingsPage({
     if (nextIndex === -1) return;
     e.preventDefault();
     const target = scopeTabs[nextIndex];
-    if (target) onSelectScope(target);
+    if (target) {
+      pendingScopeTabFocusKey = scopeKey(target);
+      onSelectScope(target);
+    }
     scopeTabRefs.current[nextIndex]?.focus();
   };
+
+  useEffect(() => {
+    if (snapshot === null) return;
+    if (pendingScopeTabFocusKey !== scopeKey(scope)) return;
+    const targetEl = scopeTabRefs.current[activeScopeTabIndex];
+    if (!targetEl) return;
+    pendingScopeTabFocusKey = null;
+    targetEl.focus();
+  }, [snapshot, scope, activeScopeTabIndex, activeFactories.length]);
 
   const scopeSelector = (
     <div className="flex flex-wrap items-center gap-2">
@@ -630,7 +645,7 @@ export function SettingsPage({
             aria-selected={scope.kind === "defaults"}
             tabIndex={activeScopeTabIndex === 0 ? 0 : -1}
             onKeyDown={(e) => handleScopeTabKeyDown(0, e)}
-            onClick={() => onSelectScope({ kind: "defaults" })}
+            onClick={() => { pendingScopeTabFocusKey = null; onSelectScope({ kind: "defaults" }); }}
             className={cn(
               "inline-flex min-h-10 items-center gap-1.5 rounded-full border px-3.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               scope.kind === "defaults"
@@ -653,7 +668,7 @@ export function SettingsPage({
                 aria-selected={active}
                 tabIndex={activeScopeTabIndex === tabIdx ? 0 : -1}
                 onKeyDown={(e) => handleScopeTabKeyDown(tabIdx, e)}
-                onClick={() => onSelectScope({ kind: "project", prefix: f.prefix })}
+                onClick={() => { pendingScopeTabFocusKey = null; onSelectScope({ kind: "project", prefix: f.prefix }); }}
                 className={cn(
                   "inline-flex min-h-10 items-center gap-1.5 rounded-full border px-3.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   active
@@ -1460,6 +1475,7 @@ function RoleEditDialog({
   const [error, setError] = useState<string | null>(null);
   const [challenge, setChallenge] = useState<{ token: string; reasons: string[]; suggestions: string[]; sharedProvider: string | null } | null>(null);
   const [conflictLatest, setConflictLatest] = useState<SettingsSnapshotDto | null>(null);
+  const [typedCustomCleared, setTypedCustomCleared] = useState<{ model: string; from: string; to: string } | null>(null);
   const errorRef = useRef<HTMLDivElement | null>(null);
   const upRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const downRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -1468,7 +1484,17 @@ function RoleEditDialog({
   const focusErr = () => setTimeout(() => errorRef.current?.focus(), 0);
 
   const applyDraftEdit = (next: (prev: RoleDraft) => RoleDraft) => {
-    setDraft(next);
+    setDraft((prev) => {
+      const updated = next(prev);
+      if (role === "shadow" && prev.base.role.custom == null && prev.custom !== null && updated.custom === null) {
+        const prevProv = projectRoleDraft(prev).role.provider;
+        const nextProv = projectRoleDraft(updated).role.provider;
+        if (prevProv !== nextProv) {
+          setTypedCustomCleared({ model: prev.custom, from: prevProv, to: nextProv });
+        }
+      }
+      return updated;
+    });
     setDirty(true);
     setChallenge(null);
     setError(null);
@@ -1894,6 +1920,7 @@ function RoleEditDialog({
                   maxLength={200}
                   onChange={(e) => {
                     const nextVal = e.target.value.trim() === "" ? null : e.target.value;
+                    setTypedCustomCleared(null);
                     applyDraftEdit((prev) => editRoleDraft(prev, ["custom", -1, nextVal]));
                   }}
                   placeholder="Overrides the ordinary model for the trial reviewer only"
@@ -1906,6 +1933,12 @@ function RoleEditDialog({
                   {projection.customClearedReason === "moved_first"
                     ? `Moving ${providerDisplayName(draft.base.role.provider, snapshot.catalog.providers)} out of first place will clear its custom model (${draft.base.role.custom}).`
                     : `Replacing ${providerDisplayName(draft.base.role.provider, snapshot.catalog.providers)} will clear its custom model (${draft.base.role.custom}).`}
+                </p>
+              ) : typedCustomCleared !== null ? (
+                <p className="text-xs text-amber-700 dark:text-amber-400">
+                  Cleared custom model ({typedCustomCleared.model}) because the running provider changed from{" "}
+                  {providerDisplayName(typedCustomCleared.from, snapshot.catalog.providers)} to{" "}
+                  {providerDisplayName(typedCustomCleared.to, snapshot.catalog.providers)}.
                 </p>
               ) : projection.customInactive ? (
                 <p className="text-xs text-muted-foreground">
@@ -1950,6 +1983,7 @@ function RoleEditDialog({
                       }
                       openedRevisionRef.current = conflictLatest.revision;
                       setDirty(false);
+                      setTypedCustomCleared(null);
                       setConflictLatest(null);
                       setChallenge(null);
                       setError(null);
@@ -2813,14 +2847,26 @@ function NumberSettingRow({
   const [blockedHelp, setBlockedHelp] = useState<{ reason: string; command: string | null } | null>(null);
   const draftRevisionRef = useRef<string | null>(null);
   const skipBlurCommitRef = useRef(false);
+  const prevSourceRef = useRef(row?.source);
 
   useEffect(() => {
+    const prevSource = prevSourceRef.current;
+    prevSourceRef.current = row?.source;
+    if (prevSource === "project" && row?.source !== undefined && row.source !== "project") {
+      setDirty(false);
+      draftRevisionRef.current = null;
+      skipBlurCommitRef.current = false;
+      setDraft(String(current));
+      setDraftError(null);
+      setBlockedHelp(null);
+      return;
+    }
     if (!dirty) {
       setDraft(String(current));
       draftRevisionRef.current = null;
       skipBlurCommitRef.current = false;
     }
-  }, [current, dirty]);
+  }, [current, dirty, row?.source]);
 
   if (!row) return null;
 
@@ -2952,7 +2998,7 @@ function ReviewsSection(props: {
         <h2 className="text-base font-semibold">Reviews</h2>
         <div className="divide-y divide-border rounded-lg border border-border bg-card">
           <GuardBoolRow {...props} rowKey="prReviews" />
-          <NumberSettingRow {...props} rowKey="deepReviewLines" unit="changed lines" min={1} max={100_000} tightenOnlyIncreaseBlocked />
+          <NumberSettingRow key={`${scopeKey(scope)}:deepReviewLines`} {...props} rowKey="deepReviewLines" unit="changed lines" min={1} max={100_000} tightenOnlyIncreaseBlocked />
           <GuardBoolRow {...props} rowKey="evidenceContract" turnOffHelp={terminalHelpForSet("evidenceContract", false, scope)} />
           <GuardBoolRow {...props} rowKey="visualProofEnabled" turnOffHelp={terminalHelpForSet("visualProofEnabled", false, scope)} />
           <GuardBoolRow {...props} rowKey="rafterScans" turnOffHelp={terminalHelpForSet("rafterScans", false, scope)} />
@@ -3117,7 +3163,7 @@ function UpkeepSection(props: {
         <GuardBoolRow {...props} rowKey="nightlyChecks" />
         <GuardBoolRow {...props} rowKey="outcomesEnabled" turnOffHelp={terminalHelpForSet("outcomesEnabled", false, scope)} />
         <GuardBoolRow {...props} rowKey="taskCleanupEnabled" />
-        <NumberSettingRow {...props} rowKey="leadCompactAtTokens" unit="tokens" min={0} max={2_000_000} />
+        <NumberSettingRow key={`${scopeKey(scope)}:leadCompactAtTokens`} {...props} rowKey="leadCompactAtTokens" unit="tokens" min={0} max={2_000_000} />
       </div>
     </div>
   );
@@ -3204,7 +3250,7 @@ function TrialSection(props: {
           <InheritorHint row={modeRow} scope={scope} projectNames={projectNames} />
         </div>
 
-        <NumberSettingRow {...props} rowKey="shadowPrs" unit="PRs" min={0} max={50} />
+        <NumberSettingRow key={`${scopeKey(scope)}:shadowPrs`} {...props} rowKey="shadowPrs" unit="PRs" min={0} max={50} />
         <GuardBoolRow {...props} rowKey="shadowBlocks" turnOffHelp={terminalHelpForSet("shadowBlocks", false, scope)} />
 
         {TRIAL_ROLES.map((role) => {

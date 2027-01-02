@@ -18089,8 +18089,10 @@ test('SF-13 PR 2: agent_set shadowCustomModel does not revert a concurrent shado
   bb.storage.kv.get = async (key) => {
     if (key === 'agents' && holdNextAgentsRead) {
       holdNextAgentsRead = false;
+      const stale = await origGet(key);
       readStartedResolve();
       await releaseRead;
+      return stale;
     }
     return origGet(key);
   };
@@ -22682,12 +22684,15 @@ test('SF-13 PR 2 R1-7: missing provider falls back on direct seats (start & prev
       }
       return origGet(k);
     };
-    await fx.harness.behavior.callRpc('agent_set', {
-      kind: 'exec',
-      key: 'qa',
-      exec: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' },
-    });
-    assert.equal(injectedFailure, true, 'expected to inject a failure on the post-save effectiveDefaults() read');
+    await assert.rejects(
+      fx.harness.behavior.callRpc('agent_set', {
+        kind: 'exec',
+        key: 'qa',
+        exec: { providerId: 'codex', model: 'm2', reasoningLevel: 'high' },
+      }),
+      /transient post-save read failure/,
+    );
+    assert.equal(injectedFailure, true, 'expected to inject a failure on the post-save agents read');
     assert.ok(notices.length > 0, 'expected notice despite post-save agents read failure');
     assert.match(notices.at(-1).body, /^QA now runs on codex · m2 · high, set on the settings page\./);
   }
@@ -24986,6 +24991,270 @@ test('SF-50 #7: settings_apply sends change notice even when post-save listFacto
   assert.match(notices.at(-1)?.body ?? '', /preset was applied/i);
 });
 
+test('SF-50 round 1: notice sent for every post-save failure across defaults & project (role, preset, permissions) and skipped only when rollback is confirmed', async t => {
+  const modelsFn = async ({ providerId }) => ({
+    modelLoadError: null,
+    models: providerId === 'claude-code'
+      ? [
+        { id: 'opus', model: 'opus', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+        { id: 'sonnet', model: 'sonnet', isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+      ]
+      : [
+        { id: 'gpt-5', model: 'gpt-5', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+      ],
+    selectedOnlyModels: [],
+  });
+  const baseOverrides = () => ({
+    settings: { quotaPolicy: 'off', agentPermissions: 'full' },
+    providers: {
+      list: async () => [
+        { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        { id: 'codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+      ],
+      models: modelsFn,
+    },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: { hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] } },
+  });
+  const caller = { experimental_caller: { kind: 'client' } };
+
+  // 1. Project scope: fail first kv.get('factory:TEST') right after mutateFactory saves (role, preset, permissions).
+  for (const kind of ['role', 'preset', 'permissions']) {
+    const notices = [];
+    const { bb, harness } = await fixture(t, false, { agents: [] }, {
+      ...baseOverrides(),
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const scope = { kind: 'project', prefix: 'TEST' };
+    const snap = await harness.behavior.callRpc('settings_read', { scope });
+    let change;
+    if (kind === 'role') {
+      change = { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null } };
+    } else if (kind === 'permissions') {
+      change = { kind: 'set', key: 'agentPermissions', value: 'auto' };
+    } else {
+      const preset = await harness.behavior.callRpc('settings_preset_preview', { scope, preset: 'lower-cost' });
+      change = { kind: 'preset', preset: 'lower-cost', seats: preset.seats.filter((s) => s.changed).map((s) => ({ key: s.key, proposed: s.proposed })) };
+    }
+    const origGet = bb.storage.kv.get.bind(bb.storage.kv);
+    const origPub = bb.realtime.publish.bind(bb.realtime);
+    let wroteFactory = false;
+    bb.realtime.publish = (...a) => { wroteFactory = true; return origPub(...a); };
+    bb.storage.kv.get = async (k) => {
+      if (wroteFactory && k === 'factory:TEST') throw new Error('post-save findFactory failed');
+      return origGet(k);
+    };
+    const before = notices.length;
+    await assert.rejects(
+      harness.behavior.callRpc('settings_apply', { scope, revision: snap.revision, change }, caller),
+      /post-save findFactory failed/,
+    );
+    bb.storage.kv.get = origGet;
+    bb.realtime.publish = origPub;
+    assert.equal(notices.length, before + 1, `project ${kind}: expected 1 notice when findFactory failed after commit`);
+  }
+
+  // 2. Defaults scope: roster readback throws and rollback cannot be confirmed -> 1 uncertain notice.
+  for (const kind of ['role', 'preset']) {
+    const notices = [];
+    const { bb, harness } = await fixture(t, false, { agents: [] }, {
+      ...baseOverrides(),
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const scope = { kind: 'defaults' };
+    const snap = await harness.behavior.callRpc('settings_read', { scope });
+    let change;
+    if (kind === 'role') {
+      change = { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null } };
+    } else {
+      const preset = await harness.behavior.callRpc('settings_preset_preview', { scope, preset: 'lower-cost' });
+      change = { kind: 'preset', preset: 'lower-cost', seats: preset.seats.filter((s) => s.changed).map((s) => ({ key: s.key, proposed: s.proposed })) };
+    }
+    const origGet = bb.storage.kv.get.bind(bb.storage.kv);
+    const origSet = bb.storage.kv.set.bind(bb.storage.kv);
+    let wroteAgents = false;
+    bb.storage.kv.set = async (k, v) => {
+      const r = await origSet(k, v);
+      if (k === 'agents') wroteAgents = true;
+      return r;
+    };
+    bb.storage.kv.get = async (k) => {
+      if (wroteAgents && k === 'agents') throw new Error('roster readback failed');
+      return origGet(k);
+    };
+    const before = notices.length;
+    await assert.rejects(
+      harness.behavior.callRpc('settings_apply', { scope, revision: snap.revision, change }, caller),
+      /rollback could not be confirmed/,
+    );
+    bb.storage.kv.get = origGet;
+    bb.storage.kv.set = origSet;
+    assert.equal(notices.length, before + 1, `defaults ${kind}: expected 1 uncertain notice when readback & confirm threw`);
+    assert.match(notices.at(-1)?.body ?? '', /may still be stored/);
+  }
+
+  // 3. Defaults scope: roster readback mismatches, rollback succeeds and is confirmed -> 0 notices.
+  {
+    const notices = [];
+    const { bb, harness } = await fixture(t, false, { agents: [] }, {
+      ...baseOverrides(),
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const scope = { kind: 'defaults' };
+    const snap = await harness.behavior.callRpc('settings_read', { scope });
+    const origGet = bb.storage.kv.get.bind(bb.storage.kv);
+    const origSet = bb.storage.kv.set.bind(bb.storage.kv);
+    let setAgentsCount = 0;
+    let getAfterFirstSet = 0;
+    bb.storage.kv.set = async (k, v) => {
+      if (k === 'agents') setAgentsCount += 1;
+      return origSet(k, v);
+    };
+    bb.storage.kv.get = async (k) => {
+      if (k === 'agents' && setAgentsCount === 1) {
+        getAfterFirstSet += 1;
+        if (getAfterFirstSet === 1) return { roles: {}, shadowCustomModel: 'corrupt-readback' };
+      }
+      return origGet(k);
+    };
+    await assert.rejects(
+      harness.behavior.callRpc('settings_apply', {
+        scope,
+        revision: snap.revision,
+        change: { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null } },
+      }, caller),
+      /roster was restored/,
+    );
+    bb.storage.kv.get = origGet;
+    bb.storage.kv.set = origSet;
+    assert.equal(notices.length, 0, 'confirmed rollback must send 0 notices');
+  }
+
+  // 4. Legacy agent_set & agents_preset_apply send notice even when readback fails after save.
+  for (const kind of ['agent_set', 'agents_preset_apply']) {
+    const notices = [];
+    const { bb, harness } = await fixture(t, false, { agents: [] }, {
+      ...baseOverrides(),
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const origGet = bb.storage.kv.get.bind(bb.storage.kv);
+    const origSet = bb.storage.kv.set.bind(bb.storage.kv);
+    let presetSeats = null;
+    if (kind === 'agents_preset_apply') {
+      const p = await harness.behavior.callRpc('agents_preset_preview', { preset: 'lower-cost' });
+      presetSeats = p.seats.filter((s) => s.ticked).map((s) => ({ key: s.key, proposed: s.proposed }));
+    }
+    let wroteAgents = false;
+    bb.storage.kv.set = async (k, v) => {
+      const r = await origSet(k, v);
+      if (k === 'agents') wroteAgents = true;
+      return r;
+    };
+    bb.storage.kv.get = async (k) => {
+      if (wroteAgents && k === 'agents') throw new Error('legacy readback failed');
+      return origGet(k);
+    };
+    if (kind === 'agent_set') {
+      await assert.rejects(
+        harness.behavior.callRpc('agent_set', { kind: 'exec', key: 'qa', exec: { providerId: 'claude-code', model: null, reasoningLevel: null } }, caller),
+        /rollback could not be confirmed/,
+      );
+    } else {
+      await assert.rejects(
+        harness.behavior.callRpc('agents_preset_apply', { preset: 'lower-cost', seats: presetSeats }, caller),
+        /rollback could not be confirmed/,
+      );
+    }
+    bb.storage.kv.get = origGet;
+    bb.storage.kv.set = origSet;
+    assert.equal(notices.length, 1, `${kind}: expected 1 uncertain notice on readback failure`);
+    assert.match(notices[0].body, /may still be stored/);
+  }
+
+  // 5. CLI command line uses the same onCommitted path and notifies on post-save read failure.
+  {
+    const notices = [];
+    const { bb, harness } = await fixture(t, false, { agents: [] }, {
+      ...baseOverrides(),
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const origGet = bb.storage.kv.get.bind(bb.storage.kv);
+    const origSet = bb.storage.kv.set.bind(bb.storage.kv);
+    let wroteAgents = false;
+    bb.storage.kv.set = async (k, v) => {
+      const r = await origSet(k, v);
+      if (k === 'agents') wroteAgents = true;
+      return r;
+    };
+    bb.storage.kv.get = async (k) => {
+      if (wroteAgents && k === 'agents') throw new Error('cli readback failed');
+      return origGet(k);
+    };
+    const res = await harness.behavior.runCli(['agents', 'preset', 'lower-cost', '--apply']);
+    bb.storage.kv.get = origGet;
+    bb.storage.kv.set = origSet;
+    assert.notEqual(res.exitCode, 0);
+    assert.equal(notices.length, 1, `CLI preset apply must send 1 uncertain notice on readback failure (stderr: ${res.stderr})`);
+    assert.match(notices[0].body, /may still be stored/);
+  }
+
+  // 7. Notice is sent AFTER settings write lock is released (a hanging push plugin does not block another save).
+  {
+    let releaseNotice;
+    const noticeGate = new Promise((resolve) => { releaseNotice = resolve; });
+    let noticeStartedResolve;
+    const noticeStarted = new Promise((resolve) => { noticeStartedResolve = resolve; });
+    const { harness } = await fixture(t, false, { agents: [] }, {
+      ...baseOverrides(),
+      tasksRpc: async ({ method }) => {
+        if (method === 'notifications.send') {
+          noticeStartedResolve();
+          await noticeGate;
+          return { ok: true };
+        }
+        return undefined;
+      },
+    });
+    const scope = { kind: 'defaults' };
+    const snap1 = await harness.behavior.callRpc('settings_read', { scope });
+    const firstSave = harness.behavior.callRpc('settings_apply', {
+      scope,
+      revision: snap1.revision,
+      change: { kind: 'set', key: 'qa', value: { providerId: 'claude-code', model: null, reasoningLevel: null } },
+    }, caller);
+    await noticeStarted;
+    // While firstSave's notice is still blocked, a second save MUST acquire the write lock and complete!
+    const snap2 = await harness.behavior.callRpc('settings_read', { scope });
+    const secondSave = await harness.behavior.callRpc('settings_apply', {
+      scope,
+      revision: snap2.revision,
+      change: { kind: 'set', key: 'design', value: { providerId: 'codex', model: null, reasoningLevel: null } },
+    }, caller);
+    const secondOutcome = await Promise.race([
+      secondSave,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('second save blocked on notice lock')), 500)),
+    ]);
+    assert.equal(secondOutcome.kind, 'ok');
+    releaseNotice();
+    await firstSave;
+  }
+});
+
 test('SF-50 #4/#5/QA-1: settings_now matches single-host quota-off, per-role observation scope, and reports failed fresh quota checks', async t => {
   // #4: single-host quotaPolicy=off with failing providerStates still previews start (matching route()).
   const fxOffFail = await fixture(t, false, { agents: [] }, {
@@ -25001,6 +25270,26 @@ test('SF-50 #4/#5/QA-1: settings_now matches single-host quota-off, per-role obs
   });
   const nowOffFail = await fxOffFail.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
   assert.equal(nowOffFail.roles.find((r) => r.role === 'lead').outcome, 'start');
+
+  // Round 1 (#7): single-host quotaPolicy=off keeps outcome=start AND shows signed-out / not-installed hint.
+  const fxOffHint = await fixture(t, false, { agents: [] }, {
+    settings: { quotaPolicy: 'off', agentPermissions: 'auto' },
+    projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+    routingSdk: {
+      hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+      system: {
+        providerStates: async () => ({ providers: [{ providerId: 'codex', displayName: 'Codex', status: 'unauthenticated' }] }),
+        usageLimits: async () => ({}),
+      },
+    },
+  });
+  const nowOffHint = await fxOffHint.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
+  const qaHint = nowOffHint.roles.find((r) => r.role === 'qa');
+  assert.equal(qaHint.outcome, 'start');
+  assert.match(qaHint.reason, /signed out/i);
+  const leadHint = nowOffHint.roles.find((r) => r.role === 'lead');
+  assert.equal(leadHint.outcome, 'start');
+  assert.match(leadHint.reason, /not installed/i);
 
   // #5: pool-only host B exhausted on same shared account must not poison non-pool Lead preview on host A.
   const fxObs = await fixture(t, false, { agents: [] }, {

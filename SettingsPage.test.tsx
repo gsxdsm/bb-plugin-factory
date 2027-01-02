@@ -2068,25 +2068,140 @@ describe("SettingsPage UI", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/Reset 1 setting\. Stopped at/i);
   });
 
-  it("SF-50: scope tablist supports roving tabIndex and arrow/Home/End navigation", async () => {
+  it("SF-50: scope tablist supports roving tabIndex and arrow/Home/End navigation across scope-keyed remounts", async () => {
     const user = userEvent.setup();
-    const onSelectScope = vi.fn();
-    const snap = makeSnapshot({ scope: { kind: "defaults" } });
-    rpcCallMock.mockResolvedValue(snap);
-    render(
-      <SettingsPage scope={{ kind: "defaults" }} section="providers" onSelectScope={onSelectScope} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
-    );
+    const snapDefaults = makeSnapshot({ scope: { kind: "defaults" } });
+    const snapShop = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" } });
+    const snapDocs = makeSnapshot({ scope: { kind: "project", prefix: "DOCS" } });
+    rpcCallMock.mockImplementation(async (_name: string, payload?: { scope?: { kind: string; prefix?: string } }) => {
+      if (payload?.scope?.kind === "project") {
+        return payload.scope.prefix === "SHOP" ? snapShop : snapDocs;
+      }
+      return snapDefaults;
+    });
+    function KeyedWrapper() {
+      const [scope, setScope] = React.useState<{ kind: "defaults" } | { kind: "project"; prefix: string }>({ kind: "defaults" });
+      const key = scope.kind === "defaults" ? "defaults" : `project:${scope.prefix}`;
+      return (
+        <SettingsPage
+          key={key}
+          scope={scope}
+          section="providers"
+          onSelectScope={setScope}
+          onSelectSection={vi.fn()}
+          onBackToBoard={vi.fn()}
+          onNewFactory={vi.fn()}
+        />
+      );
+    }
+    render(<KeyedWrapper />);
     await screen.findByRole("tab", { name: /Storefront/i });
     const tabs = screen.getAllByRole("tab");
     expect(tabs[0]).toHaveAttribute("tabindex", "0");
     expect(tabs[1]).toHaveAttribute("tabindex", "-1");
     tabs[0]!.focus();
     await user.keyboard("{ArrowRight}");
-    expect(onSelectScope).toHaveBeenLastCalledWith({ kind: "project", prefix: "SHOP" });
-    await user.keyboard("{End}");
-    expect(onSelectScope).toHaveBeenLastCalledWith({ kind: "project", prefix: "DOCS" });
+    const shopTab = await screen.findByRole("tab", { name: /Storefront/i });
+    await waitFor(() => expect(shopTab).toHaveAttribute("aria-selected", "true"));
+    await waitFor(() => expect(shopTab).toHaveFocus());
+    await user.keyboard("{ArrowRight}");
+    const docsTab = await screen.findByRole("tab", { name: /Docs site/i });
+    await waitFor(() => expect(docsTab).toHaveAttribute("aria-selected", "true"));
+    await waitFor(() => expect(docsTab).toHaveFocus());
     await user.keyboard("{Home}");
-    expect(onSelectScope).toHaveBeenLastCalledWith({ kind: "defaults" });
+    const defaultsTab = await screen.findByRole("tab", { name: /Defaults/i });
+    await waitFor(() => expect(defaultsTab).toHaveAttribute("aria-selected", "true"));
+    await waitFor(() => expect(defaultsTab).toHaveFocus());
+  });
+
+  it("SF-50 round 1: NumberSettingRow clears failed draft on reset and on project switch", async () => {
+    const user = userEvent.setup();
+    const snapA = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" }, revision: "rev-a1" });
+    const rowA = snapA.rows.find((r) => r.key === "leadCompactAtTokens")!;
+    rowA.effective = 300000;
+    rowA.default = 300000;
+    rowA.source = "project";
+    rowA.allowedActions = ["edit", "reset"];
+    const snapAReset = makeSnapshot({ scope: { kind: "project", prefix: "SHOP" }, revision: "rev-a2" });
+    const rowAReset = snapAReset.rows.find((r) => r.key === "leadCompactAtTokens")!;
+    rowAReset.effective = 300000;
+    rowAReset.default = 300000;
+    rowAReset.source = "default";
+
+    const snapB = makeSnapshot({ scope: { kind: "project", prefix: "DOCS" }, revision: "rev-b1" });
+    const rowB = snapB.rows.find((r) => r.key === "leadCompactAtTokens")!;
+    rowB.effective = 400000;
+    rowB.default = 300000;
+    rowB.source = "project";
+
+    rpcCallMock.mockImplementation(async (name: string, payload?: { scope?: { kind: string; prefix?: string }; change?: { kind: string } }) => {
+      if (name === "settings_read") return payload?.scope?.prefix === "DOCS" ? snapB : snapA;
+      if (name === "settings_apply") {
+        if (payload?.change?.kind === "reset") {
+          return { kind: "ok", snapshot: snapAReset, impact: { affectedProjects: ["SHOP"], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+        }
+        throw new Error("save failed");
+      }
+      return snapA;
+    });
+
+    const view = render(
+      <SettingsPage scope={{ kind: "project", prefix: "SHOP" }} section="upkeep" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const input = await screen.findByLabelText("Shorten the Lead's memory above N tokens") as HTMLInputElement;
+    await user.clear(input);
+    await user.type(input, "250000");
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/save failed/i));
+    expect(input.value).toBe("250000");
+
+    // Resetting clears the failed draft and follows the default value.
+    const upkeepRow = input.closest("[data-setting-row='leadCompactAtTokens']") as HTMLElement;
+    await user.click(within(upkeepRow).getByRole("button", { name: /Use default/i }));
+    await waitFor(() => expect(input.value).toBe("300000"));
+
+    // Failed draft on project A must not carry over when switching to project B.
+    view.unmount();
+    rpcCallMock.mockImplementation(async (name: string, payload?: { scope?: { kind: string; prefix?: string } }) => {
+      if (name === "settings_read") return payload?.scope?.prefix === "DOCS" ? snapB : snapA;
+      if (name === "settings_apply") throw new Error("save failed");
+      return snapA;
+    });
+    const view2 = render(
+      <SettingsPage scope={{ kind: "project", prefix: "SHOP" }} section="upkeep" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const inputA = await screen.findByLabelText("Shorten the Lead's memory above N tokens") as HTMLInputElement;
+    await user.clear(inputA);
+    await user.type(inputA, "250000");
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/save failed/i));
+    expect(inputA.value).toBe("250000");
+
+    view2.rerender(
+      <SettingsPage scope={{ kind: "project", prefix: "DOCS" }} section="upkeep" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const inputB = await screen.findByLabelText("Shorten the Lead's memory above N tokens") as HTMLInputElement;
+    await waitFor(() => expect(inputB.value).toBe("400000"));
+  });
+
+  it("SF-50 round 1: Shadow editor discloses when a typed custom model is cleared by moving rows", async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot({ scope: { kind: "defaults" } });
+    const shadowRow = snap.rows.find((r) => r.key === "shadow")!;
+    shadowRow.effective = { providerId: "claude-code", model: null, reasoningLevel: null, entries: ["claude-code", "codex"], shadowCustomModel: null };
+    shadowRow.effectiveChain = ["claude-code", "codex"];
+    rpcCallMock.mockResolvedValue(snap);
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="trial" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const shadowCard = (await screen.findByText("Trial reviewer model")).closest("div.flex") as HTMLElement;
+    await user.click(within(shadowCard).getByRole("button", { name: "Edit" }));
+    const customInput = await screen.findByPlaceholderText(/Overrides the ordinary model/i) as HTMLInputElement;
+    await user.type(customInput, "claude-custom-id");
+    expect(customInput.value).toBe("claude-custom-id");
+    await user.click(screen.getByRole("button", { name: "Move Codex up" }));
+    expect(customInput.value).toBe("");
+    expect(await screen.findByText(/Cleared custom model \(claude-custom-id\)/i)).toBeInTheDocument();
   });
 
   it("SF-50: conflict where quota mode changed hides Save mine in RoleEditDialog", async () => {

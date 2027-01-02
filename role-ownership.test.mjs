@@ -701,4 +701,31 @@ test('SF-50 #2: Shadow with no initial custom ID retains custom ID entered after
   const typedForA = editRoleDraft(withFallback, ['custom', -1, 'custom-a-v1']);
   const changedRow2 = editRoleDraft(typedForA, ['provider', 1, c]);
   assert.equal(projectRoleDraft(changedRow2).custom, 'custom-a-v1');
+
+  // Round 1 (SF-50 #2): move and remove that change the running provider MUST clear a typed custom ID (fallback on and off).
+  for (const off of [false, true]) {
+    const draft = openRoleDraft({
+      role: row(a, null, null, null, null),
+      entries: [a, c],
+      builtin: [a, c],
+      off,
+      agentRole: 'shadow',
+    });
+    const typed = editRoleDraft(draft, ['custom', -1, 'claude-custom-id']);
+    assert.equal(projectRoleDraft(typed).custom, 'claude-custom-id');
+
+    const moved = editRoleDraft(typed, ['move', 1, 0]);
+    assert.equal(projectRoleDraft(moved).role.provider, c);
+    assert.equal(projectRoleDraft(moved).custom, null, `move must clear typed custom ID (off=${off})`);
+    const packedMove = packRoleDraft(moved);
+    assert.equal(packedMove.ok, true, packedMove.ok ? '' : packedMove.error);
+    assert.equal(packedMove.stored.role.custom, null);
+
+    const removed = editRoleDraft(typed, ['remove', 0]);
+    assert.equal(projectRoleDraft(removed).role.provider, c);
+    assert.equal(projectRoleDraft(removed).custom, null, `remove must clear typed custom ID (off=${off})`);
+    const packedRemove = packRoleDraft(removed);
+    assert.equal(packedRemove.ok, true, packedRemove.ok ? '' : packedRemove.error);
+    assert.equal(packedRemove.stored.role.custom, null);
+  }
 });

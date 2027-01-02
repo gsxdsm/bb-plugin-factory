@@ -1263,21 +1263,51 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     return { ok: false, errors: [{ field: String(key), code: "unknown_key", message: `Unknown setting "${String(key)}".` }] };
   }
 
-  async function writeRosterVerified(origRoster: RosterSnapshot, nextRoster: RosterSnapshot): Promise<RosterSnapshot> {
+  async function writeRosterVerified(
+    origRoster: RosterSnapshot,
+    nextRoster: RosterSnapshot,
+    onCommitState: (state: "none" | "committed" | "uncertain") => void,
+  ): Promise<RosterSnapshot> {
     const before = await deps.readRoster();
     if (stableJson(before) !== stableJson(origRoster)) {
       throw new Error("The roster or the providers changed since this preview, so nothing was applied.");
     }
     const wrote = await deps.writeRoster(nextRoster);
-    const readback = await deps.readRoster();
+    onCommitState("committed");
+    let readback: RosterSnapshot;
+    try {
+      readback = await deps.readRoster();
+    } catch (readError) {
+      try {
+        await deps.writeRoster(origRoster);
+        const restoredCheck = await deps.readRoster();
+        if (stableJson(restoredCheck) === stableJson(origRoster)) {
+          cachedRoster = origRoster;
+          onCommitState("none");
+          throw new Error(`FAILED: roster readback failed (${String(readError)}); roster was restored; affected fields: agents.`);
+        }
+      } catch (restoreError) {
+        if (String(restoreError).includes("roster was restored")) throw restoreError;
+      }
+      onCommitState("uncertain");
+      throw new Error(`FAILED: roster readback failed (${String(readError)}) and rollback could not be confirmed; affected fields: agents.`);
+    }
     if (stableJson(readback) === stableJson(nextRoster)) return wrote;
     try {
       await deps.writeRoster(origRoster);
-      cachedRoster = origRoster;
+      const restoredCheck = await deps.readRoster();
+      if (stableJson(restoredCheck) === stableJson(origRoster)) {
+        cachedRoster = origRoster;
+        onCommitState("none");
+        throw new Error("FAILED: roster readback did not match written values; roster was restored; affected fields: agents.");
+      }
     } catch (restoreError) {
+      if (String(restoreError).includes("roster was restored")) throw restoreError;
+      onCommitState("uncertain");
       throw new Error(`FAILED: roster readback mismatch and rollback failed (${String(restoreError)}); affected fields: agents.`);
     }
-    throw new Error("FAILED: roster readback did not match written values; roster was restored; affected fields: agents.");
+    onCommitState("uncertain");
+    throw new Error("FAILED: roster readback mismatch and rollback could not be confirmed; affected fields: agents.");
   }
 
   async function preview(snapshot: SettingsSnapshot, change: SettingsChange, caller: SettingsCaller): Promise<SettingsOutcome> {
@@ -1289,175 +1319,228 @@ export function createSettingsService<TFactory extends FactorySettingsInput>(dep
     return { kind: "preview", impact: evaluated.impact, ...(evaluated.challenge ? { challenge: evaluated.challenge } : {}) };
   }
 
+  function applyNativePatchInMemory(base: NativeSettingsSnapshot, patch: Record<string, unknown>): NativeSettingsSnapshot {
+    const merged = toNativeSnapshot({ ...base, ...patch });
+    return {
+      ...merged,
+      rafterApiKeySet: "rafterApiKey" in patch ? merged.rafterApiKeySet : base.rafterApiKeySet,
+      rafterGithubTokenSet: "rafterGithubToken" in patch ? merged.rafterGithubTokenSet : base.rafterGithubTokenSet,
+    };
+  }
+
   async function apply(
     snapshot: SettingsSnapshot,
     change: SettingsChange,
     caller: SettingsCaller,
     confirm?: string,
-    options?: { catalog?: RosterCatalog; onCommitted?: (committed: SettingsSnapshot) => void | Promise<void> },
+    options?: { catalog?: RosterCatalog; onCommitted?: (committed: SettingsSnapshot, meta: { uncertain: boolean }) => void | Promise<void> },
   ): Promise<SettingsOutcome> {
-    return withWriteLock(async () => {
-      const state = await loadState();
-      const fresh = buildSnapshotFromState(snapshot.scope, state);
-      if (fresh.revision !== snapshot.revision) return { kind: "conflict", latest: fresh };
-      const evaluated = await evaluateChange(snapshot.scope, change, caller, state, fresh.revision, options?.catalog);
-      if (!evaluated.ok) return { kind: "invalid", errors: evaluated.errors };
-      if (evaluated.challenge !== undefined && confirm !== evaluated.challenge.token) {
-        return { kind: "preview", impact: evaluated.impact, challenge: evaluated.challenge };
-      }
+    let pendingNotice: { state: "committed" | "uncertain"; snapshot: SettingsSnapshot } | null = null;
+    try {
+      return await withWriteLock(async () => {
+        const state = await loadState();
+        const fresh = buildSnapshotFromState(snapshot.scope, state);
+        if (fresh.revision !== snapshot.revision) return { kind: "conflict", latest: fresh };
+        const evaluated = await evaluateChange(snapshot.scope, change, caller, state, fresh.revision, options?.catalog);
+        if (!evaluated.ok) return { kind: "invalid", errors: evaluated.errors };
+        if (evaluated.challenge !== undefined && confirm !== evaluated.challenge.token) {
+          return { kind: "preview", impact: evaluated.impact, challenge: evaluated.challenge };
+        }
 
-      const { plan } = evaluated;
-      if (plan.rosterPatch !== undefined && plan.nativePatch?.providerChains !== undefined) {
-        const origRoster = state.roster;
-        const origNative = state.native;
-        const latestNativeBefore = toNativeSnapshot(await deps.readNativeRaw());
-        if (latestNativeBefore.providerChains !== origNative.providerChains) {
-          return { kind: "conflict", latest: buildSnapshotFromState(snapshot.scope, await loadState()) };
-        }
-        const wroteRoster = await writeRosterVerified(origRoster, plan.rosterPatch);
-        try {
-          await deps.writeNative(plan.nativePatch);
-          const readbackNative = toNativeSnapshot(await deps.readNativeRaw());
-          if (readbackNative.providerChains !== plan.nativePatch.providerChains) {
-            throw new Error("providerChains readback mismatch");
-          }
-          cachedRoster = wroteRoster;
-          cachedNative = readbackNative;
-        } catch (error) {
-          const rollbackIssues: string[] = [];
-          let rosterRolledBack = false;
-          let nativeRolledBack = false;
-          const currentNative = await deps.readNativeRaw().then(toNativeSnapshot).catch(() => null);
-          if (currentNative !== null && currentNative.providerChains === plan.nativePatch.providerChains) {
-            try {
-              const restoredNative = toNativeSnapshot(await deps.writeNative({ providerChains: origNative.providerChains }));
-              cachedNative = restoredNative;
-              nativeRolledBack = true;
-            } catch (restoreError) {
-              cachedNative = currentNative;
-              rollbackIssues.push(`providerChains rollback failed (${String(restoreError)})`);
-            }
-          } else if (currentNative !== null && currentNative.providerChains !== origNative.providerChains) {
-            cachedNative = currentNative;
-            rollbackIssues.push("skipped providerChains rollback because it changed concurrently");
-          } else if (currentNative === null) {
-            rollbackIssues.push("could not verify providerChains state after failure");
-          }
-          const currentRoster = await deps.readRoster().catch(() => null);
-          if (currentRoster !== null && stableJson(currentRoster) === stableJson(plan.rosterPatch)) {
-            try {
-              cachedRoster = await deps.writeRoster(origRoster);
-              rosterRolledBack = true;
-            } catch (restoreError) {
-              cachedRoster = currentRoster;
-              rollbackIssues.push(`roster rollback failed (${String(restoreError)})`);
-            }
-          } else if (currentRoster !== null && stableJson(currentRoster) !== stableJson(origRoster)) {
-            cachedRoster = currentRoster;
-            rollbackIssues.push("skipped roster rollback because agents changed concurrently");
-          } else if (currentRoster === null) {
-            rollbackIssues.push("could not verify roster state after failure");
-          }
-          const affected = rollbackIssues.length > 0 ? "agents, providerChains" : "providerChains";
-          const restored = [rosterRolledBack ? "roster" : null, nativeRolledBack ? "providerChains" : null].filter(Boolean).join(" and ");
-          const details = rollbackIssues.length > 0
-            ? rollbackIssues.join("; ")
-            : `${restored || "state"} was restored`;
-          throw new Error(`FAILED: providerChains write failed (${String(error)}); ${details}; affected fields: ${affected}.`);
-        }
-      } else {
-        if (plan.rosterPatch !== undefined) cachedRoster = await writeRosterVerified(state.roster, plan.rosterPatch);
-        if (plan.nativePatch !== undefined) {
-          if (plan.nativePatch.providerChains !== undefined) {
-            const latestNativeBefore = toNativeSnapshot(await deps.readNativeRaw());
-            if (latestNativeBefore.providerChains !== state.native.providerChains) {
-              return { kind: "conflict", latest: buildSnapshotFromState(snapshot.scope, await loadState()) };
-            }
-          }
-          cachedNative = toNativeSnapshot(await deps.writeNative(plan.nativePatch));
-        }
-      }
-
-      if (plan.factoryDefaultsPatch !== undefined) {
-        const nextDefaults = factoryDefaultsSchema.parse({ ...state.factoryDefaults, ...plan.factoryDefaultsPatch });
-        await deps.writeKv(FACTORY_DEFAULTS_KV, nextDefaults);
-        cachedFactoryDefaults = nextDefaults;
-      }
-
-      if (plan.projectPatch !== undefined) {
-        const patch = plan.projectPatch;
-        if (patch.needsPrivateTrial && patch.nextOverrides.trialId === undefined) {
-          if (!deps.createTrial) throw new Error("Private trial storage is unavailable.");
-          patch.nextOverrides.trialId = await deps.createTrial();
-        }
-        const pauseKey = `${PR_WATCH_PAUSED_PREFIX}${patch.prefix}`;
-        const hadPrevPauseCache = cachedLegacyPaused.has(patch.prefix);
-        const prevPauseCache = cachedLegacyPaused.get(patch.prefix);
-        const prevPauseKv = patch.pauseKv !== undefined ? await deps.readKv<boolean>(pauseKey) : undefined;
-        if (patch.pauseKv === "set") { await deps.writeKv(pauseKey, true); cachedLegacyPaused.set(patch.prefix, true); }
-        else if (patch.pauseKv === "delete") { await deps.deleteKv(pauseKey); cachedLegacyPaused.set(patch.prefix, false); }
-        try {
-          await deps.mutateFactory(patch.prefix, (current) => {
-            current.settingsOverrides = patch.nextOverrides;
-            const resolved = resolveFromCache(current);
-            syncFactoryRecordFields(current, resolved.scalars);
-            if (change.kind === "reset" && change.key === "mergePolicy") {
-              current.mergeLarge = false;
-            }
-            deps.validateFactory?.(current);
-          });
-        } catch (error) {
-          if (patch.pauseKv !== undefined) {
-            try {
-              if (prevPauseKv === undefined) await deps.deleteKv(pauseKey);
-              else await deps.writeKv(pauseKey, prevPauseKv);
-            } catch (restoreError) {
-              deps.logWarn?.(`could not restore legacy pause flag for ${patch.prefix}: ${String(restoreError)}`);
-            }
-            if (hadPrevPauseCache) cachedLegacyPaused.set(patch.prefix, prevPauseCache!);
-            else cachedLegacyPaused.delete(patch.prefix);
-          }
-          throw error;
-        }
-        indexFactorySync(await deps.findFactory(patch.prefix));
-      }
-
-      if (options?.onCommitted !== undefined) {
-        const committedFactories = plan.projectPatch !== undefined
+        const { plan } = evaluated;
+        const plannedFactories = plan.projectPatch !== undefined
           ? state.factories.map((f) => (f.prefix === plan.projectPatch!.prefix
             ? { ...f, settingsOverrides: plan.projectPatch!.nextOverrides }
             : f))
           : state.factories;
-        const committedSnapshot = buildSnapshotFromState(snapshot.scope, {
+        const plannedSnapshot = buildSnapshotFromState(snapshot.scope, {
           ...state,
-          native: plan.nativePatch !== undefined && cachedNative !== null ? cachedNative : state.native,
-          roster: plan.rosterPatch !== undefined && cachedRoster !== null ? cachedRoster : state.roster,
-          factoryDefaults: plan.factoryDefaultsPatch !== undefined && cachedFactoryDefaults !== null ? cachedFactoryDefaults : state.factoryDefaults,
-          factories: committedFactories,
+          native: plan.nativePatch !== undefined ? applyNativePatchInMemory(state.native, plan.nativePatch) : state.native,
+          roster: plan.rosterPatch !== undefined ? plan.rosterPatch : state.roster,
+          factoryDefaults: plan.factoryDefaultsPatch !== undefined
+            ? factoryDefaultsSchema.parse({ ...state.factoryDefaults, ...plan.factoryDefaultsPatch })
+            : state.factoryDefaults,
+          factories: plannedFactories,
         });
-        await options.onCommitted(committedSnapshot);
-      }
+        const setCommitState = (next: "none" | "committed" | "uncertain") => {
+          pendingNotice = next === "none" ? null : { state: next, snapshot: plannedSnapshot };
+        };
 
-      const latestFactories = await deps.listFactories();
-      if (snapshot.scope.kind === "defaults") {
-        for (const f of latestFactories) {
-          const resolved = resolveFromCache(f);
-          cachedEffective.set(f.prefix, resolved);
-          const needsMergeLargeClear = resolved.scalars.mergePolicy === "person" && f.mergeLarge === true;
-          if (plan.factoryDefaultsPatch !== undefined && (FACTORY_OWNED_DEFAULT_KEYS.some((k) => f[k] !== resolved.scalars[k]) || needsMergeLargeClear)) {
-            await deps.mutateFactory(f.prefix, (current) => {
-              syncFactoryRecordFields(current, resolved.scalars);
-              deps.validateFactory?.(current);
-            });
+        if (plan.rosterPatch !== undefined && plan.nativePatch?.providerChains !== undefined) {
+          const origRoster = state.roster;
+          const origNative = state.native;
+          const latestNativeBefore = toNativeSnapshot(await deps.readNativeRaw());
+          if (latestNativeBefore.providerChains !== origNative.providerChains) {
+            return { kind: "conflict", latest: buildSnapshotFromState(snapshot.scope, await loadState()) };
+          }
+          const wroteRoster = await writeRosterVerified(origRoster, plan.rosterPatch, setCommitState);
+          let nativeWriteAttempted = false;
+          try {
+            nativeWriteAttempted = true;
+            await deps.writeNative(plan.nativePatch);
+            setCommitState("committed");
+            const readbackNative = toNativeSnapshot(await deps.readNativeRaw());
+            if (readbackNative.providerChains !== plan.nativePatch.providerChains) {
+              throw new Error("providerChains readback mismatch");
+            }
+            cachedRoster = wroteRoster;
+            cachedNative = readbackNative;
+          } catch (error) {
+            const rollbackIssues: string[] = [];
+            let rosterRolledBack = false;
+            let nativeRolledBack = false;
+            const currentNative = await deps.readNativeRaw().then(toNativeSnapshot).catch(() => null);
+            let nativeConfirmedOrig = false;
+            if (currentNative !== null && currentNative.providerChains === plan.nativePatch.providerChains) {
+              try {
+                await deps.writeNative({ providerChains: origNative.providerChains });
+                const checkNative = await deps.readNativeRaw().then(toNativeSnapshot).catch(() => null);
+                if (checkNative !== null && checkNative.providerChains === origNative.providerChains) {
+                  cachedNative = checkNative;
+                  nativeRolledBack = true;
+                  nativeConfirmedOrig = true;
+                } else {
+                  rollbackIssues.push("could not confirm providerChains rollback");
+                }
+              } catch (restoreError) {
+                cachedNative = currentNative;
+                rollbackIssues.push(`providerChains rollback failed (${String(restoreError)})`);
+              }
+            } else if (currentNative !== null && currentNative.providerChains === origNative.providerChains) {
+              nativeConfirmedOrig = true;
+            } else if (currentNative !== null && currentNative.providerChains !== origNative.providerChains) {
+              cachedNative = currentNative;
+              rollbackIssues.push("skipped providerChains rollback because it changed concurrently");
+            } else if (currentNative === null) {
+              rollbackIssues.push("could not verify providerChains state after failure");
+            }
+            const currentRoster = await deps.readRoster().catch(() => null);
+            let rosterConfirmedOrig = false;
+            if (currentRoster !== null && stableJson(currentRoster) === stableJson(plan.rosterPatch)) {
+              try {
+                await deps.writeRoster(origRoster);
+                const checkRoster = await deps.readRoster().catch(() => null);
+                if (checkRoster !== null && stableJson(checkRoster) === stableJson(origRoster)) {
+                  cachedRoster = checkRoster;
+                  rosterRolledBack = true;
+                  rosterConfirmedOrig = true;
+                } else {
+                  rollbackIssues.push("could not confirm roster rollback");
+                }
+              } catch (restoreError) {
+                cachedRoster = currentRoster;
+                rollbackIssues.push(`roster rollback failed (${String(restoreError)})`);
+              }
+            } else if (currentRoster !== null && stableJson(currentRoster) === stableJson(origRoster)) {
+              rosterConfirmedOrig = true;
+            } else if (currentRoster !== null && stableJson(currentRoster) !== stableJson(origRoster)) {
+              cachedRoster = currentRoster;
+              rollbackIssues.push("skipped roster rollback because agents changed concurrently");
+            } else if (currentRoster === null) {
+              rollbackIssues.push("could not verify roster state after failure");
+            }
+            if (rollbackIssues.length === 0 && nativeConfirmedOrig && rosterConfirmedOrig) {
+              setCommitState("none");
+            } else if (nativeWriteAttempted || pendingNotice !== null) {
+              setCommitState("uncertain");
+            }
+            const affected = rollbackIssues.length > 0 ? "agents, providerChains" : "providerChains";
+            const restored = [rosterRolledBack ? "roster" : null, nativeRolledBack ? "providerChains" : null].filter(Boolean).join(" and ");
+            const details = rollbackIssues.length > 0
+              ? rollbackIssues.join("; ")
+              : `${restored || "state"} was restored`;
+            throw new Error(`FAILED: providerChains write failed (${String(error)}); ${details}; affected fields: ${affected}.`);
+          }
+        } else {
+          if (plan.rosterPatch !== undefined) {
+            cachedRoster = await writeRosterVerified(state.roster, plan.rosterPatch, setCommitState);
+          }
+          if (plan.nativePatch !== undefined) {
+            if (plan.nativePatch.providerChains !== undefined) {
+              const latestNativeBefore = toNativeSnapshot(await deps.readNativeRaw());
+              if (latestNativeBefore.providerChains !== state.native.providerChains) {
+                return { kind: "conflict", latest: buildSnapshotFromState(snapshot.scope, await loadState()) };
+              }
+            }
+            const rawWritten = await deps.writeNative(plan.nativePatch);
+            setCommitState("committed");
+            cachedNative = toNativeSnapshot(rawWritten);
           }
         }
-        deps.onFactoriesChanged(latestFactories.map((f) => f.prefix), change.kind === "preset" ? "preset" : change.key);
-      } else {
-        refreshCacheSync(latestFactories);
-        deps.onFactoriesChanged([snapshot.scope.prefix], change.kind === "preset" ? "preset" : change.key);
+
+        if (plan.factoryDefaultsPatch !== undefined) {
+          const nextDefaults = factoryDefaultsSchema.parse({ ...state.factoryDefaults, ...plan.factoryDefaultsPatch });
+          await deps.writeKv(FACTORY_DEFAULTS_KV, nextDefaults);
+          setCommitState("committed");
+          cachedFactoryDefaults = nextDefaults;
+        }
+
+        if (plan.projectPatch !== undefined) {
+          const patch = plan.projectPatch;
+          if (patch.needsPrivateTrial && patch.nextOverrides.trialId === undefined) {
+            if (!deps.createTrial) throw new Error("Private trial storage is unavailable.");
+            patch.nextOverrides.trialId = await deps.createTrial();
+          }
+          const pauseKey = `${PR_WATCH_PAUSED_PREFIX}${patch.prefix}`;
+          const hadPrevPauseCache = cachedLegacyPaused.has(patch.prefix);
+          const prevPauseCache = cachedLegacyPaused.get(patch.prefix);
+          const prevPauseKv = patch.pauseKv !== undefined ? await deps.readKv<boolean>(pauseKey) : undefined;
+          if (patch.pauseKv === "set") { await deps.writeKv(pauseKey, true); cachedLegacyPaused.set(patch.prefix, true); }
+          else if (patch.pauseKv === "delete") { await deps.deleteKv(pauseKey); cachedLegacyPaused.set(patch.prefix, false); }
+          try {
+            await deps.mutateFactory(patch.prefix, (current) => {
+              current.settingsOverrides = patch.nextOverrides;
+              const resolved = resolveFromCache(current);
+              syncFactoryRecordFields(current, resolved.scalars);
+              if (change.kind === "reset" && change.key === "mergePolicy") {
+                current.mergeLarge = false;
+              }
+              deps.validateFactory?.(current);
+            });
+            setCommitState("committed");
+          } catch (error) {
+            if (patch.pauseKv !== undefined) {
+              try {
+                if (prevPauseKv === undefined) await deps.deleteKv(pauseKey);
+                else await deps.writeKv(pauseKey, prevPauseKv);
+              } catch (restoreError) {
+                deps.logWarn?.(`could not restore legacy pause flag for ${patch.prefix}: ${String(restoreError)}`);
+              }
+              if (hadPrevPauseCache) cachedLegacyPaused.set(patch.prefix, prevPauseCache!);
+              else cachedLegacyPaused.delete(patch.prefix);
+            }
+            throw error;
+          }
+          indexFactorySync(await deps.findFactory(patch.prefix));
+        }
+
+        const latestFactories = await deps.listFactories();
+        if (snapshot.scope.kind === "defaults") {
+          for (const f of latestFactories) {
+            const resolved = resolveFromCache(f);
+            cachedEffective.set(f.prefix, resolved);
+            const needsMergeLargeClear = resolved.scalars.mergePolicy === "person" && f.mergeLarge === true;
+            if (plan.factoryDefaultsPatch !== undefined && (FACTORY_OWNED_DEFAULT_KEYS.some((k) => f[k] !== resolved.scalars[k]) || needsMergeLargeClear)) {
+              await deps.mutateFactory(f.prefix, (current) => {
+                syncFactoryRecordFields(current, resolved.scalars);
+                deps.validateFactory?.(current);
+              });
+            }
+          }
+          deps.onFactoriesChanged(latestFactories.map((f) => f.prefix), change.kind === "preset" ? "preset" : change.key);
+        } else {
+          refreshCacheSync(latestFactories);
+          deps.onFactoriesChanged([snapshot.scope.prefix], change.kind === "preset" ? "preset" : change.key);
+        }
+        return { kind: "ok", snapshot: buildSnapshotFromState(snapshot.scope, await loadState()), impact: evaluated.impact };
+      });
+    } finally {
+      // Send after the write lock is released so a slow notification service never blocks other saves.
+      if (pendingNotice !== null && options?.onCommitted !== undefined) {
+        const noticeToSend = pendingNotice as { state: "committed" | "uncertain"; snapshot: SettingsSnapshot };
+        await options.onCommitted(noticeToSend.snapshot, { uncertain: noticeToSend.state === "uncertain" });
       }
-      return { kind: "ok", snapshot: buildSnapshotFromState(snapshot.scope, await loadState()), impact: evaluated.impact };
-    });
+    }
   }
 
   async function claimShadowSlot(prefix: string): Promise<{ claimed: boolean; trialId: number; scope: "shared" | "private"; remaining: number }> {

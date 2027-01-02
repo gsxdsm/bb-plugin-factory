@@ -13655,6 +13655,10 @@ ${findings}`;
             };
           }
           const offUnknownNote = offCompat.state === "unknown" ? ` ${offCompat.message}` : "";
+          const offIssue = stateByHost.has(chosenHost)
+            ? describeProviderReadiness(st ? { status: st.status } : { status: "not_installed" })
+            : null;
+          const offReadinessNote = offIssue !== null ? ` ${pName} is ${offIssue.shortLabel}.` : "";
           return {
             role,
             label,
@@ -13666,7 +13670,7 @@ ${findings}`;
             hostId: chosenHost,
             hostName: hostNames.get(chosenHost) ?? chosenHost,
             quotaSource: null,
-            reason: appendNotes(`First choice (fallback is off).${offUnknownNote}`),
+            reason: appendNotes(`First choice (fallback is off).${offReadinessNote}${offUnknownNote}`),
             remedy: null,
             ageMs: null,
           };
@@ -14094,78 +14098,15 @@ ${findings}`;
           : { kind: "defaults" };
         const current = await settingsService.read(normalizedScope);
         const snap = { ...current, revision };
-        const sendChangeNotice = async (committedSnapshot: SettingsSnapshot) => {
-          const scopeLabel = normalizedScope.kind === "defaults" ? "Defaults" : normalizedScope.prefix;
-          let notice: PageNotice | null = null;
-          if (change.kind === "preset") {
-            const affected = change.seats.map((seat) => roleName(seat.key)).join(", ");
-            notice = {
-              title: "Factory agents changed",
-              body: `The ${ROSTER_PRESET_LABELS[change.preset]} preset was applied to ${affected} on ${scopeLabel}, from the Factory settings page.`,
-              threadId: null,
-            };
-          } else if (isAgentKey(change.key)) {
-            const role = change.key;
-            if (change.kind === "reset") {
-              notice = {
-                title: "Factory agents changed",
-                body: `${roleName(role)} on ${scopeLabel} was reset to the default on the Factory settings page.`,
-                threadId: null,
-              };
-            } else {
-              const updatedRow = committedSnapshot.rows.find((row) => row.key === role);
-              const updatedRole = updatedRow?.effective as
-                | { providerId: string; model: string | null; reasoningLevel: string | null; shadowCustomModel?: string | null }
-                | undefined;
-              const quotaPolicy = String(committedSnapshot.rows.find((row) => row.key === "quotaPolicy")?.effective ?? "off");
-              const effectiveChain: ChainEntry[] | undefined = updatedRow?.effectiveChain
-                ? updatedRow.effectiveChain.map((e) => (
-                  typeof e === "string"
-                    ? { provider: e }
-                    : {
-                      provider: e.provider,
-                      ...(e.model !== undefined ? { model: e.model } : {}),
-                      ...(e.reasoningLevel !== undefined ? { reasoningLevel: e.reasoningLevel as ReasoningLevel } : {}),
-                      ...(e.quotaSource !== undefined ? { quotaSource: e.quotaSource } : {}),
-                    }
-                ))
-                : undefined;
-              const desc = updatedRole
-                ? describeFirstEntryExecution(
-                  role,
-                  {
-                    exec: {
-                      providerId: updatedRole.providerId,
-                      model: updatedRole.model,
-                      reasoningLevel: updatedRole.reasoningLevel as ReasoningLevel | null,
-                    },
-                    shadowCustomModel: role === "shadow" ? (updatedRole.shadowCustomModel ?? null) : null,
-                    ...(effectiveChain !== undefined ? { effectiveChain } : {}),
-                  },
-                  quotaPolicy,
-                )
-                : "updated";
-              notice = {
-                title: "Factory agents changed",
-                body: `${roleName(role)} on ${scopeLabel} now runs on ${desc}, set on the Factory settings page.`,
-                threadId: null,
-              };
-            }
-          } else if (change.key === "agentPermissions") {
-            const updatedPerm = committedSnapshot.rows.find((row) => row.key === "agentPermissions")?.effective;
-            notice = {
-              title: "Agent permissions changed",
-              body: change.kind === "reset"
-                ? `Reset to default (${String(updatedPerm)}) on ${scopeLabel} from the Factory settings page.`
-                : `Set to ${String(updatedPerm)} on ${scopeLabel} from the Factory settings page.`,
-              threadId: null,
-            };
-          }
-          // Send immediately after commit so any later read/cleanup failure cannot drop the notice.
-          if (notice !== null) await notifyPageAction(notice);
-        };
         const outcome = await settingsService.apply(snap, change as SettingsChange, { kind: "page" }, confirm, {
-          onCommitted: sendChangeNotice,
+          onCommitted: (committedSnapshot, meta) => sendSettingsChangeNotice({
+            scope: normalizedScope,
+            change: change as SettingsChange,
+            committedSnapshot,
+            caller: { kind: "page" },
+            source: "on the Factory settings page",
+            uncertain: meta.uncertain,
+          }),
         });
         if (outcome.kind === "ok") {
           const prefixes = normalizedScope.kind === "project" ? [normalizedScope.prefix] : outcome.impact.affectedProjects;
@@ -14311,14 +14252,22 @@ ${findings}`;
           { kind: "preset", preset, seats: seats.map(({ key, proposed }) => ({ key: key as AgentKey, proposed })) },
           { kind: "page" },
           confirm,
+          {
+            formatNotice: (committedSnapshot, uncertain) => {
+              const affected = (seats.map(({ key }) => roleName(key))).join(", ");
+              const base = `The ${ROSTER_PRESET_LABELS[preset]} preset was applied on the settings page to ${affected}.`;
+              void committedSnapshot;
+              return {
+                title: "Factory agents changed",
+                body: uncertain ? `${base} (save verification failed; this change may still be stored)` : base,
+                threadId: null,
+              };
+            },
+          },
         );
         if (outcome.challenge) return { applied: [] as string[], challenge: outcome.challenge };
         return { applied: (outcome.impact.presetProposals ?? []).filter((seat) => seat.changed).map((seat) => seat.key), challenge: undefined };
-      }, ({ applied }) => applied.length === 0 ? null : {
-        title: "Factory agents changed",
-        body: `The ${ROSTER_PRESET_LABELS[preset]} preset was applied on the settings page to ${applied.map((key) => roleName(key)).join(", ")}.`,
-        threadId: null,
-      });
+      }, () => null);
       const view = await agentsView();
       return result.challenge ? { ...view, confirmRequired: result.challenge } : view;
     },
@@ -14328,35 +14277,152 @@ ${findings}`;
         const change: SettingsChange = input.kind === "exec"
           ? { kind: "set", key: input.key, value: input.exec }
           : { kind: "set", key: "shadow", value: { shadowCustomModel: input.model } };
-        const outcome = await runSettingChange({ kind: "defaults" }, change, { kind: "page" }, input.confirm);
-        if (outcome.challenge) return { challenge: outcome.challenge, desc: null as string | null };
-        const role = input.kind === "exec" ? input.key : "shadow";
-        const desc = await settingsService.effectiveDefaults()
-          .then((defaults) => describeFirstEntryExecution(role, defaults.roles[role], defaults.scalars.quotaPolicy))
-          .catch(() => null);
-        return { challenge: undefined, desc };
-      }, ({ challenge: pending, desc }) => pending !== undefined ? null : {
-        title: "Factory agents changed",
-        body: input.kind === "exec"
-          ? `${roleName(input.key)} now runs on ${desc ?? showExec(input.exec)}, set on the settings page.`
-          : `The shadow reviewer's custom model is now ${input.model ?? "none"}, set on the settings page.`,
-        threadId: null,
-      });
+        const outcome = await runSettingChange({ kind: "defaults" }, change, { kind: "page" }, input.confirm, {
+          formatNotice: (committedSnapshot, uncertain) => {
+            const suffix = uncertain ? " (save verification failed; this change may still be stored)" : "";
+            if (input.kind === "shadowCustomModel") {
+              return {
+                title: "Factory agents changed",
+                body: `The shadow reviewer's custom model is now ${input.model ?? "none"}, set on the settings page.${suffix}`,
+                threadId: null,
+              };
+            }
+            const desc = describeRoleExecutionFromSnapshot(committedSnapshot, input.key);
+            return {
+              title: "Factory agents changed",
+              body: `${roleName(input.key)} now runs on ${desc ?? showExec(input.exec)}, set on the settings page.${suffix}`,
+              threadId: null,
+            };
+          },
+        });
+        if (outcome.challenge) return { challenge: outcome.challenge };
+        return { challenge: undefined };
+      }, () => null);
       const view = await agentsView();
       return saved.challenge ? { ...view, confirmRequired: saved.challenge } : view;
     },
   });
+
+  function describeRoleExecutionFromSnapshot(committedSnapshot: SettingsSnapshot, role: AgentKey): string | null {
+    const updatedRow = committedSnapshot.rows.find((row) => row.key === role);
+    const updatedRole = updatedRow?.effective as
+      | { providerId: string; model: string | null; reasoningLevel: string | null; shadowCustomModel?: string | null }
+      | undefined;
+    if (!updatedRole) return null;
+    const quotaPolicy = String(committedSnapshot.rows.find((row) => row.key === "quotaPolicy")?.effective ?? "off");
+    const effectiveChain: ChainEntry[] | undefined = updatedRow?.effectiveChain
+      ? updatedRow.effectiveChain.map((e) => (
+        typeof e === "string"
+          ? { provider: e }
+          : {
+            provider: e.provider,
+            ...(e.model !== undefined ? { model: e.model } : {}),
+            ...(e.reasoningLevel !== undefined ? { reasoningLevel: e.reasoningLevel as ReasoningLevel } : {}),
+            ...(e.quotaSource !== undefined ? { quotaSource: e.quotaSource } : {}),
+          }
+      ))
+      : undefined;
+    return describeFirstEntryExecution(
+      role,
+      {
+        exec: {
+          providerId: updatedRole.providerId,
+          model: updatedRole.model,
+          reasoningLevel: updatedRole.reasoningLevel as ReasoningLevel | null,
+        },
+        shadowCustomModel: role === "shadow" ? (updatedRole.shadowCustomModel ?? null) : null,
+        ...(effectiveChain !== undefined ? { effectiveChain } : {}),
+      },
+      quotaPolicy,
+    );
+  }
+
+  async function sendSettingsChangeNotice(args: {
+    scope: SettingsScope;
+    change: SettingsChange;
+    committedSnapshot: SettingsSnapshot;
+    caller: SettingsCaller;
+    source: string;
+    uncertain: boolean;
+  }): Promise<void> {
+    const { scope, change, committedSnapshot, caller, source, uncertain } = args;
+    const scopeLabel = scope.kind === "defaults" ? "Defaults" : scope.prefix;
+    const suffix = uncertain ? " (save verification failed; this change may still be stored)" : "";
+    let notice: PageNotice | null = null;
+    if (change.kind === "preset") {
+      const affected = change.seats.map((seat) => roleName(seat.key)).join(", ");
+      notice = {
+        title: "Factory agents changed",
+        body: `The ${ROSTER_PRESET_LABELS[change.preset]} preset was applied to ${affected} on ${scopeLabel}, ${source}.${suffix}`,
+        threadId: null,
+      };
+    } else if (isAgentKey(change.key)) {
+      const role = change.key;
+      if (change.kind === "reset") {
+        notice = {
+          title: "Factory agents changed",
+          body: `${roleName(role)} on ${scopeLabel} was reset to the default ${source}.${suffix}`,
+          threadId: null,
+        };
+      } else {
+        const desc = describeRoleExecutionFromSnapshot(committedSnapshot, role);
+        notice = {
+          title: "Factory agents changed",
+          body: `${roleName(role)} on ${scopeLabel} now runs on ${desc ?? "updated"}, set ${source}.${suffix}`,
+          threadId: null,
+        };
+      }
+    } else if (change.key === "agentPermissions") {
+      const updatedPerm = committedSnapshot.rows.find((row) => row.key === "agentPermissions")?.effective;
+      notice = {
+        title: "Agent permissions changed",
+        body: change.kind === "reset"
+          ? `Reset to default (${String(updatedPerm)}) on ${scopeLabel} ${source}.${suffix}`
+          : `Set to ${String(updatedPerm)} on ${scopeLabel} ${source}.${suffix}`,
+        threadId: null,
+      };
+    }
+    if (notice !== null) {
+      await notifyPageAction(notice, caller.kind === "page");
+    }
+  }
 
   async function runSettingChange(
     scope: SettingsScope,
     change: SettingsChange,
     caller: SettingsCaller,
     confirm?: string,
-    options?: { catalog?: RosterCatalog; revision?: string },
+    options?: {
+      catalog?: RosterCatalog;
+      revision?: string;
+      formatNotice?: (committedSnapshot: SettingsSnapshot, uncertain: boolean) => PageNotice | null;
+    },
   ) {
     const current = await settingsService.read(scope);
     const snap = options?.revision !== undefined ? { ...current, revision: options.revision } : current;
-    const outcome = await settingsService.apply(snap, change, caller, confirm, options);
+    const source = caller.kind === "page"
+      ? "on the settings page"
+      : caller.kind === "cli-agent"
+        ? "from an agent thread"
+        : "from the terminal";
+    const outcome = await settingsService.apply(snap, change, caller, confirm, {
+      catalog: options?.catalog,
+      onCommitted: async (committedSnapshot, meta) => {
+        if (options?.formatNotice) {
+          const custom = options.formatNotice(committedSnapshot, meta.uncertain);
+          if (custom !== null) await notifyPageAction(custom, caller.kind === "page");
+          return;
+        }
+        await sendSettingsChangeNotice({
+          scope,
+          change,
+          committedSnapshot,
+          caller,
+          source,
+          uncertain: meta.uncertain,
+        });
+      },
+    });
     if (outcome.kind === "invalid") {
       const first = outcome.errors[0];
       throw new PluginCliError(first?.message ?? "Invalid setting change.", {

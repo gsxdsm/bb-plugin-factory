@@ -186,20 +186,27 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
   if (kind === "custom") {
     return { ...d, custom: value };
   }
+  const prevProvider = d.base.role.custom == null ? projectRoleDraft(d).role.provider : null;
+  const finish = (next: RoleDraft): RoleDraft => {
+    if (prevProvider !== null && projectRoleDraft(next).role.provider !== prevProvider) {
+      return { ...next, custom: null };
+    }
+    return next;
+  };
   const rows = d.rows.slice();
   if (kind === "move") {
     if (i < 0 || i >= rows.length || value < 0 || value >= rows.length) return d;
     [rows[i], rows[value]] = [rows[value]!, rows[i]!];
-    return { ...d, rows };
+    return finish({ ...d, rows });
   }
   if (kind === "remove") {
     if (i < 0 || i >= rows.length) return d;
     rows.splice(i, 1);
-    return { ...d, rows };
+    return finish({ ...d, rows });
   }
   if (kind === "add") {
     rows.push({ ...row(value), preferObject: false });
-    return { ...d, rows };
+    return finish({ ...d, rows });
   }
   const rawBefore = i === -1 ? d.active : rows[i];
   if (!rawBefore) return d;
@@ -238,20 +245,9 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
         originIndex: (before as DraftRow).originIndex,
       })
       : { ...before, [kind]: value };
-  const prevRole = kind === "provider" ? projectRoleDraft(d).role : null;
-  if (i === -1) {
-    const nextDraft = { ...d, active: execution(after) };
-    if (kind === "provider" && d.base.role.custom == null && prevRole !== null && projectRoleDraft(nextDraft).role.provider !== prevRole.provider) {
-      return { ...nextDraft, custom: null };
-    }
-    return nextDraft;
-  }
+  if (i === -1) return finish({ ...d, active: execution(after) });
   rows[i] = after;
-  const nextDraft = { ...d, rows };
-  if (kind === "provider" && d.base.role.custom == null && prevRole !== null && projectRoleDraft(nextDraft).role.provider !== prevRole.provider) {
-    return { ...nextDraft, custom: null };
-  }
-  return nextDraft;
+  return finish({ ...d, rows });
 }
 
 /**
