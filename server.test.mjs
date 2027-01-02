@@ -10490,3 +10490,138 @@ test('quota handoff replacement reviewer prompt includes the pending commit and 
   assert.match(spawns[0].prompt, new RegExp(`PR #7 at \`${FULL_A}\``));
   assert.match(spawns[0].prompt, new RegExp(`bb factory verdict TEST-1 --role review1 --verdict approve\\|changes --sha ${FULL_A}`));
 });
+
+test('quota handoff on a re-review moves and prompts only the unanswered commit', async t => {
+  const makeModel = id => ({ id, model: id, isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] });
+  const runHandoff = async (role, threadId, reviews, headSha) => {
+    const sendAt = Date.now() + 120_000;
+    const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+    const result = await fixture(t, false, {
+      agents: [
+        leadAgent,
+        { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+        { threadId, role, taskKey: 'TEST-1', providerId: 'pi', model: 'm1', quotaSource: 'srcA', createdAt: '', pr: 7 },
+      ],
+      prs: [prRecord({ headSha, reviews })],
+    }, routed({
+      settings: {
+        quotaPolicy: 'exhausted',
+        machinePool: '',
+        providerChains: JSON.stringify({
+          [role]: [
+            { provider: 'pi', model: 'm1', quotaSource: 'srcA' },
+            { provider: 'pi', model: 'm2', quotaSource: 'srcB' },
+          ],
+        }),
+      },
+      extra: {
+        providers: { models: async () => ({ models: [makeModel('m1'), makeModel('m2')] }) },
+        routingSdk: {
+          environments: { get: async () => ({ hostId: 'b' }) },
+          hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+          system: {
+            providerStates: async () => ({ providers: [{ providerId: 'pi', status: 'ready' }] }),
+            usageLimits: async () => ({
+              srcA: { status: 'ok', windows: [{ usedPercent: 100, resetsAt: new Date(Date.now() + 3600_000).toISOString(), windowSeconds: 3600 }] },
+              srcB: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), windowSeconds: 3600 }] },
+            }),
+          },
+        },
+        tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+        threads: {
+          get: async ({ threadId: id }) => id === threadId
+            ? makeThreadResponse({ id, status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'pi' })
+            : makeThreadResponse({ id, environmentId: 'env_builder', environmentHostId: 'b' }),
+          events: { list: async () => [{ data: { requestId: 'req' } }] },
+          queuedMessages: { list: async () => queue, delete: async () => { queue.pop(); return { ok: true }; } },
+        },
+      },
+    }));
+    await result.harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId, requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'pi', windows: [] } });
+    return result;
+  };
+
+  // Case 1: re-review after answered request on A — only B is moved and prompted.
+  const reReview = await runHandoff('review1', 'thr_r1', [
+    { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+    { role: 'review1', threadId: 'thr_r1', sha: FULL_A, verdict: 'changes', covered: [], at: '' },
+    { role: 'review1', threadId: 'thr_r1', sha: FULL_B, verdict: 'pending', covered: [], at: '' },
+  ], FULL_B);
+  assert.equal(reReview.spawns.length, 1);
+  assert.doesNotMatch(reReview.spawns[0].prompt, new RegExp(FULL_A));
+  assert.match(reReview.spawns[0].prompt, new RegExp(`--sha ${FULL_B}`));
+  const r1Reviews = (await readPrs(reReview.bb))[0].reviews.filter(r => r.role === 'review1');
+  assert.deepEqual(r1Reviews.map(r => [r.threadId, r.sha, r.verdict]), [
+    ['thr_r1', FULL_A, 'pending'],
+    ['thr_r1', FULL_A, 'changes'],
+    ['thr_spawned_1', FULL_B, 'pending'],
+  ]);
+});
+
+test('quota handoff on a repeated same-commit request moves and prompts only the unanswered one', async t => {
+  const makeModel = id => ({ id, model: id, isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] });
+  const sendAt = Date.now() + 120_000;
+  const queue = [{ id: 'retry', state: 'scheduled', sendAt, payload: { kind: 'retry', retryOfTurnRequestId: 'req' } }];
+  const finalScan = await fixture(t, false, {
+    agents: [
+      leadAgent,
+      { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_sec', role: 'security', taskKey: 'TEST-1', providerId: 'pi', model: 'm1', quotaSource: 'srcA', createdAt: '', pr: 7 },
+    ],
+    prs: [prRecord({
+      headSha: FULL_A,
+      reviews: [
+        { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+        { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'approve', covered: [], at: '' },
+        { role: 'security', threadId: 'thr_sec', sha: FULL_A, verdict: 'pending', covered: [], at: '' },
+      ],
+    })],
+  }, routed({
+    settings: {
+      quotaPolicy: 'exhausted',
+      machinePool: '',
+      providerChains: JSON.stringify({
+        security: [
+          { provider: 'pi', model: 'm1', quotaSource: 'srcA' },
+          { provider: 'pi', model: 'm2', quotaSource: 'srcB' },
+        ],
+      }),
+    },
+    extra: {
+      providers: { models: async () => ({ models: [makeModel('m1'), makeModel('m2')] }) },
+      routingSdk: {
+        environments: { get: async () => ({ hostId: 'b' }) },
+        hosts: { list: async () => [{ id: 'b', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({ providers: [{ providerId: 'pi', status: 'ready' }] }),
+          usageLimits: async () => ({
+            srcA: { status: 'ok', windows: [{ usedPercent: 100, resetsAt: new Date(Date.now() + 3600_000).toISOString(), windowSeconds: 3600 }] },
+            srcB: { status: 'ok', windows: [{ usedPercent: 10, resetsAt: new Date(Date.now() + 3600_000).toISOString(), windowSeconds: 3600 }] },
+          }),
+        },
+      },
+      tasksRpc: async ({ method }) => method === 'decision.get' ? { requestId: 'req', decision: { kind: 'retry', sendAt } } : undefined,
+      threads: {
+        get: async ({ threadId: id }) => id === 'thr_sec'
+          ? makeThreadResponse({ id, status: 'error', environmentId: 'env_builder', environmentHostId: 'b', providerId: 'pi' })
+          : makeThreadResponse({ id, environmentId: 'env_builder', environmentHostId: 'b' }),
+        events: { list: async () => [{ data: { requestId: 'req' } }] },
+        queuedMessages: { list: async () => queue, delete: async () => { queue.pop(); return { ok: true }; } },
+      },
+    },
+  }));
+  await finalScan.harness.behavior.emitThreadEvent('turn.failed', { ...failure('rate-limit'), threadId: 'thr_sec', requestId: 'req', rateLimits: { kind: 'subscription-window', status: 'blocked', providerId: 'pi', windows: [] } });
+  assert.equal(finalScan.spawns.length, 1);
+  const shaHits = finalScan.spawns[0].prompt.match(new RegExp(`--sha ${FULL_A}`, 'g')) ?? [];
+  assert.equal(shaHits.length, 1, 'prompt names the open request once');
+  const secReviews = (await readPrs(finalScan.bb))[0].reviews.filter(r => r.role === 'security');
+  assert.deepEqual(secReviews.map(r => [r.threadId, r.sha, r.verdict]), [
+    ['thr_sec', FULL_A, 'pending'],
+    ['thr_sec', FULL_A, 'approve'],
+    ['thr_spawned_1', FULL_A, 'pending'],
+  ]);
+  const res = await finalScan.harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'approve', '--pr', '7', '--sha', FULL_A], { threadId: 'thr_spawned_1' });
+  assert.equal(res.exitCode, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /still open/i);
+  assert.equal((await readPrs(finalScan.bb))[0].reviews.filter(r => r.role === 'security').at(-1).verdict, 'approve');
+});

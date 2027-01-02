@@ -356,6 +356,31 @@ const prMergeViewSchema = z.object({
   })).nullish(),
 });
 const PASSING_CHECKS = ["SUCCESS", "NEUTRAL", "SKIPPED"];
+/** Indices of unanswered pending requests for one reviewer thread, matched FIFO against its verdicts per role and commit. */
+function openReviewIndices(
+  reviews: readonly Pr["reviews"][number][],
+  threadId: string,
+  role?: PrReviewRole,
+  sha?: string,
+): number[] {
+  const queues = new Map<string, number[]>();
+  for (let i = 0; i < reviews.length; i++) {
+    const review = reviews[i]!;
+    if (review.threadId !== threadId) continue;
+    if (role !== undefined && review.role !== role) continue;
+    if (sha !== undefined && review.sha !== sha) continue;
+    const key = `${review.role}\u0000${review.sha}`;
+    let queue = queues.get(key);
+    if (queue === undefined) {
+      queue = [];
+      queues.set(key, queue);
+    }
+    if (review.verdict === "pending") queue.push(i);
+    else queue.shift();
+  }
+  return [...queues.values()].flat().sort((a, b) => a - b);
+}
+
 /** The latest entry per role is what counts, for every gate. */
 function latestReview(pr: Pick<Pr, "reviews">, role: PrReviewRole) {
   return pr.reviews.filter((review) => review.role === role).at(-1) ?? null;
@@ -7463,14 +7488,13 @@ ${sections.join("\n\n---\n\n")}`;
       const entry = { role: args.role, threadId: args.threadId, sha, verdict: args.verdict, covered: account?.covered ?? [], at: new Date().toISOString() };
       // Match unanswered pending entries for (role, threadId, sha) in order so a verdict settles only the oldest open one.
       // If this thread's latest entry for sha is already a verdict, place the new verdict after it (not before it).
-      const openIndices: number[] = [];
+      const openIndices = openReviewIndices(target.reviews, args.threadId!, args.role, sha);
       let lastOwn = -1;
-      for (let i = 0; i < target.reviews.length; i++) {
+      for (let i = target.reviews.length - 1; i >= 0; i--) {
         const review = target.reviews[i]!;
         if (review.role === args.role && review.threadId === args.threadId && review.sha === sha) {
           lastOwn = i;
-          if (review.verdict === "pending") openIndices.push(i);
-          else openIndices.shift();
+          break;
         }
       }
       const latestOwnIsVerdict = lastOwn !== -1 && target.reviews[lastOwn]!.verdict !== "pending";
@@ -8158,11 +8182,13 @@ ${findings}`;
         check.environmentId !== old.environmentId || check.activeBackgroundAgentCount ||
         (await bb.sdk.threads.queuedMessages.list({threadId})).length) return;
     const lead = agent.role === "lead";
-    const pendingReviews = (PR_REVIEW_ROLES as readonly string[]).includes(agent.role)
+    const isPrReviewer = (PR_REVIEW_ROLES as readonly string[]).includes(agent.role);
+    const pendingReviews = isPrReviewer
       ? current.prs.flatMap((pr) =>
-          pr.reviews
-            .filter((review) => review.role === agent.role && review.threadId === threadId && review.verdict === "pending")
-            .map((review) => ({ prNumber: pr.number, sha: review.sha })),
+          openReviewIndices(pr.reviews, threadId, agent.role as PrReviewRole).map((index) => ({
+            prNumber: pr.number,
+            sha: pr.reviews[index]!.sha,
+          })),
         )
       : [];
     const coverage = current.evidenceContract && agent.role !== "shadow" ? ` ${COVERAGE_FLAG}` : "";
@@ -8201,8 +8227,12 @@ ${findings}`;
       });
       if (lead) f.leadThreadId = successor.id;
       for (const plan of f.plans) if (plan.threadId === threadId) plan.threadId = successor.id;
-      for (const pr of f.prs) for (const review of pr.reviews) {
-        if (review.threadId === threadId && review.verdict === "pending") review.threadId = successor.id;
+      if (isPrReviewer) {
+        for (const pr of f.prs) {
+          for (const index of openReviewIndices(pr.reviews, threadId, agent.role as PrReviewRole)) {
+            pr.reviews[index]!.threadId = successor.id;
+          }
+        }
       }
     });
     routed.log();
