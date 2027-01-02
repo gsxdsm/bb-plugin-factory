@@ -10,7 +10,7 @@ registerHooks({ resolve(specifier, context, next) {
   }
   return next(specifier, context);
 } });
-const { default: plugin, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, holdsPlan, carriedFindings, planCarried, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, mergeQaHold, mergeDecision, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
+const { default: plugin, MERGE_HOLDS, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, holdsPlan, carriedFindings, planCarried, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, mergeQaHold, mergeDecision, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
 const { revertedPrNumbers, ciVerdict, computeOutcomeHealth, outcomeHealthLine, cleanOutcomeNote, OUTCOME_WINDOW_MS } = await import('./outcomes.ts');
 const { lastAction, describeQuietAgent } = await import('./silence.ts');
 const { isUiPath } = await import('./risk.ts');
@@ -15742,7 +15742,7 @@ const sf35View = (over = {}) => ({
 });
 const qaCount = (text) => (text.match(/\bQA\b/g) ?? []).length;
 
-function sf35Fixture(t, { initial = {}, view = sf35View(), required = null, settings = {}, onGh, onNotify, onComment } = {}) {
+function sf35Fixture(t, { initial = {}, view = sf35View(), required = null, settings = {}, onGh, onNotify, onComment, branchThreads = [] } = {}) {
   const ghCalls = [];
   const comments = [];
   const notices = [];
@@ -15754,7 +15754,7 @@ function sf35Fixture(t, { initial = {}, view = sf35View(), required = null, sett
   const prs = initial.prs ?? [fullDeepPr()];
   return fixture(t, false, { repo: 'owner/repo', mergePolicy: 'when-green', mergeLarge: true, evidenceContract: true, ...initial, agents, prs }, {
     settings,
-    threads: { list: async () => [{ id: 'thr_builder', environmentBranchName: 'feat' }] },
+    threads: { list: async () => [{ id: 'thr_builder', environmentBranchName: 'feat' }, ...branchThreads] },
     tasksRpc: async ({ method, input }) => {
       if (method === 'createComment') {
         if (onComment) await onComment(input.body);
@@ -15779,7 +15779,7 @@ function sf35Fixture(t, { initial = {}, view = sf35View(), required = null, sett
       }
       if (input.args[1] === 'list') {
         const v = typeof view === 'function' ? view() : view;
-        return { code: 0, stderr: '', stdout: v.state === 'OPEN' ? ghList([{ number: 7, headRefOid: v.headRefOid, isDraft: v.isDraft, headRefName: 'feat' }]) : '[]' };
+        return { code: 0, stderr: '', stdout: v.state === 'OPEN' ? ghList([{ number: 7, headRefOid: v.headRefOid, isDraft: v.isDraft, headRefName: 'feat', baseRefName: v.baseRefName }]) : '[]' };
       }
       if (input.args[1] === 'view') {
         const jsonArg = input.args[input.args.indexOf('--json') + 1] ?? '';
@@ -18744,4 +18744,110 @@ test('SF-34 Security: an agent starting during task check stops cache clear', as
   await runCleanupTaskCheckRace(t, async (_harness, startAgent) => {
     startAgent();
   });
+});
+
+// ----- Every merge hold has a way out -----
+// Whatever holds a merge, the agents the factory started and the Lead can clear it by doing only what the
+// factory told them, under every setting that changes the hold. Each name in MERGE_HOLDS needs a row here,
+// or an entry in CLEARED_ON_GITHUB when a push, CI or the repository's rules clears it.
+// What is faked: GitHub (onGh and the live view), the scan service (fetch) and thread delivery.
+// The factory's commands, gates and messages are the real code.
+// Terms: a large PR is one the factory stores as deep: true. The evidence contract is the evidenceContract
+// setting that makes QA's recorded verdict a gate.
+const CLEARED_ON_GITHUB = ['state', 'conflict', 'no-checks', 'ci', 'branch-rules'];
+const qaVerdict = (verdict, sha = FULL_A) => ({ verdict, sha, by: verdict === 'skipped' ? 'lead' : 'qa', threadId: 'thr_qa', reason: null, at: '2027-01-01T00:00:00.000Z' });
+const holdQaAgent = { threadId: 'thr_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 };
+const macBuilder = { threadId: 'thr_mac', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null, machine: { id: 'mac1', name: 'Mac', platform: 'mac', why: 'matched mac' } };
+const reviewsAt = (sha, verdict = 'approve') => ['review1', 'review2', 'security'].map(role => approved(role, sha, verdict));
+const HOLD_ROWS = [
+  { hold: 'draft', says: /still a draft/, pr: { isDraft: true, readyRequested: false, readySha: null, approvedNotifiedSha: null } },
+  { hold: 'mac', says: /needs a Mac/, pr: { wrongMachine: { confirmed: false, notifiedAt: null } }, agents: [macBuilder], taskPlatforms: { 'TEST-1': { platform: 'mac', by: 'person', at: '' } } },
+  { hold: 'not-approved', says: /has not approved/, pr: { reviews: [] } },
+  { hold: 'approved-older', says: /approved 1111111, not the head/, pr: { reviews: reviewsAt(OLD_OID) } },
+  // neverHolds: with the trial off or the PR not marked sensitive, nobody asks the shadow again, so its older approval must not hold.
+  ...[['still asked', true, 'sensitive'], ['trial off', true, 'off'], ['not marked', false, 'sensitive']].map(([name, shadow, shadowMode]) => (
+    { hold: 'shadow', name, neverHolds: name !== 'still asked', says: /shadow reviewer approved 1111111/, pr: { shadow, reviews: [...reviewsAt(FULL_A), approved('shadow', OLD_OID)] }, settings: { shadowMode, shadowBlocks: true } })),
+  { hold: 'scan', says: /scan is still running/, pr: { scans: [{ phase: 'ready', sha: FULL_A, scanId: 'scan_1', status: 'running', startedAt: '2027-01-01T00:00:00.000Z', error: null }] }, settings: { rafterApiKey: 'k' } },
+  { hold: 'base', says: /base branch changed from main to desvio/, pr: { baseBranch: 'main' } },
+  { hold: 'reopened', says: /was reopened/, pr: { state: 'closed', closedAt: '2027-01-01T00:00:00.000Z' } },
+  { hold: 'push-unseen', says: /hasn't processed the latest push/, pr: { headSha: OLD_OID, readySha: OLD_OID, approvedNotifiedSha: OLD_OID, reviews: reviewsAt(OLD_OID), qa: qaVerdict('pass', OLD_OID) }, agents: [holdQaAgent] },
+  { hold: 'qa', name: 'not assigned', says: /QA wasn't assigned/, pr: { qa: null } },
+  { hold: 'qa', name: 'assigned, nothing recorded', says: /QA hasn't recorded/, pr: { qa: null }, agents: [holdQaAgent] },
+  { hold: 'qa', name: 'failed', says: /QA failed/, pr: { qa: qaVerdict('fail') }, agents: [holdQaAgent] },
+  { hold: 'qa', name: 'passed an older commit', says: /QA passed on 1111111/, pr: { qa: qaVerdict('pass', OLD_OID) }, agents: [holdQaAgent] },
+  { hold: 'qa', name: 'skipped', says: /QA was skipped/, pr: { qa: qaVerdict('skipped', OLD_OID) } },
+];
+
+/**
+ * Plays the factory forward with agents that run only the commands they were sent. Returns null once the Lead has merged.
+ * `runPasses` runs the PR watcher, and that alone clears `draft` and `mac`. It also moves `scan`, `reopened`,
+ * `push-unseen` and `base` on, and reviewers or QA then act on what they're sent.
+ */
+async function playUntilMerged(f, live) {
+  const ran = new Set();
+  let refusal = '';
+  for (let round = 0; round < 6; round++) {
+    await runPasses(f.harness);
+    const merge = await f.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+    if (f.merges().length > 0) return null;
+    refusal = merge.stderr;
+    const told = [
+      ...f.spawns.map((spawn, index) => [`thr_spawned_${index + 1}`, spawn.prompt]),
+      ...f.messages.map(message => [message.threadId, message.input[0].text]),
+      ['thr_lead', refusal],
+    ];
+    for (const [threadId, text] of told) {
+      const commands = [
+        ...[...text.matchAll(/bb factory verdict TEST-1 --role (\w+) --verdict approve[^`]*? --sha ([0-9a-f]{40})/g)]
+          .map(([, role, sha]) => ['verdict', 'TEST-1', '--role', role, '--verdict', 'approve', '--sha', sha]),
+        ...(/bb factory qa TEST-1 --verdict pass\|fail/.test(text) ? [['qa', 'TEST-1', '--verdict', 'pass', '--sha', live.headRefOid]] : []),
+        ...(threadId === 'thr_lead' && /bb factory assign TEST-1 --role qa/.test(text) ? [['assign', 'TEST-1', '--role', 'qa']] : []),
+      ];
+      for (const command of commands) {
+        const key = JSON.stringify([threadId, command]);
+        if (ran.has(key)) continue;
+        ran.add(key);
+        // The Lead passes a command meant for QA on to QA's latest thread.
+        const qaThread = (await f.readFactory()).agents.findLast(agent => agent.role === 'qa')?.threadId;
+        await f.harness.behavior.runCli(command, { threadId: threadId === 'thr_lead' && command[0] === 'qa' ? qaThread : threadId });
+      }
+    }
+  }
+  return refusal;
+}
+
+const HOLD_SETTINGS = [true, false].flatMap(evidenceContract => [['when-green', false], ['when-green-all', false], ['when-green-all', true]].map(([policy, deep]) => ({ evidenceContract, policy, deep })));
+
+for (const row of HOLD_ROWS) {
+  test(`merge hold has a way out: ${row.hold}${row.name ? ` (${row.name})` : ''}`, async t => {
+    // Completes Rafter scan polling for the `scan` row.
+    t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ status: 'completed', markdown: 'ok', issues: [] }), { status: 200 }));
+    const results = await Promise.all(HOLD_SETTINGS.map(async ({ evidenceContract, policy, deep }) => {
+      const live = sf35View({ isDraft: row.pr.isDraft ?? false, baseRefName: 'desvio' });
+      const f = await sf35Fixture(t, {
+        view: () => live,
+        settings: { prReviews: true, ...row.settings },
+        initial: { evidenceContract, mergeLarge: policy === 'when-green-all', agents: row.agents ?? [], taskPlatforms: row.taskPlatforms ?? {}, prs: [fullDeepPr({ deep, ...row.pr })] },
+        // Lets the PR watcher confirm `macBuilder` is on a Mac worktree for the `mac` row.
+        branchThreads: [{ id: 'thr_mac', environmentId: 'env_mac', environmentBranchName: 'feat', deletedAt: null }],
+        onGh: args => {
+          // Simulates `gh pr ready` / `--undo` for the `draft` row.
+          if (args[1] === 'ready') live.isDraft = args.includes('--undo');
+          // Supplies diff metadata for watcher checks on `reopened`, `push-unseen` and `base`.
+          if (args[1] === 'view' && args.at(-1).split(',').includes('changedFiles')) return { code: 0, stderr: '', stdout: JSON.stringify({ ...live, files: [], changedFiles: 0 }) };
+        },
+      });
+      const first = await f.harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+      if (f.merges().length > 0) return 'not held';
+      assert.match(first.stderr, row.says);
+      const refusal = await playUntilMerged(f, live);
+      return refusal === null ? 'cleared' : `contract ${evidenceContract ? 'on' : 'off'}, ${policy}, ${deep ? 'large' : 'small'}: ${refusal}`;
+    }));
+    assert.deepEqual(results.filter(result => result !== 'cleared' && result !== 'not held'), []);
+    assert.equal(results.includes('cleared'), !row.neverHolds, 'the row still describes what the gate does');
+  });
+}
+
+test('every merge hold has a way-out row or is cleared on GitHub', () => {
+  assert.deepEqual([...new Set([...HOLD_ROWS.map(row => row.hold), ...CLEARED_ON_GITHUB])].sort(), [...MERGE_HOLDS].sort());
 });
