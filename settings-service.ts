@@ -1,0 +1,1027 @@
+import { AGENT_KEYS, AGENT_LABELS, computePreset, sameExec, type AgentKey, type Exec, type PresetSeat, type RosterCatalog, type RosterPreset } from "./roster";
+import { type ChainEntry } from "./routing";
+import {
+  SETTINGS_REGISTRY,
+  INITIAL_FACTORY_DEFAULTS,
+  FACTORY_OWNED_DEFAULT_KEYS,
+  INHERITABLE_SCALAR_KEYS,
+  adoptLegacyFactory,
+  applyChainWithRoster,
+  builderReview1Overlap,
+  checkAllEffectiveTransitions,
+  checkTransitionAuthority,
+  computeConfirmToken,
+  computeSettingsRevision,
+  factoryDefaultsSchema,
+  formatMachinePool,
+  hasTrialOverride,
+  isAgentKey,
+  isFactoryOwnedDefaultKey,
+  isInheritableScalarKey,
+  isMigrationKey,
+  isNativeInheritableKey,
+  isSecretKey,
+  isTrialKey,
+  overlapWorsened,
+  promotePresetList,
+  resolveEffectiveSettings,
+  roleValueSchema,
+  syncFactoryRecordFields,
+  toWireChainEntries,
+  type FactoryDefaults,
+  type FactorySettingsInput,
+  type FactorySettingsOverrides,
+  type InheritableScalars,
+  type NativeSettingsSnapshot,
+  type OverlapResult,
+  type ResolvedRole,
+  type ResolvedSettings,
+  type RoleValue,
+  type RosterSnapshot,
+  type SettingKey,
+  type SettingsCaller,
+  type SettingsScope,
+  type ValueSource,
+} from "./settings";
+
+export const FACTORY_DEFAULTS_KV = "factory-defaults";
+export const PR_WATCH_PAUSED_PREFIX = "pr-watch-paused:";
+
+export type SettingsChange =
+  | { kind: "set"; key: SettingKey; value: unknown }
+  | { kind: "reset"; key: SettingKey }
+  | { kind: "preset"; preset: RosterPreset; seats: ReadonlyArray<{ key: AgentKey; proposed: Exec }> };
+
+export type SettingsRow = {
+  key: SettingKey;
+  section: string;
+  label: string;
+  explanation: string;
+  effective: unknown;
+  default: unknown;
+  source: ValueSource;
+  allowedActions: string[];
+  warning: string | null;
+  affectedProjects: string[];
+};
+
+export type SettingsSnapshot = {
+  scope: SettingsScope;
+  pluginId: string;
+  revision: string;
+  rows: SettingsRow[];
+  warnings: string[];
+  resolved: ResolvedSettings;
+  overlap: OverlapResult;
+};
+
+export type SettingsImpact = {
+  affectedProjects: string[];
+  unchangedProjects: string[];
+  displacedChoices: string[];
+  warnings: string[];
+  overlaps: Array<{ scope: string; result: OverlapResult }>;
+  trialChange: string | null;
+  presetProposals?: PresetSeat[];
+};
+
+export type SettingsChallenge = { token: string; reasons: string[]; suggestions: string[] };
+export type SettingsError = { field: string; code: string; message: string; command?: string };
+export type SettingsOutcome =
+  | { kind: "preview"; impact: SettingsImpact; challenge?: SettingsChallenge }
+  | { kind: "ok"; snapshot: SettingsSnapshot; impact: SettingsImpact }
+  | { kind: "invalid"; errors: SettingsError[] }
+  | { kind: "conflict"; latest: SettingsSnapshot };
+
+export type HostInfo = { id: string; name?: string; status: string; lifecycle: { phase: string } };
+
+export type SettingsServiceDeps<TFactory extends FactorySettingsInput = FactorySettingsInput> = {
+  pluginId: string;
+  readNativeRaw: () => Promise<Record<string, unknown>>;
+  writeNative: (patch: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  readRoster: () => Promise<RosterSnapshot>;
+  writeRoster: (next: RosterSnapshot) => Promise<RosterSnapshot>;
+  readKv: <T = unknown>(key: string) => Promise<T | undefined>;
+  writeKv: (key: string, value: unknown) => Promise<void>;
+  deleteKv: (key: string) => Promise<void>;
+  listFactories: () => Promise<TFactory[]>;
+  findFactory: (prefix: string) => Promise<TFactory>;
+  mutateFactory: <R>(prefix: string, change: (factory: TFactory) => R) => Promise<R>;
+  onFactoriesChanged: (prefixes: string[], reason: string) => void;
+  onNativeChanged?: (changedKeys: string[]) => void;
+  listProviders?: () => Promise<ReadonlyArray<{ id: string; available: boolean }> | null>;
+  providerModels?: (providerId: string) => Promise<ReadonlyArray<{
+    id: string;
+    model: string;
+    isDefault: boolean;
+    defaultReasoningEffort: string;
+    supportedReasoningEfforts: ReadonlyArray<{ reasoningEffort: string }>;
+  }> | null>;
+  listProjectHosts?: (factory: TFactory) => Promise<string[]>;
+  listHosts?: () => Promise<HostInfo[]>;
+  createTrial?: () => Promise<number>;
+  readTrialSummary?: (trialId: number) => Promise<{ runs: number; comparedRuns: number }>;
+  logWarn?: (message: string) => void;
+};
+
+export function toNativeSnapshot(raw: Record<string, unknown>): NativeSettingsSnapshot {
+  const apiKey = typeof raw.rafterApiKey === "string" ? raw.rafterApiKey.trim() : "";
+  const ghToken = typeof raw.rafterGithubToken === "string" ? raw.rafterGithubToken.trim() : "";
+  return {
+    quotaPolicy: (raw.quotaPolicy as NativeSettingsSnapshot["quotaPolicy"]) ?? "off",
+    providerChains: typeof raw.providerChains === "string" ? raw.providerChains : "{}",
+    machinePool: typeof raw.machinePool === "string" ? raw.machinePool : "",
+    agentPermissions: (raw.agentPermissions as NativeSettingsSnapshot["agentPermissions"]) ?? "auto",
+    prReviews: raw.prReviews !== false,
+    deepReviewLines: typeof raw.deepReviewLines === "number" ? raw.deepReviewLines : 300,
+    rafterScans: raw.rafterScans !== false,
+    mergeCards: raw.mergeCards !== false,
+    superviseAgents: raw.superviseAgents === true,
+    nightlyChecks: raw.nightlyChecks !== false,
+    leadCompactAtTokens: typeof raw.leadCompactAtTokens === "number" ? raw.leadCompactAtTokens : 300_000,
+    shadowMode: (raw.shadowMode as NativeSettingsSnapshot["shadowMode"]) ?? "off",
+    shadowBlocks: raw.shadowBlocks === true,
+    shadowPrs: typeof raw.shadowPrs === "number" ? raw.shadowPrs : 0,
+    migrationHold: typeof raw.migrationHold === "string" ? raw.migrationHold : "",
+    migrationReview: typeof raw.migrationReview === "string" ? raw.migrationReview : "",
+    allowFactoryStage: raw.allowFactoryStage === true,
+    rafterApiKeySet: apiKey.length > 0,
+    rafterGithubTokenSet: ghToken.length > 0,
+  };
+}
+
+/**
+ * Patch only the named roles in raw providerChains JSON, keeping malformed and unknown
+ * entries for every other role verbatim. Refuses unparseable JSON rather than wiping it.
+ */
+function patchProviderChainsRaw(
+  rawJson: string,
+  updates: Partial<Record<AgentKey, ChainEntry[] | null>>,
+): { ok: true; json: string } | { ok: false; error: string } {
+  const trimmed = (rawJson || "").trim();
+  let parsed: Record<string, unknown>;
+  if (trimmed === "") {
+    parsed = {};
+  } else {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(trimmed);
+    } catch {
+      return { ok: false, error: "providerChains contains invalid JSON; repair or replace it before editing individual roles." };
+    }
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      return { ok: false, error: "providerChains must be a JSON object mapping role names to lists; repair it before editing individual roles." };
+    }
+    parsed = { ...(raw as Record<string, unknown>) };
+  }
+  for (const [role, entries] of Object.entries(updates) as Array<[AgentKey, ChainEntry[] | null | undefined]>) {
+    if (entries === undefined) continue;
+    if (entries === null) delete parsed[role];
+    else parsed[role] = toWireChainEntries(entries);
+  }
+  return { ok: true, json: JSON.stringify(parsed) };
+}
+
+const stableJson = (value: unknown): string => JSON.stringify(value);
+
+function cloneOverrides(overrides?: FactorySettingsOverrides): FactorySettingsOverrides {
+  return {
+    ...(overrides?.initialized === true ? { initialized: true } : {}),
+    ...(overrides?.values ? { values: { ...overrides.values, ...(overrides.values.machinePool ? { machinePool: [...overrides.values.machinePool] } : {}) } } : {}),
+    ...(overrides?.roles ? { roles: Object.fromEntries(Object.entries(overrides.roles).map(([k, v]) => [k, v ? { ...v, entries: v.entries ? [...v.entries] : null } : v])) } : {}),
+    ...(overrides?.trialId !== undefined ? { trialId: overrides.trialId } : {}),
+  };
+}
+
+function cleanEmptyOverrides(overrides: FactorySettingsOverrides): FactorySettingsOverrides {
+  const out: FactorySettingsOverrides = {};
+  if (overrides.initialized === true) out.initialized = true;
+  if (overrides.values && Object.keys(overrides.values).length > 0) out.values = overrides.values;
+  if (overrides.roles && Object.keys(overrides.roles).length > 0) out.roles = overrides.roles;
+  if (overrides.trialId !== undefined) out.trialId = overrides.trialId;
+  return out;
+}
+
+const toRoleWire = (role: ResolvedRole): RoleValue => ({
+  providerId: role.exec.providerId,
+  model: role.exec.model,
+  reasoningLevel: role.exec.reasoningLevel,
+  entries: role.explicitEntries === null ? null : toWireChainEntries(role.explicitEntries) as ChainEntry[],
+  ...(role.role === "shadow" ? { shadowCustomModel: role.shadowCustomModel } : {}),
+});
+
+/** Build a confirmation challenge bound to the exact revision, proposal, and impact. */
+function buildChallenge(
+  revision: string,
+  scope: SettingsScope,
+  change: SettingsChange,
+  impact: SettingsImpact,
+  extraReasons: string[] = [],
+): SettingsChallenge | undefined {
+  const reasons = [...extraReasons, ...impact.overlaps.map((o) => `${o.scope}: ${o.result.detail}`)];
+  if (reasons.length === 0) return undefined;
+  return {
+    token: computeConfirmToken({ revision, scope, change, impact }),
+    reasons,
+    suggestions: [...new Set(impact.overlaps.map((o) => o.result.suggestion).filter(Boolean))],
+  };
+}
+
+/** Derive next role exec, entries, shadowCustomModel, and displaced choices from a raw role edit value. */
+function deriveRoleUpdate(
+  role: AgentKey,
+  currentRole: ResolvedRole,
+  val: Record<string, unknown>,
+): { ok: true; exec: Exec; entries: ChainEntry[] | null; entriesChanged: boolean; shadowCustomModel: string | null; displaced: string[] } | { ok: false; code: string; message: string } {
+  const displaced: string[] = [];
+  if ("entries" in val && val.entries !== null && val.entries !== undefined) {
+    const applied = applyChainWithRoster(role, currentRole.exec, currentRole.shadowCustomModel, currentRole.explicitEntries, val.entries);
+    if (!applied.ok) return { ok: false, code: "invalid_chain", message: applied.error };
+    return { ok: true, exec: applied.exec, entries: applied.entries, entriesChanged: true, shadowCustomModel: applied.shadowCustomModel, displaced: applied.displaced };
+  }
+  const parsed = roleValueSchema.safeParse({
+    providerId: val.providerId ?? currentRole.exec.providerId,
+    model: val.model === undefined ? currentRole.exec.model : val.model,
+    reasoningLevel: val.reasoningLevel === undefined ? currentRole.exec.reasoningLevel : val.reasoningLevel,
+    entries: null,
+    ...(role === "shadow" && val.shadowCustomModel !== undefined ? { shadowCustomModel: val.shadowCustomModel } : {}),
+  });
+  if (!parsed.success) return { ok: false, code: "invalid_value", message: parsed.error.issues[0]?.message ?? "Invalid role settings." };
+  const exec: Exec = { providerId: parsed.data.providerId, model: parsed.data.model, reasoningLevel: parsed.data.reasoningLevel };
+  let shadowCustomModel = role === "shadow" ? currentRole.shadowCustomModel : null;
+  if (role === "shadow" && "shadowCustomModel" in val) {
+    shadowCustomModel = parsed.data.shadowCustomModel ?? null;
+  } else if (role === "shadow" && exec.providerId !== currentRole.exec.providerId && currentRole.shadowCustomModel !== null) {
+    displaced.push(`${currentRole.exec.providerId}/${currentRole.shadowCustomModel} (custom shadow model)`);
+    shadowCustomModel = null;
+  }
+  const entriesChanged = "entries" in val && val.entries === null;
+  const entries: ChainEntry[] | null = entriesChanged ? null : currentRole.explicitEntries;
+  return { ok: true, exec, entries, entriesChanged, shadowCustomModel, displaced };
+}
+
+export function createSettingsService<TFactory extends FactorySettingsInput>(deps: SettingsServiceDeps<TFactory>) {
+  let writeLock: Promise<unknown> = Promise.resolve();
+  let cachedNative: NativeSettingsSnapshot | null = null;
+  let cachedFactoryDefaults: FactoryDefaults = { ...INITIAL_FACTORY_DEFAULTS };
+  let cachedRoster: RosterSnapshot | null = null;
+  const cachedEffective = new Map<string, ResolvedSettings>();
+  const cachedLegacyPaused = new Map<string, boolean>();
+
+  function withWriteLock<T>(run: () => Promise<T>): Promise<T> {
+    const next = writeLock.then(run);
+    writeLock = next.catch(() => undefined);
+    return next;
+  }
+
+  // Pure read helpers: NEVER mutate shared caches.
+  async function fetchFactoryDefaults(): Promise<FactoryDefaults> {
+    const stored = await deps.readKv(FACTORY_DEFAULTS_KV);
+    const parsed = factoryDefaultsSchema.safeParse(stored ?? {});
+    return parsed.success ? parsed.data : { ...INITIAL_FACTORY_DEFAULTS };
+  }
+  async function fetchNative(): Promise<NativeSettingsSnapshot> {
+    return toNativeSnapshot(await deps.readNativeRaw());
+  }
+  async function fetchRoster(): Promise<RosterSnapshot> {
+    return deps.readRoster();
+  }
+  async function fetchLegacyPausedMap(factories: readonly TFactory[]): Promise<Record<string, boolean>> {
+    const map: Record<string, boolean> = {};
+    for (const f of factories) {
+      map[f.prefix] = (await deps.readKv<boolean>(`${PR_WATCH_PAUSED_PREFIX}${f.prefix}`)) === true;
+    }
+    return map;
+  }
+  async function loadState() {
+    const [native, factoryDefaults, roster, factories] = await Promise.all([
+      fetchNative(), fetchFactoryDefaults(), fetchRoster(), deps.listFactories(),
+    ]);
+    return { native, factoryDefaults, roster, factories, legacyPausedByPrefix: await fetchLegacyPausedMap(factories) };
+  }
+
+  function resolveFromCache(factory: TFactory, legacyPaused?: boolean): ResolvedSettings {
+    if (cachedNative === null || cachedRoster === null) throw new Error("Settings service cache is not initialized yet.");
+    return resolveEffectiveSettings({
+      native: cachedNative,
+      factoryDefaults: cachedFactoryDefaults,
+      roster: cachedRoster,
+      factory,
+      legacyPaused: legacyPaused ?? cachedLegacyPaused.get(factory.prefix) === true,
+    });
+  }
+  function refreshCacheSync(factories: readonly TFactory[]): void {
+    if (cachedNative === null || cachedRoster === null) return;
+    for (const f of factories) cachedEffective.set(f.prefix, resolveFromCache(f));
+  }
+  /** Write the shared cache ONLY after a committed read or write of this factory. */
+  function indexFactorySync(factory: TFactory, legacyPaused?: boolean): ResolvedSettings | null {
+    if (legacyPaused !== undefined) cachedLegacyPaused.set(factory.prefix, legacyPaused);
+    if (cachedNative === null || cachedRoster === null) return null;
+    const resolved = resolveFromCache(factory, legacyPaused);
+    cachedEffective.set(factory.prefix, resolved);
+    return resolved;
+  }
+  function removeFactorySync(prefix: string): void {
+    cachedEffective.delete(prefix);
+    cachedLegacyPaused.delete(prefix);
+  }
+  /** Resolve synchronously from the freshly-read record itself (never a prefix-only cache hit). */
+  function resolveRecordSync(factory: TFactory): ResolvedSettings {
+    return resolveFromCache(factory);
+  }
+  function effectiveForSync(factory: TFactory): ResolvedSettings {
+    return cachedEffective.get(factory.prefix) ?? resolveFromCache(factory);
+  }
+  /** Read-only resolution for a caller's factory copy. Never mutates any shared cache. */
+  async function effectiveFor(factory: TFactory): Promise<ResolvedSettings> {
+    const [native, factoryDefaults, roster, legacyPaused] = await Promise.all([
+      fetchNative(), fetchFactoryDefaults(), fetchRoster(),
+      deps.readKv<boolean>(`${PR_WATCH_PAUSED_PREFIX}${factory.prefix}`).then((v) => v === true),
+    ]);
+    return resolveEffectiveSettings({ native, factoryDefaults, roster, factory, legacyPaused });
+  }
+  async function effectiveDefaults(): Promise<ResolvedSettings> {
+    const [native, factoryDefaults, roster] = await Promise.all([fetchNative(), fetchFactoryDefaults(), fetchRoster()]);
+    return resolveEffectiveSettings({ native, factoryDefaults, roster });
+  }
+
+  async function initializeExistingFactories(): Promise<void> {
+    await withWriteLock(async () => {
+      const defaults = await fetchFactoryDefaults();
+      for (const factory of await deps.listFactories()) {
+        if (factory.settingsOverrides?.initialized === true) continue;
+        const legacyPaused = (await deps.readKv<boolean>(`${PR_WATCH_PAUSED_PREFIX}${factory.prefix}`)) === true;
+        await deps.mutateFactory(factory.prefix, (current) => {
+          if (current.settingsOverrides?.initialized === true) return;
+          current.settingsOverrides = adoptLegacyFactory(current, legacyPaused, defaults);
+        });
+      }
+      const state = await loadState();
+      cachedNative = state.native;
+      cachedFactoryDefaults = state.factoryDefaults;
+      cachedRoster = state.roster;
+      for (const [prefix, paused] of Object.entries(state.legacyPausedByPrefix)) cachedLegacyPaused.set(prefix, paused);
+      refreshCacheSync(state.factories);
+    });
+  }
+
+  function handleNativeSettingsChange(nextRaw: Record<string, unknown>, prevRaw: Record<string, unknown>, factories: readonly TFactory[]): void {
+    const next = toNativeSnapshot(nextRaw);
+    const prev = toNativeSnapshot(prevRaw);
+    cachedNative = next;
+    refreshCacheSync(factories);
+    const changedKeys = (Object.keys(next) as (keyof NativeSettingsSnapshot)[]).filter((k) => next[k] !== prev[k]);
+    if (changedKeys.length > 0) deps.onNativeChanged?.(changedKeys);
+  }
+
+  function buildSnapshotFromState(scope: SettingsScope, state: Awaited<ReturnType<typeof loadState>>): SettingsSnapshot {
+    const factory = scope.kind === "project" ? state.factories.find((f) => f.prefix === scope.prefix) : undefined;
+    if (scope.kind === "project" && factory === undefined) throw new Error(`No factory ${scope.prefix}.`);
+    const resolved = resolveEffectiveSettings({
+      native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster,
+      factory, legacyPaused: factory ? state.legacyPausedByPrefix[factory.prefix] === true : false,
+    });
+    const revision = computeSettingsRevision({
+      scope, native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster,
+      factories: state.factories, legacyPausedByPrefix: state.legacyPausedByPrefix,
+    });
+    const activeFactories = state.factories.filter((f) => f.archivedAt === null);
+    const inheritorsFor = (key: SettingKey): string[] => {
+      if (scope.kind !== "defaults") return [];
+      if (isInheritableScalarKey(key)) {
+        return activeFactories.filter((f) =>
+          resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true }).sources[key] !== "project",
+        ).map((f) => f.prefix);
+      }
+      if (isAgentKey(key)) return activeFactories.filter((f) => f.settingsOverrides?.roles?.[key] === undefined).map((f) => f.prefix);
+      return [];
+    };
+
+    const rows: SettingsRow[] = [
+      ...INHERITABLE_SCALAR_KEYS.map((key) => {
+        const reg = SETTINGS_REGISTRY[key];
+        return {
+          key, section: reg.section, label: reg.label, explanation: reg.explanation,
+          effective: resolved.scalars[key], default: resolved.defaults[key], source: resolved.sources[key],
+          allowedActions: reg.authority === "terminal-only" ? ["terminal"] : reg.authority === "tighten-only" ? ["tighten", "terminal"] : ["edit", ...(scope.kind === "project" && resolved.sources[key] === "project" ? ["reset"] : [])],
+          warning: key === "shadowPrs" && resolved.trial.scope === "private" && factory?.settingsOverrides?.values?.shadowPrs === undefined
+            ? "Private trial has no explicit count set, so it starts with 0 remaining pull requests (shared budget is not cloned)."
+            : null,
+          affectedProjects: inheritorsFor(key),
+        };
+      }),
+      ...AGENT_KEYS.map((role) => {
+        const reg = SETTINGS_REGISTRY[role];
+        const eff = resolved.roles[role];
+        return {
+          key: role, section: reg.section, label: reg.label, explanation: reg.explanation,
+          effective: toRoleWire(eff), default: toRoleWire(resolved.defaultRoles[role]), source: eff.source,
+          allowedActions: ["edit", ...(scope.kind === "project" && eff.source === "project" ? ["reset"] : [])],
+          warning: eff.warning ?? eff.inactiveChoice ?? null,
+          affectedProjects: inheritorsFor(role),
+        };
+      }),
+      ...(["rafterApiKey", "rafterGithubToken"] as const).map((key) => {
+        const reg = SETTINGS_REGISTRY[key];
+        const status = { set: key === "rafterApiKey" ? state.native.rafterApiKeySet : state.native.rafterGithubTokenSet };
+        return {
+          key, section: reg.section, label: reg.label, explanation: reg.explanation,
+          effective: status, default: status, source: "shared" as ValueSource,
+          allowedActions: ["link"], warning: null, affectedProjects: activeFactories.map((f) => f.prefix),
+        };
+      }),
+      ...(["migrationHold", "migrationReview", "allowFactoryStage"] as const).map((key) => {
+        const reg = SETTINGS_REGISTRY[key];
+        return {
+          key, section: reg.section, label: reg.label, explanation: reg.explanation,
+          effective: state.native[key], default: state.native[key], source: "default" as ValueSource,
+          allowedActions: ["terminal"], warning: null, affectedProjects: [],
+        };
+      }),
+    ];
+    return { scope, pluginId: deps.pluginId, revision, rows, warnings: resolved.warnings, resolved, overlap: builderReview1Overlap(resolved) };
+  }
+
+  async function read(scope: SettingsScope): Promise<SettingsSnapshot> {
+    return buildSnapshotFromState(scope, await loadState());
+  }
+
+  async function validateRoleAgainstCatalog(role: AgentKey, exec: Exec, entries: ChainEntry[] | null): Promise<{ errors: SettingsError[]; warnings: string[] }> {
+    const errors: SettingsError[] = [];
+    const warnings: string[] = [];
+    if (!deps.listProviders) return { errors, warnings };
+    const providers = await deps.listProviders();
+    if (providers === null) {
+      return { errors: [{ field: role, code: "catalog_unavailable", message: "Couldn't read the provider list; cannot validate provider changes right now." }], warnings };
+    }
+    const toCheck = [
+      { provider: exec.providerId, model: exec.model, reasoningLevel: exec.reasoningLevel, label: role },
+      ...(entries ?? []).map((e) => ({ provider: e.provider, model: e.model ?? null, reasoningLevel: e.reasoningLevel ?? null, label: `${role} list entry ${e.provider}${e.model ? `/${e.model}` : ""}` })),
+    ];
+    const modelCache = new Map<string, Awaited<ReturnType<NonNullable<SettingsServiceDeps["providerModels"]>>>>();
+    for (const item of toCheck) {
+      if (!providers.some((p) => p.id === item.provider)) {
+        errors.push({ field: role, code: "unknown_provider", message: `Unknown provider "${item.provider}" for ${item.label}.` });
+        continue;
+      }
+      if (!providers.some((p) => p.id === item.provider && p.available)) {
+        warnings.push(`Provider "${item.provider}" for ${item.label} is currently unavailable.`);
+      }
+      if (item.model === null && item.reasoningLevel === null) continue;
+      if (!deps.providerModels) continue;
+      if (!modelCache.has(item.provider)) modelCache.set(item.provider, await deps.providerModels(item.provider).catch(() => null));
+      const models = modelCache.get(item.provider);
+      if (models == null) {
+        errors.push({ field: role, code: "catalog_unavailable", message: `Couldn't read models for ${item.provider}; cannot validate ${item.label} right now.` });
+        continue;
+      }
+      const entry = item.model === null ? models.find((m) => m.isDefault) : models.find((m) => m.id === item.model || m.model === item.model);
+      if (entry === undefined && item.model !== null) {
+        errors.push({ field: role, code: "unknown_model", message: `${item.provider} has no model "${item.model}".` });
+      } else if (entry !== undefined && item.reasoningLevel !== null && !entry.supportedReasoningEfforts.some((e) => e.reasoningEffort === item.reasoningLevel)) {
+        errors.push({ field: role, code: "unsupported_reasoning", message: `${item.provider}/${entry.id} doesn't offer reasoning level ${item.reasoningLevel}.` });
+      }
+    }
+    return { errors, warnings };
+  }
+
+  async function validatePoolForFactories(
+    pool: string[],
+    targetFactories: readonly TFactory[],
+    isDefaultsEdit: boolean,
+    state: Awaited<ReturnType<typeof loadState>>,
+  ): Promise<{ errors: SettingsError[]; warnings: string[] }> {
+    const errors: SettingsError[] = [];
+    const warnings: string[] = [];
+    if (pool.length === 0) return { errors, warnings };
+    const hosts = deps.listHosts ? await deps.listHosts() : null;
+    if (hosts !== null) {
+      for (const hostId of pool) {
+        if (!hosts.some((h) => h.id === hostId)) errors.push({ field: "machinePool", code: "unknown_host", message: `Unknown machine "${hostId}".` });
+      }
+    }
+    if (errors.length > 0 || !deps.listProjectHosts) return { errors, warnings };
+    for (const factory of targetFactories) {
+      if (factory.archivedAt !== null) continue;
+      const sources = await deps.listProjectHosts(factory).catch(() => null);
+      if (sources === null) continue;
+      const matching = pool.filter((id) => sources.includes(id));
+      if (matching.length === 0) {
+        const prevPool = resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory, legacyPaused: state.legacyPausedByPrefix[factory.prefix] === true }).scalars.machinePool;
+        const wasCompatible = prevPool.length === 0 || prevPool.some((id) => sources.includes(id));
+        if (!isDefaultsEdit || wasCompatible) {
+          errors.push({ field: "machinePool", code: "incompatible_pool", message: `None of the selected machines have ${factory.prefix}'s project checkout.` });
+        } else {
+          warnings.push(`${factory.prefix} already has no matching machine in its pool; it will get no fresh pool placement until fixed.`);
+        }
+      } else if (hosts !== null && !matching.some((id) => hosts.some((h) => h.id === id && h.status === "connected" && h.lifecycle.phase === "active"))) {
+        warnings.push(`Selected machines for ${factory.prefix} are currently offline; fresh worktrees wait until one reconnects.`);
+      }
+    }
+    return { errors, warnings };
+  }
+
+  type WritePlan = {
+    nativePatch?: Record<string, unknown>;
+    factoryDefaultsPatch?: Partial<FactoryDefaults>;
+    rosterPatch?: RosterSnapshot;
+    projectPatch?: { prefix: string; nextOverrides: FactorySettingsOverrides; pauseKv?: "set" | "delete"; needsPrivateTrial?: boolean };
+  };
+  type Evaluation =
+    | { ok: false; errors: SettingsError[] }
+    | { ok: true; impact: SettingsImpact; challenge?: SettingsChallenge; plan: WritePlan };
+
+  function finishEvaluation(
+    revision: string,
+    scope: SettingsScope,
+    change: SettingsChange,
+    impact: SettingsImpact,
+    plan: WritePlan,
+    confirmReasons: string[] = [],
+  ): Evaluation {
+    const challenge = buildChallenge(revision, scope, change, impact, confirmReasons);
+    return { ok: true, impact, ...(challenge ? { challenge } : {}), plan };
+  }
+
+  function checkImpactTransitions(
+    caller: SettingsCaller,
+    activeFactories: readonly TFactory[],
+    beforeState: { native: NativeSettingsSnapshot; factoryDefaults: FactoryDefaults; roster: RosterSnapshot; legacyPausedByPrefix: Record<string, boolean> },
+    afterState: { native: NativeSettingsSnapshot; factoryDefaults: FactoryDefaults; roster: RosterSnapshot; projectPrefix?: string; projectOverrides?: FactorySettingsOverrides; clearLegacyPause?: boolean },
+  ): { ok: true; confirmReasons: string[] } | { ok: false; error: SettingsError } {
+    const confirmReasons: string[] = [];
+    for (const f of activeFactories) {
+      if (afterState.projectPrefix !== undefined && f.prefix !== afterState.projectPrefix) continue;
+      const legacyPaused = beforeState.legacyPausedByPrefix[f.prefix] === true;
+      const before = resolveEffectiveSettings({ native: beforeState.native, factoryDefaults: beforeState.factoryDefaults, roster: beforeState.roster, factory: f, legacyPaused });
+      const afterF = afterState.projectPrefix === f.prefix && afterState.projectOverrides !== undefined ? { ...f, settingsOverrides: afterState.projectOverrides } : f;
+      const after = resolveEffectiveSettings({ native: afterState.native, factoryDefaults: afterState.factoryDefaults, roster: afterState.roster, factory: afterF, legacyPaused: afterState.clearLegacyPause && afterState.projectPrefix === f.prefix ? false : legacyPaused });
+      const check = checkAllEffectiveTransitions({ caller, before, after, scope: { kind: "project", prefix: f.prefix } });
+      if (!check.allowed) return { ok: false, error: { field: check.key, code: "terminal_only", message: `${f.prefix}: ${check.reason}`, command: check.command } };
+      for (const r of check.confirmReasons) if (!confirmReasons.includes(r)) confirmReasons.push(r);
+    }
+    return { ok: true, confirmReasons };
+  }
+
+  async function evaluateChange(
+    scope: SettingsScope,
+    change: SettingsChange,
+    caller: SettingsCaller,
+    state: Awaited<ReturnType<typeof loadState>>,
+    revision: string,
+    providedCatalog?: RosterCatalog,
+  ): Promise<Evaluation> {
+    if (caller.kind === "cli-agent") {
+      return { ok: false, errors: [{ field: change.kind === "preset" ? "preset" : change.key, code: "person_only", message: "Agents cannot change factory settings, including aliases." }] };
+    }
+    const activeFactories = state.factories.filter((f) => f.archivedAt === null);
+    const currentSnapshot = buildSnapshotFromState(scope, state);
+    const warnings: string[] = [];
+    const displacedChoices: string[] = [];
+
+    // ----- Preset -----
+    if (change.kind === "preset") {
+      let catalog = providedCatalog;
+      if (catalog === undefined) {
+        if (!deps.listProviders || !deps.providerModels) return { ok: false, errors: [{ field: "preset", code: "catalog_unavailable", message: "Provider catalog is unavailable." }] };
+        const providers = await deps.listProviders();
+        if (providers === null) return { ok: false, errors: [{ field: "preset", code: "preset_providers_unreadable", message: "Couldn't read the providers on this machine." }] };
+        const models: Record<string, any[]> = {};
+        await Promise.all(providers.filter((p) => p.available).map(async (provider) => {
+          const list = await deps.providerModels!(provider.id).catch(() => null);
+          if (list) models[provider.id] = list.map((m) => ({ id: m.id, model: m.model, isDefault: m.isDefault, defaultReasoningEffort: m.defaultReasoningEffort, efforts: m.supportedReasoningEfforts.map((e) => e.reasoningEffort) }));
+        }));
+        catalog = { providers, models };
+      }
+      const currentRoles = Object.fromEntries(AGENT_KEYS.map((k) => [k, currentSnapshot.resolved.roles[k].exec])) as Record<AgentKey, Exec>;
+      const freshSeats = computePreset(change.preset, currentRoles, catalog);
+      const selected: PresetSeat[] = [];
+      for (const item of change.seats) {
+        const seat = freshSeats.find((s) => s.key === item.key);
+        if (!seat) return { ok: false, errors: [{ field: item.key, code: "preset_seat_unknown", message: `Not a preset seat: ${item.key}.` }] };
+        if (!sameExec(seat.proposed, item.proposed)) return { ok: false, errors: [{ field: item.key, code: "preset_stale", message: "The roster or the providers changed since this preview, so nothing was applied." }] };
+        selected.push(seat);
+      }
+
+      const nextRoster: RosterSnapshot = { roles: { ...state.roster.roles }, shadowCustomModel: state.roster.shadowCustomModel };
+      const chainUpdates: Partial<Record<AgentKey, ChainEntry[] | null>> = {};
+      const factory = scope.kind === "project" ? state.factories.find((f) => f.prefix === scope.prefix)! : undefined;
+      const nextOverrides = factory ? cloneOverrides(adoptLegacyFactory(factory, state.legacyPausedByPrefix[factory.prefix] === true, state.factoryDefaults)) : undefined;
+      const changedKeys = new Set<AgentKey>();
+
+      for (const seat of selected) {
+        if (!seat.changed) continue;
+        const key = seat.key as AgentKey;
+        changedKeys.add(key);
+        const currentRole = currentSnapshot.resolved.roles[key];
+        const nextExec: Exec = seat.proposed;
+        let nextEntries: ChainEntry[] | null = currentRole.explicitEntries;
+        if (currentRole.explicitEntries !== null) {
+          const promoted = promotePresetList(currentRole.explicitEntries, seat.proposed);
+          if (!promoted.ok) return { ok: false, errors: [{ field: key, code: "chain_too_long", message: `${AGENT_LABELS[key]}: ${promoted.error}` }] };
+          nextEntries = promoted.entries;
+          if (nextExec.providerId !== currentRole.exec.providerId && currentRole.exec.model !== null) {
+            displacedChoices.push(`${currentRole.exec.providerId}/${currentRole.exec.model}`);
+          }
+        }
+        if (scope.kind === "defaults") {
+          nextRoster.roles[key] = nextExec;
+          if (nextEntries !== null) chainUpdates[key] = nextEntries;
+        } else if (nextOverrides) {
+          nextOverrides.roles = { ...(nextOverrides.roles ?? {}), [key]: { ...nextExec, entries: nextEntries === null ? null : toWireChainEntries(nextEntries) as ChainEntry[] } };
+        }
+      }
+
+      let nextProviderChains = state.native.providerChains;
+      if (scope.kind === "defaults" && Object.keys(chainUpdates).length > 0) {
+        const patched = patchProviderChainsRaw(state.native.providerChains, chainUpdates);
+        if (!patched.ok) return { ok: false, errors: [{ field: "providerChains", code: "invalid_chain", message: patched.error }] };
+        nextProviderChains = patched.json;
+      }
+      const nextNative = scope.kind === "defaults" ? { ...state.native, providerChains: nextProviderChains } : state.native;
+      const trans = checkImpactTransitions(caller, factory ? [factory] : activeFactories, state, { native: nextNative, factoryDefaults: state.factoryDefaults, roster: scope.kind === "defaults" ? nextRoster : state.roster, projectPrefix: factory?.prefix, projectOverrides: nextOverrides });
+      if (!trans.ok) return { ok: false, errors: [trans.error] };
+
+      const affectedProjects: string[] = [];
+      const unchangedProjects: string[] = [];
+      const overlaps: Array<{ scope: string; result: OverlapResult }> = [];
+      const checkOverlap = changedKeys.has("build") || changedKeys.has("review1");
+      if (scope.kind === "defaults" && checkOverlap) {
+        const ovBefore = builderReview1Overlap(currentSnapshot.resolved);
+        const ovAfter = builderReview1Overlap(resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster }));
+        if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: "Defaults", result: ovAfter });
+        else if (ovAfter.overlaps) warnings.push(`Defaults: ${ovAfter.detail}`);
+      }
+      for (const f of activeFactories) {
+        if (scope.kind === "project" && f.prefix !== scope.prefix) { unchangedProjects.push(f.prefix); continue; }
+        const before = resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true });
+        const afterF = scope.kind === "project" ? { ...f, settingsOverrides: nextOverrides } : f;
+        const after = resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: scope.kind === "defaults" ? nextRoster : state.roster, factory: afterF, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true });
+        if (selected.some((s) => stableJson(before.roles[s.key as AgentKey]) !== stableJson(after.roles[s.key as AgentKey]))) {
+          affectedProjects.push(f.prefix);
+          if (checkOverlap) {
+            const ovBefore = builderReview1Overlap(before);
+            const ovAfter = builderReview1Overlap(after);
+            if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: f.prefix, result: ovAfter });
+            else if (ovAfter.overlaps) warnings.push(`${f.prefix}: ${ovAfter.detail}`);
+          }
+        } else unchangedProjects.push(f.prefix);
+      }
+      const impact: SettingsImpact = { affectedProjects, unchangedProjects, displacedChoices, warnings, overlaps, trialChange: null, presetProposals: selected };
+      const plan: WritePlan = scope.kind === "defaults"
+        ? { rosterPatch: nextRoster, ...(nextProviderChains !== state.native.providerChains ? { nativePatch: { providerChains: nextProviderChains } } : {}) }
+        : { projectPatch: { prefix: scope.prefix, nextOverrides: cleanEmptyOverrides(nextOverrides!) } };
+      return finishEvaluation(revision, scope, change, impact, plan, trans.confirmReasons);
+    }
+
+    const key = change.key;
+    if (isSecretKey(key)) return { ok: false, errors: [{ field: key, code: "secret_protected", message: "Secrets cannot be read or edited here; use bb's plugin settings page." }] };
+    if (key === "providerChains") return { ok: false, errors: [{ field: key, code: "aggregate_key", message: "Edit each role individually instead of aggregate providerChains JSON." }] };
+    if (scope.kind === "defaults" && change.kind === "reset") return { ok: false, errors: [{ field: key, code: "cannot_reset_default", message: "Defaults cannot be reset to a parent scope." }] };
+
+    // ----- Migration keys -----
+    if (isMigrationKey(key)) {
+      if (scope.kind === "project") return { ok: false, errors: [{ field: key, code: "not_project_overridable", message: "Migration settings apply to the installation, not individual projects." }] };
+      if (change.kind !== "set") return { ok: false, errors: [{ field: key, code: "cannot_reset_default", message: "Migration settings cannot be reset." }] };
+      const auth = checkTransitionAuthority({ caller, key, prev: state.native[key], next: change.value, scope });
+      if (!auth.allowed) return { ok: false, errors: [{ field: key, code: "terminal_only", message: auth.reason, command: auth.command }] };
+      const parsed = SETTINGS_REGISTRY[key].codec.safeParse(change.value);
+      if (!parsed.success) return { ok: false, errors: [{ field: key, code: "invalid_value", message: parsed.error.issues[0]?.message ?? "Invalid value." }] };
+      return { ok: true, impact: { affectedProjects: [], unchangedProjects: activeFactories.map((f) => f.prefix), displacedChoices: [], warnings: [], overlaps: [], trialChange: null }, plan: { nativePatch: { [key]: parsed.data } } };
+    }
+
+    // ----- Inheritable scalars -----
+    if (isInheritableScalarKey(key)) {
+      let nextValue: unknown;
+      if (change.kind === "set") {
+        const parsed = SETTINGS_REGISTRY[key].codec.safeParse(change.value);
+        if (!parsed.success) return { ok: false, errors: [{ field: key, code: "invalid_value", message: parsed.error.issues[0]?.message ?? "Invalid value." }] };
+        nextValue = parsed.data;
+      }
+
+      if (scope.kind === "defaults") {
+        const defaultAuth = checkTransitionAuthority({ caller, key, prev: currentSnapshot.resolved.defaults[key], next: nextValue, scope, effectiveShadowMode: currentSnapshot.resolved.scalars.shadowMode });
+        if (!defaultAuth.allowed) return { ok: false, errors: [{ field: key, code: "terminal_only", message: defaultAuth.reason, command: defaultAuth.command }] };
+        if (key === "machinePool") {
+          const inheritors = activeFactories.filter((f) => resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true }).sources.machinePool !== "project");
+          const poolCheck = await validatePoolForFactories(nextValue as string[], inheritors, true, state);
+          if (poolCheck.errors.length > 0) return { ok: false, errors: poolCheck.errors };
+          warnings.push(...poolCheck.warnings);
+        }
+        const nextNative = isNativeInheritableKey(key) ? { ...state.native, [key]: key === "machinePool" ? formatMachinePool(nextValue as string[]) : nextValue } : state.native;
+        const nextDefaults = isFactoryOwnedDefaultKey(key) ? { ...state.factoryDefaults, [key]: nextValue } : state.factoryDefaults;
+        const trans = checkImpactTransitions(caller, activeFactories, state, { native: nextNative, factoryDefaults: nextDefaults, roster: state.roster });
+        if (!trans.ok) return { ok: false, errors: [trans.error] };
+        const confirmReasons = defaultAuth.requiresConfirm ? [defaultAuth.requiresConfirm, ...trans.confirmReasons.filter((r) => r !== defaultAuth.requiresConfirm)] : trans.confirmReasons;
+
+        const affectedProjects: string[] = [];
+        const unchangedProjects: string[] = [];
+        const overlaps: Array<{ scope: string; result: OverlapResult }> = [];
+        if (key === "quotaPolicy") {
+          const ov = builderReview1Overlap(resolveEffectiveSettings({ native: nextNative, factoryDefaults: nextDefaults, roster: state.roster }));
+          if (ov.overlaps && !currentSnapshot.overlap.overlaps) overlaps.push({ scope: "Defaults", result: ov });
+          else if (ov.overlaps) warnings.push(`Defaults: ${ov.detail}`);
+        }
+        for (const f of activeFactories) {
+          const before = resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true });
+          const after = resolveEffectiveSettings({ native: nextNative, factoryDefaults: nextDefaults, roster: state.roster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true });
+          if (stableJson(before.scalars[key]) !== stableJson(after.scalars[key])) {
+            affectedProjects.push(f.prefix);
+            if (key === "quotaPolicy") { const ovAfter = builderReview1Overlap(after); if (ovAfter.overlaps && !builderReview1Overlap(before).overlaps) overlaps.push({ scope: f.prefix, result: ovAfter }); }
+          } else unchangedProjects.push(f.prefix);
+        }
+        const impact: SettingsImpact = { affectedProjects, unchangedProjects, displacedChoices, warnings, overlaps, trialChange: isTrialKey(key) ? `Shared trial setting ${key} changes for ${affectedProjects.length} inheriting project(s).` : null };
+        const plan: WritePlan = isNativeInheritableKey(key) ? { nativePatch: { [key]: key === "machinePool" ? formatMachinePool(nextValue as string[]) : nextValue } } : { factoryDefaultsPatch: { [key]: nextValue } as Partial<FactoryDefaults> };
+        return finishEvaluation(revision, scope, change, impact, plan, confirmReasons);
+      }
+
+      const factory = state.factories.find((f) => f.prefix === scope.prefix)!;
+      const legacyPaused = state.legacyPausedByPrefix[factory.prefix] === true;
+      const before = resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory, legacyPaused });
+      const nextOverrides = cloneOverrides(adoptLegacyFactory(factory, legacyPaused, state.factoryDefaults));
+      let needsPrivateTrial = false;
+      let trialChange: string | null = null;
+      if (change.kind === "set") {
+        nextOverrides.values = { ...(nextOverrides.values ?? {}), [key]: nextValue } as Partial<InheritableScalars>;
+        if (isTrialKey(key) && nextOverrides.trialId === undefined) {
+          needsPrivateTrial = true;
+          trialChange = key === "shadowPrs"
+            ? `${factory.prefix} switches from the shared trial to its own private trial with ${String(nextValue)} pull request(s) left.`
+            : `${factory.prefix} switches from the shared trial to its own private trial (starting with 0 pull requests left; shared budget is not cloned).`;
+        }
+      } else {
+        if (nextOverrides.values) { delete nextOverrides.values[key]; if (Object.keys(nextOverrides.values).length === 0) delete nextOverrides.values; }
+        if (isTrialKey(key) && !hasTrialOverride(nextOverrides) && nextOverrides.trialId !== undefined) {
+          const prevTrialId = nextOverrides.trialId; delete nextOverrides.trialId;
+          trialChange = `${factory.prefix} returns to the shared trial (its earlier private trial #${prevTrialId} history stays separate).`;
+        } else if (key === "shadowPrs" && hasTrialOverride(nextOverrides)) {
+          trialChange = `${factory.prefix} stays on its private trial; its remaining count resets to 0 (shared budget is not cloned).`;
+        }
+      }
+      const previewOverrides = needsPrivateTrial ? { ...nextOverrides, trialId: 999_999 } : nextOverrides;
+      const clearLegacyPause = key === "prReviews" && (change.kind === "reset" || nextValue === true);
+      const trans = checkImpactTransitions(caller, [factory], state, { native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, projectPrefix: factory.prefix, projectOverrides: previewOverrides, clearLegacyPause });
+      if (!trans.ok) return { ok: false, errors: [trans.error] };
+      if (key === "machinePool" && change.kind === "set") {
+        const poolCheck = await validatePoolForFactories(nextValue as string[], [factory], false, state);
+        if (poolCheck.errors.length > 0) return { ok: false, errors: poolCheck.errors };
+        warnings.push(...poolCheck.warnings);
+      }
+      const after = resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: { ...factory, settingsOverrides: previewOverrides }, legacyPaused: clearLegacyPause ? false : legacyPaused });
+      const changed = stableJson(before.scalars[key]) !== stableJson(after.scalars[key]) || (change.kind === "reset" && before.sources[key] === "project") || (change.kind === "set" && before.sources[key] !== "project");
+      const overlaps: Array<{ scope: string; result: OverlapResult }> = [];
+      if (key === "quotaPolicy") { const ovAfter = builderReview1Overlap(after); if (ovAfter.overlaps && !builderReview1Overlap(before).overlaps) overlaps.push({ scope: factory.prefix, result: ovAfter }); }
+      const pauseKv: "set" | "delete" | undefined = key === "prReviews" ? (clearLegacyPause ? "delete" : "set") : undefined;
+      return finishEvaluation(revision, scope, change, { affectedProjects: changed ? [factory.prefix] : [], unchangedProjects: activeFactories.filter((f) => f.prefix !== factory.prefix || !changed).map((f) => f.prefix), displacedChoices, warnings, overlaps, trialChange }, { projectPatch: { prefix: factory.prefix, nextOverrides: cleanEmptyOverrides(nextOverrides), pauseKv, needsPrivateTrial } }, trans.confirmReasons);
+    }
+
+    // ----- Role edit (shared defaults & project path) -----
+    if (isAgentKey(key)) {
+      const role = key;
+      const isDefaults = scope.kind === "defaults";
+      const factory = isDefaults ? undefined : state.factories.find((f) => f.prefix === scope.prefix)!;
+      const legacyPaused = factory ? state.legacyPausedByPrefix[factory.prefix] === true : false;
+      const nextOverrides = factory ? cloneOverrides(adoptLegacyFactory(factory, legacyPaused, state.factoryDefaults)) : undefined;
+      let nextRoster = state.roster;
+      let nextProviderChains = state.native.providerChains;
+      let needsPrivateTrial = false;
+      let trialChange: string | null = null;
+
+      let entriesChanged = false;
+      if (change.kind === "reset") {
+        if (nextOverrides?.roles) { delete nextOverrides.roles[role]; if (Object.keys(nextOverrides.roles).length === 0) delete nextOverrides.roles; }
+        if (isTrialKey(role) && nextOverrides && !hasTrialOverride(nextOverrides) && nextOverrides.trialId !== undefined) {
+          const prevTrialId = nextOverrides.trialId; delete nextOverrides.trialId;
+          trialChange = `${factory!.prefix} returns to the shared trial (its earlier private trial #${prevTrialId} history stays separate).`;
+        }
+      } else {
+        const val = change.value as Record<string, unknown>;
+        if (!val || typeof val !== "object" || Array.isArray(val)) return { ok: false, errors: [{ field: role, code: "invalid_value", message: `Expected a role object for ${role}.` }] };
+        const derived = deriveRoleUpdate(role, currentSnapshot.resolved.roles[role], val);
+        if (!derived.ok) return { ok: false, errors: [{ field: role, code: derived.code, message: derived.message }] };
+        entriesChanged = derived.entriesChanged;
+        displacedChoices.push(...derived.displaced);
+        // Only validate the saved list when the caller actually changed it.
+        const catalogCheck = await validateRoleAgainstCatalog(role, derived.exec, entriesChanged ? derived.entries : null);
+        if (catalogCheck.errors.length > 0) return { ok: false, errors: catalogCheck.errors };
+        warnings.push(...catalogCheck.warnings);
+
+        if (isDefaults) {
+          if (entriesChanged) {
+            const patched = patchProviderChainsRaw(state.native.providerChains, { [role]: derived.entries });
+            if (!patched.ok) return { ok: false, errors: [{ field: "providerChains", code: "invalid_chain", message: patched.error }] };
+            nextProviderChains = patched.json;
+          }
+          nextRoster = { roles: { ...state.roster.roles, [role]: derived.exec }, shadowCustomModel: role === "shadow" ? derived.shadowCustomModel : state.roster.shadowCustomModel };
+        } else if (nextOverrides) {
+          nextOverrides.roles = {
+            ...(nextOverrides.roles ?? {}),
+            [role]: {
+              ...derived.exec,
+              entries: derived.entries === null ? null : toWireChainEntries(derived.entries) as ChainEntry[],
+              ...(role === "shadow" ? { shadowCustomModel: derived.shadowCustomModel } : {}),
+            },
+          };
+          if (isTrialKey(role) && nextOverrides.trialId === undefined) {
+            needsPrivateTrial = true;
+            trialChange = `${factory!.prefix} switches from the shared trial to its own private trial (starting with 0 pull requests left; shared budget is not cloned).`;
+          }
+        }
+      }
+
+      const nextNative = isDefaults ? { ...state.native, providerChains: nextProviderChains } : state.native;
+      const previewOverrides = needsPrivateTrial ? { ...nextOverrides!, trialId: 999_999 } : nextOverrides;
+      // Check [factory] explicitly on project scope so archived projects cannot bypass authority checks.
+      const trans = checkImpactTransitions(caller, factory ? [factory] : activeFactories, state, { native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster, projectPrefix: factory?.prefix, projectOverrides: previewOverrides });
+      if (!trans.ok) return { ok: false, errors: [trans.error] };
+
+      const affectedProjects: string[] = [];
+      const unchangedProjects: string[] = [];
+      const overlaps: Array<{ scope: string; result: OverlapResult }> = [];
+      if (isDefaults) {
+        if (role === "build" || role === "review1") {
+          const ovBefore = builderReview1Overlap(currentSnapshot.resolved);
+          const ovAfter = builderReview1Overlap(resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster }));
+          if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: "Defaults", result: ovAfter });
+          else if (ovAfter.overlaps) warnings.push(`Defaults: ${ovAfter.detail}`);
+        }
+        for (const f of activeFactories) {
+          if (f.settingsOverrides?.roles?.[role] !== undefined) { unchangedProjects.push(f.prefix); continue; }
+          affectedProjects.push(f.prefix);
+          if (role === "build" || role === "review1") {
+            const ovBefore = builderReview1Overlap(resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true }));
+            const ovAfter = builderReview1Overlap(resolveEffectiveSettings({ native: nextNative, factoryDefaults: state.factoryDefaults, roster: nextRoster, factory: f, legacyPaused: state.legacyPausedByPrefix[f.prefix] === true }));
+            if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: f.prefix, result: ovAfter });
+            else if (ovAfter.overlaps) warnings.push(`${f.prefix}: ${ovAfter.detail}`);
+          }
+        }
+        if (isTrialKey(role)) trialChange = `Shared trial role ${AGENT_LABELS[role]} changes for ${affectedProjects.length} inheriting project(s).`;
+      } else {
+        affectedProjects.push(factory!.prefix);
+        unchangedProjects.push(...activeFactories.filter((f) => f.prefix !== factory!.prefix).map((f) => f.prefix));
+        if (role === "build" || role === "review1") {
+          const ovBefore = builderReview1Overlap(currentSnapshot.resolved);
+          const ovAfter = builderReview1Overlap(resolveEffectiveSettings({ native: state.native, factoryDefaults: state.factoryDefaults, roster: state.roster, factory: { ...factory!, settingsOverrides: previewOverrides }, legacyPaused }));
+          if (overlapWorsened(ovBefore, ovAfter)) overlaps.push({ scope: factory!.prefix, result: ovAfter });
+          else if (ovAfter.overlaps) warnings.push(`${factory!.prefix}: ${ovAfter.detail}`);
+        }
+      }
+      const plan: WritePlan = isDefaults
+        ? { rosterPatch: nextRoster, ...(nextProviderChains !== state.native.providerChains ? { nativePatch: { providerChains: nextProviderChains } } : {}) }
+        : { projectPatch: { prefix: factory!.prefix, nextOverrides: cleanEmptyOverrides(nextOverrides!), needsPrivateTrial } };
+      return finishEvaluation(revision, scope, change, { affectedProjects, unchangedProjects, displacedChoices, warnings, overlaps, trialChange }, plan, trans.confirmReasons);
+    }
+
+    return { ok: false, errors: [{ field: String(key), code: "unknown_key", message: `Unknown setting "${String(key)}".` }] };
+  }
+
+  async function writeRosterVerified(origRoster: RosterSnapshot, nextRoster: RosterSnapshot): Promise<RosterSnapshot> {
+    const before = await deps.readRoster();
+    if (stableJson(before) !== stableJson(origRoster)) {
+      throw new Error("The roster or the providers changed since this preview, so nothing was applied.");
+    }
+    const wrote = await deps.writeRoster(nextRoster);
+    const readback = await deps.readRoster();
+    if (stableJson(readback) === stableJson(nextRoster)) return wrote;
+    try {
+      await deps.writeRoster(origRoster);
+      cachedRoster = origRoster;
+    } catch (restoreError) {
+      throw new Error(`FAILED: roster readback mismatch and rollback failed (${String(restoreError)}); affected fields: agents.`);
+    }
+    throw new Error("FAILED: roster readback did not match written values; roster was restored; affected fields: agents.");
+  }
+
+  async function preview(snapshot: SettingsSnapshot, change: SettingsChange, caller: SettingsCaller): Promise<SettingsOutcome> {
+    const state = await loadState();
+    const fresh = buildSnapshotFromState(snapshot.scope, state);
+    if (fresh.revision !== snapshot.revision) return { kind: "conflict", latest: fresh };
+    const evaluated = await evaluateChange(snapshot.scope, change, caller, state, fresh.revision);
+    if (!evaluated.ok) return { kind: "invalid", errors: evaluated.errors };
+    return { kind: "preview", impact: evaluated.impact, ...(evaluated.challenge ? { challenge: evaluated.challenge } : {}) };
+  }
+
+  async function apply(snapshot: SettingsSnapshot, change: SettingsChange, caller: SettingsCaller, confirm?: string, options?: { catalog?: RosterCatalog }): Promise<SettingsOutcome> {
+    return withWriteLock(async () => {
+      const state = await loadState();
+      const fresh = buildSnapshotFromState(snapshot.scope, state);
+      if (fresh.revision !== snapshot.revision) return { kind: "conflict", latest: fresh };
+      const evaluated = await evaluateChange(snapshot.scope, change, caller, state, fresh.revision, options?.catalog);
+      if (!evaluated.ok) return { kind: "invalid", errors: evaluated.errors };
+      if (evaluated.challenge !== undefined && confirm !== evaluated.challenge.token) {
+        return { kind: "preview", impact: evaluated.impact, challenge: evaluated.challenge };
+      }
+
+      const { plan } = evaluated;
+      if (plan.rosterPatch !== undefined && plan.nativePatch?.providerChains !== undefined) {
+        const origRoster = state.roster;
+        const origNative = state.native;
+        const wroteRoster = await writeRosterVerified(origRoster, plan.rosterPatch);
+        try {
+          await deps.writeNative(plan.nativePatch);
+          const readbackNative = toNativeSnapshot(await deps.readNativeRaw());
+          if (readbackNative.providerChains !== plan.nativePatch.providerChains) throw new Error("providerChains readback mismatch");
+          cachedRoster = wroteRoster;
+          cachedNative = readbackNative;
+        } catch (error) {
+          const currentRoster = await deps.readRoster().catch(() => null);
+          if (currentRoster !== null && stableJson(currentRoster) === stableJson(plan.rosterPatch)) {
+            try { await deps.writeRoster(origRoster); cachedRoster = origRoster; cachedNative = origNative; }
+            catch (restoreError) { throw new Error(`FAILED: providerChains write failed (${String(error)}) and roster rollback failed (${String(restoreError)}); affected fields: agents, providerChains.`); }
+            throw new Error(`FAILED: providerChains write failed (${String(error)}); roster was restored; affected fields: providerChains.`);
+          }
+          throw new Error(`FAILED: providerChains write failed (${String(error)}); skipped roster rollback because agents changed concurrently; affected fields: agents, providerChains.`);
+        }
+      } else {
+        if (plan.rosterPatch !== undefined) cachedRoster = await writeRosterVerified(state.roster, plan.rosterPatch);
+        if (plan.nativePatch !== undefined) cachedNative = toNativeSnapshot(await deps.writeNative(plan.nativePatch));
+      }
+
+      if (plan.factoryDefaultsPatch !== undefined) {
+        const nextDefaults = factoryDefaultsSchema.parse({ ...state.factoryDefaults, ...plan.factoryDefaultsPatch });
+        await deps.writeKv(FACTORY_DEFAULTS_KV, nextDefaults);
+        cachedFactoryDefaults = nextDefaults;
+      }
+
+      if (plan.projectPatch !== undefined) {
+        const patch = plan.projectPatch;
+        if (patch.needsPrivateTrial && patch.nextOverrides.trialId === undefined) {
+          if (!deps.createTrial) throw new Error("Private trial storage is unavailable.");
+          patch.nextOverrides.trialId = await deps.createTrial();
+        }
+        if (patch.pauseKv === "set") { await deps.writeKv(`${PR_WATCH_PAUSED_PREFIX}${patch.prefix}`, true); cachedLegacyPaused.set(patch.prefix, true); }
+        else if (patch.pauseKv === "delete") { await deps.deleteKv(`${PR_WATCH_PAUSED_PREFIX}${patch.prefix}`); cachedLegacyPaused.set(patch.prefix, false); }
+        const updated = await deps.mutateFactory(patch.prefix, (current) => {
+          current.settingsOverrides = patch.nextOverrides;
+          const resolved = resolveFromCache(current);
+          syncFactoryRecordFields(current, resolved.scalars);
+          return current;
+        });
+        indexFactorySync(updated);
+      }
+
+      const latestFactories = await deps.listFactories();
+      if (snapshot.scope.kind === "defaults") {
+        for (const f of latestFactories) {
+          const resolved = resolveFromCache(f);
+          cachedEffective.set(f.prefix, resolved);
+          if (plan.factoryDefaultsPatch !== undefined && FACTORY_OWNED_DEFAULT_KEYS.some((k) => f[k] !== resolved.scalars[k])) {
+            await deps.mutateFactory(f.prefix, (current) => { syncFactoryRecordFields(current, resolved.scalars); });
+          }
+        }
+        deps.onFactoriesChanged(latestFactories.map((f) => f.prefix), change.kind === "preset" ? "preset" : change.key);
+      } else {
+        refreshCacheSync(latestFactories);
+        deps.onFactoriesChanged([snapshot.scope.prefix], change.kind === "preset" ? "preset" : change.key);
+      }
+      return { kind: "ok", snapshot: buildSnapshotFromState(snapshot.scope, await loadState()), impact: evaluated.impact };
+    });
+  }
+
+  async function claimShadowSlot(prefix: string): Promise<{ claimed: boolean; trialId: number; scope: "shared" | "private"; remaining: number }> {
+    return withWriteLock(async () => {
+      const factory = await deps.findFactory(prefix);
+      const eff = await effectiveFor(factory);
+      if (eff.scalars.shadowPrs <= 0) return { claimed: false, trialId: eff.trial.trialId, scope: eff.trial.scope, remaining: 0 };
+      if (eff.trial.scope === "private") {
+        const nextCount = eff.scalars.shadowPrs - 1;
+        await deps.mutateFactory(prefix, (current) => {
+          const ov = cloneOverrides(current.settingsOverrides);
+          ov.values = { ...(ov.values ?? {}), shadowPrs: nextCount };
+          current.settingsOverrides = ov;
+        });
+        indexFactorySync(await deps.findFactory(prefix));
+        return { claimed: true, trialId: eff.trial.trialId, scope: "private", remaining: nextCount };
+      }
+      const nextCount = Math.max(0, (await fetchNative()).shadowPrs - 1);
+      cachedNative = toNativeSnapshot(await deps.writeNative({ shadowPrs: nextCount }));
+      refreshCacheSync(await deps.listFactories());
+      return { claimed: true, trialId: 0, scope: "shared", remaining: nextCount };
+    });
+  }
+
+  async function refundShadowSlot(prefix: string, trialId: number): Promise<void> {
+    await withWriteLock(async () => {
+      if (trialId > 0) {
+        await deps.mutateFactory(prefix, (current) => {
+          if (current.settingsOverrides?.trialId !== trialId) return;
+          const ov = cloneOverrides(current.settingsOverrides);
+          ov.values = { ...(ov.values ?? {}), shadowPrs: Math.min(50, (ov.values?.shadowPrs ?? 0) + 1) };
+          current.settingsOverrides = ov;
+        });
+        indexFactorySync(await deps.findFactory(prefix));
+        return;
+      }
+      const cur = (await fetchNative()).shadowPrs;
+      cachedNative = toNativeSnapshot(await deps.writeNative({ shadowPrs: Math.min(50, cur + 1) }));
+      refreshCacheSync(await deps.listFactories());
+    });
+  }
+
+  return {
+    read, preview, apply, effectiveFor, effectiveForSync, resolveRecordSync, effectiveDefaults,
+    initializeExistingFactories, handleNativeSettingsChange, indexFactorySync, removeFactorySync,
+    claimShadowSlot, refundShadowSlot,
+  };
+}
