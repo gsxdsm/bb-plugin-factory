@@ -1076,6 +1076,100 @@ test('the person can merge under person, with the same gates, and only the perso
   assert.equal((await harness.behavior.runCli(['merge-policy', 'TEST'])).stdout, 'TEST: when-green');
 });
 
+async function runMergeRace(t, { initial = {}, prOver = {}, change, errorPattern }) {
+  const ghCalls = [];
+  let viewStarted;
+  const viewOpen = new Promise(resolve => { viewStarted = resolve; });
+  let releaseView;
+  const viewGate = new Promise(resolve => { releaseView = resolve; });
+  const pr = {
+    number: 7, taskKey: 'TEST-1', url: 'https://example.org/7', headSha: HEAD, branch: 'b',
+    state: 'open', isDraft: false, deep: false, readyRequested: true, openedAt: '', scans: [],
+    reviews: readyPr().reviews, ...prOver,
+  };
+  const agents = [
+    { threadId: 'thr_lead', role: 'lead', taskKey: null, providerId: 'codex', createdAt: '', pr: null },
+    { threadId: 'thr_builder', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+    { threadId: 'thr_security', role: 'security', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: 7 },
+    { threadId: 'thr_qa', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+  ];
+  const { harness } = await fixture(t, false, { mergePolicy: 'when-green', prs: [pr], agents, ...initial }, {
+    hostRpc: async ({ method, input }) => {
+      if (method !== 'gh') throw new Error(`Unexpected host call: ${method}`);
+      ghCalls.push(input.args);
+      if (input.args[1] === 'view') {
+        viewStarted();
+        await viewGate;
+        return { code: 0, stdout: JSON.stringify(liveView()), stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  const mergePromise = harness.behavior.runCli(['merge', 'TEST-1'], { threadId: 'thr_lead' });
+  await viewOpen;
+  try {
+    await change(harness);
+  } finally {
+    releaseView();
+  }
+  const result = await mergePromise;
+  assert.notEqual(result.exitCode, 0, 'merge should have been refused');
+  assert.match(result.stderr, errorPattern);
+  assert.equal(ghCalls.filter(args => args[1] === 'merge').length, 0, 'gh pr merge must not be called');
+}
+
+test('merge race: policy changed to person while GitHub is being read refuses the Lead merge', async t => {
+  await runMergeRace(t, {
+    change: async harness => {
+      const updated = await harness.behavior.runCli(['merge-policy', 'TEST', 'person']);
+      assert.equal(updated.exitCode, 0, updated.stderr);
+    },
+    errorPattern: /merge policy is person/,
+  });
+});
+
+test('merge race: Security requests changes while GitHub is being read refuses the merge', async t => {
+  await runMergeRace(t, {
+    change: async harness => {
+      const updated = await harness.behavior.runCli(['verdict', 'TEST-1', '--role', 'security', '--verdict', 'changes', '--pr', '7', '--sha', HEAD], { threadId: 'thr_security' });
+      assert.equal(updated.exitCode, 0, updated.stderr);
+    },
+    errorPattern: /Security has not approved/,
+  });
+});
+
+test('merge race: evidence contract turned on without a QA pass while GitHub is being read refuses the merge', async t => {
+  await runMergeRace(t, {
+    initial: { evidenceContract: false },
+    change: async harness => {
+      const updated = await harness.behavior.runCli(['evidence-contract', 'TEST', 'on']);
+      assert.equal(updated.exitCode, 0, updated.stderr);
+    },
+    errorPattern: /QA hasn't recorded a verdict for this PR/,
+  });
+});
+
+test('merge race: QA records a fail while GitHub is being read refuses the merge', async t => {
+  await runMergeRace(t, {
+    initial: { evidenceContract: true, qaResults: {} },
+    prOver: { qa: { verdict: 'pass', threadId: 'thr_qa', sha: HEAD, at: '' } },
+    change: async harness => {
+      const updated = await harness.behavior.runCli(['qa', 'TEST-1', '--verdict', 'fail', '--sha', HEAD], { threadId: 'thr_qa' });
+      assert.equal(updated.exitCode, 0, updated.stderr);
+    },
+    errorPattern: /QA failed/,
+  });
+});
+
+test('merge race: migration hold set while GitHub is being read refuses the merge', async t => {
+  await runMergeRace(t, {
+    change: async harness => {
+      await harness.behavior.setSettings({ migrationHold: 'TEST' });
+    },
+    errorPattern: /Migration hold/,
+  });
+});
+
 test('the Lead hears one merge rule, matching the factory policy', () => {
   const person = leadCharter({ factoryName: 'F', prefix: 'T' });
   assert.match(person, /merge policy is `person`/);
