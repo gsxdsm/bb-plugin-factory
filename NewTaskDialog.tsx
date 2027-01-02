@@ -28,6 +28,99 @@ export const PRIORITY_OPTIONS: { value: TaskPriority; label: string }[] = [
   { value: "urgent", label: "Urgent" },
 ];
 
+export const QUICK_ADD_SPLIT_NOTICE = "Added. The full text is in the description.";
+
+function safeSliceCodeUnits(text: string, max: number): string {
+  if (text.length <= max) return text;
+  if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+    const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+    let end = 0;
+    for (const part of segmenter.segment(text)) {
+      const nextEnd = part.index + part.segment.length;
+      if (nextEnd > max) break;
+      end = nextEnd;
+    }
+    if (end > 0) return text.slice(0, end);
+  }
+  let end = max;
+  if (end > 0) {
+    const prev = text.charCodeAt(end - 1);
+    const curr = text.charCodeAt(end);
+    if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
+
+/**
+ * Shorten text to at most `max` UTF-16 code units, preferring the first line
+ * and cutting at a sentence or word boundary without splitting grapheme clusters
+ * or UTF-16 surrogate pairs.
+ */
+export function shortenTitle(raw: string, max: number = TASK_TITLE_MAX): string {
+  const firstLine =
+    raw
+      .trim()
+      .split(/\r?\n/)
+      .find((line) => line.trim() !== "")
+      ?.trim() ?? "";
+  if (firstLine.length <= max) return firstLine;
+
+  const slice = safeSliceCodeUnits(firstLine, max);
+
+  // Prefer the last complete sentence ending within the slice (avoiding tiny prefixes like "1." or "Dr.").
+  const sentenceEnds = Array.from(slice.matchAll(/[.!?](?=\s|$)/g));
+  const lastSentence = sentenceEnds.at(-1);
+  if (lastSentence !== undefined && lastSentence.index !== undefined) {
+    const end = lastSentence.index + 1;
+    if (end >= Math.min(15, max)) {
+      return slice.slice(0, end).trimEnd();
+    }
+  }
+
+  // If the cut lands directly on whitespace, the slice already ends on a word boundary.
+  const nextChar = firstLine[slice.length];
+  if (nextChar === undefined || /\s/.test(nextChar)) {
+    const trimmedSlice = slice.trimEnd();
+    if (trimmedSlice.length > 0) return trimmedSlice;
+  }
+
+  // Otherwise back up to the last whitespace inside the slice.
+  const lastSpace = slice.search(/\s\S*$/);
+  if (lastSpace > 0) {
+    return slice.slice(0, lastSpace).trimEnd();
+  }
+
+  // Single long word with no spaces: keep the safe code-unit slice.
+  return slice.trimEnd();
+}
+
+export type QuickAddPlan =
+  | { ok: true; title: string; description?: string; split: boolean }
+  | { ok: false; error: string };
+
+export function planQuickAdd(raw: string): QuickAddPlan {
+  const trimmed = raw.trim();
+  if (trimmed === "") return { ok: false, error: "Title is required." };
+  const hasMultipleLines = /[\r\n]/.test(trimmed);
+  if (!hasMultipleLines && trimmed.length <= TASK_TITLE_MAX) {
+    return { ok: true, title: trimmed, split: false };
+  }
+  if (raw.length > TASK_DESCRIPTION_MAX) {
+    return {
+      ok: false,
+      error: `Text must be ${TASK_DESCRIPTION_MAX.toLocaleString()} characters or fewer (${raw.length.toLocaleString()} entered).`,
+    };
+  }
+  return {
+    ok: true,
+    title: shortenTitle(raw, TASK_TITLE_MAX),
+    description: raw,
+    split: true,
+  };
+}
+
 export function formatTaskCreateError(cause: unknown): string {
   const raw = cause instanceof Error ? cause.message : String(cause);
   const trimmed = raw.trim();
@@ -52,24 +145,32 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
   const [title, setTitle] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const inFlightRef = useRef(false);
   const composingRef = useRef(false);
   const errorId = useId();
+  const noticeId = useId();
 
   const submit = async () => {
-    const next = title.trim();
-    if (next === "" || inFlightRef.current) return;
-    const titleError = validateTaskTitle(next);
-    if (titleError !== null) {
-      setError(titleError);
+    if (title.trim() === "" || inFlightRef.current) return;
+    const plan = planQuickAdd(title);
+    if (!plan.ok) {
+      setNotice(null);
+      setError(plan.error);
       return;
     }
     inFlightRef.current = true;
     setPending(true);
     setError(null);
+    setNotice(null);
     try {
-      const created = await rpc.call("task_create", { prefix, title: next });
+      const payload =
+        plan.description === undefined
+          ? { prefix, title: plan.title }
+          : { prefix, title: plan.title, description: plan.description };
+      const created = await rpc.call("task_create", payload);
       setTitle("");
+      if (plan.split) setNotice(QUICK_ADD_SPLIT_NOTICE);
       onCreated(created);
     } catch (cause) {
       setError(formatTaskCreateError(cause));
@@ -84,7 +185,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
     void submit();
   };
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key !== "Enter") return;
     if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
     if (composingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -92,22 +193,23 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
     void submit();
   };
 
-  const handleCompositionStart = (_event: CompositionEvent<HTMLInputElement>) => {
+  const handleCompositionStart = (_event: CompositionEvent<HTMLTextAreaElement>) => {
     composingRef.current = true;
   };
-  const handleCompositionEnd = (_event: CompositionEvent<HTMLInputElement>) => {
+  const handleCompositionEnd = (_event: CompositionEvent<HTMLTextAreaElement>) => {
     composingRef.current = false;
   };
 
   return (
     <form onSubmit={handleSubmit} className="space-y-1.5" noValidate>
-      <div className="flex items-center gap-1.5">
-        <Input
-          type="text"
+      <div className="flex items-start gap-1.5">
+        <textarea
+          rows={1}
           value={title}
           onChange={(event) => {
             setTitle(event.target.value);
             if (error !== null) setError(null);
+            if (notice !== null) setNotice(null);
           }}
           onKeyDown={handleKeyDown}
           onCompositionStart={handleCompositionStart}
@@ -115,11 +217,14 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           placeholder="+ Add a task"
           aria-label="New task title"
           aria-invalid={error !== null || undefined}
-          aria-describedby={error === null ? undefined : errorId}
+          aria-describedby={error !== null ? errorId : notice !== null ? noticeId : undefined}
           enterKeyHint="done"
           autoComplete="off"
           disabled={pending}
-          className="h-8 min-w-0 flex-1 text-xs"
+          className={cn(
+            "h-8 min-h-8 w-full min-w-0 flex-1 resize-none rounded-md border border-input bg-transparent px-2.5 py-1.5 text-xs leading-[18px] placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 max-md:pointer-coarse:h-10 max-md:pointer-coarse:min-h-10 max-md:pointer-coarse:py-2 max-md:pointer-coarse:text-base max-md:pointer-coarse:leading-[22px]",
+            /[\r\n]/.test(title) ? "overflow-y-auto whitespace-pre" : "overflow-x-auto overflow-y-hidden whitespace-nowrap",
+          )}
         />
         <Button
           type="submit"
@@ -127,7 +232,7 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
           variant="secondary"
           disabled={pending || title.trim() === ""}
           aria-label="Add task"
-          className="h-8 shrink-0 px-2.5 text-xs max-md:pointer-coarse:h-10 max-md:pointer-coarse:px-3"
+          className="h-8 shrink-0 px-2.5 text-xs max-md:pointer-coarse:h-10 max-md:pointer-coarse:px-2.5"
         >
           {pending ? "Adding…" : "Add"}
         </Button>
@@ -135,6 +240,11 @@ export function QuickAdd({ prefix, onCreated }: { prefix: string; onCreated: (ta
       {error === null ? null : (
         <p id={errorId} role="alert" className="break-words text-[11px] leading-snug text-destructive">
           {error}
+        </p>
+      )}
+      {notice === null ? null : (
+        <p id={noticeId} role="status" aria-live="polite" className="break-words text-[11px] leading-snug text-muted-foreground">
+          {notice}
         </p>
       )}
     </form>
@@ -171,6 +281,7 @@ export function NewTaskDialog({
 
   const isDirty = title.trim() !== "" || description.trim() !== "" || priority !== "none";
   const trimmedTitleLength = title.trim().length;
+  const titleTooLong = trimmedTitleLength > TASK_TITLE_MAX;
 
   const reset = () => {
     setTitle("");
@@ -239,6 +350,18 @@ export function NewTaskDialog({
     }
   };
 
+  const moveTitleToDescription = () => {
+    const nextDescription = description.trim() === "" ? title : `${title}\n\n${description}`;
+    if (nextDescription.length > TASK_DESCRIPTION_MAX) {
+      setError(`Description must be ${TASK_DESCRIPTION_MAX.toLocaleString()} characters or fewer.`);
+      return;
+    }
+    setTitle(shortenTitle(title, TASK_TITLE_MAX));
+    setDescription(nextDescription);
+    setError(null);
+    titleInputRef.current?.focus();
+  };
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (inFlightRef.current) return;
@@ -304,7 +427,7 @@ export function NewTaskDialog({
                 <span
                   className={cn(
                     "text-[11px] tabular-nums",
-                    trimmedTitleLength > TASK_TITLE_MAX ? "text-destructive" : "text-muted-foreground",
+                    titleTooLong ? "text-destructive" : "text-muted-foreground",
                   )}
                 >
                   {trimmedTitleLength}/{TASK_TITLE_MAX}
@@ -373,9 +496,20 @@ export function NewTaskDialog({
             <div
               id={titleErrorId}
               role="alert"
-              className="break-words rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              className="space-y-2 break-words rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
             >
-              {error}
+              <p>{error}</p>
+              {titleTooLong && !pending ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={moveTitleToDescription}
+                  className="bg-background text-foreground"
+                >
+                  Move to description
+                </Button>
+              ) : null}
             </div>
           )}
 

@@ -19,10 +19,13 @@ vi.mock("@/components/ui/icon", () => ({
 
 import {
   NewTaskDialog,
+  QUICK_ADD_SPLIT_NOTICE,
   QuickAdd,
   TASK_DESCRIPTION_MAX,
   TASK_TITLE_MAX,
   formatTaskCreateError,
+  planQuickAdd,
+  shortenTitle,
 } from "./NewTaskDialog";
 
 const createdTask = (over: Record<string, unknown> = {}) => ({
@@ -184,18 +187,63 @@ describe("QuickAdd", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("shows a clear message and keeps the text when title exceeds 200 characters", async () => {
-    const longTitle = "a".repeat(TASK_TITLE_MAX + 12);
+  it("splits text over 200 characters into a short title and full description with a notice", async () => {
+    const onCreated = vi.fn();
+    const longText = `${"word ".repeat(35)}End of first sentence. ${"more words ".repeat(40)}tail`;
+    expect(longText.length).toBeGreaterThan(TASK_TITLE_MAX);
+    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "short" }));
+    render(<QuickAdd prefix="DEMO" onCreated={onCreated} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    fireEvent.change(input, { target: { value: longText } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(1));
+    const [, sent] = rpcCallMock.mock.calls[0] as [string, { prefix: string; title: string; description: string }];
+    expect(sent.prefix).toBe("DEMO");
+    expect(sent.title.length).toBeLessThanOrEqual(TASK_TITLE_MAX);
+    expect(sent.title.endsWith("End of first sentence.")).toBe(true);
+    expect(sent.description).toBe(longText);
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(await screen.findByRole("status")).toHaveTextContent(QUICK_ADD_SPLIT_NOTICE);
+    expect(onCreated).toHaveBeenCalledTimes(1);
+
+    // Editing clears the notice.
+    fireEvent.change(input, { target: { value: "Next" } });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("splits multi-line text into first line title and full unchanged description", async () => {
+    const multiLine = "First line summary\nSecond line details\nThird line";
+    rpcCallMock.mockResolvedValueOnce(createdTask({ title: "First line summary" }));
     render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
 
     const input = screen.getByRole("textbox", { name: "New task title" });
-    fireEvent.change(input, { target: { value: longTitle } });
+    fireEvent.change(input, { target: { value: multiLine } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => expect(rpcCallMock).toHaveBeenCalledTimes(1));
+    expect(rpcCallMock).toHaveBeenCalledWith("task_create", {
+      prefix: "DEMO",
+      title: "First line summary",
+      description: multiLine,
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent(QUICK_ADD_SPLIT_NOTICE);
+  });
+
+  it("shows an error and keeps the text when QuickAdd exceeds the description limit", async () => {
+    const huge = "x".repeat(TASK_DESCRIPTION_MAX + 1);
+    render(<QuickAdd prefix="DEMO" onCreated={vi.fn()} />);
+
+    const input = screen.getByRole("textbox", { name: "New task title" });
+    fireEvent.change(input, { target: { value: huge } });
     fireEvent.keyDown(input, { key: "Enter" });
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(`${TASK_TITLE_MAX} characters or fewer`);
-    expect(input).toHaveValue(longTitle);
+    expect(alert).toHaveTextContent(`${TASK_DESCRIPTION_MAX.toLocaleString()} characters or fewer`);
+    expect(input).toHaveValue(huge);
     expect(rpcCallMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 });
 
@@ -326,7 +374,7 @@ describe("NewTaskDialog", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 
-  it("rejects titles over 200 characters and descriptions over the max without discarding text", async () => {
+  it("rejects titles over 200 characters with a Move to description button that preserves all text", async () => {
     render(
       <NewTaskDialog
         open
@@ -337,12 +385,26 @@ describe("NewTaskDialog", () => {
       />,
     );
 
-    const tooLongTitle = "x".repeat(TASK_TITLE_MAX + 5);
+    const existingDescription = "Existing context";
+    const tooLongTitle = `${"Fix the login flow ".repeat(14)}extra details`;
+    expect(tooLongTitle.length).toBeGreaterThan(TASK_TITLE_MAX);
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: existingDescription } });
     fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: tooLongTitle } });
     await userEvent.click(screen.getByRole("button", { name: "Create task" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(`${TASK_TITLE_MAX} characters or fewer`);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(`${TASK_TITLE_MAX} characters or fewer`);
     expect(screen.getByLabelText(/Title/i)).toHaveValue(tooLongTitle);
     expect(rpcCallMock).not.toHaveBeenCalled();
+
+    const moveButton = screen.getByRole("button", { name: "Move to description" });
+    await userEvent.click(moveButton);
+
+    const shortened = (screen.getByLabelText(/Title/i) as HTMLInputElement).value;
+    expect(shortened.length).toBeLessThanOrEqual(TASK_TITLE_MAX);
+    expect(shortened.length).toBeGreaterThan(0);
+    expect(screen.getByLabelText("Description")).toHaveValue(`${tooLongTitle}\n\n${existingDescription}`);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "Valid title" } });
     fireEvent.change(screen.getByLabelText("Description"), { target: { value: "d".repeat(TASK_DESCRIPTION_MAX + 1) } });
@@ -422,6 +484,108 @@ describe("NewTaskDialog", () => {
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(onClose).not.toHaveBeenCalled();
     expect(await screen.findByRole("alert", { name: "Discard draft?" })).toBeInTheDocument();
+  });
+});
+
+describe("shortenTitle and planQuickAdd", () => {
+  it("keeps 200 characters intact and splits 201 and 1,000 characters", () => {
+    const exact200 = "a".repeat(200);
+    const plan200 = planQuickAdd(exact200);
+    expect(plan200).toEqual({ ok: true, title: exact200, split: false });
+
+    const exact201 = "a".repeat(201);
+    const plan201 = planQuickAdd(exact201);
+    expect(plan201.ok).toBe(true);
+    if (plan201.ok) {
+      expect(plan201.split).toBe(true);
+      expect(plan201.title.length).toBe(200);
+      expect(plan201.description).toBe(exact201);
+    }
+
+    const thousand = `${"alpha beta gamma delta epsilon ".repeat(35)}end`.slice(0, 1000);
+    expect(thousand.length).toBe(1000);
+    const plan1000 = planQuickAdd(thousand);
+    expect(plan1000.ok).toBe(true);
+    if (plan1000.ok) {
+      expect(plan1000.split).toBe(true);
+      expect(plan1000.title.length).toBeLessThanOrEqual(200);
+      expect(thousand.startsWith(plan1000.title)).toBe(true);
+      expect(plan1000.description).toBe(thousand);
+    }
+  });
+
+  it("cuts at a sentence boundary when one exists and at a word boundary otherwise", () => {
+    const sentence = `When adding a task on mobile it drops long text. ${"Additional context ".repeat(15)}`;
+    expect(shortenTitle(sentence, 200)).toBe("When adding a task on mobile it drops long text.");
+
+    const wordsOnly = "alpha ".repeat(50).trim();
+    const cut = shortenTitle(wordsOnly, 200);
+    expect(cut.length).toBeLessThanOrEqual(200);
+    expect(cut.endsWith("alpha")).toBe(true);
+  });
+
+  it("splits multi-line input and preserves the exact raw text", () => {
+    const raw = "  Line one title\nLine two details\nLine three  ";
+    const plan = planQuickAdd(raw);
+    expect(plan).toEqual({
+      ok: true,
+      title: "Line one title",
+      description: raw,
+      split: true,
+    });
+  });
+
+  it("cuts a single long word without spaces cleanly within 200 characters", () => {
+    const oneWord = "z".repeat(450);
+    const plan = planQuickAdd(oneWord);
+    expect(plan).toEqual({
+      ok: true,
+      title: "z".repeat(200),
+      description: oneWord,
+      split: true,
+    });
+  });
+
+  it("does not split emoji surrogate pairs or ZWJ emoji sequences at the 200-code-unit boundary", () => {
+    // 😀 is 2 UTF-16 code units; at index 199..201 cutting at 200 would split it.
+    const withBoundaryEmoji = `${"a".repeat(199)}😀${"b".repeat(20)}`;
+    const plan = planQuickAdd(withBoundaryEmoji);
+    expect(plan.ok).toBe(true);
+    if (plan.ok) {
+      expect(plan.title).toBe("a".repeat(199));
+      expect(plan.title.length).toBe(199);
+      expect(plan.description).toBe(withBoundaryEmoji);
+    }
+
+    // Whole emoji ending exactly at code unit 200 is kept intact.
+    const fittingEmoji = `${"a".repeat(198)}😀${"b".repeat(20)}`;
+    const fitPlan = planQuickAdd(fittingEmoji);
+    expect(fitPlan.ok).toBe(true);
+    if (fitPlan.ok) {
+      expect(fitPlan.title).toBe(`${"a".repeat(198)}😀`);
+      expect(fitPlan.title.length).toBe(200);
+      expect(fitPlan.description).toBe(fittingEmoji);
+    }
+
+    // ZWJ family emoji straddling the boundary is kept whole or excluded cleanly.
+    const family = "👨‍👩‍👧‍👦";
+    const withZwj = `${"x".repeat(196)}${family}tail`;
+    const zwjPlan = planQuickAdd(withZwj);
+    expect(zwjPlan.ok).toBe(true);
+    if (zwjPlan.ok) {
+      expect(zwjPlan.title.length).toBeLessThanOrEqual(200);
+      expect(zwjPlan.title).toBe("x".repeat(196));
+      expect(zwjPlan.description).toBe(withZwj);
+    }
+  });
+
+  it("rejects text exceeding the description limit without truncating", () => {
+    const over = "q".repeat(TASK_DESCRIPTION_MAX + 1);
+    const plan = planQuickAdd(over);
+    expect(plan.ok).toBe(false);
+    if (!plan.ok) {
+      expect(plan.error).toMatch(/30,000 characters or fewer/);
+    }
   });
 });
 
