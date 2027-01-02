@@ -4396,11 +4396,14 @@ export default async function plugin(bb: BbPluginApi) {
     for (const warning of eff.warnings) bb.log.warn(warning);
     const hostInfo = await projectHost(factory).catch(() => null);
     const hostId = hostInfo?.hostId;
-    const [providers, hostStates] = await Promise.all([
+    const [providers, hostStates, hostLabel] = await Promise.all([
       listProviders(hostId),
       hostId && bb.sdk.system?.providerStates
         ? Promise.resolve().then(() => bb.sdk.system.providerStates({ hostId })).catch(() => null)
         : Promise.resolve(null),
+      hostId
+        ? Promise.resolve().then(() => bb.sdk.hosts?.list?.()).then((list) => list?.find((h) => h.id === hostId)?.name || hostId, () => hostId)
+        : Promise.resolve("this machine"),
     ]);
     const availableByProvider = providers === null ? undefined : new Map(providers.map((p) => [p.id, p.available]));
     const stateByProvider = hostStates === null
@@ -4415,7 +4418,7 @@ export default async function plugin(bb: BbPluginApi) {
       fallbackRole,
       fallbackExec: fallbackRole !== undefined ? eff.roles[fallbackRole].exec : undefined,
       permissionMode: eff.scalars.agentPermissions,
-      hostLabel: hostId ?? "this machine",
+      hostLabel,
       stateByProvider,
       availableByProvider,
       supportedModesByProvider,
@@ -14019,11 +14022,27 @@ ${findings}`;
               threadId: null,
             };
           }
-          const updatedRole = result.snapshot.rows.find((row) => row.key === role)?.effective as
+          const updatedRow = result.snapshot.rows.find((row) => row.key === role);
+          const updatedRole = updatedRow?.effective as
             | { providerId: string; model: string | null; reasoningLevel: string | null; shadowCustomModel?: string | null }
             | undefined;
-          const desc = updatedRole
-            ? `${showExec(updatedRole)}${updatedRole.shadowCustomModel ? ` (custom model ${updatedRole.shadowCustomModel})` : ""}`
+          const quotaPolicy = result.snapshot.rows.find((row) => row.key === "quotaPolicy")?.effective;
+          const firstEntry = quotaPolicy !== "off" && updatedRow?.effectiveChain && updatedRow.effectiveChain.length > 0
+            ? updatedRow.effectiveChain[0]
+            : undefined;
+          const effectiveExec = firstEntry
+            ? (typeof firstEntry === "string"
+              ? { providerId: firstEntry, model: null, reasoningLevel: null }
+              : { providerId: firstEntry.provider, model: firstEntry.model ?? null, reasoningLevel: firstEntry.reasoningLevel ?? null })
+            : updatedRole;
+          const showCustom = Boolean(
+            role === "shadow"
+            && updatedRole?.shadowCustomModel
+            && effectiveExec?.providerId === updatedRole.providerId
+            && (!firstEntry || typeof firstEntry === "string"),
+          );
+          const desc = effectiveExec
+            ? `${showExec(effectiveExec)}${showCustom ? ` (custom model ${updatedRole!.shadowCustomModel})` : ""}`
             : "updated";
           return {
             title: "Factory agents changed",

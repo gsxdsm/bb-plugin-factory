@@ -445,6 +445,53 @@ test('round 8 literal cases: single owner for Shadow custom ID (off separate act
     assert.deepEqual(packed.stored.role, row(a, 'sonnet', 'high', null, 'custom-sec-v1'));
     assert.deepEqual(packed.stored.entries, [c, a]);
   }
+
+  // Round 9 (Reviewer 2 #1): editing a lower row that follows Runs now starts from what the row shows.
+  {
+    const followed = editRoleDraft(openShadow([c, a], true), ['model', -1, 'sonnet']);
+    assert.deepEqual(projectRoleDraft(followed).rows[1], {
+      provider: a, model: 'sonnet', reasoningLevel: 'high', quotaSource: null, custom: 'custom-sec-v1', followsRole: true,
+    });
+
+    // Level edit keeps sonnet (never flips back to opus); detached object drops custom on that row only while role keeps it.
+    const byLevel = packRoleDraft(editRoleDraft(followed, ['reasoningLevel', 1, 'low']));
+    assert.equal(byLevel.ok, true);
+    assert.deepEqual(byLevel.stored.role, row(a, 'sonnet', 'high', null, 'custom-sec-v1'));
+    assert.deepEqual(byLevel.stored.entries, [c, { provider: a, model: 'sonnet', reasoningLevel: 'low' }]);
+    assert.equal(byLevel.projection.rows[1].custom, null);
+
+    // Quota source edit keeps sonnet and high.
+    const byQuota = packRoleDraft(editRoleDraft(followed, ['quotaSource', 1, c]));
+    assert.equal(byQuota.ok, true);
+    assert.deepEqual(byQuota.stored.role, row(a, 'sonnet', 'high', null, 'custom-sec-v1'));
+    assert.deepEqual(byQuota.stored.entries, [c, { provider: a, model: 'sonnet', reasoningLevel: 'high', quotaSource: c }]);
+
+    // Provider edit resets provider-bound fields cleanly without touching Runs now.
+    const byProv = packRoleDraft(editRoleDraft(followed, ['provider', 1, g]));
+    assert.equal(byProv.ok, true);
+    assert.deepEqual(byProv.stored.role, row(a, 'sonnet', 'high', null, 'custom-sec-v1'));
+    assert.deepEqual(byProv.stored.entries, [c, g]);
+
+    // Model edit changes only row 1; Runs now keeps sonnet/high/custom-sec-v1.
+    const byModel = packRoleDraft(editRoleDraft(followed, ['model', 1, 'opus']));
+    assert.equal(byModel.ok, true);
+    assert.deepEqual(byModel.stored.role, row(a, 'sonnet', 'high', null, 'custom-sec-v1'));
+    assert.deepEqual(byModel.stored.entries, [c, { provider: a, model: 'opus', reasoningLevel: 'high' }]);
+
+    // Move up preserves following state; editing level there keeps sonnet.
+    const movedUp = editRoleDraft(followed, ['move', 1, 0]);
+    assert.equal(projectRoleDraft(movedUp).rows[0].model, 'sonnet');
+    const movedThenLevel = packRoleDraft(editRoleDraft(movedUp, ['reasoningLevel', 0, 'low']));
+    assert.equal(movedThenLevel.ok, true);
+    assert.deepEqual(movedThenLevel.stored.entries, [{ provider: a, model: 'sonnet', reasoningLevel: 'low' }, c]);
+
+    // Move up then back down (undo) preserves sonnet/high/custom-sec-v1 following state.
+    const bounced = packRoleDraft(editRoleDraft(movedUp, ['move', 0, 1]));
+    assert.equal(bounced.ok, true);
+    assert.deepEqual(bounced.stored.role, row(a, 'sonnet', 'high', null, 'custom-sec-v1'));
+    assert.deepEqual(bounced.stored.entries, [c, a]);
+    assert.deepEqual(bounced.projection.rows[1].custom, 'custom-sec-v1');
+  }
 });
 
 test('round 8 QA matrix: Shadow custom ID across on/off x position x bare/explicit x duplicates x single/pair/triple edits', () => {

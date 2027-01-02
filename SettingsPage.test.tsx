@@ -1660,4 +1660,48 @@ describe("SettingsPage UI", () => {
     await waitFor(() => expect(ordR).toBeChecked());
     await waitFor(() => expect(document.activeElement).toBe(ordR));
   });
+
+  it("R9-1 UI: editing reasoning level on a lower row following Runs now keeps the followed model (sonnet, never opus)", async () => {
+    const user = userEvent.setup();
+    const s = makeSnapshot({ scope: { kind: "defaults" } });
+    s.rows.find((r) => r.key === "quotaPolicy")!.effective = "off";
+    s.rows.find((r) => r.key === "quotaPolicy")!.default = "off";
+    const sh = s.rows.find((r) => r.key === "shadow")!;
+    sh.effective = {
+      providerId: "claude-code",
+      model: "opus",
+      reasoningLevel: "high",
+      entries: ["codex", "claude-code"],
+      shadowCustomModel: "custom-sec-v1",
+    };
+    sh.default = sh.effective;
+    sh.effectiveChain = ["codex", "claude-code"];
+    const applies: Array<{ change: { value: Record<string, unknown> } }> = [];
+    rpcCallMock.mockImplementation(async (name: string, payload: { change: { value: Record<string, unknown> } }) => {
+      if (name === "settings_read") return s;
+      if (name === "settings_apply") {
+        applies.push(payload);
+        return { kind: "ok", snapshot: s, impact: { affectedProjects: [], unchangedProjects: [], displacedChoices: [], warnings: [], overlaps: [], trialChange: null } };
+      }
+      return s;
+    });
+    render(
+      <SettingsPage scope={{ kind: "defaults" }} section="trial" onSelectScope={vi.fn()} onSelectSection={vi.fn()} onBackToBoard={vi.fn()} onNewFactory={vi.fn()} />,
+    );
+    const shadowRow = (await screen.findByText("Trial reviewer model")).closest("div.flex") as HTMLElement;
+    await user.click(within(shadowRow).getByRole("button", { name: "Edit" }));
+    const activeModel = await screen.findByLabelText("Model for Claude Code (active)");
+    await user.selectOptions(activeModel, "sonnet");
+    const lowerModel = screen.getByLabelText("Model for Claude Code");
+    expect(lowerModel).toHaveValue("sonnet");
+    const lowerLevel = screen.getByLabelText("Reasoning level for Claude Code");
+    await user.selectOptions(lowerLevel, "low");
+    // Model must remain sonnet — never revert to opus!
+    expect(lowerModel).toHaveValue("sonnet");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(applies).toHaveLength(1));
+    expect(applies[0]!.change.value.model).toBe("sonnet");
+    expect(applies[0]!.change.value.shadowCustomModel).toBe("custom-sec-v1");
+    expect(applies[0]!.change.value.entries).toEqual(["codex", { provider: "claude-code", model: "sonnet", reasoningLevel: "low" }]);
+  });
 });

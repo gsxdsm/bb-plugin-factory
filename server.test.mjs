@@ -22087,6 +22087,94 @@ test('SF-13 PR 2 round 8: permission-mode parity across direct aux seats, unchan
     const nowUnk = await fxUnknown.harness.behavior.callRpc('settings_now', { prefix: 'TEST' });
     assert.match(nowUnk.roles.find((r) => r.role === 'build').reason, /permission support unknown\. Start may fail\./i);
   }
+
+  // Round 9 (Security note): "Factory agents changed" notice uses first effectiveChain entry when fallback is on.
+  {
+    const notices = [];
+    const fx = await fixture(t, false, { agents: [] }, {
+      settings: { quotaPolicy: 'balanced', agentPermissions: 'auto', providerChains: JSON.stringify({ build: ['codex'] }) },
+      providers: {
+        list: async () => [
+          { id: 'codex', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+          { id: 'claude-code', available: true, capabilities: { permissionModes: ['auto', 'accept-edits', 'full'] } },
+        ],
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+      },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'notifications.send') { notices.push(input); return { ok: true }; }
+        return undefined;
+      },
+    });
+    const snap = await fx.harness.behavior.callRpc('settings_read', { scope: { kind: 'project', prefix: 'TEST' } });
+    const applied = await fx.harness.behavior.callRpc('settings_apply', {
+      scope: { kind: 'project', prefix: 'TEST' },
+      revision: snap.revision,
+      change: { kind: 'set', key: 'build', value: { providerId: 'claude-code', model: null, reasoningLevel: null, entries: ['codex'] } },
+    }, caller);
+    assert.equal(applied.kind, 'ok', JSON.stringify(applied));
+    const agentNotice = notices.find((n) => n.title === 'Factory agents changed');
+    assert.ok(agentNotice, 'expected Factory agents changed notice');
+    assert.match(agentNotice.body, /now runs on codex\b/i);
+    assert.doesNotMatch(agentNotice.body, /claude-code/i);
+  }
+
+  // Round 9 (Reviewer 2 small note): refused direct aux start names machine by display name, not raw host ID.
+  {
+    const baseRoles = {
+      lead: { providerId: 'codex', model: null, reasoningLevel: null },
+      plan: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+      explore: { providerId: 'codex', model: null, reasoningLevel: null },
+      build: { providerId: 'codex', model: null, reasoningLevel: null },
+      qa: { providerId: 'codex', model: null, reasoningLevel: null },
+      design: { providerId: 'codex', model: null, reasoningLevel: null },
+      review1: { providerId: 'codex', model: null, reasoningLevel: null },
+      review2: { providerId: 'codex', model: null, reasoningLevel: null },
+      security: { providerId: 'codex', model: null, reasoningLevel: null },
+      shadow: { providerId: 'codex', model: null, reasoningLevel: null },
+      designreview: { providerId: 'acp-gamma', model: null, reasoningLevel: null },
+      scenarios: { providerId: 'codex', model: null, reasoningLevel: null },
+      comparison: { providerId: 'codex', model: null, reasoningLevel: null },
+      risk: { providerId: 'codex', model: null, reasoningLevel: null },
+    };
+    const fx2 = await fixture(t, false, {
+      designReviewEnabled: true,
+      plans: [{ taskKey: 'TEST-1', threadId: 'thr_planner', commentId: null, roundNotStarted: null }],
+      agents: [{ threadId: 'thr_planner', role: 'plan', taskKey: 'TEST-1', providerId: 'acp-gamma', createdAt: '', pr: null }],
+    }, {
+      settings: { quotaPolicy: 'off', agentPermissions: 'auto', machinePool: '' },
+      providers: {
+        list: async () => [{ id: 'acp-gamma', available: true, capabilities: { permissionModes: ['accept-edits', 'full'] } }],
+        models: async () => ({ modelLoadError: null, models: [], selectedOnlyModels: [] }),
+      },
+      projects: { get: async () => ({ sources: [{ hostId: 'h1', isDefault: true, path: '/r' }] }) },
+      routingSdk: {
+        hosts: { list: async () => [{ id: 'h1', name: 'Build box', status: 'connected', lifecycle: { phase: 'active' } }] },
+        system: {
+          providerStates: async () => ({
+            providers: [{ providerId: 'acp-gamma', displayName: 'Gamma Agent', status: 'ready', canInstall: false, canUpdate: false, installedVersion: '1', loginCommand: null, localLoginCommand: null, minimumSupportedVersion: null }],
+          }),
+          usageLimits: async () => ({ 'acp-gamma': { status: 'ok', windows: [] } }),
+        },
+      },
+    });
+    const sent2 = [];
+    fx2.harness.sdk.stub('threads.send', async (args) => { sent2.push(args); return {}; });
+    await fx2.bb.storage.kv.set('agents', { roles: baseRoles, shadowCustomModel: null });
+    fx2.comments.push({
+      ...planningDocument,
+      threadId: 'thr_planner',
+      body: `${planningDocument.body}\n## Success checks\nTests pass.`,
+    });
+    const res = await fx2.harness.behavior.runCli(['plan-ready', 'TEST-1', '--comment', 'plan_comment'], { threadId: 'thr_planner' });
+    assert.equal(res.exitCode, 0, res.stderr);
+    const errText = JSON.stringify(sent2);
+    assert.match(errText, /not ready on Build box/);
+    assert.doesNotMatch(errText, /not ready on h1\b/);
+  }
 });
 
 test('SF-13 PR 2 round 3 (R1-3): settings_now placement parity matrix across pool/platform/fresh/policy/load', async t => {

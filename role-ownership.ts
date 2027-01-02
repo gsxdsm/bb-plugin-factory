@@ -188,8 +188,30 @@ export function editRoleDraft(d: RoleDraft, op: RoleDraftEdit): RoleDraft {
     rows.push({ ...row(value), preferObject: false });
     return { ...d, rows };
   }
-  const before = i === -1 ? d.active : rows[i];
-  if (!before) return d;
+  const rawBefore = i === -1 ? d.active : rows[i];
+  if (!rawBefore) return d;
+  // When editing a row that currently displays followed values from Runs now, start from what the row shows.
+  // Only detach originIndex when the followed values had already diverged from the opening row so immediate undos stay exact.
+  const projectedRow = i === -1 ? null : projectRoleDraft(d).rows[i];
+  const divergedFromRaw = Boolean(
+    d.active !== null
+    && projectedRow?.followsRole
+    && !sameOrdinary(projectedRow, rawBefore)
+    && (kind === "model" || kind === "reasoningLevel" || kind === "quotaSource" || kind === "default"),
+  );
+  const before: DraftRow = i === -1
+    ? rawBefore
+    : (projectedRow?.followsRole
+      ? {
+        provider: projectedRow.provider,
+        model: projectedRow.model,
+        reasoningLevel: projectedRow.reasoningLevel,
+        quotaSource: projectedRow.quotaSource,
+        custom: rawBefore.custom,
+        preferObject: divergedFromRaw ? true : rows[i]!.preferObject,
+        originIndex: divergedFromRaw ? undefined : rows[i]!.originIndex,
+      }
+      : rows[i]!);
   const after: DraftRow = kind === "provider"
     ? {
       ...row(value),
