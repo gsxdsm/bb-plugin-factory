@@ -42,6 +42,7 @@ import { holdoutCounts, holdoutPassRate } from "./holdout-text";
 import { NewTaskDialog, QuickAdd } from "./NewTaskDialog";
 import { SettingsPage } from "./SettingsPage";
 import { buildSettingsSubPath, parseFactorySubPath } from "./settings-page-helpers";
+import { CLICKABLE_METRICS, MetricDialog, buildMetricViews, type MetricKey, type MetricView } from "./MetricDialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -82,9 +83,13 @@ function errorText(cause: unknown): string {
 
 type AgentState = { label: string; tone: "working" | "attention" | "error" | "idle" };
 
-type LiveThreadView = Omit<LiveThread, "indicator"> & { indicator: PluginSidebarThread["indicator"] };
+export type LiveThreadView = Omit<LiveThread, "indicator" | "statusChangedAt" | "pendingPrompt"> & {
+  indicator: PluginSidebarThread["indicator"];
+  statusChangedAt?: number | null;
+  pendingPrompt?: { text: string; createdAt: number | null } | null;
+};
 
-function agentState(thread: LiveThreadView): AgentState {
+export function agentState(thread: LiveThreadView): AgentState {
   if (thread.hasPendingInteraction || thread.indicator === "waiting-for-input") {
     return { label: "Needs you", tone: "attention" };
   }
@@ -111,11 +116,25 @@ const TONE_TEXT: Record<AgentState["tone"], string> = {
 };
 
 /** Factory agents that are still unarchived (sidebar threads plus hidden agents from factory_board), with their live thread state. */
-function useLiveAgents(agents: Agent[], fallbackThreads: LiveThread[]) {
+export function useLiveAgents(agents: Agent[], fallbackThreads: LiveThread[]) {
   const { threads } = experimental_useSidebarThreads();
   return useMemo(() => {
     const byId = new Map<string, LiveThreadView>(fallbackThreads.map((thread) => [thread.id, thread]));
-    for (const thread of threads) byId.set(thread.id, thread);
+    for (const thread of threads) {
+      const fallback = byId.get(thread.id);
+      const sameWait =
+        fallback !== undefined &&
+        fallback.hasPendingInteraction === thread.hasPendingInteraction &&
+        fallback.latestAttentionAt === thread.latestAttentionAt;
+      byId.set(thread.id, {
+        ...thread,
+        statusChangedAt:
+          fallback !== undefined && fallback.status === thread.status
+            ? (fallback.statusChangedAt ?? null)
+            : null,
+        pendingPrompt: sameWait ? (fallback.pendingPrompt ?? null) : null,
+      });
+    }
     return agents
       .map((agent) => ({ agent, thread: byId.get(agent.threadId) }))
       .filter((entry): entry is { agent: Agent; thread: LiveThreadView } => entry.thread !== undefined);
@@ -601,18 +620,25 @@ function useBoard(prefix: string) {
   const rpc = useRpc<typeof rpcContract>();
   const [board, setBoard] = useState<BoardData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
   const refetch = useCallback(() => {
     rpc.call("factory_board", { prefix }).then(
       (result) => {
         setBoard(result);
         setError(null);
+        setReadError(null);
       },
-      (cause) => setError(errorText(cause)),
+      (cause) => {
+        const message = errorText(cause);
+        setError(message);
+        setReadError(message);
+      },
     );
   }, [rpc, prefix]);
   // Clear the board only when switching factories; a new rpc client must not blank the page.
   useEffect(() => {
     setBoard(null);
+    setReadError(null);
   }, [prefix]);
   useEffect(() => {
     refetch();
@@ -621,7 +647,7 @@ function useBoard(prefix: string) {
     const changed = (payload as { prefix?: string } | null)?.prefix;
     if (changed === undefined || changed === prefix) refetch();
   });
-  return { board, setBoard, error, setError, refetch };
+  return { board, setBoard, error, setError, readError, refetch };
 }
 
 function useDoctor(prefix: string) {
@@ -804,7 +830,7 @@ function FactoryPage({ subPath }: { subPath: string }) {
           <Alert>{actionError}</Alert>
         </div>
       )}
-      {known ? <FactoryView key={selected} prefix={selected} /> : null}
+      {known ? <FactoryView key={selected} prefix={selected} showFactory={factories.length > 1} /> : null}
       {dialogs}
     </div>
   );
@@ -946,17 +972,71 @@ function DeleteFactoryDialog({
   );
 }
 
-function FactoryView({ prefix }: { prefix: string }) {
+export function FactoryView({ prefix, showFactory }: { prefix: string; showFactory: boolean }) {
   const rpc = useRpc<typeof rpcContract>();
-  const { board, setBoard, error, setError, refetch } = useBoard(prefix);
+  const { board, setBoard, error, setError, readError, refetch } = useBoard(prefix);
   const { doctor, setDoctor, refetchDoctor } = useDoctor(prefix);
   const live = useLiveAgents(board?.agents ?? EMPTY_AGENTS, board?.liveThreads ?? EMPTY_LIVE_THREADS);
   const navigate = useBbNavigate();
   const [openTaskId, setOpenTaskId] = useState<string | null>(null);
   const [showNewTask, setShowNewTask] = useState(false);
+  const [openMetricKey, setOpenMetricKey] = useState<MetricKey | null>(null);
+  const metricTriggerRefs = useRef<Partial<Record<MetricKey, HTMLButtonElement | null>>>({});
   const [showAlignment, setShowAlignment] = useState(false);
   const [showRuns, setShowRuns] = useState(false);
   const [showHealth, setShowHealth] = useState(false);
+
+  const metricViews = useMemo(
+    () =>
+      board === null
+        ? []
+        : buildMetricViews({
+            factory: board.factory,
+            tasks: board.tasks,
+            live,
+            doctor,
+            liveThreadsError: board.liveThreadsError === true,
+            getAgentState: agentState,
+          }),
+    [board, live, doctor],
+  );
+  const openMetric = metricViews.find((view) => view.key === openMetricKey) ?? null;
+
+  const workingIdsKey = useMemo(
+    () =>
+      live
+        .filter((entry) => agentState(entry.thread).tone === "working")
+        .map((entry) => entry.agent.threadId)
+        .sort()
+        .join(","),
+    [live],
+  );
+  const waitingRefreshKey = useMemo(
+    () =>
+      live
+        .filter((entry) => agentState(entry.thread).tone === "attention")
+        .map((entry) => `${entry.agent.threadId}:${entry.thread.latestAttentionAt}`)
+        .sort()
+        .join(","),
+    [live],
+  );
+  const lastWorkingRefetchRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (openMetricKey !== "working") {
+      lastWorkingRefetchRef.current = null;
+      return;
+    }
+    if (lastWorkingRefetchRef.current === workingIdsKey) return;
+    lastWorkingRefetchRef.current = workingIdsKey;
+    refetch();
+  }, [openMetricKey, workingIdsKey, refetch]);
+
+  useEffect(() => {
+    if (openMetricKey !== "attention") return;
+    refetch();
+    refetchDoctor();
+  }, [openMetricKey, waitingRefreshKey, refetch, refetchDoctor]);
 
   const move = useCallback(
     (taskId: string, column: Column) => {
@@ -986,7 +1066,14 @@ function FactoryView({ prefix }: { prefix: string }) {
       <div className="shrink-0 space-y-3 px-4 pt-4 md:px-5">
         <AgentsStrip factory={board.factory} doctor={doctor} live={live} liveError={board.liveThreadsError === true} onStarted={refreshAll} />
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <Metrics tasks={board.tasks} live={live} />
+          <Metrics
+            items={metricViews}
+            openMetric={openMetricKey}
+            onOpenMetric={setOpenMetricKey}
+            registerTrigger={(key, element) => {
+              metricTriggerRefs.current[key] = element;
+            }}
+          />
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" onClick={() => setShowNewTask(true)}>
               <Icon name="Plus" className="size-3.5" />
@@ -1022,6 +1109,15 @@ function FactoryView({ prefix }: { prefix: string }) {
         onMove={move}
         onOpen={setOpenTaskId}
         onCreated={refreshAll}
+      />
+      <MetricDialog
+        metric={openMetric}
+        showFactory={showFactory}
+        liveThreadsError={board.liveThreadsError === true}
+        boardError={readError}
+        onOpenTask={setOpenTaskId}
+        onClose={() => setOpenMetricKey(null)}
+        getTriggerElement={(key) => metricTriggerRefs.current[key] ?? null}
       />
       <TaskDialog
         task={openTask}
@@ -2091,27 +2187,45 @@ function AlignmentDialog({
   );
 }
 
-function Metrics({ tasks, live }: { tasks: BoardTask[]; live: LiveAgent[] }) {
-  const working = live.filter((entry) => agentState(entry.thread).tone === "working").length;
-  const needsYou = live.filter((entry) => agentState(entry.thread).tone === "attention").length;
-  const count = (column: Column) => tasks.filter((task) => task.column === column).length;
-  const items: { label: string; value: number; tone?: string }[] = [
-    { label: "agents working", value: working, tone: working > 0 ? TONE_TEXT.working : undefined },
-    { label: "need you", value: needsYou, tone: needsYou > 0 ? TONE_TEXT.attention : undefined },
-    { label: "in flight", value: count("in_progress") + count("in_review") },
-    { label: "blocked", value: count("blocked"), tone: count("blocked") > 0 ? "text-destructive" : undefined },
-    { label: "done", value: count("done") },
-  ];
+export function Metrics({
+  items,
+  openMetric,
+  onOpenMetric,
+  registerTrigger,
+}: {
+  items: MetricView[];
+  openMetric: MetricKey | null;
+  onOpenMetric: (key: MetricKey) => void;
+  registerTrigger: (key: MetricKey, element: HTMLButtonElement | null) => void;
+}) {
   return (
-    <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted-foreground">
-      {items.map((item) => (
-        <span key={item.label}>
-          <span className={cn("mr-1 text-sm font-semibold tabular-nums text-foreground", item.tone)}>
-            {item.value}
+    <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-xs text-muted-foreground">
+      {items.map((item) =>
+        CLICKABLE_METRICS.has(item.key) ? (
+          <button
+            key={item.key}
+            ref={(element) => registerTrigger(item.key, element)}
+            type="button"
+            aria-haspopup="dialog"
+            aria-expanded={openMetric === item.key}
+            aria-label={`${item.count} ${item.label}. Show details`}
+            onClick={() => onOpenMetric(item.key)}
+            className="-mx-1.5 inline-flex min-h-9 cursor-pointer items-center rounded px-1.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className={cn("mr-1 text-sm font-semibold tabular-nums text-foreground", item.tone)}>
+              {item.count}
+            </span>
+            {item.label}
+          </button>
+        ) : (
+          <span key={item.key} className="inline-flex min-h-9 items-center">
+            <span className={cn("mr-1 text-sm font-semibold tabular-nums text-foreground", item.tone)}>
+              {item.count}
+            </span>
+            {item.label}
           </span>
-          {item.label}
-        </span>
-      ))}
+        ),
+      )}
     </div>
   );
 }

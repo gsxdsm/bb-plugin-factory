@@ -80,6 +80,7 @@ import {
 import { z } from "zod";
 import { blockerKeys, describeClearedBlocker } from "./blockers";
 import { describeQuietAgent, lastAction, openQuestion, quietKey, SILENCE_LIMIT_MS, type QuietAgent } from "./silence";
+import { describePendingInteraction } from "./pending-interaction";
 import { hostContract, isDisposableBranch, repoInspectionSchema, type MachineCheckProblem, type MachinePlatform, type RepoInspection } from "./host-contract";
 import {
   PLATFORM_BY,
@@ -2220,7 +2221,10 @@ const liveThreadSchema = z.object({
   id: z.string(),
   status: z.string(),
   runtimeStatus: z.string().nullable().default(null),
+  statusChangedAt: z.number().nullable().default(null),
   hasPendingInteraction: z.boolean(),
+  /** Plain-text summary for the "Need you" dialog only; may hold private text so never log or forward it. */
+  pendingPrompt: z.object({ text: z.string(), createdAt: z.number().nullable() }).nullable().default(null),
   displayTitle: z.string(),
   latestAttentionAt: z.number(),
   indicator: z.enum(["none", "waiting-for-input", "unread-error", "unread-success", "runtime"]),
@@ -5086,12 +5090,52 @@ export default async function plugin(bb: BbPluginApi) {
     return tasks;
   }
   const LIVE_THREAD_IDS_CHUNK = 200;
+  const PENDING_INTERACTION_TIMEOUT_MS = 2_000;
+  async function readPendingPrompt(factoryPrefix: string, threadId: string): Promise<LiveThread["pendingPrompt"]> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const items = await Promise.race([
+        bb.sdk.threads.interactions.list({ threadId }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("timeout")), PENDING_INTERACTION_TIMEOUT_MS);
+        }),
+      ]);
+      const pending = items
+        .filter((item) => {
+          const status = (item as { status?: unknown }).status;
+          return status === undefined || status === "pending";
+        })
+        .sort((a, b) => {
+          const aAt = typeof (a as { createdAt?: unknown }).createdAt === "number" ? (a as { createdAt: number }).createdAt : Number.MAX_SAFE_INTEGER;
+          const bAt = typeof (b as { createdAt?: unknown }).createdAt === "number" ? (b as { createdAt: number }).createdAt : Number.MAX_SAFE_INTEGER;
+          return aAt - bAt;
+        });
+      const first = pending[0] as { payload?: unknown; createdAt?: unknown } | undefined;
+      if (first === undefined) return null;
+      const text = describePendingInteraction(first.payload);
+      if (text === null) return null;
+      const extra = pending.length > 1 && !/\(\+\d+ more\)$/.test(text) ? ` (+${pending.length - 1} more)` : "";
+      return {
+        text: `${text}${extra}`,
+        createdAt: typeof first.createdAt === "number" && first.createdAt > 0 ? first.createdAt : null,
+      };
+    } catch (error) {
+      // Log one line without interaction payload or secrets.
+      const reason = error instanceof Error && error.message === "timeout" ? "timeout" : (error instanceof Error ? error.name : "error");
+      bb.log.warn(`could not read pending interaction for ${factoryPrefix} (${reason})`);
+      return null;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
   async function liveAgentThreads(factory: Factory, agents: Agent[]): Promise<{ threads: LiveThread[]; error: boolean }> {
     const byId = new Map(agents.map((agent) => [agent.threadId, agent]));
     if (byId.size === 0) return { threads: [], error: false };
     const ids = [...byId.keys()];
     const found: LiveThread[] = [];
     const seen = new Set<string>();
+    const pendingToRead: LiveThread[] = [];
+    const canListInteractions = typeof bb.sdk.threads.interactions?.list === "function";
     for (let index = 0; index < ids.length; index += LIVE_THREAD_IDS_CHUNK) {
       const chunk = ids.slice(index, index + LIVE_THREAD_IDS_CHUNK);
       let page;
@@ -5107,15 +5151,30 @@ export default async function plugin(bb: BbPluginApi) {
         const agent = byId.get(thread.id);
         if (agent === undefined || thread.archivedAt !== null || thread.deletedAt !== null) continue;
         const hasPendingInteraction = thread.hasPendingInteraction === true;
-        found.push({
+        const rawStatusChangedAt = (thread as { statusChangedAt?: unknown }).statusChangedAt;
+        const entry: LiveThread = {
           id: thread.id,
           status: thread.status,
           runtimeStatus: (thread as { runtimeStatus?: string | null }).runtimeStatus ?? null,
+          statusChangedAt: typeof rawStatusChangedAt === "number" && rawStatusChangedAt > 0 ? rawStatusChangedAt : null,
           hasPendingInteraction,
+          pendingPrompt: null,
           displayTitle: thread.title ?? thread.titleFallback ?? ROLES[agent.role].label,
           latestAttentionAt: typeof thread.latestAttentionAt === "number" ? thread.latestAttentionAt : 0,
           indicator: hasPendingInteraction ? "waiting-for-input" : thread.status === "error" ? "unread-error" : "none",
-        });
+        };
+        found.push(entry);
+        // Never copy pending interaction text for relayFinal agents (QA with holdouts on):
+        // their questions or commands can quote hidden scenarios.
+        if (hasPendingInteraction && canListInteractions && agent.relayFinal !== true) {
+          pendingToRead.push(entry);
+        }
+      }
+    }
+    if (pendingToRead.length > 0) {
+      const prompts = await Promise.all(pendingToRead.map((entry) => readPendingPrompt(factory.prefix, entry.id)));
+      for (let i = 0; i < pendingToRead.length; i += 1) {
+        pendingToRead[i]!.pendingPrompt = prompts[i] ?? null;
       }
     }
     return { threads: found, error: false };
@@ -11907,7 +11966,7 @@ ${findings}`;
   bb.events.on("thread.archived", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id, true); });
   bb.events.on("thread.unarchived", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
   bb.events.on("thread.deleted", ({ thread }) => { releaseReservationForThread(thread.id); publishAgentBoardChanged(thread.id, true); });
-  bb.events.on("interaction.pending", ({ thread }) => { publishAgentBoardChanged(thread.id); });
+  bb.events.on("interaction.pending", ({ thread }) => { publishAgentBoardChanged(thread.id, true); });
   bb.events.on("turn.failed", (event) => { releaseReservationForThread(event.threadId); publishAgentBoardChanged(event.threadId); });
 
   // ----- Recovery for provider startup/connection errors reported as completed turns -----
