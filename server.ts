@@ -2119,13 +2119,13 @@ export type CompletedErrorClassification =
 const ERROR_REPLY_PREFIX = "(?:(?:error|provider error|api error|internal error|executor error|request failed|upstream error):\\s*)?";
 const STARTUP_WRAPPER_PREFIX = "(?:failed to (?:construct executor|initialize (?:session|executor|client|agent|provider)|start (?:session|executor|agent|provider)|resume session):\\s*)?";
 const PERMANENT_HTTP_PREFIX = "(?:(?:http\\s+)?(?:401|402|403)(?::|\\s+)\\s*)?";
-const PERMANENT_REPLY_TAIL = "(?::\\s*[\\w ./:@-]+)?\\.?$";
+const PERMANENT_REPLY_TAIL = "(?:\\.\\s*please (?:run \\/login|check [\\w .-]+)|:\\s*[\\w ./:@-]+)?\\.?$";
 const permanentReplyRe = (body: string) =>
   new RegExp(`^${ERROR_REPLY_PREFIX}${STARTUP_WRAPPER_PREFIX}(${PERMANENT_HTTP_PREFIX}(?:${body}))${PERMANENT_REPLY_TAIL}`, "i");
 
 const PERMANENT_REPLY_PATTERNS: readonly [PermanentReplyCategory, RegExp][] = [
   ["billing", permanentReplyRe("insufficient quota|quota exceeded|exceeded your current quota|billing (?:hard limit|limit|error|issue|required|disabled|inactive|not active)(?: reached)?|payment required|(?:your )?credit balance (?:is )?too low(?: to access [\\w .-]+)?|out of credits|insufficient (?:credits|funds|balance)|account (?:has )?no credits|(?:http\\s+)?402")],
-  ["auth", permanentReplyRe("unauthorized|unauthenticated|authentication (?:failed|required|error)|auth(?:entication)? token (?:expired|invalid|revoked|missing)|invalid (?:api[_ ]?key|credentials|token|auth)(?:\\.\\s*please (?:run \\/login|check [\\w .-]+))?|api[_ ]?key (?:invalid|expired|revoked|missing|not found|required)|(?:not|no longer) (?:logged in(?:\\s*[·:-]\\s*please run \\/login)?|signed in|authenticated)|(?:login|sign[- ]?in|re-?authenticate|re-?auth) required|oauth (?:error|failed|token expired|invalid)|(?:http\\s+)?401")],
+  ["auth", permanentReplyRe("unauthorized|unauthenticated|authentication (?:failed|required|error)|auth(?:entication)? token (?:expired|invalid|revoked|missing)|invalid (?:api[_ ]?key|credentials|token|auth)|api[_ ]?key (?:invalid|expired|revoked|missing|not found|required)|(?:not|no longer) (?:logged in(?:\\s*[·:-]\\s*please run \\/login)?|signed in|authenticated)|(?:login|sign[- ]?in|re-?authenticate|re-?auth) required|oauth (?:error|failed|token expired|invalid)|(?:http\\s+)?401")],
   ["permission", permanentReplyRe("permission denied|forbidden|access denied|insufficient permissions?|not authorized(?: to (?:access|use|call|run) [\\w./:-]+)?|(?:http\\s+)?403")],
   ["policy", permanentReplyRe("policy violation|(?:content|safety|usage) policy(?: violation)?|blocked by (?:content |safety |usage |organization )?policy|violat(?:es|ed) (?:our |the )?(?:content |safety |usage )?policy|terms of service violation|account (?:suspended|banned|disabled)|request blocked(?: by (?:policy|safety|content filter))?")],
 ];
@@ -2151,7 +2151,7 @@ const RETRYABLE_REPLY_PATTERNS: readonly RegExp[] = [
 ];
 
 function redactErrorUrls(text: string): string {
-  return text.replace(/https?:\/\/[^\s"')]+/gi, (raw) => {
+  return text.replace(/https?:\/\/[^\s"]+/gi, (raw) => {
     try {
       const parsed = new URL(raw);
       return `${parsed.protocol}//${parsed.host}`;
@@ -8171,7 +8171,8 @@ ${findings}`;
       : agent.role === "designreview"
         ? `Ask the Planner to mark the plan ready again, or ask the person`
         : `Retry it with \`bb thread retry ${agent.threadId}\`, reassign the task, or ask the person`;
-    if (await tellLead(factory, `[factory] ${who} hit ${tried}: ${shortError}. ${agent.taskKey} is marked Blocked. ${next}.`)) {
+    const statusText = current.blocked ? `${agent.taskKey} is marked Blocked.` : `Could not mark ${agent.taskKey} Blocked.`;
+    if (await tellLead(factory, `[factory] ${who} hit ${tried}: ${shortError}. ${statusText} ${next}.`)) {
       await saveStartupRetry({ ...current, escalatedAt: new Date().toISOString() });
     }
   }
@@ -8281,6 +8282,23 @@ ${findings}`;
         limit: String(STARTUP_RETRY_EVENT_LIMIT),
       }).catch(() => null);
       if (events === null) return "normal";
+      const finishSentTurn = async (nextRequestId: string): Promise<IdleStartupOutcome> => {
+        if (existing === null || existing.status !== "sent") return "normal";
+        if (quick === null) {
+          await noteStartupRecovery(factory, agent, existing);
+          return "recovered";
+        }
+        const failed: StartupRetryRecord = {
+          threadId, prefix: factory.prefix, taskKey: agent.taskKey, role: agent.role, pr: agent.pr,
+          requestId: nextRequestId, attempts: existing.attempts, errorText: quick.errorText,
+          permanentCategory: quick.kind === "permanent" ? quick.category : null,
+          sendAt: null, status: "escalated", blocked: false, escalatedAt: null,
+          note: quick.kind === "permanent" ? null : "retry ended in an error after work or a mid-turn message",
+        };
+        await saveStartupRetry(failed);
+        if (isRetryableAssignment(factory, agent)) await deliverStartupEscalation(factory, agent, failed);
+        return "escalated";
+      };
       const analysis = analyzeIdleTurn(events, lastAssistantText);
       if (analysis === null) {
         // Long turns (>50 item events) did work; check latest request/status to avoid missing recovery.
@@ -8289,10 +8307,7 @@ ${findings}`;
           if (latest?.status === "interrupted") {
             await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
           } else if (latest?.status === "completed" && latest.requestId !== null && latest.requestId !== existing.requestId) {
-            if (existing.status === "sent") {
-              await noteStartupRecovery(factory, agent, existing);
-              return "recovered";
-            }
+            if (existing.status === "sent") return finishSentTurn(latest.requestId);
             await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
           }
         }
@@ -8305,8 +8320,7 @@ ${findings}`;
       }
       if (analysis.kind === "completed") {
         if (existing?.status === "sent" && analysis.latestRequestId !== existing.requestId) {
-          await noteStartupRecovery(factory, agent, existing);
-          return "recovered";
+          return finishSentTurn(analysis.latestRequestId);
         }
         if (existing?.status === "waiting" && analysis.latestRequestId !== existing.requestId) {
           await saveStartupRetry({ ...existing, status: "cancelled", sendAt: null });
@@ -8394,7 +8408,7 @@ ${findings}`;
           }
           if (await held(factory.prefix)) return;
           const agent = factory.agents.find((entry) => entry.threadId === record.threadId);
-          if (agent === undefined || !isRetryableAssignment(factory, agent)) {
+          if (agent === undefined || ((record.status === "waiting" || record.status === "escalated") && !isRetryableAssignment(factory, agent))) {
             await saveStartupRetry({ ...record, status: "cancelled", sendAt: null });
             return;
           }

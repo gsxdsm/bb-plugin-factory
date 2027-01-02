@@ -9707,7 +9707,8 @@ test('SF-27 classifier matches standalone startup/connection errors narrowly and
     ['invalid api key: sk-fake-test-0000', 'auth', 'invalid api key'],
     ['not logged in', 'auth', 'not logged in'],
     ['Not logged in · Please run /login', 'auth', 'Not logged in · Please run /login'],
-    ['Error: Invalid API key. Please run /login', 'auth', 'Invalid API key. Please run /login'],
+    ['Error: Invalid API key. Please run /login', 'auth', 'Invalid API key'],
+    ['Error: Invalid API key. Please check FAKEKEY888', 'auth', 'Invalid API key'],
     ['Error: Your credit balance is too low to access the API', 'billing', 'Your credit balance is too low to access the API'],
     ['permission denied', 'permission', 'permission denied'],
     ['403 Forbidden', 'permission', '403 Forbidden'],
@@ -9720,13 +9721,19 @@ test('SF-27 classifier matches standalone startup/connection errors narrowly and
     assert.deepEqual(result, { kind: 'permanent', category, errorText: expectedText }, `expected permanent ${category} for: ${sample}`);
   }
 
-  // URLs in retryable startup errors are reduced to scheme + host (no userinfo, path, or query string).
+  // URLs in retryable startup errors are reduced to scheme + host (no userinfo, path, or query string), including parens/quotes.
   const urlErr = classifyCompletedErrorReply('Post "https://user:pass@api.example.invalid/v1/models?key=FAKEKEY123": net/http: TLS handshake timeout');
   assert.equal(urlErr?.kind, 'retryable');
   assert.equal(urlErr?.errorText.includes('FAKEKEY123'), false);
   assert.equal(urlErr?.errorText.includes('user:pass'), false);
   assert.equal(urlErr?.errorText.includes('/v1/models'), false);
   assert.match(urlErr?.errorText ?? '', /https:\/\/api\.example\.invalid/);
+
+  const parenUrlErr = classifyCompletedErrorReply('Get "https://api.example.invalid/v1/models(x)?key=FAKEKEY999": connection refused');
+  assert.equal(parenUrlErr?.kind, 'retryable');
+  assert.equal(parenUrlErr?.errorText.includes('FAKEKEY999'), false);
+  assert.equal(parenUrlErr?.errorText.includes('/v1/models'), false);
+  assert.equal(parenUrlErr?.errorText, 'Get "https://api.example.invalid": connection refused');
 
   // Quoted, wrapped, multi-line, or prose reports must never be classified as failed.
   for (const safe of [
@@ -10746,5 +10753,120 @@ test('SF-27 detects recovery on long turns, skips mid-turn work, recovers failed
     await runPasses(reloadedDone.harness);
     assert.notEqual((await storedFactory(reloadedDone.bb)).prs[0].risk.overall, null, 'risk should settle after retry escalates');
     await reloadedDone.harness.lifecycle.dispose();
+  }
+});
+
+test('SF-27 round 3: failed retry is never noted as recovered, quick writer keeps recovery note, and failed block is reported honestly', async t => {
+  // 1. Mid-turn message or work during a retry that replies only with an error escalates instead of noting recovery or resending.
+  for (const mode of ['mid-turn', 'did-work']) {
+    const reply = mode === 'mid-turn' ? SF25_STARTUP_ERROR : 'unexpected EOF';
+    const sent = [];
+    const comments = [];
+    const blocked = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {}, {
+      settings: { quotaPolicy: 'off' },
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        if (method === 'updateTask') { blocked.push(input); return { ok: true, task: { id: 'task_1', key: 'TEST-1', projectId: 'tracker', title: 'Test', description: '', status: 'in_progress', priority: 'none', position: 0, labelIds: input.labelIds, createdAt: '', updatedAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    eventsByThread.set('thr_builder', idleTurnEvents('req_r0', SF25_STARTUP_ERROR));
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: SF25_STARTUP_ERROR,
+    });
+    const rec = await bb.storage.kv.get('startup-retry:thr_builder');
+    await bb.storage.kv.set('startup-retry:thr_builder', { ...rec, sendAt: Date.now() - 1 });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 1);
+
+    eventsByThread.set('thr_builder', idleTurnEvents('req_r1', reply, mode === 'mid-turn'
+      ? { midTurnRequest: { requestId: 'req_r1_steer' } }
+      : { extraItems: [{ type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_r1', command: 'npm test' } } }, { type: 'item/completed', data: { item: { type: 'commandExecution', id: 'cmd_r2', command: 'git status' } } }] }));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: reply,
+    });
+    assert.equal(comments.some(body => body.includes('Automatic recovery')), false, `${mode}: must not note recovery`);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_builder')).status, 'escalated', `${mode}: must escalate`);
+    assert.equal(sent.filter(m => m.threadId === 'thr_builder').length, 1, `${mode}: must not send again`);
+    assert.equal(sent.filter(m => m.threadId === 'thr_lead').length, 1, `${mode}: must notify Lead once`);
+    assert.equal(blocked.length, 1, `${mode}: must block task`);
+  }
+
+  // 2. Quick Scenario writer that saves before the 15s sent-check does not lose its recovery note.
+  {
+    const comments = [];
+    const eventsByThread = new Map();
+    const { bb, harness } = await fixture(t, false, {
+      holdoutsEnabled: true,
+      agents: [{ threadId: 'thr_quick_writer', role: 'scenarios', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null }],
+      holdouts: [{ taskKey: 'TEST-1', writerThreadId: 'thr_quick_writer', startedAt: '', writerEndedAt: null, version: 1, scenarios: [{ id: 'S1', title: 't', body: 'b' }], savedBy: 'writer', savedAt: '', results: [], writerStartFailed: null, waived: null }],
+    }, {
+      tasksRpc: async ({ method, input }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'createComment') { comments.push(input.body); return { ok: true, comment: { id: `c_${comments.length}`, kind: 'system', authorName: 'Factory', threadId: null, body: input.body, createdAt: '' } }; }
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'active', environmentId: 'env_proj', providerId: 'codex' }),
+        events: { list: mockEventsList(id => eventsByThread.get(id)) },
+        queuedMessages: { list: async () => [] },
+        send: async () => ({ delivery: 'sent', ok: true }),
+      },
+    });
+    await bb.storage.kv.set('startup-retry:thr_quick_writer', {
+      threadId: 'thr_quick_writer', prefix: 'TEST', taskKey: 'TEST-1', role: 'scenarios', pr: null,
+      requestId: 'req_qw0', attempts: 1, errorText: SF25_STARTUP_ERROR,
+      permanentCategory: null, sendAt: Date.now() - 1, status: 'sent', blocked: false, escalatedAt: null, note: null,
+    });
+    const reloaded = await harness.lifecycle.reload(plugin);
+    await runBoardWatchOnce(reloaded.harness);
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_quick_writer')).status, 'sent');
+    eventsByThread.set('thr_quick_writer', idleTurnEvents('req_qw1', 'Saved 1 scenario.'));
+    await reloaded.harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_quick_writer', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Saved 1 scenario.',
+    });
+    assert.equal((await reloaded.bb.storage.kv.get('startup-retry:thr_quick_writer')).status, 'recovered');
+    assert.equal(comments.length, 1);
+  }
+
+  // 3. When setBlocked fails, the Lead message does not falsely claim the task is marked Blocked.
+  {
+    const sent = [];
+    const { harness } = await fixture(t, false, {}, {
+      tasksRpc: async ({ method }) => {
+        if (method === 'decision.get') return null;
+        if (method === 'listTasks') return { tasks: [] };
+        if (method === 'updateTask') throw new Error('tracker down');
+        return undefined;
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: 'idle', environmentId: 'env_builder', providerId: 'codex' }),
+        events: { list: mockEventsList(() => idleTurnEvents('req_nb', 'Error: 401 Unauthorized')) },
+        queuedMessages: { list: async () => [] },
+        send: async args => { sent.push(args); return { delivery: 'sent', ok: true }; },
+      },
+    });
+    await harness.behavior.emitThreadEvent('thread.idle', {
+      thread: makeThreadResponse({ id: 'thr_builder', status: 'idle', providerId: 'codex' }),
+      lastAssistantText: 'Error: 401 Unauthorized',
+    });
+    const leadMsg = sent.find(m => m.threadId === 'thr_lead')?.input[0].text ?? '';
+    assert.equal(leadMsg.includes('is marked Blocked'), false);
+    assert.match(leadMsg, /Could not mark TEST-1 Blocked/);
   }
 });
